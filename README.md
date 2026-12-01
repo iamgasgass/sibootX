@@ -112,6 +112,26 @@ It installs siboot X and opens its page in a-Shell. Pairing is the same: **Start
 with siboot X** in Settings; a Picture in Picture keeps siboot X running meanwhile. Keep a-Shell open
 while siboot X works: iOS stops it in the background. Details: [ashell/README.md](ashell#readme).
 
+### In rootshell (outdated)
+
+Only in rootshell **1.0.17 or earlier**: a current rootshell has WebAssembly turned off, so siboot X
+doesn't start there. Where an older one is still installed:
+
+1. **Developer Mode** on, and **LocalDevVPN** connected on Wi-Fi.
+2. In rootshell's **Settings › General**, turn on **Location Diary Mode** and **Terminal
+   Notifications**; in **Settings › Terminal**, **Open Links from Programs**. Tap **Allow** when it
+   asks for the local network.
+3. Paste this into rootshell and press Return:
+
+   ```sh
+   sh -c "$(curl -fsSL https://raw.githubusercontent.com/iamgasgass/sibootX/main/rootshell/install.sh)"
+   ```
+
+4. siboot X opens its page in Safari. **Start pairing**, then **Pair with siboot X** in Settings ›
+   Privacy & Security › Developer Mode, and enter the code.
+
+Details: [rootshell/README.md](rootshell#readme).
+
 ### In Open Minis (discontinued)
 
 Apple removed Open Minis from the App Store. Where it's still installed (1.16 or later), with
@@ -124,7 +144,7 @@ wget -qO- https://raw.githubusercontent.com/iamgasgass/sibootX/main/minis/instal
 It pairs, signs and installs iLoader X, and hands it the pairing and the certificate, as above.
 Details: [minis/README.md](minis#readme).
 
-### Then, in iSH and a-Shell
+### Then, in iSH, a-Shell and rootshell
 
 1. **Install iLoader X:** it's the first app on the Install tab. Tap **Install iLoader X**.
 2. **Sign in** with your Apple Account email, password and verification code. siboot X keeps the
@@ -185,7 +205,6 @@ against the SHA-256 they carry, and run nothing that doesn't match.
 | `ashell/` | siboot X 2.0.0 for a-Shell: a Python package (`sibootx/`), built into `bin/sibootx.zip` by `build.py`, its page, tests and `install.sh` |
 | `rootshell/` | siboot X's Rust source (the iSH build's too); for rootshell a WebAssembly program (`bin/sibootx.wasm`), discontinued there |
 | `minis/` | siboot X 0.23.0 for Open Minis (discontinued): its own Rust program on SideInstaller's vendored idevice and isideload, built for aarch64 Linux (`bin/sibootx-aarch64`), and its `install.sh` |
-| `SideInstaller/` | [SideInstaller](https://github.com/FrizzleM/SideInstaller) as a submodule, pinned to one commit, for the crates `minis/` builds on (`git clone --recursive`) |
 
 Pushing `main` publishes siboot X: the install lines and `sibootx update` read each folder's
 `install.sh` and its build in `bin/` straight from it.
@@ -211,7 +230,7 @@ python3 ashell/build.py          # ashell/bin/sibootx.zip, its SHA-256 into ashe
 cd ashell && for t in tests/test_*.py; do python3 -I "$t"; done
 ```
 
-siboot X for Open Minis (needs the submodule: `git submodule update --init`), from `minis/`:
+siboot X for Open Minis, from `minis/` (it builds on [SideInstaller](https://github.com/FrizzleM/SideInstaller)'s vendored crates at `58c5ea5`, cloned beside `minis/` first: [minis/README.md](minis#building)):
 
 ```sh
 rustup target add aarch64-unknown-linux-musl

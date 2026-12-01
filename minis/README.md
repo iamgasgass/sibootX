@@ -473,9 +473,15 @@ off hasn't been tried.
 
 siboot X compiles SideInstaller's vendored idevice, isideload and
 apple-codesign-quick, and rust-core's `apple_session.rs` and `error_text.rs`,
-from the [`SideInstaller`](../SideInstaller) submodule, pinned to one commit, so
-check it out first: `git clone --recursive`, or `git submodule update --init` in
-a clone you already have.
+from [SideInstaller](https://github.com/FrizzleM/SideInstaller) at commit
+`58c5ea5`, which `Cargo.toml` and `src/main.rs` read from `../SideInstaller`.
+This repository doesn't carry it, so put it there first, from the repository's
+root:
+
+```sh
+git clone https://github.com/FrizzleM/SideInstaller.git SideInstaller
+git -C SideInstaller checkout 58c5ea59b1fb7bd33c573e51a523dd0aca142bad
+```
 
 Any aarch64 Linux with a musl toolchain builds it; on a Mac, a Lima Alpine VM
 does (`limactl create --name=sibootx template:alpine`, then
