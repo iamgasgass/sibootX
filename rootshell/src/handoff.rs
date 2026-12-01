@@ -1,14 +1,16 @@
-//! What an install hands the app it put on the iPhone, as SideInstaller does
+//! What an install hands the app it put on the iPhone, as iLoader X does
 //! (`Engine.performWritePairing`, PairingTargets.swift), and what Tools ›
 //! Pairing writes into the apps that read a pairing file.
 //!
 //! On iOS 27 the only pairing there is is the RemotePairing (RPPairing)
 //! record: lockdownd pairs no more, and no app could use a lockdown record
-//! through the loopback anyway (SideInstaller's `placementPairingFile`). So
+//! through the loopback anyway (iLoader X's `placementPairingFile`). So
 //! every app gets that record, where it reads it:
 //!
-//! * SideInstaller: `Library/Application Support/rp_pairing_file.plist`,
-//!   marked imported, as Side by Side hands one over.
+//! * iLoader X: `Library/Application Support/rp_pairing_file.plist`,
+//!   marked imported, as Side by Side hands one over, and the certificate
+//!   siboot X signed it with (`handoff_certificate.p12`, its password beside
+//!   it and in iLoader X's preferences), as iLoader X for rootshell hands it.
 //! * SideStore (and the SideStore inside LiveContainer, under
 //!   `Documents/SideStore`): `ALTPairingFile.mobiledevicepairing` for older
 //!   builds, `PairingFile_RemoteRP.plist` with `isPairingReset` off and
@@ -31,9 +33,29 @@ use crate::device::session::Session;
 use crate::logf;
 use crate::pairing::record::{plist_xml, PairingRecord};
 
-/// SideStore's server "SideStore (New)", and the current Mac SideInstaller
+/// Where iLoader X keeps its pairing file, the merged one it builds from it,
+/// and the certificate it is handed, relative to its container (iLoader X's
+/// `SideBySideView.sideInstallerPairingPath`, `.sideInstallerMergedPath` and
+/// `CertManager.handoffCertificateURL`). Application Support, not Documents:
+/// iLoader X moves a pairing file from Documents only when it has none.
+pub const ILOADERX_PAIRING: &str = "/Library/Application Support/rp_pairing_file.plist";
+pub const ILOADERX_MERGED: &str = "/Library/Application Support/combined_pairing_file.plist";
+pub const ILOADERX_CERTIFICATE: &str = "/Library/Application Support/handoff_certificate.p12";
+/// The .p12's password, beside it. The copy in the preferences is not
+/// enough: iOS's preferences daemon can hand the app a cached copy of the
+/// domain from an earlier install.
+pub const ILOADERX_CERTIFICATE_PASSWORD: &str = "/Library/Application Support/handoff_certificate.password";
+/// The UserDefaults keys iLoader X reads: the imported pairing file's name
+/// (`Engine.importedPairingNameKey`) and the handed-over certificate's
+/// password (`CertManager.handoffCertificatePasswordKey`).
+const ILOADERX_PAIRING_NAME_KEY: &str = "importedPairingFileName";
+const ILOADERX_CERTIFICATE_PASSWORD_KEY: &str = "handoffCertificatePassword";
+/// The name iLoader X shows the handed-over pairing file under.
+const ILOADERX_PAIRING_NAME: &str = "siboot X.plist";
+
+/// SideStore's server "SideStore (New)", and the current Mac iLoader X
 /// reports, spelled "Mac OS X": Apple answers `macOS` with HTTP 503 since
-/// 2026-11-20 (SideInstaller's `SideStoreAnisetteHandoff`).
+/// 2026-11-20 (iLoader X's `SideStoreAnisetteHandoff`).
 const SIDESTORE_SERVER: &str = "https://new.ani.sidestore.io";
 const SIDESTORE_CLIENT_INFO: &str = "<MacBookPro18,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
 const SIDESTORE_USER_AGENT: &str = "AuthKit/1 (Macintosh; OS X 26.6) (com.apple.akd/1.0)";
@@ -199,7 +221,7 @@ fn keeps_client_info(saved: &str) -> bool {
 }
 
 /// SideStore's `Account.sideconf` JSON: the certificate it then signs with
-/// instead of making its own (and revoking siboot's), and the anisette
+/// instead of making its own (and revoking siboot X's), and the anisette
 /// identity the sign-in passed with. No password: SideStore asks for it
 /// anyway, and the file sits in Documents until it's imported.
 pub fn account_config(sign_in: &SignIn) -> String {
@@ -249,18 +271,44 @@ pub async fn hand_over(session: &Session, build: Build, bundle_id: &str, record:
     let mut handed = Handed::default();
     let rp = record_xml(record);
     match build {
-        Build::SideInstaller => {
+        Build::ILoaderX => {
             let (mut afc, _) = container(session, bundle_id).await?;
             let _ = afc.mkdir("/Library").await;
-            write_checked(&mut afc, "/Library/Application Support/rp_pairing_file.plist", &rp).await?;
-            let _ = afc.remove("/Library/Application Support/combined_pairing_file.plist").await;
+            write_checked(&mut afc, ILOADERX_PAIRING, &rp).await?;
+            let _ = afc.remove(ILOADERX_MERGED).await;
+            handed.pairing = true;
+            let mut prefs: Vec<(&str, Value)> = vec![(ILOADERX_PAIRING_NAME_KEY, Value::String(ILOADERX_PAIRING_NAME.into()))];
+            if let Some(s) = sign_in {
+                // The certificate siboot X signed iLoader X with, which
+                // iLoader X imports once its Apple ID is signed in
+                // (`CertManager.importHandedOverCertificate`): both then sign
+                // with one certificate and never revoke each other's.
+                let password = s.p12_password.clone();
+                match write_checked(&mut afc, ILOADERX_CERTIFICATE, &s.p12).await {
+                    Ok(()) => match write_checked(&mut afc, ILOADERX_CERTIFICATE_PASSWORD, password.as_bytes()).await {
+                        Ok(()) => {
+                            handed.certificate = true;
+                            prefs.push((ILOADERX_CERTIFICATE_PASSWORD_KEY, Value::String(password)));
+                        }
+                        Err(e) => handed.notes.push(format!("Couldn't give iLoader X the certificate ({e}). Import it \
+                                                             from Tools › Certificates › Export.")),
+                    },
+                    Err(e) => handed.notes.push(format!("Couldn't give iLoader X the certificate ({e}). Import it from \
+                                                         Tools › Certificates › Export.")),
+                }
+            }
             match update_plist(&mut afc, &format!("/Library/Preferences/{bundle_id}.plist"), |p| {
-                p.insert("importedPairingFileName".into(), Value::String("siboot.plist".into()));
+                for (key, value) in prefs {
+                    p.insert(key.into(), value);
+                }
             }).await {
                 Ok(()) => {}
-                Err(e) => handed.notes.push(format!("SideInstaller may offer to pair again ({e}).")),
+                Err(e) => handed.notes.push(format!("iLoader X may offer to pair again ({e}).")),
             }
-            handed.pairing = true;
+            if handed.certificate {
+                handed.notes.push("Open iLoader X and sign in with the same Apple Account: it takes siboot X's \
+                                   certificate and is already paired.".into());
+            }
         }
         Build::SideStore | Build::LiveContainer => {
             let home = if build == Build::LiveContainer { SideStoreHome::LiveContainer } else { SideStoreHome::Standalone };
@@ -303,7 +351,7 @@ pub async fn hand_over(session: &Session, build: Build, bundle_id: &str, record:
             let path = vended("Documents/ALTPairingFile.plist", whole).unwrap_or_default();
             write_checked(&mut afc, &path, &rp).await?;
             handed.pairing = true;
-            handed.notes.push("In AltStore, set up Remote AltServer: it uses the pairing file siboot left.".into());
+            handed.notes.push("In AltStore, set up Remote AltServer: it uses the pairing file siboot X left.".into());
         }
         Build::Madeira => {
             let (mut afc, whole) = container(session, bundle_id).await?;
@@ -337,7 +385,7 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 /// One app that reads a pairing file, and where: iLoader's PAIRING_APPS
-/// table, StikDebug's and idevice_pair's, as SideInstaller has it.
+/// table, StikDebug's and idevice_pair's, as iLoader X has it.
 pub struct Target {
     pub name: &'static str,
     /// Relative to the app's Documents.
@@ -349,7 +397,7 @@ pub struct Target {
 pub const TARGETS: &[Target] = &[
     Target { name: "SideStore", path: "ALTPairingFile.mobiledevicepairing", bundle_contains: None },
     Target { name: "LiveContainer", path: "SideStore/Documents/ALTPairingFile.mobiledevicepairing", bundle_contains: None },
-    Target { name: "SideInstaller", path: "", bundle_contains: Some("sideinstaller") },
+    Target { name: "iLoader X", path: "", bundle_contains: Some("iloaderx") },
     Target { name: "Feather", path: "pairingFile.plist", bundle_contains: None },
     Target { name: "Ksign", path: "pairingFile.plist", bundle_contains: None },
     Target { name: "StikDebug", path: "pairingFile.plist", bundle_contains: None },
@@ -398,7 +446,7 @@ pub async fn write_into(session: &Session, target: &Target, bundle_id: &str, rec
     let build = match target.name {
         "SideStore" => Some(Build::SideStore),
         "LiveContainer" => Some(Build::LiveContainer),
-        "SideInstaller" => Some(Build::SideInstaller),
+        "iLoader X" => Some(Build::ILoaderX),
         _ => None,
     };
     if let Some(build) = build {

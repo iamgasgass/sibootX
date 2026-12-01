@@ -1,35 +1,35 @@
 #!/bin/sh
-# Installs siboot into iSH (App Store) and runs it. In iSH:
+# Installs siboot X into iSH (App Store) and runs it. In iSH:
 #
-#   wget -qO- https://raw.githubusercontent.com/iamgasgass/siboot/main/ish/install.sh | sh
+#   wget -qO- https://raw.githubusercontent.com/iamgasgass/sibootX/main/ish/install.sh | sh
 #
 # Where raw.githubusercontent.com is blocked (mainland China, Iran), the same
 # script through jsDelivr:
 #
-#   wget -qO- https://fastly.jsdelivr.net/gh/iamgasgass/siboot@main/ish/install.sh | sh
+#   wget -qO- https://fastly.jsdelivr.net/gh/iamgasgass/sibootX@main/ish/install.sh | sh
 #
-# Puts siboot in ~/.siboot/bin/siboot-i586 and the `siboot` command in
-# /usr/local/bin, and runs it. Run it again, or `siboot update`, to update.
+# Puts siboot X in ~/.sibootx/bin/sibootx-i586 and the `sibootx` command in
+# /usr/local/bin, and runs it. Run it again, or `sibootx update`, to update.
 set -eu
 
-# Where ish/bin/siboot-i586 comes from (REPO, BRANCH: siboot update reads
+# Where ish/bin/sibootx-i586 comes from (REPO, BRANCH: sibootx update reads
 # them too), tried in order: GitHub, then the same file through jsDelivr's
 # CDNs. Whichever answers, the copy has to match SHA256, so a mirror can't
-# change what runs. SIBOOT_BASE replaces the list (one URL, or several).
-REPO=iamgasgass/siboot
+# change what runs. SIBOOTX_BASE replaces the list (one URL, or several).
+REPO=iamgasgass/sibootX
 BRANCH=main
 SOURCES="https://raw.githubusercontent.com/$REPO/$BRANCH/ish
 https://fastly.jsdelivr.net/gh/$REPO@$BRANCH/ish
 https://gcore.jsdelivr.net/gh/$REPO@$BRANCH/ish
 https://cdn.jsdelivr.net/gh/$REPO@$BRANCH/ish"
-SOURCES="${SIBOOT_BASE:-$SOURCES}"
-# Of bin/siboot-i586, updated with it: a download that doesn't match (an
+SOURCES="${SIBOOTX_BASE:-$SOURCES}"
+# Of bin/sibootx-i586, updated with it: a download that doesn't match (an
 # error page, a cut-off transfer, a stale mirror) is never run.
-SHA256=ec33a5069e982e630c8f0fc0fc966ab9b7a2dd6dfba4bdd9781ac46ce3223eaa
-SIZE=6392668
+SHA256=cbb23a45bc15a35fc99cad5186260527db9d107683e40b0edc0e81895394e277
+SIZE=6363996
 
-DIR="$HOME/.siboot/bin"
-BIN="$DIR/siboot-i586"
+DIR="$HOME/.sibootx/bin"
+BIN="$DIR/sibootx-i586"
 
 ok() { printf '  \033[1;32m✓\033[0m %s\n' "$1"; }
 warn() { printf '  \033[1;33m▲\033[0m %s\n' "$1"; }
@@ -41,7 +41,7 @@ fail() {
 # iSH runs 32-bit x86 Linux (Alpine): uname says i686.
 case "$(uname -m)" in
   i386 | i486 | i586 | i686 | x86) ;;
-  *) fail "This is siboot for iSH (32-bit x86); this is $(uname -m). In rootshell use rootshell/install.sh." ;;
+  *) fail "This is siboot X for iSH (32-bit x86); this is $(uname -m). In rootshell use rootshell/install.sh." ;;
 esac
 
 # A connection to a blocked host can hang instead of failing: give up on
@@ -64,16 +64,16 @@ megabytes() {
 
 mkdir -p "$DIR"
 if [ -f "$BIN" ] && [ "$(sha "$BIN")" = "$SHA256" ]; then
-  ok "siboot is up to date"
+  ok "siboot X is up to date"
 else
   got=
   why=
   mismatched=
   for base in $SOURCES; do
     [ -n "$why" ] && warn "$why Trying $(host "$base")."
-    echo "  Downloading siboot ($(megabytes "$SIZE") MB) from $(host "$base")…"
+    echo "  Downloading siboot X ($(megabytes "$SIZE") MB) from $(host "$base")…"
     rm -f "$BIN.part"
-    if fetch "$base/bin/siboot-i586" "$BIN.part"; then
+    if fetch "$base/bin/sibootx-i586" "$BIN.part"; then
       if [ "$(sha "$BIN.part")" = "$SHA256" ]; then
         got=$base
         break
@@ -81,28 +81,28 @@ else
       mismatched=1
       why="The copy from $(host "$base") didn't match its checksum."
     else
-      why="Couldn't download siboot from $(host "$base")."
+      why="Couldn't download siboot X from $(host "$base")."
     fi
   done
   if [ -z "$got" ]; then
     rm -f "$BIN.part"
-    [ -n "$mismatched" ] && fail "The siboot download didn't match its checksum: a new siboot may have just come out. Try again in a few minutes."
-    fail "Couldn't download siboot from GitHub or its mirrors. Check the internet connection. Where GitHub is blocked, turn on a VPN that reaches it and run this again: siboot asks for LocalDevVPN once it has what it needs."
+    [ -n "$mismatched" ] && fail "The siboot X download didn't match its checksum: a new siboot X may have just come out. Try again in a few minutes."
+    fail "Couldn't download siboot X from GitHub or its mirrors. Check the internet connection. Where GitHub is blocked, turn on a VPN that reaches it and run this again: siboot X asks for LocalDevVPN once it has what it needs."
   fi
   chmod 755 "$BIN.part"
   mv -f "$BIN.part" "$BIN"
-  ok "siboot downloaded from $(host "$got") and checked"
+  ok "siboot X downloaded from $(host "$got") and checked"
 fi
 
-# The `siboot` command (/usr/local/bin/siboot): iSH's shell runs as root.
+# The `sibootx` command (/usr/local/bin/sibootx): iSH's shell runs as root.
 "$BIN" install
 
-# Piped into sh, stdin is this script, and siboot reads Return from the
+# Piped into sh, stdin is this script, and siboot X reads Return from the
 # terminal the first time.
 if [ -t 0 ]; then
-  exec /usr/local/bin/siboot "$@"
+  exec /usr/local/bin/sibootx "$@"
 elif [ -r /dev/tty ] && (: < /dev/tty) 2> /dev/null; then
-  exec /usr/local/bin/siboot "$@" < /dev/tty
+  exec /usr/local/bin/sibootx "$@" < /dev/tty
 else
-  exec /usr/local/bin/siboot "$@"
+  exec /usr/local/bin/sibootx "$@"
 fi

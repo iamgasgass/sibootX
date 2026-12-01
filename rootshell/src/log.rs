@@ -1,4 +1,4 @@
-//! One log for everything: timestamped lines in ~/.siboot/siboot.log (its
+//! One log for everything: timestamped lines in ~/.sibootx/sibootx.log (its
 //! newest part only, see `trim`).
 
 use std::io::Write;
@@ -10,7 +10,7 @@ const MAX_FILE: u64 = 2 << 20;
 const TRIMMED: u64 = 512 << 10;
 static WRITTEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// Cuts siboot.log once it grew past MAX_FILE to its last lines: it is
+/// Cuts sibootx.log once it grew past MAX_FILE to its last lines: it is
 /// only ever appended to.
 pub fn trim(path: &std::path::Path) {
     use std::io::{Read, Seek, SeekFrom};
@@ -39,12 +39,12 @@ static FILE: Mutex<Option<std::fs::File>> = Mutex::new(None);
 
 pub fn line(text: impl AsRef<str>) {
     let entry = format!("{} {}", stamp(), text.as_ref());
-    if std::env::var_os("SIBOOT_ECHO").is_some() {
+    if std::env::var_os("SIBOOTX_ECHO").is_some() {
         eprintln!("{entry}");
     }
     // One write per line (writeln! made two, and lines ran into each other).
     let mut file = FILE.lock().unwrap_or_else(|e| e.into_inner());
-    let path = crate::state::path("siboot.log");
+    let path = crate::state::path("sibootx.log");
     if WRITTEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 1000 == 0 {
         *file = None;
         trim(&path);

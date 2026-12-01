@@ -1,9 +1,9 @@
-//! TLS for siboot in iSH, which lends its programs none (rootshell lends
+//! TLS for siboot X in iSH, which lends its programs none (rootshell lends
 //! Network.framework's): rustls with RustCrypto's pure-Rust algorithms, no
 //! assembly and no CPU features iSH's emulated x86 lacks. It trusts what the
-//! Linux siboot (isideload, ../minis) trusted: Mozilla's roots and Apple's
+//! Linux siboot X (isideload, ../minis) trusted: Mozilla's roots and Apple's
 //! (gsa.apple.com chains to Apple Root CA), and the PEM certificates in
-//! `~/.siboot/extra-ca.pem` when there is one (a network that inspects TLS).
+//! `~/.sibootx/extra-ca.pem` when there is one (a network that inspects TLS).
 //!
 //! The handshake is done when `connect` returns, as rootshell's is; reads
 //! and writes are then the plain bytes, under the socket's receive time limit.

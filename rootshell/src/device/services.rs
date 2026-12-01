@@ -26,7 +26,7 @@ impl ServiceConn {
         let conn = session.connect(names).await?;
         let mut s = ServiceConn { conn };
         let mut checkin = Dictionary::new();
-        checkin.insert("Label".into(), Value::String("siboot".into()));
+        checkin.insert("Label".into(), Value::String("siboot X".into()));
         checkin.insert("ProtocolVersion".into(), Value::String("2".into()));
         checkin.insert("Request".into(), Value::String("RSDCheckin".into()));
         s.send(&checkin).await?;
@@ -85,7 +85,7 @@ fn dict(pairs: &[(&str, Value)]) -> Dictionary {
 pub async fn developer_mode(session: &Session) -> Result<Option<bool>, String> {
     let mut s = ServiceConn::open(session, LOCKDOWN).await?;
     let reply = s.request(&dict(&[
-        ("Label", Value::String("siboot".into())),
+        ("Label", Value::String("siboot X".into())),
         ("Request", Value::String("GetValue".into())),
         ("Domain", Value::String("com.apple.security.mac.amfi".into())),
         ("Key", Value::String("DeveloperModeStatus".into())),
@@ -98,7 +98,7 @@ pub async fn developer_mode(session: &Session) -> Result<Option<bool>, String> {
 pub async fn device_values(session: &Session) -> Result<Dictionary, String> {
     let mut s = ServiceConn::open(session, LOCKDOWN).await?;
     let reply = s.request(&dict(&[
-        ("Label", Value::String("siboot".into())),
+        ("Label", Value::String("siboot X".into())),
         ("Request", Value::String("GetValue".into())),
     ])).await?;
     if let Some(e) = reply.get("Error") {
@@ -246,7 +246,7 @@ impl Afc {
 pub async fn install(session: &Session, ipa: &std::path::Path, progress: &mut dyn FnMut(&str, u32))
     -> Result<(), String>
 {
-    let remote = format!("/PublicStaging/siboot-{}.ipa", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+    let remote = format!("/PublicStaging/sibootx-{}.ipa", &uuid::Uuid::new_v4().simple().to_string()[..12]);
     {
         let started = std::time::Instant::now();
         let mut file = std::fs::File::open(ipa).map_err(|e| e.to_string())?;

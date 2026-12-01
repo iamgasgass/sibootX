@@ -1,23 +1,23 @@
-//! `siboot update`, and About's "Check for updates": the build the install
+//! `sibootx update`, and About's "Check for updates": the build the install
 //! line carries (its SHA-256 in rootshell/install.sh on main), downloaded
 //! from where install.sh takes it, checked, and put in place of
-//! ~/bin/siboot.wasm. rootshell read the running program whole when it
+//! ~/bin/sibootx.wasm. rootshell read the running program whole when it
 //! started it, so the file can be replaced while it runs.
 
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use std::time::Duration;
 
-/// The branch siboot for rootshell is published on, as install.sh's BRANCH.
+/// The branch siboot X for rootshell is published on, as install.sh's BRANCH.
 const BRANCH: &str = "main";
 
 /// The repository each build is published from: rootshell's from
-/// FrizzleM/siboot, iSH's from the fork that carries it (../ish/install.sh's
+/// iamgasgass/sibootX, iSH's from the fork that carries it (../ish/install.sh's
 /// REPO).
-const REPO: &str = if cfg!(feature = "ish") { "iamgasgass/siboot" } else { "FrizzleM/siboot" };
+const REPO: &str = if cfg!(feature = "ish") { "iamgasgass/sibootX" } else { "iamgasgass/sibootX" };
 /// The install script and the build, in the repository.
 const SCRIPT: &str = if cfg!(feature = "ish") { "ish/install.sh" } else { "rootshell/install.sh" };
-const BUILD: &str = if cfg!(feature = "ish") { "ish/bin/siboot-i586" } else { "rootshell/bin/siboot.wasm" };
+const BUILD: &str = if cfg!(feature = "ish") { "ish/bin/sibootx-i586" } else { "rootshell/bin/sibootx.wasm" };
 
 /// Where install.sh and the build are published, raw.githubusercontent.com
 /// first and jsDelivr where it's blocked, as install.sh tries them.
@@ -26,17 +26,17 @@ fn bases() -> [String; 2] {
      format!("https://cdn.jsdelivr.net/gh/{REPO}@{BRANCH}")]
 }
 
-/// Where `siboot` runs siboot from.
+/// Where `sibootx` runs siboot X from.
 pub fn executable() -> PathBuf {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"));
     if cfg!(feature = "ish") {
-        return home.join(".siboot").join("bin").join("siboot-i586");
+        return home.join(".sibootx").join("bin").join("sibootx-i586");
     }
-    home.join("bin").join("siboot.wasm")
+    home.join("bin").join("sibootx.wasm")
 }
 
 fn client() -> crate::http::Client {
-    crate::http::Client::builder().user_agent(concat!("siboot/", env!("CARGO_PKG_VERSION")))
+    crate::http::Client::builder().user_agent(concat!("sibootx/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(600)).build()
 }
 
@@ -46,7 +46,7 @@ fn published_sha256(install_sh: &str) -> Option<String> {
         .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-/// Updates ~/bin/siboot.wasm to the published build; what it did.
+/// Updates ~/bin/sibootx.wasm to the published build; what it did.
 pub async fn run(progress: &dyn Fn(String)) -> Result<String, String> {
     let http = client();
     let mut last = String::from("nothing answered");
@@ -70,9 +70,9 @@ pub async fn run(progress: &dyn Fn(String)) -> Result<String, String> {
         };
         let current = std::fs::read(executable()).ok().map(|b| hex::encode(Sha256::digest(&b)));
         if current.as_deref() == Some(want.as_str()) {
-            return Ok(format!("siboot {} is the newest.", env!("CARGO_PKG_VERSION")));
+            return Ok(format!("siboot X {} is the newest.", env!("CARGO_PKG_VERSION")));
         }
-        progress("Downloading siboot".into());
+        progress("Downloading siboot X".into());
         let bytes = match http.get(format!("{base}/{BUILD}")).send().await {
             Ok(r) if r.status().is_success() => r.bytes().await.map_err(|e| e.to_string())?,
             Ok(r) => {
@@ -100,9 +100,9 @@ pub async fn run(progress: &dyn Fn(String)) -> Result<String, String> {
             let _ = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755));
         }
         crate::rootshell::files::replace(&staged, &exe).map_err(|e| format!("Couldn't replace {}: {e}", exe.display()))?;
-        return Ok("Updated. Type siboot to open the new one.".into());
+        return Ok("Updated. Type sibootx to open the new one.".into());
     }
-    Err(format!("Couldn't update siboot ({last}). Try again in a few minutes."))
+    Err(format!("Couldn't update siboot X ({last}). Try again in a few minutes."))
 }
 
 #[cfg(test)]

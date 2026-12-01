@@ -38,7 +38,7 @@ impl std::fmt::Display for OpenError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             OpenError::NoVpn(why) => write!(f, "{why}"),
-            OpenError::NotPaired => write!(f, "this iPhone no longer accepts siboot's pairing; pair again"),
+            OpenError::NotPaired => write!(f, "this iPhone no longer accepts siboot X's pairing; pair again"),
             OpenError::Failed(why) => write!(f, "{why}"),
         }
     }
@@ -58,7 +58,7 @@ pub fn host_uuid() -> [u8; 16] {
 }
 
 /// Whether the device was on Wi-Fi as this store started, from the
-/// `ifconfig` output the `siboot` command saves just before it starts
+/// `ifconfig` output the `sibootx` command saves just before it starts
 /// the program (install.rs `ROOTSHELLRC`): a WebAssembly program in
 /// rootshell cannot ask. None when that file is not from this start.
 static WIFI: OnceLock<Option<bool>> = OnceLock::new();
@@ -74,10 +74,10 @@ pub fn note_wifi() {
     let _ = WIFI.set(joined);
 }
 
-pub const NO_WIFI: &str = "This iPhone isn't on Wi-Fi. Join Wi-Fi, then quit siboot and open it again.";
+pub const NO_WIFI: &str = "This iPhone isn't on Wi-Fi. Join Wi-Fi, then quit siboot X and open it again.";
 pub const NO_VPN: &str = "LocalDevVPN isn't connected. Open it and tap Connect.";
 
-/// Wi-Fi (as siboot started) and LocalDevVPN, or which one is missing.
+/// Wi-Fi (as siboot X started) and LocalDevVPN, or which one is missing.
 /// LocalDevVPN hands every IPv4 packet for 10.7.0.1 back to the device with
 /// source and destination address swapped, ports unchanged (its
 /// PacketTunnelProvider, read 2026-11-28), so a datagram from a port P to
@@ -104,7 +104,7 @@ async fn route_logged(log: bool) -> Result<(), &'static str> {
     // Two tries: back in the foreground, the first can go nowhere while
     // LocalDevVPN comes back (the owner's log, 1.1.0).
     for _ in 0..2 {
-        let word = format!("siboot {}", hex::encode(rand::random::<[u8; 8]>()));
+        let word = format!("siboot X {}", hex::encode(rand::random::<[u8; 8]>()));
         match crate::net::udp_echo(&host, word.as_bytes(), Duration::from_millis(600)).await {
             Ok(true) => return Ok(()),
             Ok(false) if log => logf!("device: nothing came back from {host}"),
@@ -116,9 +116,9 @@ async fn route_logged(log: bool) -> Result<(), &'static str> {
     Err(NO_VPN)
 }
 
-/// SIBOOT_DEVICE=host:port points at a mock device in tests.
+/// SIBOOTX_DEVICE=host:port points at a mock device in tests.
 fn override_endpoint() -> Option<(String, u16)> {
-    let v = std::env::var("SIBOOT_DEVICE").ok()?;
+    let v = std::env::var("SIBOOTX_DEVICE").ok()?;
     let (h, p) = v.rsplit_once(':')?;
     Some((h.to_string(), p.parse().ok()?))
 }
@@ -178,7 +178,7 @@ fn bonjour_ports() -> Vec<u16> {
 
 /// Where the RemotePairing service answers. Usually 49152, but iOS takes
 /// the first free dynamic port at boot: then the ports Bonjour lists, and
-/// last the other dynamic ports one by one (as siboot 0.19.1 does, but
+/// last the other dynamic ports one by one (as siboot X 0.19.1 does, but
 /// rootshell connects one at a time); the port found is remembered.
 pub async fn endpoint() -> Result<(String, u16), OpenError> {
     if let Some(e) = override_endpoint() {
@@ -189,7 +189,7 @@ pub async fn endpoint() -> Result<(String, u16), OpenError> {
     for port in saved.into_iter().chain([PAIRING_PORT]) {
         match knock(LOOPBACK, port, Duration::from_secs(5)).await {
             Knock::Answered => return Ok((LOOPBACK.to_string(), port)),
-            // Silence is no route at all (siboot): knocking on 16 000 more
+            // Silence is no route at all (siboot X): knocking on 16 000 more
             // ports would only wait longer.
             Knock::Silent => return Err(OpenError::NoVpn(NO_ROUTE.into())),
             Knock::Closed => {}

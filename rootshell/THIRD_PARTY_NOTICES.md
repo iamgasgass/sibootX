@@ -10,12 +10,12 @@ below: `src/rt`, `src/rootshell`, `src/net.rs`, `src/http.rs`, `src/mdns.rs`,
 `src/apple`, `src/sign` (the .p12 reader and writer included), `src/sources.rs`
 (BariStore's `store.rs`, its sources), `assets/certs` and
 `scripts/rootshell.mjs`; `src/app.rs` and `src/install.rs` follow its `app.rs`
-and its install. siboot changed it where it differs from a store: its names,
-`~/.siboot`, the certificate's machine name ("siboot"), HTTP requests that
+and its install. siboot X changed it where it differs from a store: its names,
+`~/.sibootx`, the certificate's machine name ("siboot X"), HTTP requests that
 don't follow a redirect, lockdownd's values for the device, the .p12 reader
 narrowed to the key SideStore sends, and signing that follows SideInstaller's
 rules (below). BariStore's own notices (its README links them) say which
-projects its code reads protocols and behaviour from; siboot adds none.
+projects its code reads protocols and behaviour from; siboot X adds none.
 
 ```
 MIT License
@@ -43,12 +43,26 @@ SOFTWARE.
 
 siboot's own parts (`src/main.rs`, `src/app.rs`, `src/catalog.rs`,
 `src/handoff.rs`, `src/install.rs`, `src/update.rs`, `src/web.rs`,
-`src/web.html`, `src/pairing/fake_iphone.rs`, `install.sh`) are siboot's, as
-siboot for Open Minis ([`../minis`](../minis)) is, MIT.
+`src/web.html`, `src/pairing/fake_iphone.rs`, `install.sh`) are
+[siboot by FrizzleM](https://github.com/FrizzleM/siboot)'s, MIT. siboot X is a
+fork of siboot 1.0.1 (`120c3a5` of iamgasgass/siboot) and its changes are MIT
+too.
+
+## iLoader X
+
+siboot X installs [iLoader X](https://github.com/iamgasgass/iLoaderX) (a fork of
+SideInstaller) where siboot installs SideInstaller, and hands it its pairing
+and certificate where iLoader X reads them, as iLoader X for rootshell does
+(`src/handoff.rs`). The app's logo and the tools' tiles in `assets/art/`
+(`AppLogo`, `AppsLogo`, `CertsLogo`, `DownloadsLogo`, `EntitlementsLogo`,
+`JITLogo`, `PairingLogo`, `SourcesLogo`) and the page's garnet colours are
+iLoader X's (its `Assets.xcassets` and `Theme.swift`), scaled to 128 pixels.
+siboot X downloads iLoader X's own releases from its GitHub releases; it
+doesn't redistribute them.
 
 ## SideInstaller
 
-siboot is [SideInstaller by FrizzleM](https://github.com/FrizzleM/SideInstaller)
+siboot (and so siboot X) is [SideInstaller by FrizzleM](https://github.com/FrizzleM/SideInstaller)
 from a terminal, and takes from it, under its licence below:
 
 - **Its art**: `assets/art/`, twelve of the logos in its `Assets.xcassets`
@@ -66,8 +80,8 @@ from a terminal, and takes from it, under its licence below:
   for rootshell (`src/catalog.rs`, `src/install.rs`, `src/handoff.rs`,
   `src/app.rs`).
 
-siboot downloads SideInstaller's own releases from its GitHub releases when it
-installs them; it doesn't redistribute them.
+siboot X does not download or install SideInstaller: it installs iLoader X
+in its place (above).
 
 ```
 # SideInstaller License

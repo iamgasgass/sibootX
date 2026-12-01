@@ -1,18 +1,18 @@
 //! DNS in iSH, for iPhones whose DNS still points at themselves.
 //!
-//! siboot 1.0.0 for iSH tried to let Settings find "Pair with siboot"
+//! siboot X 1.0.0 for iSH tried to let Settings find "Pair with siboot X"
 //! through unicast DNS-SD (RFC 6763): the iPhone's Wi-Fi DNS pointed at the
-//! iPhone itself, with the search domain `siboot.home.arpa`, and siboot
+//! iPhone itself, with the search domain `sibootx.home.arpa`, and siboot X
 //! answered on port 53. On an iPhone (iOS 27, 2026-12-01) DNS reached
-//! siboot and the search domain was used, but Settings never browsed it:
-//! it looks for pairable hosts on the local link only. So siboot for iSH
+//! siboot X and the search domain was used, but Settings never browsed it:
+//! it looks for pairable hosts on the local link only. So siboot X for iSH
 //! pairs with a pairing file instead (app.rs `pairing_question`).
 //!
 //! What stays is for an iPhone left on Configure DNS › Manual by that
 //! version, which has no DNS while nothing answers on port 53: at start
-//! siboot says so and serves DNS meanwhile (`points_here`,
+//! siboot X says so and serves DNS meanwhile (`points_here`,
 //! `ensure_started`), passing every question on to the DNS servers the
-//! iPhone had (saved from iSH's /etc/resolv.conf); and siboot's own lookups
+//! iPhone had (saved from iSH's /etc/resolv.conf); and siboot X's own lookups
 //! go straight to those servers when the system's don't answer (`resolve`).
 //! The zone code below answers nothing while no pairing host is published,
 //! which no build does now; its tests keep the DNS encoding honest.
@@ -24,8 +24,8 @@ use std::time::Duration;
 
 use crate::{logf, state};
 
-/// The search domain to add in Settings, and the zone siboot serves.
-pub const DOMAIN: &str = "siboot.home.arpa";
+/// The search domain to add in Settings, and the zone siboot X serves.
+pub const DOMAIN: &str = "sibootx.home.arpa";
 /// The service Settings browses for.
 pub const SERVICE: &str = "_remotepairing-pairable-host._tcp";
 /// Short, so a browse sees the host come and go within a minute.
@@ -49,7 +49,7 @@ const NOERROR: u16 = 0;
 pub struct Zone {
     /// The instance: the host identity's identifier.
     pub instance: String,
-    /// The SRV target's first label (`<host>.siboot.home.arpa`).
+    /// The SRV target's first label (`<host>.sibootx.home.arpa`).
     pub host: String,
     pub ip: [u8; 4],
     pub port: u16,
@@ -59,7 +59,7 @@ pub struct Zone {
 pub struct Server {
     zone: Mutex<Option<Zone>>,
     /// What the iPhone asked, for the log and the page: every lookup
-    /// counted, only siboot's own names (`_dns-sd._udp` and the zone) kept
+    /// counted, only siboot X's own names (`_dns-sd._udp` and the zone) kept
     /// by name: the iPhone's other lookups are its browsing, never logged.
     seen: Mutex<Seen>,
     upstreams: Vec<SocketAddr>,
@@ -117,7 +117,7 @@ fn system_servers() -> Vec<Ipv4Addr> {
 
 /// This iPhone's address, when its DNS still points at it (Configure DNS
 /// left on Manual after pairing): then nothing answers DNS on the iPhone
-/// unless siboot runs.
+/// unless siboot X runs.
 pub fn points_here() -> Option<[u8; 4]> {
     let own = *crate::mdns::own_addresses().0.first()?;
     system_servers().iter().any(|ip| ip.octets() == own).then_some(own)
@@ -125,7 +125,7 @@ pub fn points_here() -> Option<[u8; 4]> {
 
 /// `host`'s IPv4 addresses, asked of the DNS servers the iPhone had (saved
 /// while pairing) and public ones: for when the system's DNS doesn't answer,
-/// as when the iPhone's DNS still points at itself and siboot isn't serving.
+/// as when the iPhone's DNS still points at itself and siboot X isn't serving.
 pub fn resolve(host: &str) -> Vec<Ipv4Addr> {
     let own = crate::mdns::own_addresses().0.first().copied().unwrap_or([0; 4]);
     for upstream in upstreams(own) {
@@ -155,7 +155,7 @@ pub fn resolve(host: &str) -> Vec<Ipv4Addr> {
 
 static GLOBAL: Mutex<Option<Arc<Server>>> = Mutex::new(None);
 
-/// siboot's server on port 53, started the first time (and kept).
+/// siboot X's server on port 53, started the first time (and kept).
 pub fn ensure_started(own: [u8; 4]) -> Result<Arc<Server>, String> {
     let mut global = lock(&GLOBAL);
     if let Some(s) = global.as_ref() {
@@ -185,7 +185,7 @@ impl Drop for Published {
 
 impl Server {
     /// Serves on `port` (UDP and TCP, every address), each on a thread of
-    /// its own: siboot's runtime has one thread, and DNS mustn't wait for it.
+    /// its own: siboot X's runtime has one thread, and DNS mustn't wait for it.
     pub fn start(own: [u8; 4], port: u16, upstreams: Vec<SocketAddr>) -> std::io::Result<Arc<Server>> {
         let udp = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port))?;
         let port = udp.local_addr()?.port();
@@ -292,7 +292,7 @@ impl Server {
         None
     }
 
-    /// The reply to a question about siboot's zone (or a browse-domain
+    /// The reply to a question about siboot X's zone (or a browse-domain
     /// question anywhere); None for one to pass on.
     pub fn answer(&self, raw: &[u8]) -> Option<Vec<u8>> {
         let q = Query::parse(raw);
@@ -479,7 +479,7 @@ fn a(zone: &Zone) -> Vec<u8> {
     record(&format!("{}.{DOMAIN}", zone.host), A, &zone.ip)
 }
 
-/// What siboot answers itself; None for a question to pass on.
+/// What siboot X answers itself; None for a question to pass on.
 pub fn answer(q: &Query, zone: Option<&Zone>, own: [u8; 4]) -> Option<Reply> {
     let wants = |t: u16| q.qtype == t || q.qtype == ANY;
     let l = &q.labels;
@@ -637,7 +637,7 @@ pub fn parse_reply(msg: &[u8]) -> Option<(u16, Vec<Answer>)> {
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
-/// What Settings does, as far as siboot can play it: browse the search
+/// What Settings does, as far as siboot X can play it: browse the search
 /// domain the way mDNSResponder does over unicast DNS (`lb._dns-sd._udp`,
 /// then the service's PTR, SRV, TXT and A), through the DNS server at
 /// `server`. The host's address and port, and its TXT, when it's there.
@@ -680,8 +680,8 @@ mod tests {
     use super::*;
 
     fn zone() -> Zone {
-        Zone { instance: "ABCDEF01-2345-6789-ABCD-EF0123456789".into(), host: "siboot-abcdef01".into(),
-               ip: [127, 0, 0, 1], port: 49321, txt: vec![("name".into(), "siboot".into())] }
+        Zone { instance: "ABCDEF01-2345-6789-ABCD-EF0123456789".into(), host: "sibootx-abcdef01".into(),
+               ip: [127, 0, 0, 1], port: 49321, txt: vec![("name".into(), "siboot X".into())] }
     }
 
     fn ask(z: Option<&Zone>, name: &str, kind: u16) -> Option<(u16, Vec<Answer>)> {
@@ -694,7 +694,7 @@ mod tests {
 
     #[test]
     fn browse_domains_point_here_from_any_search_domain() {
-        for name in ["lb._dns-sd._udp.siboot.home.arpa", "b._dns-sd._udp.1.168.192.in-addr.arpa", "db._dns-sd._udp.lan"] {
+        for name in ["lb._dns-sd._udp.sibootx.home.arpa", "b._dns-sd._udp.1.168.192.in-addr.arpa", "db._dns-sd._udp.lan"] {
             let (rcode, records) = ask(None, name, PTR).unwrap();
             assert_eq!(rcode, NOERROR);
             assert_eq!(records[0].data, DOMAIN.as_bytes(), "{name}");
@@ -742,7 +742,7 @@ mod tests {
         let _published = server.publish(zone());
         let (host, txt) = browse_like_settings(at, DOMAIN).unwrap();
         assert_eq!(host, SocketAddrV4::new(Ipv4Addr::LOCALHOST, 49321));
-        assert_eq!(txt, ["name=siboot"]);
+        assert_eq!(txt, ["name=siboot X"]);
         // Passed on, over UDP and TCP.
         let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
         sock.send_to(&query(9, "example.com", A), at).unwrap();

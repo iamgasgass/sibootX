@@ -2,8 +2,8 @@
 //! Apple's ADI. The server never sees the Apple ID or password: it gets a
 //! random keychain identifier and relays Apple's provisioning blobs.
 //!
-//! What Apple accepts changed in October/November 2026 (SideInstaller's
-//! `client_info_to_use`, siboot 0.20): servers on Apple's Android ADI library
+//! What Apple accepts changed in October/November 2026 (iLoader X's
+//! `client_info_to_use`, siboot X 0.20): servers on Apple's Android ADI library
 //! lead to -80046 at the token request, so only macOS- and Windows-library
 //! servers are used; the Mac older than 10.13 the macOS-library servers name
 //! is answered with -23782/-22406 for some accounts and refused the text
@@ -20,7 +20,7 @@ use std::time::Duration;
 use super::gsa::GrandSlam;
 use crate::{logf, state};
 
-/// macOS-library servers in siboot's (SideInstaller Auto's) order, then the
+/// macOS-library servers in siboot X's (iLoader X Auto's) order, then the
 /// Windows-library ones.
 pub const SERVERS: &[&str] = &[
     "https://new.ani.sidestore.io",
@@ -100,7 +100,7 @@ fn mac_version(client: &str) -> Option<(u32, u32)> {
 /// -23782 (macOS 10.13 required).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Claim {
-    /// A current Mac, as SideStore and SideInstaller report.
+    /// A current Mac, as SideStore and iLoader X report.
     CurrentMac,
     /// Exactly what the server advertises.
     Advertised,

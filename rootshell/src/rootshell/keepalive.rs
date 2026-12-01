@@ -1,11 +1,11 @@
-//! Keeping siboot running behind Safari and Settings in iSH: iOS lets iSH
+//! Keeping siboot X running behind Safari and Settings in iSH: iOS lets iSH
 //! run in the background while a program reads iSH's `/dev/location` (iSH's
 //! one background mode is location). rootshell has its Location Diary Mode
 //! for the same.
 //!
-//! A thread reads it line by line for as long as siboot runs. The first
+//! A thread reads it line by line for as long as siboot X runs. The first
 //! open asks iOS for iSH's Location permission; when it's refused, or iSH
-//! has no such file, siboot says so: it then runs only while iSH is in
+//! has no such file, siboot X says so: it then runs only while iSH is in
 //! front.
 
 use std::io::{BufRead, BufReader};
@@ -33,7 +33,7 @@ pub fn start() {
             match lines.next() {
                 Some(Ok(_)) if first => {
                     first = false;
-                    crate::logf!("keepalive: iSH's location is on: siboot keeps running in the background");
+                    crate::logf!("keepalive: iSH's location is on: siboot X keeps running in the background");
                 }
                 Some(Ok(_)) => {}
                 Some(Err(e)) => {
@@ -54,7 +54,7 @@ pub fn start() {
     }
 }
 
-/// Whether siboot can keep running in the background (as far as is known).
+/// Whether siboot X can keep running in the background (as far as is known).
 pub fn working() -> bool {
     STATE.load(Ordering::SeqCst) == 1
 }

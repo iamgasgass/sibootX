@@ -1,13 +1,13 @@
 [package]
-name = "siboot"
-version = "1.0.1"
+name = "sibootx"
+version = "1.0.0"
 edition = "2021"
-description = "Installs SideInstaller onto the iPhone it runs on, from rootshell (App Store): pairs, signs and installs on the iPhone itself"
+description = "siboot X: installs iLoader X onto the iPhone it runs on, from rootshell or iSH (App Store): pairs, signs and installs on the iPhone itself, and hands iLoader X its pairing and certificate"
 license = "MIT"
 publish = false
 
 [[bin]]
-name = "siboot"
+name = "sibootx"
 path = "src/main.rs"
 
 # Its own workspace: this crate builds for wasm32-wasip1 (rootshell's WASI
@@ -46,7 +46,7 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 # Gzip answers (http.rs) and the IPA's zip entries. zlib-rs inflates about
 # twice as fast as miniz_oxide.
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
-# iSH's build only (`--features ish`, ../ish): rootshell lends siboot its
+# iSH's build only (`--features ish`, ../ish): rootshell lends siboot X its
 # TLS, iSH lends none, so TLS is rustls with RustCrypto's pure-Rust
 # algorithms (no assembly, no CPU features iSH's emulated x86 lacks), trusting
 # Mozilla's roots and Apple's.
@@ -59,7 +59,7 @@ default = ["zlib-rs"]
 # zlib-rs picks SIMD code by what the CPU says it has; iSH says SSE2 and
 # emulates only part of it, so iSH's build inflates with miniz_oxide.
 zlib-rs = ["flate2/zlib-rs"]
-# siboot for iSH (App Store): a 32-bit x86 Linux binary (../ish/README.md).
+# siboot X for iSH (App Store): a 32-bit x86 Linux binary (../ish/README.md).
 ish = ["dep:rustls", "dep:rustls-rustcrypto", "dep:webpki-roots"]
 
 [profile.release]

@@ -1,4 +1,4 @@
-//! From an IPA to an app on the iPhone, signed the way SideInstaller signs
+//! From an IPA to an app on the iPhone, signed the way iLoader X signs
 //! (its vendored isideload, `Engine.performSign`):
 //!
 //! * One App ID per app: the app's identifier with the team after it, made
@@ -101,7 +101,7 @@ fn date(unix: u64) -> String {
 /// What the user answers to stop rather than revoke a certificate.
 const KEEP_IT: &str = "Don't revoke anything";
 
-/// The certificate siboot signs with. When the Apple ID has no room for a
+/// The certificate siboot X signs with. When the Apple ID has no room for a
 /// new one (7460), the user picks one to revoke: none is revoked without
 /// asking.
 pub async fn certificate(ctx: &Context<'_>) -> Result<DevCert, String> {
@@ -115,7 +115,7 @@ pub async fn certificate(ctx: &Context<'_>) -> Result<DevCert, String> {
             }).collect();
             let mut options = labels.clone();
             options.push(KEEP_IT.into());
-            let message = "Revoke one so siboot can make its own? Apps signed with it stop opening until they're \
+            let message = "Revoke one so siboot X can make its own? Apps signed with it stop opening until they're \
                 signed again.".to_string();
             let pick = (ctx.ask)("No room for another certificate".into(), message, options).await;
             let Some(index) = pick.and_then(|p| labels.iter().position(|l| *l == p)) else {
@@ -149,7 +149,7 @@ pub struct Prepared {
     pub original_id: String,
     pub name: String,
     pub version: String,
-    /// Which of SideInstaller's builds it is, by its identifier.
+    /// Which of iLoader X's builds it is, by its identifier.
     pub build: Option<Build>,
     /// When its profile expires (unix seconds; 0 unknown).
     pub expires: u64,
@@ -196,7 +196,7 @@ fn chain(leaf: &[u8]) -> Result<Vec<Vec<u8>>, String> {
         }
         return Ok(chain);
     }
-    Err("the certificate Apple issued chains to an Apple CA siboot doesn't know".into())
+    Err("the certificate Apple issued chains to an Apple CA siboot X doesn't know".into())
 }
 
 /// AltServer's seal of the pairing for AltStore 2.3: AES-256-GCM under
@@ -347,7 +347,7 @@ pub async fn sign(ctx: &Context<'_>, shared: &mut Shared, ipa_path: &Path, build
                               else { ("ALTCertificateID", "ALTCertificate.p12") };
             info_edits.entry(target.dir.clone()).or_default().insert(key.into(), Value::String(cert.serial.clone()));
             add_files.push((format!("{}/{file}", target.dir),
-                            crate::sign::p12::pkcs12(&cert.der, &cert.key, &cert.machine_id, "siboot")?));
+                            crate::sign::p12::pkcs12(&cert.der, &cert.key, &cert.machine_id, "siboot X")?));
         }
         if s == Special::AltStore && !cert.machine_id.is_empty() {
             if let Some(record) = record {
@@ -406,14 +406,14 @@ pub async fn install(session: &Session, prepared: &Prepared, status: &dyn Fn(&st
     })
 }
 
-/// What siboot remembers about an app it installed, for a refresh.
+/// What siboot X remembers about an app it installed, for a refresh.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Installed {
     pub bundle_id: String,
     pub original_id: String,
     pub name: String,
     pub version: String,
-    /// Which of SideInstaller's builds it is ("" for another app).
+    /// Which of iLoader X's builds it is ("" for another app).
     pub build: String,
     pub channel: String,
     /// The IPA it was signed from, kept for signing it again.
@@ -450,7 +450,7 @@ pub fn now() -> u64 {
 }
 
 /// The quick refresh AltStore and SideStore do: an app signed with the
-/// certificate siboot still signs with only needs a new profile for its
+/// certificate siboot X still signs with only needs a new profile for its
 /// App ID, which misagent installs; nothing is signed or uploaded. The
 /// profile's expiry, or why it needs signing again.
 pub async fn refresh_profile(ctx: &Context<'_>, session: &Session, shared: &Shared, entry: &Installed)

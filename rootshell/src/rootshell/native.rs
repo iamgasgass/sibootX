@@ -1,5 +1,5 @@
 //! rootshell's socket calls on the system's own sockets, for `cargo test`,
-//! debug builds off WebAssembly, and siboot for iSH (`--features ish`),
+//! debug builds off WebAssembly, and siboot X for iSH (`--features ish`),
 //! whose Linux sockets iSH hands to iOS one for one. They keep rootshell's
 //! rules: blocking calls, `accept` without a time limit, receive time limits
 //! answered with EAGAIN, socket numbers from 100, listeners on the loopback
@@ -86,7 +86,7 @@ extern "C" {
 /// (WouldBlock after it). In iSH the receive time limit can't be set: iSH
 /// hands `SO_RCVTIMEO` to iOS untranslated, and a 32-bit program's timeval
 /// is not iOS's, so iOS refuses it and a receive would wait for ever,
-/// holding up siboot's one thread. iSH does emulate `poll`, so siboot
+/// holding up siboot X's one thread. iSH does emulate `poll`, so siboot X
 /// waits there first. Elsewhere the socket's own time limit does it.
 #[cfg(feature = "ish")]
 pub fn readable(sock: &impl std::os::fd::AsRawFd, timeout: Option<Duration>) -> std::io::Result<()> {
@@ -240,7 +240,7 @@ pub unsafe fn rootshell_socket_connect_host(fd: i32, host: *const u8, host_len: 
     let addrs: Vec<SocketAddr> = match (host, port).to_socket_addrs() {
         Ok(a) => a.collect(),
         // In iSH the iPhone's DNS may still point at the iPhone itself after
-        // pairing: then siboot asks the servers it had (pairing/dnssd.rs).
+        // pairing: then siboot X asks the servers it had (pairing/dnssd.rs).
         #[cfg(feature = "ish")]
         Err(_) => {
             let found = crate::pairing::dnssd::resolve(host);

@@ -1,23 +1,23 @@
-//! What the Install tab installs, as SideInstaller has it
-//! (`SideStoreDownloader.swift`): SideInstaller itself, SideStore,
+//! What the Install tab installs, as iLoader X has it
+//! (`SideStoreDownloader.swift`): iLoader X itself, SideStore,
 //! LiveContainer + SideStore, Madeira and AltStore, each from where
-//! SideInstaller gets it, and an IPA of the user's (Custom).
+//! iLoader X gets it, and an IPA of the user's (Custom).
 //!
-//! * SideInstaller, SideStore and LiveContainer + SideStore: their GitHub
+//! * iLoader X, SideStore and LiveContainer + SideStore: their GitHub
 //!   releases' direct download links, the stable one read off the redirect
 //!   GitHub answers `releases/latest/download/…` with (no API, which is
 //!   rate-limited), the nightly from the fixed `nightly` tag. LiveContainer's
 //!   repository was gone from GitHub for a while (October 2026): while it is,
 //!   its last nightly comes from a copy, taken only by its SHA-256.
 //! * Madeira: its releases from 0.2.0 on (the first with the self-refresh
-//!   SideInstaller hands its sign-in to) are its stable channel; its nightly
+//!   iLoader X hands its sign-in to) are its stable channel; its nightly
 //!   is the newest CI build of `main`, fetched through nightly.link and taken
 //!   only when it is the zip GitHub recorded the SHA-256 of.
 //! * AltStore: AltStore Classic from its own source (apps.altstore.io), the
 //!   newest version from 2.3 on that runs on this iPhone's iOS, checked
 //!   against the SHA-256 the source lists.
 //!
-//! Every download is kept in ~/.siboot/downloads with what it is in a JSON
+//! Every download is kept in ~/.sibootx/downloads with what it is in a JSON
 //! beside it: a later run asks only where the newest build is, and downloads
 //! nothing while the kept file is it. Settings › Downloaded IPAs lists them.
 
@@ -33,7 +33,7 @@ use crate::{http, logf, state};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Build {
-    SideInstaller,
+    ILoaderX,
     SideStore,
     LiveContainer,
     Madeira,
@@ -64,10 +64,15 @@ impl Channel {
 /// LiveContainer's last nightly before its repository went (18 September
 /// 2026, 4dbe0f9), on someone else's repository: only this one file is
 /// taken from there, by the hash Atticus2077/lc-sidestore-nightly-source's
-/// CI recorded for the official asset before the takedown (SideInstaller's
+/// CI recorded for the official asset before the takedown (iLoader X's
 /// `InstallSource.mirror`).
 const LC_MIRROR: &str = "https://github.com/LiveContainerMirror/LiveContainer/releases/download/nightly/LiveContainer+SideStore.ipa";
 const LC_MIRROR_SHA256: &str = "bec41bc21d75a0f2e85a0aa589ce5772e24e410deb017486758a3bc0503c8de7";
+
+/// iLoader X: its repository, whose latest release carries `iLoaderX.ipa`,
+/// and the bundle identifier it is published under.
+pub const ILOADERX_REPO: &str = "iamgasgass/iLoaderX";
+pub const ILOADERX_ID: &str = "com.iamgasgass.iloaderx";
 
 /// Madeira's nightly: what its CI uploads for every push to `main`.
 const MADEIRA_REPO: &str = "willfaust/Madeira";
@@ -81,12 +86,12 @@ const ALTSTORE_SOURCE: &str = "https://apps.altstore.io";
 const ALTSTORE_OLDEST: [u64; 3] = [2, 3, 0];
 
 impl Build {
-    pub const ALL: [Build; 6] = [Build::SideInstaller, Build::SideStore, Build::LiveContainer, Build::Madeira,
+    pub const ALL: [Build; 6] = [Build::ILoaderX, Build::SideStore, Build::LiveContainer, Build::Madeira,
                                  Build::AltStore, Build::Custom];
 
     pub fn key(self) -> &'static str {
         match self {
-            Build::SideInstaller => "sideinstaller",
+            Build::ILoaderX => "iloaderx",
             Build::SideStore => "sidestore",
             Build::LiveContainer => "livecontainer",
             Build::Madeira => "madeira",
@@ -102,7 +107,7 @@ impl Build {
     /// Its full name.
     pub fn name(self) -> &'static str {
         match self {
-            Build::SideInstaller => "SideInstaller",
+            Build::ILoaderX => "iLoader X",
             Build::SideStore => "SideStore",
             Build::LiveContainer => "LiveContainer + SideStore",
             Build::Madeira => "Madeira",
@@ -122,7 +127,7 @@ impl Build {
     /// GitHub "owner/repo" it comes from.
     fn repo(self) -> Option<&'static str> {
         match self {
-            Build::SideInstaller => Some("FrizzleM/SideInstaller"),
+            Build::ILoaderX => Some(ILOADERX_REPO),
             Build::SideStore => Some("SideStore/SideStore"),
             Build::LiveContainer => Some("LiveContainer/LiveContainer"),
             Build::Madeira => Some(MADEIRA_REPO),
@@ -133,7 +138,7 @@ impl Build {
     /// The release asset, for the builds that name it the same every time.
     fn asset(self) -> Option<&'static str> {
         match self {
-            Build::SideInstaller => Some("SideInstaller.ipa"),
+            Build::ILoaderX => Some("iLoaderX.ipa"),
             Build::SideStore => Some("SideStore.ipa"),
             Build::LiveContainer => Some("LiveContainer+SideStore.ipa"),
             Build::Madeira | Build::AltStore | Build::Custom => None,
@@ -147,7 +152,7 @@ impl Build {
             Build::SideStore | Build::LiveContainer => vec![Channel::Stable, Channel::Nightly],
             Build::Madeira if stable_released => vec![Channel::Stable, Channel::Nightly],
             Build::Madeira => vec![Channel::Nightly],
-            Build::SideInstaller | Build::AltStore | Build::Custom => vec![Channel::Stable],
+            Build::ILoaderX | Build::AltStore | Build::Custom => vec![Channel::Stable],
         }
     }
 
@@ -155,7 +160,7 @@ impl Build {
     /// the team.
     pub fn bundle_id(self) -> Option<&'static str> {
         match self {
-            Build::SideInstaller => Some("com.frizzlem.sideinstaller"),
+            Build::ILoaderX => Some(ILOADERX_ID),
             Build::SideStore => Some("com.SideStore.SideStore"),
             Build::LiveContainer => Some("com.kdt.livecontainer"),
             Build::Madeira => Some("com.willfaust.madeora"),
@@ -167,7 +172,7 @@ impl Build {
     /// The URL scheme that opens it, for the finished install's button.
     pub fn url_scheme(self) -> Option<&'static str> {
         match self {
-            Build::SideInstaller => Some("sideinstaller://"),
+            Build::ILoaderX => Some("iloaderx://"),
             Build::SideStore => Some("sidestore://"),
             Build::LiveContainer => Some("livecontainer://"),
             Build::AltStore => Some("altstore-classic://"),
@@ -175,7 +180,7 @@ impl Build {
         }
     }
 
-    /// The oldest iOS it runs on, when newer than siboot needs: Madeira's
+    /// The oldest iOS it runs on, when newer than siboot X needs: Madeira's
     /// JIT helper needs iOS 26.
     pub fn minimum_ios(self) -> Option<u64> {
         match self {
@@ -184,7 +189,7 @@ impl Build {
         }
     }
 
-    /// Which of SideInstaller's builds an IPA is, by its main app's bundle
+    /// Which of siboot X's builds an IPA is, by its main app's bundle
     /// identifier and whether SideStore is built in: one brought as a
     /// custom IPA is set up just like the download.
     pub fn recognize(bundle_id: &str, sidestore_inside: bool) -> Option<Build> {
@@ -199,8 +204,8 @@ impl Build {
             Some(Build::LiveContainer)
         } else if base(Build::Madeira) {
             Some(Build::Madeira)
-        } else if base(Build::SideInstaller) {
-            Some(Build::SideInstaller)
+        } else if base(Build::ILoaderX) {
+            Some(Build::ILoaderX)
         } else {
             None
         }
@@ -209,7 +214,7 @@ impl Build {
     /// The start of every file this build is kept under.
     fn stem(self) -> &'static str {
         match self {
-            Build::SideInstaller => "SideInstaller",
+            Build::ILoaderX => "iLoaderX",
             Build::SideStore => "SideStore",
             Build::LiveContainer => "LiveContainer+SideStore",
             Build::Madeira => "Madeira",
@@ -283,7 +288,7 @@ pub fn all_kept() -> Vec<(PathBuf, Kept)> {
 /// Deletes a kept download by its file name.
 pub fn delete_kept(name: &str) -> Result<(), String> {
     if name.contains('/') || !name.ends_with(".ipa") {
-        return Err("Not a download siboot keeps.".into());
+        return Err("Not a download siboot X keeps.".into());
     }
     let path = downloads_dir().join(name);
     std::fs::remove_file(&path).map_err(|e| format!("Couldn't delete {name}: {e}"))?;
@@ -292,7 +297,7 @@ pub fn delete_kept(name: &str) -> Result<(), String> {
 }
 
 fn client(limit: Duration) -> http::Client {
-    http::Client::builder().user_agent(concat!("siboot/", env!("CARGO_PKG_VERSION"))).timeout(limit).build()
+    http::Client::builder().user_agent(concat!("sibootx/", env!("CARGO_PKG_VERSION"))).timeout(limit).build()
 }
 
 /// Where a request for `url` is redirected to, without following it.
@@ -528,7 +533,7 @@ pub async fn download(build: Build, channel: Channel, release: &Release, dest: &
         logf!("catalog: {} is {} {} already: not downloaded again", dest.display(), build.name(), k.version);
         return Ok(dest.to_path_buf());
     }
-    files::make_dirs(&downloads_dir()).map_err(|e| format!("Couldn't make siboot's downloads folder: {e}"))?;
+    files::make_dirs(&downloads_dir()).map_err(|e| format!("Couldn't make siboot X's downloads folder: {e}"))?;
     let part = dest.with_extension("part");
     let (size, sha256) = fetch(&release.url, &part, progress).await?;
     if let Some(want) = release.sha256.as_deref().filter(|w| *w != sha256) {
@@ -649,7 +654,7 @@ mod tests {
 
     #[test]
     fn tags_and_versions() {
-        assert_eq!(tag_of("https://github.com/x/y/releases/download/v2.2.0/SideInstaller.ipa").as_deref(), Some("v2.2.0"));
+        assert_eq!(tag_of("https://github.com/x/y/releases/download/v1.4.0/iLoaderX.ipa").as_deref(), Some("v1.4.0"));
         assert_eq!(tag_of("https://github.com/x/y/releases/tag/0.7.0-alpha").as_deref(), Some("0.7.0-alpha"));
         assert_eq!(tag_of("https://github.com/x/y/releases/latest"), None);
         assert_eq!(upload_id("https://release-assets.githubusercontent.com/github-production-release-asset/1/abc-def?sp=r"),
@@ -670,7 +675,7 @@ mod tests {
         assert_eq!(Build::recognize("com.willfaust.madeora", false), Some(Build::Madeira));
         assert_eq!(Build::recognize("com.rileytestut.AltStore", false), Some(Build::AltStore));
         assert_eq!(Build::recognize("com.rileytestut.AltStore.Beta", false), None);
-        assert_eq!(Build::recognize("com.frizzlem.sideinstaller", false), Some(Build::SideInstaller));
+        assert_eq!(Build::recognize("com.iamgasgass.iloaderx", false), Some(Build::ILoaderX));
         assert_eq!(Build::recognize("com.example.app", false), None);
         assert_eq!(Build::Madeira.channels(false), [Channel::Nightly]);
         assert_eq!(kept_path(Build::SideStore, Channel::Nightly, None).file_name().unwrap(), "SideStore-nightly.ipa");

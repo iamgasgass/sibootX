@@ -1,6 +1,6 @@
 //! One pairing run in rootshell: announce the pairable host over mDNS
 //! (`crate::mdns`) and wait for Settings to connect. The code is made when
-//! the device asks for it (after "Pair with siboot" and the passcode), as
+//! the device asks for it (after "Pair with siboot X" and the passcode), as
 //! Open Minis did: it goes out as a notification, which the user sees over
 //! Settings (rootshell posts it in the background too, with its Terminal
 //! Notifications on), and shows on the page. Up to three tries, each with a
@@ -17,8 +17,8 @@ use crate::net::TcpListener;
 use crate::rootshell::osc;
 use crate::{logf, mdns, rt, state};
 
-/// What Settings › Developer Mode lists: "Pair with siboot".
-pub const DISPLAY_NAME: &str = "siboot";
+/// What Settings › Developer Mode lists: "Pair with siboot X".
+pub const DISPLAY_NAME: &str = "siboot X";
 const TRIES: u32 = 3;
 const WAIT_FOR_DEVICE: Duration = Duration::from_secs(10 * 60);
 const WAIT_FOR_CODE: Duration = Duration::from_secs(5 * 60);
@@ -36,8 +36,8 @@ pub enum Event {
     Paired { name: String },
 }
 
-/// The pairing: idevice's RemotePairing file (what SideInstaller reads),
-/// plus what siboot keeps about the iPhone it paired with.
+/// The pairing: idevice's RemotePairing file (what iLoader X reads),
+/// plus what siboot X keeps about the iPhone it paired with.
 pub fn record_path() -> std::path::PathBuf {
     state::path("rp_pairing_file.plist")
 }
@@ -55,7 +55,7 @@ pub async fn run(events: mpsc::UnboundedSender<Event>) -> Result<PairingRecord, 
         .map_err(|e| format!("cannot save the host identity: {e}"))?;
     let (addresses, from) = mdns::own_addresses();
     if addresses.is_empty() {
-        return Err("siboot can't find this iPhone's Wi-Fi address. Join Wi-Fi, then quit siboot and open it \
+        return Err("siboot X can't find this iPhone's Wi-Fi address. Join Wi-Fi, then quit siboot X and open it \
                     again.".into());
     }
     let shown: Vec<String> = addresses.iter().map(|a| std::net::Ipv4Addr::from(*a).to_string()).collect();
@@ -67,12 +67,12 @@ pub async fn run(events: mpsc::UnboundedSender<Event>) -> Result<PairingRecord, 
         }
     };
     let listener = TcpListener::bind_network(port).map_err(|e| format!("cannot listen for the device: {e}"))?;
-    let label = format!("siboot-{}", &identity.identifier.to_lowercase().replace('-', "")[..8]);
+    let label = format!("sibootx-{}", &identity.identifier.to_lowercase().replace('-', "")[..8]);
     let advert = mdns::Advert::start(mdns::Announcement {
         service: format!("{}.local", host::SERVICE_TYPE), instance: identity.identifier.clone(),
         host: format!("{label}.local"), addresses, port, txt: host::txt_records(&identity, DISPLAY_NAME),
     }).map_err(|e| if cfg!(feature = "ish") {
-        format!("iOS doesn't let iSH announce \"Pair with siboot\" to Settings ({e}). Import a pairing file instead: \
+        format!("iOS doesn't let iSH announce \"Pair with siboot X\" to Settings ({e}). Import a pairing file instead: \
                  Tools › Pairing › Import pairing file.")
     } else {
         format!("cannot announce the pairing host on the network: {e}")
@@ -114,7 +114,7 @@ pub async fn run(events: mpsc::UnboundedSender<Event>) -> Result<PairingRecord, 
                     .map_err(|e| format!("paired, but the record could not be saved: {e}"))?;
                 logf!("pair: paired with {} ({})", record.peer.name, record.peer.model);
                 let _ = events.send(Event::Paired { name: record.peer.name.clone() });
-                osc::notify("Paired", "Go back to Safari: siboot goes on.");
+                osc::notify("Paired", "Go back to Safari: siboot X goes on.");
                 drop(advert);
                 return Ok(record);
             }

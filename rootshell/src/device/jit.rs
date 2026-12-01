@@ -1,4 +1,4 @@
-//! JIT for apps signed with get-task-allow (every app siboot installs),
+//! JIT for apps signed with get-task-allow (every app siboot X installs),
 //! the way StikDebug does it over the same pairing and LocalDevVPN:
 //!
 //! 1. The Developer Disk Image: on iOS 26.4+ a cryptex, installed through
@@ -128,7 +128,7 @@ pub async fn ddi_download_size() -> Result<u64, String> {
     Ok(total)
 }
 
-/// Downloads (once, kept in ~/.siboot/ddi) the manifest and its payloads.
+/// Downloads (once, kept in ~/.sibootx/ddi) the manifest and its payloads.
 async fn ddi_files(progress: &dyn Fn(String)) -> Result<(Dictionary, Vec<Vec<u8>>), String> {
     let dir = state::path("ddi");
     crate::rootshell::files::make_dirs(&dir).map_err(|e| e.to_string())?;

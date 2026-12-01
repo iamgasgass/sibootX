@@ -1,6 +1,6 @@
-//! Tools › Sources, as SideInstaller has it: AltStore-format sources (an
-//! AltSource, or SideStore's with beta tracks), FrizzleM's own first (with
-//! SideInstaller in it; it can't be removed), any other the user adds by
+//! Tools › Sources, as iLoader X has it: AltStore-format sources (an
+//! AltSource, or SideStore's with beta tracks), iLoader X's own first (with
+//! iLoader X in it; it can't be removed), any other the user adds by
 //! its link, and SideStore's, AltStore's and LiveContainer's suggested.
 //! Their apps, versions and release notes show there, and an app installs
 //! as a custom IPA does. Parsing and fetching from BariStore's store.rs.
@@ -23,11 +23,11 @@ pub struct Source {
     pub error: String,
 }
 
-/// FrizzleM's own source, which every copy starts with and can't remove:
-/// SideInstaller is in it, kept up to date with each release.
-pub const BUILT_IN: &str = "https://raw.githubusercontent.com/FrizzleM/SideInstaller/main/frizzlem.json";
+/// iLoader X's own source, which every copy starts with and can't remove:
+/// iLoader X is in it, kept up to date with each release.
+pub const BUILT_IN: &str = "https://iamgasgass.github.io/iLoaderX/iloaderx.json";
 
-/// The official sources of the apps siboot installs, one tap to add.
+/// The official sources of the apps siboot X installs, one tap to add.
 pub const SUGGESTED: &[(&str, &str)] = &[
     ("https://apps.sidestore.io", "SideStore"),
     ("https://apps.altstore.io", "AltStore"),
@@ -69,11 +69,11 @@ pub struct App {
     pub versions: Vec<Version>,
 }
 
-/// The user's sources, FrizzleM's first.
+/// The user's sources, iLoader X's first.
 pub fn sources() -> Vec<Source> {
     let saved: Vec<Source> = std::fs::read(state::path("sources.json")).ok()
         .and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    let mut list = vec![Source { url: BUILT_IN.into(), name: "FrizzleM's Source".into(), error: String::new() }];
+    let mut list = vec![Source { url: BUILT_IN.into(), name: "iLoader X".into(), error: String::new() }];
     list.extend(saved.into_iter().filter(|s| s.url != BUILT_IN));
     list
 }

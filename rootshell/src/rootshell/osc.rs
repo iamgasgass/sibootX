@@ -1,4 +1,4 @@
-//! What siboot asks of rootshell's terminal (Ghostty) by printing it: a
+//! What siboot X asks of rootshell's terminal (Ghostty) by printing it: a
 //! WebAssembly program can run no command, so `openurl` and notifications go
 //! as escape sequences on standard output.
 //!

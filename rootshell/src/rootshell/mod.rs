@@ -1,5 +1,5 @@
 //! What rootshell (kitknox/rootshell, App Store) lends the WebAssembly
-//! program siboot is, besides WASI Preview 1: its socket calls,
+//! program siboot X is, besides WASI Preview 1: its socket calls,
 //! `rootshell_socket_*` (wasm/README.md, Resources/Wasm/wasm-worker.js and
 //! rootshell/Features/Wasm/WasmSocketBroker.swift, MIT, read 2026-11-27).
 //!
@@ -40,7 +40,7 @@ pub fn nap(d: std::time::Duration) {
     std::thread::sleep(d);
 }
 
-/// The App Store terminal siboot runs in, as its words name it: rootshell,
+/// The App Store terminal siboot X runs in, as its words name it: rootshell,
 /// or iSH for the build made with `--features ish` (../ish).
 pub const HOST: &str = if cfg!(feature = "ish") { "iSH" } else { "rootshell" };
 
@@ -289,7 +289,7 @@ pub fn bonjour_lookup(kind: &str, timeout_ms: u32) -> Result<Vec<(String, String
     }).collect())
 }
 
-/// Whether this rootshell has the receive time limits siboot waits with
+/// Whether this rootshell has the receive time limits siboot X waits with
 /// (1.0.16-177 and later): a limit on a socket that does not exist is EBADF
 /// there; an older one answers its stand-in's 0.
 pub fn has_recv_timeouts() -> bool {
@@ -308,7 +308,7 @@ pub fn nudge() {
 }
 
 /// The allocator, nudging rootshell every 64th allocation once 40 ms passed
-/// since the last nudge: computations no code of siboot's runs inside
+/// since the last nudge: computations no code of siboot X's runs inside
 /// (RSA keys, pictures) allocate as they go. Never more than a call to
 /// rootshell, which calls nothing back.
 #[cfg(target_arch = "wasm32")]

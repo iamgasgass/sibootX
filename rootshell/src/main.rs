@@ -1,7 +1,7 @@
-//! `siboot` for rootshell: SideInstaller, from a terminal. It installs
-//! SideInstaller, SideStore, LiveContainer + SideStore, Madeira, AltStore or
+//! `sibootx` for rootshell: iLoader X, from a terminal. It installs
+//! iLoader X, SideStore, LiveContainer + SideStore, Madeira, AltStore or
 //! any IPA onto the iPhone it runs on, signed with your Apple ID, with no
-//! computer, and has SideInstaller's tools: sideloaded apps and their
+//! computer, and has iLoader X's tools: sideloaded apps and their
 //! refresh, certificates, pairing, entitlements, JIT and sources.
 //!
 //! rootshell runs WASI Preview 1 programs in a hidden web view and lends
@@ -9,9 +9,9 @@
 //! BariStore runs in rootshell: its own runtime on rootshell's one thread
 //! (rt), HTTP client, pairing host, tunnel, TCP stack, device services,
 //! Apple sign-in and code signing. Its page looks and works like
-//! SideInstaller's app, in Safari, served on this iPhone's loopback
-//! (web.rs); rootshell's Location Diary Mode keeps siboot running behind
-//! Safari and Settings. Open Minis, which ran siboot as a Linux binary
+//! iLoader X's app, in Safari, served on this iPhone's loopback
+//! (web.rs); rootshell's Location Diary Mode keeps siboot X running behind
+//! Safari and Settings. Open Minis, which ran siboot X as a Linux binary
 //! (../minis), is gone from the App Store.
 
 mod app;
@@ -50,10 +50,10 @@ static ALLOCATOR: rootshell::Nudging = rootshell::Nudging;
 /// rootshell's 13 pt font.
 pub const COLUMNS: usize = 34;
 
-const USAGE: &str = "siboot          open siboot
-siboot update   update siboot
-siboot log      print the log
-siboot --version";
+const USAGE: &str = "sibootx          open siboot X
+sibootx update   update siboot X
+sibootx log      print the log
+sibootx --version";
 
 #[derive(Debug, PartialEq)]
 enum Command {
@@ -62,9 +62,9 @@ enum Command {
     Log,
     Version,
     Help,
-    /// The install line's step (install.sh): the `siboot` command.
+    /// The install line's step (install.sh): the `sibootx` command.
     Install,
-    /// `siboot verify FILE SHA256`: whether FILE is the build the install
+    /// `sibootx verify FILE SHA256`: whether FILE is the build the install
     /// script carries the SHA-256 of (rootshell has no sha256sum).
     Verify { file: String, sha256: String },
 }
@@ -108,7 +108,7 @@ fn main() -> ExitCode {
     }
     match parse(&args) {
         Err(problem) => {
-            say(&format!("siboot: {problem}"));
+            say(&format!("sibootx: {problem}"));
             say(USAGE);
             ExitCode::from(2)
         }
@@ -117,13 +117,13 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok(Command::Version) => {
-            say(&format!("siboot {}", env!("CARGO_PKG_VERSION")));
+            say(&format!("siboot X {}", env!("CARGO_PKG_VERSION")));
             ExitCode::SUCCESS
         }
         Ok(Command::Log) => {
-            match std::fs::read_to_string(state::path("siboot.log")) {
+            match std::fs::read_to_string(state::path("sibootx.log")) {
                 Ok(text) => say(text.trim_end()),
-                Err(_) => say("siboot hasn't run yet."),
+                Err(_) => say("siboot X hasn't run yet."),
             }
             ExitCode::SUCCESS
         }
@@ -163,7 +163,7 @@ fn main() -> ExitCode {
     }
 }
 
-/// Where siboot answers: "<port> <key>" in ~/.siboot/running.
+/// Where siboot X answers: "<port> <key>" in ~/.sibootx/running.
 struct Running {
     port: u16,
     key: String,
@@ -185,7 +185,7 @@ impl Running {
     }
 }
 
-/// Whether a siboot answers at `r` (one running in another tab).
+/// Whether a siboot X answers at `r` (one running in another tab).
 async fn answers(r: &Running) -> bool {
     let client = http::Client::builder().timeout(Duration::from_secs(4)).fresh_connections().build();
     match client.get(format!("{}api/ping", r.url())).send().await {
@@ -194,8 +194,8 @@ async fn answers(r: &Running) -> bool {
     }
 }
 
-/// `siboot.wasm --join …`, which the `siboot` command runs first while
-/// siboot may be running in another tab (`live`): rootshell holds a new
+/// `sibootx.wasm --join …`, which the `sibootx` command runs first while
+/// siboot X may be running in another tab (`live`): rootshell holds a new
 /// tab's ifconfig, curl and mkdir until the program in another tab ends, so
 /// the command runs none of them before this. Opens the running one's page
 /// (the install line also sets up the command) and ends with success; ends
@@ -206,7 +206,7 @@ async fn join(args: &[String]) -> ExitCode {
             if args.first().map(String::as_str) == Some("install") {
                 set_up_command();
             }
-            say(&style(BOLD, "siboot is running already."));
+            say(&style(BOLD, "siboot X is running already."));
             open_page(&r.url());
             ExitCode::SUCCESS
         }
@@ -223,7 +223,7 @@ async fn join(args: &[String]) -> ExitCode {
 #[cfg(not(feature = "ish"))]
 fn open_page(url: &str) {
     rootshell::osc::open_url(url);
-    say(&format!("{} {}", style(GREEN, "▶"), style(BOLD, &rootshell::osc::link(url, "Open siboot"))));
+    say(&format!("{} {}", style(GREEN, "▶"), style(BOLD, &rootshell::osc::link(url, "Open siboot X"))));
     say(&style(DIM, "(no Safari? touch and hold it)"));
 }
 
@@ -234,7 +234,7 @@ fn open_page(url: &str) {
 #[cfg(feature = "ish")]
 fn open_page(url: &str) {
     let copied = rootshell::osc::open_url(url);
-    say(&format!("{} {}", style(GREEN, "▶"), style(BOLD, &rootshell::osc::link(url, "Tap here to open siboot"))));
+    say(&format!("{} {}", style(GREEN, "▶"), style(BOLD, &rootshell::osc::link(url, "Tap here to open siboot X"))));
     say(&style(DIM, if copied { "(or paste it in Safari: copied)" } else { "(or copy this into Safari:)" }));
     say(url);
 }
@@ -249,14 +249,14 @@ const CHECKLIST: &[&str] = &[
     "   Settings › Privacy & Security",
     "2. LocalDevVPN: Connect, on Wi-Fi",
     "3. Location for iSH: Always",
-    "   (keeps siboot running behind",
+    "   (keeps siboot X running behind",
     "   Safari: iSH asks, or Settings",
     "   › Privacy › Location Services)",
     "4. Local Network: Allow",
     "   (when iSH asks)",
     "5. The first time: a pairing file",
     "   (LL Pair on the App Store;",
-    "   siboot shows the steps)",
+    "   siboot X shows the steps)",
 ];
 
 /// What to set once, before the first start: lines of 34 columns at most.
@@ -268,7 +268,7 @@ const CHECKLIST: &[&str] = &[
     "1. Developer Mode: On",
     "   Settings › Privacy & Security",
     "   (not there? it shows once",
-    "   siboot starts pairing)",
+    "   siboot X starts pairing)",
     "2. LocalDevVPN: Connect, on Wi-Fi",
     "3. rootshell › Settings › General",
     "   Location Diary Mode: On",
@@ -279,7 +279,7 @@ const CHECKLIST: &[&str] = &[
     "   (when rootshell asks)",
 ];
 
-/// The checklist, the first time siboot starts, until Return.
+/// The checklist, the first time siboot X starts, until Return.
 fn first_start() {
     let seen = state::path("welcomed");
     if seen.exists() {
@@ -289,7 +289,7 @@ fn first_start() {
         say(&if i == 0 { style(&format!("{BOLD};{CYAN}"), line) } else { line.to_string() });
     }
     say("");
-    say(&style(BOLD, "Press Return to open siboot."));
+    say(&style(BOLD, "Press Return to open siboot X."));
     let mut line = String::new();
     let _ = std::io::stdin().read_line(&mut line);
     let _ = state::write_private(&seen, b"");
@@ -297,7 +297,7 @@ fn first_start() {
 }
 
 /// A port no program on the iPhone listens on: the last one while it's
-/// free, so a page left open in Safari finds siboot again.
+/// free, so a page left open in Safari finds siboot X again.
 fn free_port(saved: Option<u16>) -> u16 {
     if let Some(p) = saved.filter(|p| !net::in_use(*p)) {
         return p;
@@ -310,25 +310,25 @@ fn free_port(saved: Option<u16>) -> u16 {
     }
 }
 
-/// siboot: serves its page until it's quit (its page's ⏻, Ctrl-C, ten
+/// siboot X: serves its page until it's quit (its page's ⏻, Ctrl-C, ten
 /// idle minutes).
 async fn open() -> i32 {
     if !rootshell::has_recv_timeouts() {
         say("Update rootshell from the App Store");
         say("first: this one is too old for");
-        say("siboot.");
+        say("siboot X.");
         return 1;
     }
     let saved = Running::load();
     if let Some(r) = saved.as_ref() {
         if answers(r).await {
-            say(&style(BOLD, "siboot is running already."));
+            say(&style(BOLD, "siboot X is running already."));
             open_page(&r.url());
             return 0;
         }
     }
-    say(&style(BOLD, &format!("siboot {}", env!("CARGO_PKG_VERSION"))));
-    say(&style(DIM, "an app by Frizzle"));
+    say(&style(BOLD, &format!("siboot X {}", env!("CARGO_PKG_VERSION"))));
+    say(&style(DIM, "by iamgasgass, based on siboot by FrizzleM"));
     say("");
     first_start();
     let running = Running {
@@ -338,7 +338,7 @@ async fn open() -> i32 {
     let listener = match net::TcpListener::bind(running.port) {
         Ok(l) => l,
         Err(e) => {
-            say(&format!("siboot can't serve its page on port {}: {e}", running.port));
+            say(&format!("siboot X can't serve its page on port {}: {e}", running.port));
             return 1;
         }
     };
@@ -349,66 +349,66 @@ async fn open() -> i32 {
     rootshell::keepalive::start();
     #[cfg(feature = "ish")]
     if let Some(own) = pairing::dnssd::points_here() {
-        // Left on Manual after pairing: the iPhone has no DNS but siboot's.
+        // Left on Manual after pairing: the iPhone has no DNS but siboot X's.
         let serving = pairing::dnssd::ensure_started(own).is_ok();
-        logf!("dns: this iPhone's DNS points at itself; siboot serving it: {serving}");
+        logf!("dns: this iPhone's DNS points at itself; siboot X serving it: {serving}");
         say(&style(BOLD, "! This iPhone's DNS still points"));
         say(&style(BOLD, "  at itself. Set it back:"));
         say("  Settings › Wi-Fi › ⓘ ›");
         say("  Configure DNS › Automatic");
-        say(&style(DIM, if serving { "  (siboot answers DNS meanwhile)" } else { "  (no DNS until you do)" }));
+        say(&style(DIM, if serving { "  (siboot X answers DNS meanwhile)" } else { "  (no DNS until you do)" }));
         say("");
     }
-    logf!("siboot {} starting on port {} in {}", env!("CARGO_PKG_VERSION"), running.port, rootshell::HOST);
+    logf!("siboot X {} starting on port {} in {}", env!("CARGO_PKG_VERSION"), running.port, rootshell::HOST);
     open_page(&running.url());
     say("");
-    say(if cfg!(feature = "ish") { "siboot runs in iSH. It quits" } else { "siboot runs in this tab. It quits" });
+    say(if cfg!(feature = "ish") { "siboot X runs in iSH. It quits" } else { "siboot X runs in this tab. It quits" });
     say(&style(DIM, "after 10 idle minutes, with Quit"));
     say(&style(DIM, "in its Settings, or with Ctrl-C."));
     web::serve(app::App::new(), listener, running.key).await;
     0
 }
 
-/// The `siboot` command, as `siboot install` puts it in rootshell's startup
+/// The `sibootx` command, as `sibootx install` puts it in rootshell's startup
 /// file, ~/.rootshellrc (sourced in every new tab; the functions it defines
 /// stay in the tab's shell). One line, so rootshell's line-by-line fallback
-/// reads it too. A siboot may be running in another tab: rootshell then
+/// reads it too. A siboot X may be running in another tab: rootshell then
 /// holds this tab's mkdir and ifconfig until that one ends, so only the
-/// shell's own `[` and `cd` come before `siboot.wasm --join`, which opens
+/// shell's own `[` and `cd` come before `sibootx.wasm --join`, which opens
 /// the running one's page. Otherwise it saves `ifconfig`'s output: whether
 /// the iPhone is on Wi-Fi, and its address for pairing's announcement,
 /// which a WebAssembly program can't ask for (mdns.rs, device/session.rs).
-/// An update ends siboot with `update::UPDATED`: the new build starts at
+/// An update ends siboot X with `update::UPDATED`: the new build starts at
 /// once.
-const ROOTSHELLRC: &str = "# >>> siboot >>> (https://github.com/FrizzleM/siboot)
-siboot() { cd ~ || return 1; if [ -f .siboot/live ] && siboot.wasm --join \"$@\"; then return 0; fi; [ -d .siboot ] || mkdir .siboot; ifconfig > .siboot/ifconfig.txt 2>/dev/null; while siboot.wasm \"$@\"; [ $? -eq 75 ]; do set --; done; }
-# <<< siboot <<<
+const ROOTSHELLRC: &str = "# >>> sibootx >>> (https://github.com/iamgasgass/sibootX)
+sibootx() { cd ~ || return 1; if [ -f .sibootx/live ] && sibootx.wasm --join \"$@\"; then return 0; fi; [ -d .sibootx ] || mkdir .sibootx; ifconfig > .sibootx/ifconfig.txt 2>/dev/null; while sibootx.wasm \"$@\"; [ $? -eq 75 ]; do set --; done; }
+# <<< sibootx <<<
 ";
 
-/// The `siboot` command in iSH: a script in /usr/local/bin (iSH's shell
-/// runs as root) that starts siboot again after an update
+/// The `sibootx` command in iSH: a script in /usr/local/bin (iSH's shell
+/// runs as root) that starts siboot X again after an update
 /// (`update::UPDATED`), as ~/.rootshellrc's function does.
 #[cfg(feature = "ish")]
 const ISH_COMMAND: &str = "#!/bin/sh
-# siboot for iSH (https://github.com/iamgasgass/siboot/tree/main/ish)
-while \"$HOME/.siboot/bin/siboot-i586\" \"$@\"; [ $? -eq 75 ]; do set --; done
+# siboot X for iSH (https://github.com/iamgasgass/sibootX/tree/main/ish)
+while \"$HOME/.sibootx/bin/sibootx-i586\" \"$@\"; [ $? -eq 75 ]; do set --; done
 ";
 
-/// `siboot install` in iSH: the `siboot` command.
+/// `sibootx install` in iSH: the `sibootx` command.
 #[cfg(feature = "ish")]
 fn set_up_command() {
     use std::os::unix::fs::PermissionsExt;
-    let path = std::path::Path::new("/usr/local/bin/siboot");
+    let path = std::path::Path::new("/usr/local/bin/sibootx");
     let _ = rootshell::files::make_dirs(path.parent().unwrap());
     let done = std::fs::write(path, ISH_COMMAND)
         .and_then(|()| std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)));
     match done {
-        Ok(()) => say(&format!("{} siboot command set up", style(GREEN, "✓"))),
-        Err(e) => say(&format!("Couldn't set up the siboot command: {e}")),
+        Ok(()) => say(&format!("{} sibootx command set up", style(GREEN, "✓"))),
+        Err(e) => say(&format!("Couldn't set up the sibootx command: {e}")),
     }
 }
 
-/// `siboot install`: the `siboot` command in ~/.rootshellrc (an older one
+/// `sibootx install`: the `sibootx` command in ~/.rootshellrc (an older one
 /// replaced).
 #[cfg(not(feature = "ish"))]
 fn set_up_command() {
@@ -416,20 +416,20 @@ fn set_up_command() {
     let rc = home.join(".rootshellrc");
     let old = std::fs::read_to_string(&rc).unwrap_or_default();
     match std::fs::write(&rc, with_command(&old)) {
-        Ok(()) => say(&format!("{} siboot command set up", style(GREEN, "✓"))),
-        Err(e) => say(&format!("Couldn't set up the siboot command: {e}")),
+        Ok(()) => say(&format!("{} sibootx command set up", style(GREEN, "✓"))),
+        Err(e) => say(&format!("Couldn't set up the sibootx command: {e}")),
     }
 }
 
-/// `old` (a ~/.rootshellrc) with siboot's lines in place of any earlier ones.
+/// `old` (a ~/.rootshellrc) with siboot X's lines in place of any earlier ones.
 #[cfg_attr(feature = "ish", allow(dead_code))]
 fn with_command(old: &str) -> String {
     let mut kept = String::new();
     let mut ours = false;
     for line in old.lines() {
-        if line.starts_with("# >>> siboot >>>") {
+        if line.starts_with("# >>> sibootx >>>") {
             ours = true;
-        } else if line.starts_with("# <<< siboot <<<") {
+        } else if line.starts_with("# <<< sibootx <<<") {
             ours = false;
         } else if !ours {
             kept.push_str(line);
@@ -443,7 +443,7 @@ fn with_command(old: &str) -> String {
     kept
 }
 
-/// `siboot dev sign <in.ipa> <out.ipa> <cert.der> <key.pk8.der> <team>`
+/// `sibootx dev sign <in.ipa> <out.ipa> <cert.der> <key.pk8.der> <team>`
 /// (debug builds only): signs an IPA as an install does, with a stand-in
 /// profile and the entitlements every profile has, for checking the
 /// signatures off the iPhone.
@@ -510,9 +510,9 @@ mod tests {
     #[test]
     fn the_command_replaces_an_older_one_and_keeps_the_rest() {
         let first = with_command("alias ll='ls -l'\n");
-        assert!(first.starts_with("alias ll='ls -l'\n\n# >>> siboot >>>"));
+        assert!(first.starts_with("alias ll='ls -l'\n\n# >>> sibootx >>>"));
         assert_eq!(with_command(&first.replace("set --; done; }", "old; }")), first);
-        assert_eq!(with_command("").matches("siboot() {").count(), 1);
+        assert_eq!(with_command("").matches("sibootx() {").count(), 1);
         assert!(CHECKLIST.iter().chain(USAGE.lines().collect::<Vec<_>>().iter()).all(|l| l.chars().count() <= COLUMNS));
     }
 }

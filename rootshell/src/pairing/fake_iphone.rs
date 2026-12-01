@@ -4,10 +4,10 @@
 //! In that conversation the device is the RPPairing "host" and SRP *client*:
 //! it sends the handshake, M1, M3 (with the code the user typed) and M5 (its
 //! own identity), and checks the accessory's proof (M4) and identity (M6).
-//! siboot for Open Minis wrote it as the mirror of idevice's `PairableHost`
-//! (the responder SideInstaller and StikDebug pair with), from idevice's
+//! siboot X for Open Minis wrote it as the mirror of idevice's `PairableHost`
+//! (the responder iLoader X and StikDebug pair with), from idevice's
 //! constants, with its own TLV8 and OPACK and idevice's SRP client: here it
-//! pairs with siboot's host (host.rs) as a real iPhone would.
+//! pairs with siboot X's host (host.rs) as a real iPhone would.
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use chacha20poly1305::aead::{Aead, Payload};
@@ -94,7 +94,7 @@ pub async fn pair<S: AsyncRead + AsyncWrite + Unpin>(stream: S, code: &str) -> R
 }
 
 /// `pair`, reading the code only once the host has made it (after M2), as
-/// a person reads it off siboot's page.
+/// a person reads it off siboot X's page.
 pub async fn pair_typing<S: AsyncRead + AsyncWrite + Unpin>(stream: S, typed: impl FnOnce() -> String)
                                                               -> Result<Outcome, String> {
     let mut socket = Socket { stream, seq: 0 };
@@ -258,7 +258,7 @@ mod tests {
     use super::super::record::{HostIdentity, PairingRecord};
     use super::*;
 
-    /// siboot's host and a fake iPhone, each on one end of a pipe, the host
+    /// siboot X's host and a fake iPhone, each on one end of a pipe, the host
     /// making `issued` when the iPhone asks, the iPhone typing `typed`.
     fn pairing(issued: &'static str, typed: &'static str) -> (Result<super::super::record::Peer, PairError>,
                                                                Result<Outcome, String>, HostIdentity) {
@@ -267,16 +267,16 @@ mod tests {
             let identity = HostIdentity::generate();
             let iphone = crate::rt::spawn(async move { pair(theirs, typed).await });
             let log = |line: String| crate::logf!("test pair: {line}");
-            let host = PairableHost::new(ours, &identity, "siboot", &log).accept(|| async { issued.to_string() }).await;
+            let host = PairableHost::new(ours, &identity, "siboot X", &log).accept(|| async { issued.to_string() }).await;
             (host, iphone.await.unwrap(), identity)
         })
     }
 
     /// The whole pair-setup, and the pairing file it makes: the iPhone's
     /// identity on our side, ours on the iPhone's, and the file's keys as
-    /// idevice's RpPairingFile (what SideInstaller reads) reads them.
+    /// idevice's RpPairingFile (what iLoader X reads) reads them.
     #[test]
-    fn a_fake_iphone_pairs_with_siboot() {
+    fn a_fake_iphone_pairs_with_sibootx() {
         let (host, iphone, identity) = pairing("482916", "482916");
         let peer = host.unwrap_or_else(|e| panic!("host: {e}"));
         let iphone = iphone.unwrap();

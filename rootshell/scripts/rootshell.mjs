@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Runs a WASI program the way rootshell (kitknox/rootshell, App Store) runs
-// one, for testing siboot off the device (BariStore's, MIT): rootshell's own worker,
+// one, for testing siboot X off the device (BariStore's, MIT): rootshell's own worker,
 // Resources/Wasm/wasm-worker.js (MIT, downloaded at the commit below), in a
 // worker thread, answered by stand-ins for rootshell's Swift brokers
 // (rootshell/Features/Wasm/WasmFilesystemBroker.swift, WasmSocketBroker.swift,
@@ -502,6 +502,6 @@ worker.on("message", (msg) => {
 worker.on("error", (e) => { process.stderr.write(`wasm: worker error: ${e.message}\n`); process.exit(1); });
 note(`Documents: ${root}`);
 const env = { HOME: "/", PWD: cwd, USER: "mobile", PATH: process.env.PATH || "", COLUMNS: "80", LINES: "24" };
-for (const k of ["SIBOOT_ECHO", "SIBOOT_DEVICE"]) if (process.env[k]) env[k] = process.env[k];
+for (const k of ["SIBOOTX_ECHO", "SIBOOTX_DEVICE"]) if (process.env[k]) env[k] = process.env[k];
 worker.postMessage({ kind: "start", processID: randomUUID(), wasm: fs.readFileSync(wasmPath).toString("base64"),
                      argv: [path.basename(wasmPath), ...args], env, cwd: path.join(root, cwd), sandboxRoot: root, sab });

@@ -1,10 +1,10 @@
-//! siboot's page, in Safari: siboot serves it on this iPhone and opens it
-//! there (main.rs); rootshell keeps siboot running behind Safari while its
+//! siboot X's page, in Safari: siboot X serves it on this iPhone and opens it
+//! there (main.rs); rootshell keeps siboot X running behind Safari while its
 //! Location Diary Mode is on.
 //!
-//! The page reads siboot's state (`api/state`), sends what's tapped
+//! The page reads siboot X's state (`api/state`), sends what's tapped
 //! (`api/action`), uploads an IPA picked from Files (`api/upload`), and reads
-//! the log (`api/log`). Its art is SideInstaller's (`assets/`).
+//! the log (`api/log`). Its art is iLoader X's (`assets/`).
 //!
 //! How the page is kept to this iPhone, and to itself:
 //!
@@ -35,7 +35,7 @@ use crate::{logf, rt};
 const PAGE: &str = include_str!("web.html");
 const CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; \
                    img-src 'self' data: https:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
-/// SideInstaller's art.
+/// iLoader X's art.
 const ART: &[(&str, &[u8])] = &[
     ("SibootLogo", include_bytes!("../assets/art/SibootLogo.png")),
     ("AppLogo", include_bytes!("../assets/art/AppLogo.png")),
@@ -56,7 +56,7 @@ const ART: &[(&str, &[u8])] = &[
 const HEAD_WAIT: Duration = Duration::from_secs(15);
 /// An upload that sends nothing for this long has stopped.
 const BODY_WAIT: Duration = Duration::from_secs(60);
-/// siboot quits after this long without the page in use or a task.
+/// siboot X quits after this long without the page in use or a task.
 const IDLE: Duration = Duration::from_secs(10 * 60);
 
 struct Served {
@@ -72,7 +72,7 @@ fn used() {
 }
 
 /// Serves the page on `listener` under `key`, each connection in a task of
-/// its own, until siboot quits.
+/// its own, until siboot X quits.
 pub async fn serve(app: App, listener: TcpListener, key: String) {
     let _ = SERVED.set(Served { port: listener.port(), key });
     used();
@@ -87,7 +87,7 @@ pub async fn serve(app: App, listener: TcpListener, key: String) {
             let since = LAST_USE.lock().unwrap_or_else(|e| e.into_inner()).map_or(Duration::ZERO, |t| t.elapsed());
             if since >= IDLE {
                 logf!("idle for {} minutes: quitting", IDLE.as_secs() / 60);
-                crate::rootshell::osc::say("siboot quit after 10 idle minutes.");
+                crate::rootshell::osc::say("siboot X quit after 10 idle minutes.");
                 crate::state::end(0);
             }
         }
@@ -208,7 +208,7 @@ async fn handle(mut stream: TcpStream, app: App) -> std::io::Result<()> {
                 Some((p12, password)) => app.spawn_task("certs", "Checking SideStore's certificate", move |app| async move {
                     app.use_certificate(p12, password).await
                 }),
-                None => Err("SideStore's answer carried no certificate siboot can read.".into()),
+                None => Err("SideStore's answer carried no certificate siboot X can read.".into()),
             };
             if let Err(e) = started {
                 app.note_failure("certs", "Use SideStore's certificate", &e);
@@ -218,9 +218,9 @@ async fn handle(mut stream: TcpStream, app: App) -> std::io::Result<()> {
             stream.write_all(head.as_bytes()).await
         }
         ("GET", "/api/state") => json_reply(&mut stream, &app.snapshot()).await,
-        ("GET", "/api/ping") => json_reply(&mut stream, &json!({"siboot": true, "boot": crate::app::boot_id()})).await,
+        ("GET", "/api/ping") => json_reply(&mut stream, &json!({"siboot X": true, "boot": crate::app::boot_id()})).await,
         ("GET", "/api/log") => {
-            let text = std::fs::read_to_string(crate::state::path("siboot.log")).unwrap_or_default();
+            let text = std::fs::read_to_string(crate::state::path("sibootx.log")).unwrap_or_default();
             let tail: String = text.lines().rev().take(400).collect::<Vec<_>>().into_iter().rev()
                 .map(|l| format!("{l}\n")).collect();
             respond(&mut stream, "200 OK", "text/plain; charset=utf-8", tail.as_bytes(), "no-store").await
@@ -292,7 +292,7 @@ async fn action(app: &App, r: &Value) -> Value {
     let a = s(r, "action");
     match a.as_str() {
         "choose" => {
-            let build = Build::from_key(&s(r, "build")).unwrap_or(Build::SideInstaller);
+            let build = Build::from_key(&s(r, "build")).unwrap_or(Build::ILoaderX);
             app.choose_build(build, Channel::from_key(&s(r, "channel")));
             json!({"ok": true})
         }
@@ -419,7 +419,7 @@ async fn action(app: &App, r: &Value) -> Value {
             });
             json!({"ok": true})
         }
-        _ => json!({"ok": false, "message": format!("siboot doesn't know “{a}”.")}),
+        _ => json!({"ok": false, "message": format!("siboot X doesn't know “{a}”.")}),
     }
 }
 
@@ -433,7 +433,7 @@ async fn upload(stream: &mut TcpStream, app: &App, first: &[u8], length: usize) 
         return fail("The file is empty.");
     }
     if app.busy() {
-        return fail("siboot is busy. Try again when it’s done.");
+        return fail("siboot X is busy. Try again when it’s done.");
     }
     let dir = crate::catalog::downloads_dir();
     let _ = crate::rootshell::files::make_dirs(&dir);

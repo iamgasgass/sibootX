@@ -1,5 +1,5 @@
-//! siboot while it runs: SideInstaller's app, served as a page. The state
-//! the page shows, the install run with SideInstaller's eight steps, the one
+//! siboot X while it runs: iLoader X's app, served as a page. The state
+//! the page shows, the install run with iLoader X's eight steps, the one
 //! tool task at a time, the popups it asks through, and the device and
 //! Apple sessions it keeps between them (BariStore's app.rs is the model).
 
@@ -19,7 +19,7 @@ use crate::install::{self, Installed};
 use crate::pairing::{flow, record::PairingRecord};
 use crate::{logf, rt, sources, state};
 
-/// SideInstaller's eight steps, as its Install tab names them.
+/// iLoader X's eight steps, as its Install tab names them.
 const STEPS: [&str; 8] = ["network", "pair", "connect", "signin", "download", "sign", "install", "finish"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -40,7 +40,7 @@ pub struct StepView {
     pub state: StepState,
 }
 
-/// What to do about a stop, as SideInstaller's guides say it.
+/// What to do about a stop, as iLoader X's guides say it.
 #[derive(Clone, Serialize)]
 pub struct Guide {
     pub title: String,
@@ -142,7 +142,7 @@ pub struct Custom {
     pub bundle_id: String,
     pub version: String,
     pub size: u64,
-    /// One of SideInstaller's builds, set up as its download is.
+    /// One of iLoader X's builds, set up as its download is.
     pub recognized: Option<Build>,
 }
 
@@ -228,7 +228,7 @@ impl App {
             }
             i.catalog = sources::cached_catalog();
             i.sources = sources::sources();
-            i.run.steps = steps_for(Build::SideInstaller);
+            i.run.steps = steps_for(Build::ILoaderX);
         }
         let _ = std::fs::remove_file(install::signed_path());
         app
@@ -238,7 +238,7 @@ impl App {
 
     pub fn snapshot(&self) -> Json {
         let i = lock(&self.inner);
-        let choice = i.choice.clone().unwrap_or(Choice { build: Build::SideInstaller, channel: Channel::Stable, version: None });
+        let choice = i.choice.clone().unwrap_or(Choice { build: Build::ILoaderX, channel: Channel::Stable, version: None });
         let builds: Vec<Json> = Build::ALL.iter().map(|b| json!({
             "key": b.key(), "name": b.name(), "short": b.short(),
             "channels": b.channels(i.madeira_stable == Some(true)),
@@ -339,7 +339,7 @@ impl App {
     }
 
     /// A tool's failure that came without a task to show it in (SideStore's
-    /// answer while siboot was busy): shown unless a task is running.
+    /// answer while siboot X was busy): shown unless a task is running.
     pub fn note_failure(&self, tool: &str, title: &str, error: &str) {
         logf!("{tool}: {error}");
         let mut i = lock(&self.inner);
@@ -380,7 +380,7 @@ impl App {
             // would both pass it.
             let i = lock(&self.inner);
             if self.busy() || i.run.running || i.task.as_ref().is_some_and(|t| t.running) {
-                return Err("siboot is busy. Try again when it’s done.".into());
+                return Err("siboot X is busy. Try again when it’s done.".into());
             }
         }
         let app = self.clone();
@@ -435,7 +435,7 @@ impl App {
             i.task = None;
         }
         if !i.run.running && (i.run.done.is_some() || !i.run.error.is_empty()) {
-            let build = Build::from_key(&i.run.build).unwrap_or(Build::SideInstaller);
+            let build = Build::from_key(&i.run.build).unwrap_or(Build::ILoaderX);
             i.run = Run { steps: steps_for(build), ..Default::default() };
         }
     }
@@ -457,7 +457,7 @@ impl App {
     }
 
     /// About › Check for updates: the published build put in place of this
-    /// one, which runs the next time siboot is opened.
+    /// one, which runs the next time siboot X is opened.
     pub async fn update_siboot(&self) -> Result<String, String> {
         let app = self.clone();
         crate::update::run(&move |line| app.status(line)).await
@@ -541,7 +541,7 @@ impl App {
                     }
                     flow::Event::WrongCode { attempts_left } => {
                         lock(&app.inner).pairing = Some(None);
-                        app.status(format!("Wrong code. Tap Pair with siboot again for a new one ({attempts_left} tries left)."));
+                        app.status(format!("Wrong code. Tap Pair with siboot X again for a new one ({attempts_left} tries left)."));
                     }
                     flow::Event::Paired { name } => app.status(format!("Paired with {name}")),
                 }
@@ -645,7 +645,7 @@ impl App {
         Ok(team)
     }
 
-    /// What SideStore and Madeira take over with a sign-in.
+    /// What iLoader X, SideStore and Madeira take over with a sign-in.
     async fn sign_in_handoff(&self, apple: &Apple, team: &portal::Team, cert: &portal::DevCert) -> Option<SignIn> {
         let (identifier, adi_pb, server) = {
             let a = apple.0.anisette.lock().await;
@@ -654,7 +654,7 @@ impl App {
         };
         let mut servers = vec![server.clone()];
         servers.extend(anisette::SERVERS.iter().filter(|s| **s != server && !s.contains("win.")).map(|s| s.to_string()));
-        let p12 = crate::sign::p12::pkcs12(&cert.der, &cert.key, &cert.machine_id, "siboot").ok()?;
+        let p12 = crate::sign::p12::pkcs12(&cert.der, &cert.key, &cert.machine_id, "siboot X").ok()?;
         Some(SignIn {
             email: apple.1.email.clone(), adsid: apple.1.adsid.clone(), team: team.id.clone(),
             token: apple.1.xcode_token.clone(), token_expires: apple.1.xcode_expiry_ms / 1000, p12,
@@ -695,7 +695,7 @@ impl App {
     pub fn load_versions(&self) {
         let (build, channel, ios) = {
             let i = lock(&self.inner);
-            let c = i.choice.clone().unwrap_or(Choice { build: Build::SideInstaller, channel: Channel::Stable, version: None });
+            let c = i.choice.clone().unwrap_or(Choice { build: Build::ILoaderX, channel: Channel::Stable, version: None });
             (c.build, c.channel, if i.device.ios.is_empty() { "27.0".to_string() } else { i.device.ios.clone() })
         };
         let key = format!("{}|{}", build.key(), serde_json::to_value(channel).unwrap_or_default().as_str().unwrap_or(""));
@@ -757,11 +757,11 @@ impl App {
     /// Starts the Install tab's run.
     pub fn start_install(&self) -> Result<(), String> {
         if self.busy() {
-            return Err("siboot is busy. Try again when it’s done.".into());
+            return Err("siboot X is busy. Try again when it’s done.".into());
         }
         let (choice, custom) = {
             let i = lock(&self.inner);
-            (i.choice.clone().unwrap_or(Choice { build: Build::SideInstaller, channel: Channel::Stable, version: None }),
+            (i.choice.clone().unwrap_or(Choice { build: Build::ILoaderX, channel: Channel::Stable, version: None }),
              i.custom.clone())
         };
         if choice.build == Build::Custom && custom.is_none() {
@@ -807,7 +807,7 @@ impl App {
         Ok(())
     }
 
-    /// The IPA of one of SideInstaller's builds: the newest (or the version
+    /// The IPA of one of iLoader X's builds: the newest (or the version
     /// picked under Advanced), downloaded unless it's kept already. When the
     /// newest can't be asked for (GitHub blocked, or no internet), the copy
     /// kept from an earlier install is installed.
@@ -825,7 +825,7 @@ impl App {
                         return Ok((kept, None));
                     }
                     return Err(format!("{e} Where GitHub is blocked: turn LocalDevVPN off, connect the VPN that \
-                                        reaches GitHub, and tap Install. siboot gets {} first, then asks for \
+                                        reaches GitHub, and tap Install. siboot X gets {} first, then asks for \
                                         LocalDevVPN.", build.short()));
                 }
             },
@@ -953,7 +953,7 @@ impl App {
                 title: "Turn on Developer Mode".into(),
                 steps: vec!["Turn on Settings › Privacy & Security › Developer Mode.".into(),
                             "The iPhone restarts. Unlock it and tap Turn On.".into(),
-                            format!("Type siboot in {} and install again.", crate::rootshell::HOST)],
+                            format!("Type sibootx in {} and install again.", crate::rootshell::HOST)],
                 action: Some(("Show Developer Mode in Settings".into(), "devmode_show".into())),
             })));
         }
@@ -1025,8 +1025,13 @@ impl App {
         self.status("Handing over the pairing");
         let mut notes = Vec::new();
         if let (Some(b), Some(record)) = (prepared.build, &record) {
-            let sign_in = if matches!(b, Build::SideStore | Build::LiveContainer | Build::Madeira) {
-                self.sign_in_handoff(&apple, &team, &shared.cert).await
+            let sign_in = if matches!(b, Build::ILoaderX | Build::SideStore | Build::LiveContainer | Build::Madeira) {
+                match self.sign_in_handoff(&apple, &team, &shared.cert).await {
+                    // iLoader X takes only the certificate, which needs no
+                    // anisette identity.
+                    None if b == Build::ILoaderX => certificate_only(&team.id, &shared.cert),
+                    other => other,
+                }
             } else {
                 None
             };
@@ -1061,7 +1066,7 @@ impl App {
             logf!("install: {} {} installed as {}", build.name(), r.version, prepared.bundle_id);
         }
         let lc_certificate = (prepared.build == Some(Build::LiveContainer) || prepared.original_id == "com.kdt.livecontainer")
-            .then(|| crate::sign::p12::pkcs12(&shared.cert.der, &shared.cert.key, &shared.cert.machine_id, "siboot").ok())
+            .then(|| crate::sign::p12::pkcs12(&shared.cert.der, &shared.cert.key, &shared.cert.machine_id, "siboot X").ok())
             .flatten().map(|p12| livecontainer_certificate_url(&p12, &shared.cert.machine_id));
         Ok(Done {
             title: format!("{} is installed", prepared.name),
@@ -1075,9 +1080,9 @@ impl App {
     // ------------------------------------------------------------ Tools
 
     /// Tools › Sideloaded apps: apps installed with a profile, each with
-    /// the profile that expires last. My apps shows the ones siboot
+    /// the profile that expires last. My apps shows the ones siboot X
     /// installed (`by_siboot`), which can all be refreshed: a new profile
-    /// needs no IPA, and signing again uses the one siboot kept.
+    /// needs no IPA, and signing again uses the one siboot X kept.
     pub async fn load_apps(&self) -> Result<String, String> {
         let s = self.device_for_tool().await?;
         self.status("Reading the iPhone's apps and profiles");
@@ -1115,14 +1120,14 @@ impl App {
         Ok(String::new())
     }
 
-    /// Refreshes apps siboot installed: a new profile when it's signed with
-    /// the certificate siboot signs with, else signed and installed again
+    /// Refreshes apps siboot X installed: a new profile when it's signed with
+    /// the certificate siboot X signs with, else signed and installed again
     /// from the IPA it was installed from.
     pub async fn refresh(&self, only: Option<String>) -> Result<String, String> {
         let list: Vec<Installed> = install::installed().into_iter()
             .filter(|e| only.as_ref().is_none_or(|b| *b == e.bundle_id)).collect();
         if list.is_empty() {
-            return Err("siboot didn't install this app, so it has no IPA to sign it again from.".into());
+            return Err("siboot X didn't install this app, so it has no IPA to sign it again from.".into());
         }
         let session = self.device_for_tool().await?;
         let apple = self.apple().await?;
@@ -1220,7 +1225,7 @@ impl App {
     /// Tools › Certificates › Use SideStore's certificate: SideStore's
     /// answer (the .p12 it keeps) checked against the team's certificates,
     /// then signed with from now on once the user says yes, so on a free
-    /// Apple ID siboot and SideStore stop revoking each other's.
+    /// Apple ID siboot X and SideStore stop revoking each other's.
     pub async fn use_certificate(&self, p12: Vec<u8>, password: String) -> Result<String, String> {
         let key = crate::sign::p12::key(&p12, &password)?;
         let apple = self.apple().await?;
@@ -1232,9 +1237,9 @@ impl App {
                         Apple ID.".into());
         };
         if portal::signs_with(&key) {
-            return Ok(format!("siboot already uses “{}”.", cert.name));
+            return Ok(format!("siboot X already uses “{}”.", cert.name));
         }
-        let message = format!("siboot will sign with “{}” (…{}). Nothing is revoked.",
+        let message = format!("siboot X will sign with “{}” (…{}). Nothing is revoked.",
             cert.name, &cert.serial[cert.serial.len().saturating_sub(6)..]);
         if !self.confirm("Use SideStore's certificate?", &message, "Use it").await {
             return Err("Nothing changed.".into());
@@ -1242,7 +1247,7 @@ impl App {
         portal::use_key(&key)?;
         logf!("certs: signing with {} ({}) from now on", cert.name, cert.serial);
         let _ = self.load_certs().await;
-        Ok(format!("siboot now signs with “{}”.", cert.name))
+        Ok(format!("siboot X now signs with “{}”.", cert.name))
     }
 
     pub async fn revoke(&self, serial: &str) -> Result<String, String> {
@@ -1254,16 +1259,16 @@ impl App {
         Ok("Revoked.".into())
     }
 
-    /// The certificate siboot signs with, as a .p12 for another signer.
+    /// The certificate siboot X signs with, as a .p12 for another signer.
     pub async fn export_certificate(&self, password: &str) -> Result<Json, String> {
         let apple = self.apple().await?;
         let team = self.team(&apple).await?;
         let cert = portal::Portal { gs: &apple.0, account: &apple.1 }.own_certificate(&team.id).await
             .map_err(|e| e.to_string())?
-            .ok_or("siboot has no certificate on this Apple ID yet: install an app first, which makes it.")?;
-        let p12 = crate::sign::p12::pkcs12(&cert.der, &cert.key, password, "siboot")?;
+            .ok_or("siboot X has no certificate on this Apple ID yet: install an app first, which makes it.")?;
+        let p12 = crate::sign::p12::pkcs12(&cert.der, &cert.key, password, "siboot X")?;
         use base64::Engine;
-        Ok(json!({"name": format!("siboot {}.p12", team.id),
+        Ok(json!({"name": format!("siboot X {}.p12", team.id),
                   "data": base64::engine::general_purpose::STANDARD.encode(p12), "type": "application/x-pkcs12"}))
     }
 
@@ -1302,16 +1307,16 @@ impl App {
                   "data": base64::engine::general_purpose::STANDARD.encode(record.to_remote_only_xml())}))
     }
 
-    /// A pairing file from elsewhere (siboot in rootshell, SideStore,
+    /// A pairing file from elsewhere (siboot X in rootshell, SideStore,
     /// StikDebug, a computer), as base64: idevice's RemotePairing file,
-    /// the one siboot itself keeps and exports. Kept in place of siboot's
+    /// the one siboot X itself keeps and exports. Kept in place of siboot X's
     /// own, and used from the next connection on.
     pub fn import_pairing(&self, data_b64: &str) -> Result<PairingRecord, String> {
         use base64::Engine;
         let bytes = base64::engine::general_purpose::STANDARD.decode(data_b64.trim())
             .map_err(|_| "That file couldn't be read.".to_string())?;
         let record = PairingRecord::from_bytes(&bytes).ok_or(
-            "That isn't a pairing file siboot can use: it needs an rp_pairing_file.plist (a RemotePairing file, \
+            "That isn't a pairing file siboot X can use: it needs an rp_pairing_file.plist (a RemotePairing file, \
              with private_key and identifier), not an older .mobiledevicepairing file.")?;
         state::write_private(&flow::record_path(), &record.to_xml())
             .map_err(|e| format!("The pairing file couldn't be saved: {e}"))?;
@@ -1336,7 +1341,7 @@ impl App {
         }
         let record = self.pair_now().await?;
         Ok(if record.peer.name.is_empty() {
-            "Pairing file imported: siboot uses it from now on.".into()
+            "Pairing file imported: siboot X uses it from now on.".into()
         } else {
             format!("Paired with {}.", record.peer.name)
         })
@@ -1398,7 +1403,7 @@ impl App {
         if !jit::ddi_installed(&s).await.unwrap_or(false) && !state::path("ddi").join("BuildManifest.plist").is_file() {
             let size = jit::ddi_download_size().await.unwrap_or(0);
             let mb = if size > 0 { format!(" ({} MB)", size / 1_000_000) } else { String::new() };
-            if !self.confirm("Download the Developer Disk Image?", &format!("JIT needs it on this iPhone. siboot \
+            if !self.confirm("Download the Developer Disk Image?", &format!("JIT needs it on this iPhone. siboot X \
                 downloads it once{mb}."), "Download").await {
                 return Err("JIT cancelled.".into());
             }
@@ -1455,7 +1460,7 @@ impl App {
     }
 
     /// Downloads a source's version, then sets it up as Custom for the
-    /// Install tab, as SideInstaller installs a source's app.
+    /// Install tab, as iLoader X installs a source's app.
     pub async fn source_download(&self, key: &str, index: usize) -> Result<String, String> {
         let (app, v) = {
             let i = lock(&self.inner);
@@ -1552,7 +1557,17 @@ fn steps_for(build: Build) -> Vec<StepView> {
     }).collect()
 }
 
-/// A signing failure, with SideInstaller's guide for it when there's one.
+/// The certificate alone, as a sign-in to hand over: what iLoader X reads.
+fn certificate_only(team: &str, cert: &portal::DevCert) -> Option<SignIn> {
+    let p12 = crate::sign::p12::pkcs12(&cert.der, &cert.key, &cert.machine_id, "siboot X").ok()?;
+    Some(SignIn {
+        email: String::new(), adsid: String::new(), team: team.to_string(), token: String::new(), token_expires: 0, p12,
+        p12_password: cert.machine_id.clone(), anisette_identifier: [0; 16], anisette_adi_pb: Vec::new(),
+        anisette_servers: Vec::new(),
+    })
+}
+
+/// A signing failure, with iLoader X's guide for it when there's one.
 fn sign_failure(e: &str) -> (String, Option<Guide>) {
     let m = e.to_lowercase();
     let guide = if m.contains("app id") && (m.contains("all 10") || m.contains("no app id left")) {
@@ -1596,7 +1611,7 @@ fn saved_team() -> Option<(String, String, Option<bool>)> {
     Some((id, name, free))
 }
 
-/// Updates the sources offer for apps siboot installed.
+/// Updates the sources offer for apps siboot X installed.
 fn sources_updates(catalog: &[sources::App], installed: &[Installed]) -> Vec<Json> {
     installed.iter().filter_map(|e| {
         let app = catalog.iter().find(|a| a.bundle_id == e.original_id)?;
@@ -1607,8 +1622,8 @@ fn sources_updates(catalog: &[sources::App], installed: &[Installed]) -> Vec<Jso
     }).collect()
 }
 
-/// The terminal siboot runs in, for the page's words: its name, and in iSH
-/// whether siboot keeps running in the background (iSH's location).
+/// The terminal siboot X runs in, for the page's words: its name, and in iSH
+/// whether siboot X keeps running in the background (iSH's location).
 fn host_info() -> Json {
     #[cfg(feature = "ish")]
     let background = crate::rootshell::keepalive::working();
@@ -1617,11 +1632,11 @@ fn host_info() -> Json {
     json!({"name": crate::rootshell::HOST, "ish": cfg!(feature = "ish"), "background": background})
 }
 
-/// The pairing popup. In rootshell, Settings pairs with siboot's mDNS
+/// The pairing popup. In rootshell, Settings pairs with siboot X's mDNS
 /// announcement. iOS refuses iSH's: iSH has neither Apple's multicast
 /// entitlement nor the Bonjour type in its Info.plist, and Settings looks
 /// for pairable hosts on the local link only (it never browsed the DNS
-/// search domain siboot served on an iPhone, 2026-12-01). So in iSH the one
+/// search domain siboot X served on an iPhone, 2026-12-01). So in iSH the one
 /// way is a pairing file made by an app that may announce, imported here.
 fn pairing_question() -> Question {
     #[cfg(feature = "ish")]
@@ -1629,17 +1644,17 @@ fn pairing_question() -> Question {
         #[allow(clippy::needless_return)]
         return Question {
             kind: "pairing".into(), title: "Pair this iPhone".into(), import: true,
-            message: "iOS doesn't let iSH show \"Pair with siboot\" in Settings, so siboot uses a pairing file \
+            message: "iOS doesn't let iSH show \"Pair with siboot X\" in Settings, so siboot X uses a pairing file \
                       made once by an app that can.".into(),
             steps: vec![
                 "Get LL Pair: Developer Mode (free, App Store). Pair in Settings › Privacy & Security › Developer \
                  Mode as it shows, then save its pairing file to Files.".into(),
-                "Tap Import pairing file below and pick that file. siboot keeps it and doesn't ask again.".into(),
+                "Tap Import pairing file below and pick that file. siboot X keeps it and doesn't ask again.".into(),
             ],
             notes: vec![
                 "Saving the file to Files is a one-time purchase in LL Pair. A pairing file from SideStore, \
-                 StikDebug or siboot in rootshell 1.0.17 or earlier works too.".into(),
-                "It has to be an rp_pairing_file.plist made for this iPhone; siboot says if it isn't.".into(),
+                 StikDebug or siboot X in rootshell 1.0.17 or earlier works too.".into(),
+                "It has to be an rp_pairing_file.plist made for this iPhone; siboot X says if it isn't.".into(),
             ],
             ..Default::default()
         };
@@ -1649,13 +1664,13 @@ fn pairing_question() -> Question {
         kind: "pairing".into(), title: "Pair this iPhone".into(), button: "Start pairing".into(),
         steps: vec![
             "Tap Start pairing, then open Settings › Privacy & Security › Developer Mode.".into(),
-            "Tap Pair with siboot at the bottom.".into(),
-            "Enter your passcode, then siboot's code.".into(),
+            "Tap Pair with siboot X at the bottom.".into(),
+            "Enter your passcode, then siboot X's code.".into(),
             "Come back here.".into(),
         ],
         notes: vec![
             "No Developer Mode in Settings? It appears once pairing starts.".into(),
-            "Keep rootshell's Location Diary Mode on, or siboot stops while you're in Settings.".into(),
+            "Keep rootshell's Location Diary Mode on, or siboot X stops while you're in Settings.".into(),
         ],
         ..Default::default()
     }
@@ -1677,7 +1692,7 @@ pub fn percent_encode(text: &str) -> String {
     }).collect()
 }
 
-/// This run's id: the page reloads when it changes (a new siboot).
+/// This run's id: the page reloads when it changes (a new siboot X).
 pub fn boot_id() -> &'static str {
     static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     ID.get_or_init(|| hex::encode(rand::random::<[u8; 6]>()))

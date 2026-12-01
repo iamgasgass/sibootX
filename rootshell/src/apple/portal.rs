@@ -12,9 +12,9 @@ use sha2::{Digest, Sha256};
 use super::gsa::{Account, GrandSlam};
 use crate::{der, logf, state};
 
-/// The name Apple lists siboot's certificate under, as siboot for Open
+/// The name Apple lists siboot X's certificate under, as siboot X for Open
 /// Minis named it.
-pub const MACHINE_NAME: &str = "siboot";
+pub const MACHINE_NAME: &str = "siboot X";
 /// submitDevelopmentCSR's code when the team has no room for a certificate.
 pub const CERTS_FULL: i64 = 7460;
 
@@ -40,11 +40,11 @@ impl DevCert {
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct CertSummary {
     pub serial: String,
-    /// The machine name the tool that made it gave ("siboot", "AltStore", …).
+    /// The machine name the tool that made it gave ("siboot X", "AltStore", …).
     pub name: String,
     /// Unix seconds (0 when Apple's answer has no readable date).
     pub expires: u64,
-    /// The one siboot signs with (made from its own key).
+    /// The one siboot X signs with (made from its own key).
     pub current: bool,
 }
 
@@ -215,8 +215,8 @@ impl Portal<'_> {
 
     /// Our development certificate and its key, reused while Apple still
     /// lists it; a new one otherwise. When the team has no room (7460),
-    /// nothing is revoked here: a certificate siboot cannot sign with is
-    /// another tool's, or siboot's on another iPhone with this Apple ID,
+    /// nothing is revoked here: a certificate siboot X cannot sign with is
+    /// another tool's, or siboot X's on another iPhone with this Apple ID,
     /// and revoking it stops that one's apps; the caller asks (CERTS_FULL).
     pub async fn certificate(&self, team: &str) -> Result<DevCert, PortalError> {
         let key = load_or_create_key().map_err(err)?;
@@ -253,7 +253,7 @@ impl Portal<'_> {
         Err(err("Apple issued a certificate but does not list it yet; try again in a minute"))
     }
 
-    /// The certificate siboot signs with, while Apple still lists it; never
+    /// The certificate siboot X signs with, while Apple still lists it; never
     /// makes one (Tools › Certificates › Export).
     pub async fn own_certificate(&self, team: &str) -> Result<Option<DevCert>, PortalError> {
         let Some(key) = load_key() else { return Ok(None) };
@@ -297,7 +297,7 @@ impl Portal<'_> {
         }
         let mut body = Dictionary::new();
         body.insert("identifier".into(), Value::String(group.into()));
-        body.insert("name".into(), Value::String(clean_name(&format!("siboot {group}"))));
+        body.insert("name".into(), Value::String(clean_name(&format!("siboot X {group}"))));
         match self.call("addApplicationGroup", Some(team), body).await {
             Ok(r) => Ok(r.get("applicationGroup").and_then(Value::as_dictionary).map(|g| s(g, "applicationGroup"))),
             Err(e) => {
@@ -325,7 +325,7 @@ impl Portal<'_> {
 
     /// Turns `capability` (Apple's id: INCREASED_MEMORY_LIMIT, …) on for an
     /// App ID, through the JSON:API route Xcode uses (as GetMoreRam and
-    /// SideInstaller do). Profiles issued after it carry it; the app has to
+    /// iLoader X do). Profiles issued after it carry it; the app has to
     /// be signed and installed again to take it.
     pub async fn add_capability(&self, team: &str, app: &AppId, capability: &str) -> Result<(), PortalError> {
         let body = serde_json::json!({"data": {
@@ -383,7 +383,7 @@ fn to_app_id(d: &Dictionary) -> AppId {
 pub fn clean_name(name: &str) -> String {
     let cleaned: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == ' ' { c } else { ' ' }).collect();
     let trimmed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-    if trimmed.is_empty() { "siboot App".into() } else { trimmed.chars().take(60).collect() }
+    if trimmed.is_empty() { "siboot X App".into() } else { trimmed.chars().take(60).collect() }
 }
 
 fn spki_matches(spki: &[u8], pkcs1_public: &[u8]) -> bool {
@@ -394,13 +394,13 @@ fn load_key() -> Option<RsaPrivateKey> {
     RsaPrivateKey::from_pkcs8_der(&std::fs::read(state::path("signing-key.der")).ok()?).ok()
 }
 
-/// Whether siboot signs with `key` already.
+/// Whether siboot X signs with `key` already.
 pub fn signs_with(key: &RsaPrivateKey) -> bool {
     load_key().is_some_and(|k| k.to_public_key() == key.to_public_key())
 }
 
 /// Signs with `key` from now on: the key of a certificate Apple lists for
-/// the team (Tools › Certificates › Use SideStore's certificate), so siboot
+/// the team (Tools › Certificates › Use SideStore's certificate), so siboot X
 /// stops making a certificate of its own. The key it had is kept beside it.
 pub fn use_key(key: &RsaPrivateKey) -> Result<(), String> {
     let path = state::path("signing-key.der");
@@ -429,8 +429,8 @@ fn build_csr(key: &RsaPrivateKey) -> Result<String, String> {
     let rdn = |o: &str, v: Vec<u8>| der::set(&[der::seq(&[der::oid(o), v])]);
     let subject = der::seq(&[
         rdn("2.5.4.6", der::printable("US")),
-        rdn("2.5.4.10", der::utf8("siboot")),
-        rdn("2.5.4.3", der::utf8("siboot")),
+        rdn("2.5.4.10", der::utf8("siboot X")),
+        rdn("2.5.4.3", der::utf8("siboot X")),
     ]);
     let public = key.to_public_key().to_pkcs1_der().map_err(|e| e.to_string())?;
     let spki = der::seq(&[der::seq(&[der::oid("1.2.840.113549.1.1.1"), der::null()]), der::bits(public.as_bytes())]);
@@ -460,7 +460,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
         assert!(text.contains("verify OK") || text.contains("Certificate request self-signature verify OK"), "{text}");
-        assert!(text.contains("siboot"), "{text}");
+        assert!(text.contains("siboot X"), "{text}");
     }
 
     #[test]
@@ -485,6 +485,6 @@ mod tests {
     #[test]
     fn names_are_cleaned() {
         assert_eq!(clean_name("LiveContainer+SideStore"), "LiveContainer SideStore");
-        assert_eq!(clean_name("!!!"), "siboot App");
+        assert_eq!(clean_name("!!!"), "siboot X App");
     }
 }

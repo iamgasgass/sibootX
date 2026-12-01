@@ -136,7 +136,7 @@ impl Drop for Sock {
 
 /// How a knock starts: what tells it from a real connection. This run's
 /// own random word follows, then the knock's number.
-const KNOCK: &[u8; 16] = b"siboot  knocks: ";
+const KNOCK: &[u8; 16] = b"sibootx knocks: ";
 
 /// A listening TCP socket on `port` (on every address the device has).
 pub struct Door {

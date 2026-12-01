@@ -128,9 +128,9 @@ pub fn pkcs12(cert: &[u8], key: &RsaPrivateKey, password: &str, name: &str) -> R
 const ENCRYPTED_DATA: &str = "1.2.840.113549.1.7.6";
 const KEY_BAG: &str = "1.2.840.113549.1.12.10.1.1";
 const SHROUDED_KEY_BAG: &str = "1.2.840.113549.1.12.10.1.2";
-const OLD_ENCRYPTION: &str = "That certificate's key is encrypted the older way (Triple DES), which siboot can't \
+const OLD_ENCRYPTION: &str = "That certificate's key is encrypted the older way (Triple DES), which siboot X can't \
     open. Nothing was changed.";
-const NOT_P12: &str = "That isn't a certificate siboot can read.";
+const NOT_P12: &str = "That isn't a certificate siboot X can read.";
 
 fn is(t: &der::Tlv, dotted: &str) -> bool {
     t.raw == der::oid(dotted).as_slice()
@@ -324,7 +324,7 @@ mod tests {
             .output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         assert_eq!(super::key(&std::fs::read(&plain).unwrap(), "anything").unwrap(), key);
-        // OpenSSL 1.1's: Triple DES, which siboot can't open, says so.
+        // OpenSSL 1.1's: Triple DES, which siboot X can't open, says so.
         let legacy = dir.join("l.p12");
         let out = std::process::Command::new("openssl")
             .args(["pkcs12", "-export", "-inkey", key_path.to_str().unwrap(), "-in", cert_path.to_str().unwrap(),

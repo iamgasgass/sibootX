@@ -1,5 +1,5 @@
 //! HTTP/1.1 over rootshell's TCP and TLS, in place of reqwest (which needs
-//! threads, and a TLS library rootshell already is). What siboot asks of
+//! threads, and a TLS library rootshell already is). What siboot X asks of
 //! it: GET, HEAD and POST with headers and a body, redirects followed,
 //! gzip and deflate answers unpacked, a body read whole or a piece at a
 //! time, a time limit, and a connection kept for the next request to the
@@ -239,7 +239,7 @@ impl ClientBuilder {
 /// keeping its connections.
 pub fn shared() -> Client {
     static CLIENT: std::sync::OnceLock<Client> = std::sync::OnceLock::new();
-    CLIENT.get_or_init(|| Client::builder().user_agent(concat!("siboot/", env!("CARGO_PKG_VERSION")))
+    CLIENT.get_or_init(|| Client::builder().user_agent(concat!("sibootx/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(30)).build()).clone()
 }
 

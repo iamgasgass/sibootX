@@ -5,15 +5,15 @@
 //! so iOS would not publish it for rootshell; but rootshell has Apple's
 //! multicast entitlement, so a program it runs may send to 224.0.0.251:5353
 //! itself. The device's own mDNSResponder takes the announcement into its
-//! cache and Settings › Developer Mode lists "Pair with siboot" from
-//! there (device-proven by siboot's rootshell pairing, MIT, and the programs
+//! cache and Settings › Developer Mode lists "Pair with siboot X" from
+//! there (device-proven by siboot X's rootshell pairing, MIT, and the programs
 //! made from it: PTR, SRV, TXT and an A record with the device's Wi-Fi
 //! address, a long TTL, sent more than once; a goodbye with TTL 0 at the end).
 //!
 //! The A record needs this device's address, which rootshell does not tell
-//! its programs (`getsockname` says 0.0.0.0). `siboot` saves the output
+//! its programs (`getsockname` says 0.0.0.0). `sibootx` saves the output
 //! of rootshell's `ifconfig` in ifconfig.txt before it starts the program;
-//! failing that, siboot listens for its own announcement coming back
+//! failing that, siboot X listens for its own announcement coming back
 //! from the group, or asks Bonjour where this device's RemotePairing
 //! service is.
 
@@ -225,7 +225,7 @@ pub fn own_addresses() -> (Vec<[u8; 4]>, &'static str) {
 /// device too, from the device's own address.
 fn echoed_address() -> Option<[u8; 4]> {
     let socket = UdpSocket::bind(PORT).ok()?;
-    let label = format!("siboot-{}", hex::encode(rand::random::<[u8; 6]>()));
+    let label = format!("sibootx-{}", hex::encode(rand::random::<[u8; 6]>()));
     let id: [u8; 2] = rand::random();
     let mut query = vec![id[0], id[1], 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
     query.extend(name(&format!("{label}.local")));

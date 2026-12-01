@@ -38,7 +38,7 @@ pub enum VerifyError {
 impl std::fmt::Display for VerifyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            VerifyError::NotPaired => write!(f, "this iPhone no longer accepts siboot's pairing; pair again"),
+            VerifyError::NotPaired => write!(f, "this iPhone no longer accepts siboot X's pairing; pair again"),
             VerifyError::Other(s) => write!(f, "{s}"),
         }
     }

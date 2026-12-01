@@ -55,10 +55,10 @@ impl std::fmt::Display for LoginError {
                 "Apple rejected the email or password ({why}). If you are sure they are right, Apple may be \
                  limiting sign-ins: wait a while before trying again"),
             LoginError::Stop(why) => write!(f, "{why}"),
-            LoginError::ServiceRefused(why) => write!(f, "Apple's sign-in server refused every client siboot can claim to be ({why}). Try again later, or update siboot"),
+            LoginError::ServiceRefused(why) => write!(f, "Apple's sign-in server refused every client siboot X can claim to be ({why}). Try again later, or update siboot X"),
             LoginError::IdentityRefused(why) => write!(f, "Apple refused the sign-in identity ({why})"),
             LoginError::NoCode(why) => write!(f,
-                "Apple asked for a verification code but could not send one ({why}), whichever client siboot \
+                "Apple asked for a verification code but could not send one ({why}), whichever client siboot X \
                  signed in as. If this Apple ID has no trusted phone number or Apple device (one made without a \
                  phone, say), add a phone number at account.apple.com (Sign-In and Security), or sign in with it \
                  once on an iPhone, iPad or Mac; else wait a while and try again"),
@@ -598,7 +598,7 @@ fn answer_of(text: &str) -> Answer {
 }
 
 /// The second factor: a code from the trusted devices (`first` None) or a
-/// trusted number, with the other ways on offer, as SideStore and siboot
+/// trusted number, with the other ways on offer, as SideStore and siboot X
 /// offer them: each number texted or called, the devices, the same again.
 /// Apple refusing to send the code the way it asked for, or an account with
 /// nowhere to send one (no trusted number or device: an Apple ID made
@@ -732,7 +732,7 @@ impl Route {
 /// * HTTP 503 from Apple, or -80045/-80046/-23782/-22410: Apple refused that
 ///   client or identity before looking at the password; the next claim or
 ///   server is tried. A claim refused with 503 on two servers is skipped
-///   after that (SideInstaller's AppleRefusals).
+///   after that (iLoader X's AppleRefusals).
 /// * No text message (NoCode): the other claim is tried; that claim is not
 ///   tried again on other servers (Apple decides it by the client).
 /// * -20101/-20970/-22406 (credentials) stop at once: more attempts with
