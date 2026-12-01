@@ -114,6 +114,50 @@ struct Seen {
     names: Vec<String>,
 }
 
+/// The iPhone's DNS server addresses, as iSH's /etc/resolv.conf has them.
+fn system_servers() -> Vec<Ipv4Addr> {
+    std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default().lines()
+        .filter_map(|l| l.trim().strip_prefix("nameserver")).filter_map(|v| v.trim().parse().ok()).collect()
+}
+
+/// This iPhone's address, when its DNS still points at it (Configure DNS
+/// left on Manual after pairing): then nothing answers DNS on the iPhone
+/// unless siboot runs.
+pub fn points_here() -> Option<[u8; 4]> {
+    let own = *crate::mdns::own_addresses().0.first()?;
+    system_servers().iter().any(|ip| ip.octets() == own).then_some(own)
+}
+
+/// `host`'s IPv4 addresses, asked of the DNS servers the iPhone had (saved
+/// while pairing) and public ones: for when the system's DNS doesn't answer,
+/// as when the iPhone's DNS still points at itself and siboot isn't serving.
+pub fn resolve(host: &str) -> Vec<Ipv4Addr> {
+    let own = crate::mdns::own_addresses().0.first().copied().unwrap_or([0; 4]);
+    for upstream in upstreams(own) {
+        let Ok(sock) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) else { continue };
+        let id: u16 = rand::random();
+        if sock.connect(upstream).is_err() || sock.send(&query(id, host, A)).is_err() {
+            continue;
+        }
+        let mut buf = [0u8; 4096];
+        while crate::rootshell::readable(&sock, Some(Duration::from_secs(2))).is_ok() {
+            let Ok(n) = sock.recv(&mut buf) else { break };
+            if n < 2 || buf[..2] != id.to_be_bytes() {
+                continue;
+            }
+            let found: Vec<Ipv4Addr> = parse_reply(&buf[..n]).map(|(_, rs)| rs).unwrap_or_default().into_iter()
+                .filter(|r| r.kind == A && r.data.len() == 4)
+                .map(|r| Ipv4Addr::new(r.data[0], r.data[1], r.data[2], r.data[3])).collect();
+            if !found.is_empty() {
+                logf!("dns: {host} found through {upstream} (the system's DNS didn't answer)");
+                return found;
+            }
+            break;
+        }
+    }
+    Vec::new()
+}
+
 static GLOBAL: Mutex<Option<Arc<Server>>> = Mutex::new(None);
 
 /// siboot's server on port 53, started the first time (and kept).
@@ -536,7 +580,6 @@ pub fn answer(q: &Query, zone: Option<&Zone>, own: [u8; 4]) -> Option<Reply> {
     Some(reply)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 /// A query for `name` and `qtype`, as a resolver sends it (for tests and
 /// `fake_settings`).
 pub fn query(id: u16, name: &str, qtype: u16) -> Vec<u8> {
@@ -548,7 +591,6 @@ pub fn query(id: u16, name: &str, qtype: u16) -> Vec<u8> {
     out
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 /// One answer's owner, type and data, read back from a reply.
 #[derive(Debug, Clone)]
 pub struct Answer {
@@ -558,7 +600,6 @@ pub struct Answer {
     pub data: Vec<u8>,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn read_name(msg: &[u8], mut at: usize) -> Option<(String, usize)> {
     let mut labels = Vec::new();
     let mut end = None;
@@ -580,7 +621,6 @@ fn read_name(msg: &[u8], mut at: usize) -> Option<(String, usize)> {
     None
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 /// The rcode and every record of a reply (answers, authority, additional).
 pub fn parse_reply(msg: &[u8]) -> Option<(u16, Vec<Answer>)> {
     if msg.len() < 12 {

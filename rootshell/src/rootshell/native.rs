@@ -239,6 +239,17 @@ pub unsafe fn rootshell_socket_connect_host(fd: i32, host: *const u8, host_len: 
     }
     let addrs: Vec<SocketAddr> = match (host, port).to_socket_addrs() {
         Ok(a) => a.collect(),
+        // In iSH the iPhone's DNS may still point at the iPhone itself after
+        // pairing: then siboot asks the servers it had (pairing/dnssd.rs).
+        #[cfg(feature = "ish")]
+        Err(_) => {
+            let found = crate::pairing::dnssd::resolve(host);
+            if found.is_empty() {
+                return ENOENT;
+            }
+            found.into_iter().map(|ip| SocketAddr::from((ip, port))).collect()
+        }
+        #[cfg(not(feature = "ish"))]
         Err(_) => return ENOENT,
     };
     let mut last = ECONNREFUSED;

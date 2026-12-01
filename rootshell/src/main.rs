@@ -345,6 +345,18 @@ async fn open() -> i32 {
     device::session::note_wifi();
     #[cfg(feature = "ish")]
     rootshell::keepalive::start();
+    #[cfg(feature = "ish")]
+    if let Some(own) = pairing::dnssd::points_here() {
+        // Left on Manual after pairing: the iPhone has no DNS but siboot's.
+        let serving = pairing::dnssd::ensure_started(own).is_ok();
+        logf!("dns: this iPhone's DNS points at itself; siboot serving it: {serving}");
+        say(&style(BOLD, "! This iPhone's DNS still points"));
+        say(&style(BOLD, "  at itself. Set it back:"));
+        say("  Settings › Wi-Fi › ⓘ ›");
+        say("  Configure DNS › Automatic");
+        say(&style(DIM, if serving { "  (siboot answers DNS meanwhile)" } else { "  (no DNS until you do)" }));
+        say("");
+    }
     logf!("siboot {} starting on port {} in {}", env!("CARGO_PKG_VERSION"), running.port, rootshell::HOST);
     open_page(&running.url());
     say("");
