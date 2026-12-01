@@ -7,9 +7,9 @@
 **iLoader X from a terminal. Sideload straight from your iPhone. No PC, no certificate.**
 
 [![Install](https://img.shields.io/badge/Install-siboot%20X-AC1A32?style=for-the-badge)](#how-to-use-it)
-[![Version](https://img.shields.io/badge/version-2.0.0-AC1A32?style=for-the-badge)](ashell#whats-been-tested)
+[![Version](https://img.shields.io/badge/iSH-1.1.1-AC1A32?style=for-the-badge)](ish#whats-been-tested)
 [![Platform](https://img.shields.io/badge/platform-iOS%2027%2B-lightgrey?style=for-the-badge&logo=apple)](#requirements)
-[![Runs in](https://img.shields.io/badge/runs%20in-a--Shell-orange?style=for-the-badge)](https://apps.apple.com/app/id1473805438)
+[![Runs in](https://img.shields.io/badge/runs%20in-iSH-orange?style=for-the-badge)](https://apps.apple.com/app/id1436902243)
 [![iLoader X](https://img.shields.io/badge/installs-iLoader%20X-AC1A32?style=for-the-badge)](https://github.com/iamgasgass/iLoaderX)
 
 </div>
@@ -42,8 +42,8 @@ SideInstaller. It is not the official siboot and is not affiliated with FrizzleM
 without a PC. But iLoader X is itself a sideloaded app, so something has to install it first. On
 iOS 27 that something can be siboot X.
 
-siboot X is one small program that runs in [a-Shell](https://apps.apple.com/app/id1473805438), a free
-terminal on the App Store (or in [iSH](https://apps.apple.com/app/id1436902243)). It pairs the iPhone
+siboot X is one small program that runs in [iSH](https://apps.apple.com/app/id1436902243), a free
+terminal on the App Store (or in [a-Shell](https://apps.apple.com/app/id1473805438)). It pairs the iPhone
 with itself, signs iLoader X with **your own Apple Account**, installs it onto the iPhone it's running
 on, and then **hands iLoader X what it needs**:
 
@@ -67,45 +67,50 @@ tools:
 
 - An iPhone or iPad on **iOS 27 or later**
 - Wi-Fi
-- [a-Shell](https://apps.apple.com/app/id1473805438) (or [iSH](https://apps.apple.com/app/id1436902243))
+- [iSH](https://apps.apple.com/app/id1436902243) (or [a-Shell](https://apps.apple.com/app/id1473805438))
   and [LocalDevVPN](https://apps.apple.com/app/id6755608044), all free on the App Store
 - Your Apple Account (a free one works; it's never stored)
 
 ## How to use it
 
-### In a-Shell (recommended)
+### In iSH (recommended)
+
+Pairing and installing are confirmed on an iPhone in iSH (siboot X 1.1.1, December 2026).
 
 1. **Turn on Developer Mode.** Settings › Privacy & Security › Developer Mode, then restart. Not
    there yet? It appears once siboot X is waiting to pair, so turn it on then.
 2. **Connect LocalDevVPN.** On Wi-Fi, open it and tap **Connect**.
-3. **Run siboot X.** Paste this into a-Shell and press Return:
+3. **Location for iSH: Always** (Settings › Privacy & Security › Location Services › iSH, or when iSH
+   asks). It keeps siboot X running while you're in Safari and Settings; the location is never kept or
+   sent.
+4. **Run siboot X.** Paste this into iSH and press Return:
 
    ```sh
-   curl -fsSL https://raw.githubusercontent.com/iamgasgass/sibootX/main/ashell/install.sh | sh
+   wget -qO- https://raw.githubusercontent.com/iamgasgass/sibootX/main/ish/install.sh | sh
    ```
 
-   It installs siboot X and opens it. Tap **Allow** when a-Shell asks for the local network.
-4. **Pair, the first time only.** Tap **Start pairing**: a Picture in Picture keeps siboot X running
-   while you're in Settings, and shows the code. Open **Settings › Privacy & Security › Developer
-   Mode**, scroll to the bottom, tap **Pair with siboot X**, and enter your passcode and the 6-digit
-   code. Then go back to a-Shell.
+   Press Return at the checklist, tap **Allow** when iSH asks for the local network, then tap **Tap
+   here to open siboot X**: its page opens in Safari.
+5. **Pair, the first time only.** Tap **Start pairing**, open **Settings › Privacy & Security ›
+   Developer Mode**, scroll to the bottom, tap **Pair with siboot X**, and enter your passcode and the
+   6-digit code siboot X shows. Then go back to Safari.
 
-Keep a-Shell open while siboot X works: iOS stops it in the background. The full walkthrough is in
-[ashell/README.md](ashell#readme).
+siboot X announces "Pair with siboot X" by unicast and broadcast, as siboot 2.0.0 does in a-Shell
+(iSH has no multicast entitlement either). On a network where it doesn't show, **Import pairing
+file** on the same popup (from [LL Pair: Developer Mode](https://apps.apple.com/app/id6819981217),
+SideStore or StikDebug) still works. The full walkthrough is in [ish/README.md](ish#readme).
 
-### In iSH
+### In a-Shell
 
-Connect LocalDevVPN on Wi-Fi, then paste this into iSH and press Return:
+Connect LocalDevVPN on Wi-Fi, then paste this into a-Shell and press Return:
 
 ```sh
-wget -qO- https://raw.githubusercontent.com/iamgasgass/sibootX/main/ish/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/iamgasgass/sibootX/main/ashell/install.sh | sh
 ```
 
-Pairing works as in a-Shell: tap **Start pairing**, then **Pair with siboot X** in Settings › Privacy &
-Security › Developer Mode (siboot X announces it by unicast and broadcast, as siboot 2.0.0 does in
-a-Shell). **Location for iSH: Always** keeps it running behind Safari. On a network where that doesn't
-show, **Import pairing file** (from [LL Pair: Developer Mode](https://apps.apple.com/app/id6819981217),
-SideStore or StikDebug) still works. Details: [ish/README.md](ish#readme).
+It installs siboot X and opens its page in a-Shell. Pairing is the same: **Start pairing**, then **Pair
+with siboot X** in Settings; a Picture in Picture keeps siboot X running meanwhile. Keep a-Shell open
+while siboot X works: iOS stops it in the background. Details: [ashell/README.md](ashell#readme).
 
 ### Then, in both
 
@@ -140,8 +145,8 @@ keeps each download, so later installs work even when GitHub can't be reached.
 
 | | Is it compatible? |
 | --- | --- |
+| iOS 27+ in iSH | ✅ Yes, recommended: pairing and installing confirmed on an iPhone ([`ish/`](ish#readme)) |
 | iOS 27+ in a-Shell | ✅ Yes ([`ashell/`](ashell#readme)) |
-| iOS 27+ in iSH | ✅ Yes: pairs as in a-Shell, or with a pairing file ([`ish/`](ish#readme)) |
 | iOS 27+ in a current rootshell | ❌ No: rootshell turned WebAssembly off ([`rootshell/`](rootshell#readme), discontinued) |
 | iOS 26 and older | ❌ No: use [iLoader X's other ways](https://iamgasgass.github.io/iLoaderX/install.html) |
 
@@ -154,7 +159,7 @@ a password or a code.
 **No server, no analytics, no account.** There's nothing between your iPhone and Apple.
 
 **The page is yours alone.** It's served on the iPhone's loopback under a random 128-bit key, and checks
-every request's host and origin ([how](ashell#how-the-page-is-kept-to-this-iphone-and-to-itself)).
+every request's host and origin ([how](rootshell#how-the-page-is-kept-to-this-iphone-and-to-itself)).
 
 **Checked before it runs.** The install lines check `sibootx.zip`, `sibootx-i586` and `sibootx.wasm`
 against the SHA-256 they carry, and run nothing that doesn't match.
@@ -163,29 +168,32 @@ against the SHA-256 they carry, and run nothing that doesn't match.
 
 | Path | What's in it |
 | :-- | :-- |
+| `ish/` | siboot X 1.1.1 for iSH (recommended): the Rust source in `rootshell/` built as a 32-bit x86 Linux program (`bin/sibootx-i586`), and its `install.sh` |
 | `ashell/` | siboot X 2.0.0 for a-Shell: a Python package (`sibootx/`), built into `bin/sibootx.zip` by `build.py`, its page, tests and `install.sh` |
-| `ish/` | siboot X for iSH: the rootshell source built as a 32-bit x86 Linux program (`bin/sibootx-i586`), and its `install.sh` |
-| `rootshell/` | siboot X's Rust source; for rootshell a WebAssembly program (`bin/sibootx.wasm`), discontinued there |
+| `rootshell/` | siboot X's Rust source (the iSH build's too); for rootshell a WebAssembly program (`bin/sibootx.wasm`), discontinued there |
 
 Pushing `main` publishes siboot X: the install lines and `sibootx update` read each folder's
 `install.sh` and its build in `bin/` straight from it.
 
 ### Building
 
+siboot X for iSH (and rootshell), from `rootshell/`:
+
+```sh
+rustup target add i586-unknown-linux-musl wasm32-wasip1
+cargo build --release --target i586-unknown-linux-musl --no-default-features --features ish
+cp target/i586-unknown-linux-musl/release/sibootx ../ish/bin/sibootx-i586
+cargo build --release --target wasm32-wasip1
+cp target/wasm32-wasip1/release/sibootx.wasm bin/
+sha256sum ../ish/bin/sibootx-i586 bin/sibootx.wasm   # into the install.sh files (and ish's SIZE)
+cargo test --no-default-features --features ish && cargo test
+```
+
+siboot X for a-Shell:
+
 ```sh
 python3 ashell/build.py          # ashell/bin/sibootx.zip, its SHA-256 into ashell/install.sh
 cd ashell && for t in tests/test_*.py; do python3 -I "$t"; done
-```
-
-The Rust builds (iSH and rootshell), from `rootshell/`:
-
-```sh
-rustup target add wasm32-wasip1 i586-unknown-linux-musl
-cargo build --release --target wasm32-wasip1
-cp target/wasm32-wasip1/release/sibootx.wasm bin/
-cargo build --release --target i586-unknown-linux-musl --no-default-features --features ish
-cp target/i586-unknown-linux-musl/release/sibootx ../ish/bin/sibootx-i586
-sha256sum bin/sibootx.wasm ../ish/bin/sibootx-i586   # into the install.sh files (and ish's SIZE)
 ```
 
 ## Thanks
@@ -198,7 +206,7 @@ sha256sum bin/sibootx.wasm ../ish/bin/sibootx-i586   # into the install.sh files
 - [idevice](https://github.com/jkcoxson/idevice): device protocols (MIT)
 - [StikDebug](https://github.com/StephenDev0/StikDebug): JIT
 - SideStore, LiveContainer, AltStore and Madeira: the apps siboot X installs
-- [a-Shell](https://github.com/holzschu/a-shell) and [iSH](https://github.com/ish-app/ish): the terminals
+- [iSH](https://github.com/ish-app/ish) and [a-Shell](https://github.com/holzschu/a-shell): the terminals
   siboot X runs in
 
 <div align="center">

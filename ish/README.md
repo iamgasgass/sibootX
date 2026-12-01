@@ -1,5 +1,9 @@
 # siboot X for iSH
 
+> [!TIP]
+> **The recommended siboot X.** Pairing with Settings ("Pair with siboot X") and installing iLoader X
+> are confirmed on an iPhone in iSH (siboot X 1.1.1, December 2026).
+
 siboot X, the same app as [in rootshell](../rootshell#readme), running in
 [iSH](https://apps.apple.com/app/id1436902243) (free, App Store). It installs
 iLoader X, SideStore, LiveContainer + SideStore, Madeira, AltStore or any
@@ -213,6 +217,12 @@ cd root && ../ish/build/ish -r . /bin/sh -c '/bin/siboot-tests --test-threads=1 
 ```
 
 ## What's been tested
+
+- **siboot X 1.1.1 on an iPhone in iSH** (iOS 27, Wi-Fi, LocalDevVPN, Location
+  for iSH: Always; owner, December 2026): **works**. "Pair with siboot X" shows
+  in Settings › Developer Mode and pairs, and installing (sideloading) through
+  the page works. This is the build the install line carries, and the
+  recommended way to run siboot X.
 
 - **siboot X 1.1.1 for iSH** (1 December 2026): 1.1.0 didn't show "Pair with
   siboot X" on an iPhone (owner, Wi-Fi 192.168.1.x). It announced every 20
