@@ -31,7 +31,14 @@ mod tls;
 #[cfg(feature = "ish")]
 pub mod keepalive;
 #[cfg(feature = "ish")]
-pub use native::local_address_toward;
+pub use native::{local_address_toward, readable};
+#[cfg(not(target_arch = "wasm32"))]
+pub use native::nap;
+/// Sleeps the one thread (rootshell has no other way).
+#[cfg(target_arch = "wasm32")]
+pub fn nap(d: std::time::Duration) {
+    std::thread::sleep(d);
+}
 
 /// The App Store terminal siboot runs in, as its words name it: rootshell,
 /// or iSH for the build made with `--features ish` (../ish).

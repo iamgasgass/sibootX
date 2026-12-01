@@ -90,6 +90,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Socket<S> {
 /// Pairs with the pairable host at the other end of `stream`, typing `code`
 /// when it asks for one.
 pub async fn pair<S: AsyncRead + AsyncWrite + Unpin>(stream: S, code: &str) -> Result<Outcome, String> {
+    pair_typing(stream, || code.to_string()).await
+}
+
+/// `pair`, reading the code only once the host has made it (after M2), as
+/// a person reads it off siboot's page.
+pub async fn pair_typing<S: AsyncRead + AsyncWrite + Unpin>(stream: S, typed: impl FnOnce() -> String)
+                                                              -> Result<Outcome, String> {
     let mut socket = Socket { stream, seq: 0 };
     // Handshake: a device-initiated pairing asks for pair-setup, not verify.
     socket.send(json!({"request": {"_0": {"handshake": {"_0": {
@@ -110,6 +117,7 @@ pub async fn pair<S: AsyncRead + AsyncWrite + Unpin>(stream: S, code: &str) -> R
     let srp = SrpClient::<Sha512>::new(&G_3072);
     let a_private = [0x5au8; 32];
     let a_pub = srp.compute_public_ephemeral(&a_private);
+    let code = typed();
     let verifier = srp.process_reply(&a_private, b"Pair-Setup", code.as_bytes(), &salt, &b_pub, false)
         .map_err(|e| format!("SRP: {e:?}"))?;
     socket.send_tlv(&[(STATE, vec![3]), (PUBLIC_KEY, a_pub), (PROOF, verifier.proof().to_vec())], false).await?;

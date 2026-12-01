@@ -518,7 +518,19 @@ impl App {
     /// A new pairing: announced to Settings, the code shown when it asks,
     /// or a pairing file picked on the page (iSH can't announce: below).
     async fn pair_now(&self) -> Result<PairingRecord, String> {
-        let answer = self.ask(pairing_question()).await;
+        // In iSH, siboot's DNS server first, so the iPhone's DNS can point
+        // here before Settings browses (pairing/dnssd.rs).
+        #[cfg(feature = "ish")]
+        let dns = {
+            let (addresses, _) = crate::mdns::own_addresses();
+            match addresses.first() {
+                Some(ip) => crate::pairing::dnssd::ensure_started(*ip).map(|_| std::net::Ipv4Addr::from(*ip).to_string()),
+                None => Err("this iPhone's Wi-Fi address wasn't found: join Wi-Fi".to_string()),
+            }
+        };
+        #[cfg(not(feature = "ish"))]
+        let dns: Result<String, String> = Err(String::new());
+        let answer = self.ask(pairing_question(&dns)).await;
         if let Some(data) = answer.as_ref().and_then(|a| a.get("import")).and_then(Json::as_str) {
             return self.import_pairing(data);
         }
@@ -550,6 +562,16 @@ impl App {
         let _ = watcher.await;
         lock(&self.inner).pairing = None;
         let record = result?;
+        if cfg!(feature = "ish") && dns.is_ok() {
+            let _ = self.ask(Question {
+                kind: "guide".into(), title: "Set DNS back to Automatic".into(), button: "Done".into(),
+                message: format!("Paired with {}. siboot doesn't need the DNS setting any more.",
+                                 if record.peer.name.is_empty() { "this iPhone" } else { &record.peer.name }),
+                steps: vec!["Settings › Wi-Fi › ⓘ next to your network › Configure DNS.".into(),
+                            "Tap Automatic, then Save.".into()],
+                ..Default::default()
+            }).await;
+        }
         *self.session.lock().await = None;
         {
             let mut i = lock(&self.inner);
@@ -1609,29 +1631,52 @@ fn host_info() -> Json {
     json!({"name": crate::rootshell::HOST, "ish": cfg!(feature = "ish"), "background": background})
 }
 
-/// The pairing popup. In rootshell, Settings pairs with siboot's
-/// announcement. iSH has neither Apple's multicast entitlement nor the
-/// Bonjour type in its Info.plist, so iOS refuses the announcement: there
-/// the popup leads with a pairing file, and Settings is still offered in
-/// case the announcement gets through.
-fn pairing_question() -> Question {
-    if cfg!(feature = "ish") {
-        return Question {
-            kind: "pairing".into(), title: "Pair this iPhone".into(), button: "Try pairing in Settings".into(),
-            import: true,
-            steps: vec![
-                "Tap Import pairing file and pick an rp_pairing_file.plist from Files.".into(),
-                "Make one with siboot in rootshell (Tools › Pairing › Export), or take the one SideStore, \
-                 StikDebug or a computer made for this iPhone.".into(),
-            ],
-            notes: vec![
-                "iOS lets only some apps announce \"Pair with …\" to Settings, and iSH isn't one: \
-                 Try pairing in Settings works only if iOS lets it through.".into(),
-                "Keep Location for iSH on Always, or siboot stops while you're in Safari or Settings.".into(),
-            ],
-            ..Default::default()
+/// The pairing popup. In rootshell, Settings pairs with siboot's mDNS
+/// announcement. iOS refuses iSH's (no multicast entitlement, no Bonjour
+/// type in its Info.plist), so in iSH Settings finds siboot through DNS
+/// (pairing/dnssd.rs): the iPhone's Wi-Fi DNS points at `dns` (this
+/// iPhone's address, siboot's DNS server) while pairing. A pairing file
+/// is the other way.
+fn pairing_question(dns: &Result<String, String>) -> Question {
+    #[cfg(feature = "ish")]
+    {
+        let domain = crate::pairing::dnssd::DOMAIN;
+        let mut q = Question {
+            kind: "pairing".into(), title: "Pair this iPhone".into(), button: "Start pairing".into(),
+            import: true, ..Default::default()
         };
+        match dns {
+            Ok(ip) => {
+                q.steps = vec![
+                    "Settings › Wi-Fi › ⓘ next to your network › Configure DNS › Manual.".into(),
+                    format!("Delete the servers there. Add Server: {ip}. Add Search Domain: {domain}. Save."),
+                    "Come back, tap Start pairing, then open Settings › Privacy & Security › Developer Mode.".into(),
+                    "Tap Pair with siboot at the bottom, and enter your passcode, then siboot's code.".into(),
+                ];
+                q.notes = vec![
+                    "While DNS points at this iPhone, siboot answers for it and passes every other lookup on, \
+                     so the internet keeps working. siboot says when to set it back to Automatic.".into(),
+                    "No Pair with siboot after a minute? Turn Wi-Fi off and on in Control Center. Still nothing? \
+                     Import pairing file instead (siboot in rootshell exports one).".into(),
+                    "Keep Location for iSH on Always, or siboot stops while you're in Settings.".into(),
+                ];
+            }
+            Err(e) => {
+                q.button = "Try anyway".into();
+                q.message = format!("siboot can't let Settings find it here ({e}).");
+                q.steps = vec![
+                    "Tap Import pairing file and pick an rp_pairing_file.plist from Files.".into(),
+                    "Make one with siboot in rootshell (Tools › Pairing › Export), or take the one SideStore, \
+                     StikDebug or a computer made for this iPhone.".into(),
+                ];
+            }
+        }
+        #[allow(clippy::needless_return)]
+        return q;
     }
+    #[cfg(not(feature = "ish"))]
+    let _ = dns;
+    #[allow(unreachable_code)]
     Question {
         kind: "pairing".into(), title: "Pair this iPhone".into(), button: "Start pairing".into(),
         steps: vec![

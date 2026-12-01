@@ -66,17 +66,31 @@ pub async fn run(events: mpsc::UnboundedSender<Event>) -> Result<PairingRecord, 
             break p;
         }
     };
-    let listener = TcpListener::bind(port).map_err(|e| format!("cannot listen for the device: {e}"))?;
+    let listener = TcpListener::bind_network(port).map_err(|e| format!("cannot listen for the device: {e}"))?;
     let label = format!("siboot-{}", &identity.identifier.to_lowercase().replace('-', "")[..8]);
-    let advert = mdns::Advert::start(mdns::Announcement {
+    let txt = host::txt_records(&identity, DISPLAY_NAME);
+    // In iSH, DNS-SD over unicast DNS is the way Settings finds siboot
+    // (dnssd.rs); the mDNS announcement is still sent, in case iOS lets it
+    // through.
+    #[cfg(feature = "ish")]
+    let _published = {
+        let server = super::dnssd::ensure_started(addresses[0])
+            .map_err(|e| format!("siboot couldn't answer the iPhone's DNS ({e}). Import a pairing file instead: \
+                                  Tools › Pairing › Import pairing file."))?;
+        server.publish(super::dnssd::Zone { instance: identity.identifier.clone(), host: label.clone(),
+                                            ip: addresses[0], port, txt: txt.clone() })
+    };
+    let advert = match mdns::Advert::start(mdns::Announcement {
         service: format!("{}.local", host::SERVICE_TYPE), instance: identity.identifier.clone(),
-        host: format!("{label}.local"), addresses, port, txt: host::txt_records(&identity, DISPLAY_NAME),
-    }).map_err(|e| if cfg!(feature = "ish") {
-        format!("iOS doesn't let iSH announce \"Pair with siboot\" to Settings ({e}). Import a pairing file instead: \
-                 Tools › Pairing › Import pairing file.")
-    } else {
-        format!("cannot announce the pairing host on the network: {e}")
-    })?;
+        host: format!("{label}.local"), addresses, port, txt,
+    }) {
+        Ok(a) => Some(a),
+        Err(e) if cfg!(feature = "ish") => {
+            logf!("pair: iOS refused the mDNS announcement ({e}); Settings finds siboot through DNS");
+            None
+        }
+        Err(e) => return Err(format!("cannot announce the pairing host on the network: {e}")),
+    };
     logf!("pair: announced {} on port {port}", identity.identifier);
     let _ = events.send(Event::Waiting);
 
@@ -88,7 +102,7 @@ pub async fn run(events: mpsc::UnboundedSender<Event>) -> Result<PairingRecord, 
             .ok_or("Settings did not connect within 10 minutes")?;
         let accepted = rt::time::timeout(Duration::from_secs(3).min(left), listener.accept()).await;
         if announced.elapsed() >= ANNOUNCE_EVERY {
-            if let Err(e) = advert.announce() {
+            if let Some(Err(e)) = advert.as_ref().map(mdns::Advert::announce) {
                 logf!("pair: announcing again failed: {e}");
             }
             announced = Instant::now();

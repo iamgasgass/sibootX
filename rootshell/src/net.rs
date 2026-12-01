@@ -111,6 +111,12 @@ impl TcpListener {
         Ok(TcpListener { door: Door::open(port)? })
     }
 
+    /// One the network reaches too (`Door::open_on_network`): the pairing
+    /// host. The same as `bind` in rootshell.
+    pub fn bind_network(port: u16) -> io::Result<TcpListener> {
+        Ok(TcpListener { door: Door::open_on_network(port)? })
+    }
+
     pub fn port(&self) -> u16 {
         self.door.port
     }

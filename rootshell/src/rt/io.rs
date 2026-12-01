@@ -141,6 +141,7 @@ const KNOCK: &[u8; 16] = b"siboot  knocks: ";
 /// A listening TCP socket on `port` (on every address the device has).
 pub struct Door {
     pub port: u16,
+    ip: [u8; 4],
     fd: AtomicI32,
     /// What this run's knocks say, and how many it made.
     word: [u8; 16],
@@ -156,10 +157,21 @@ pub struct Door {
 
 impl Door {
     pub fn open(port: u16) -> std::io::Result<Arc<Door>> {
-        let fd = listen(port).map_err(Errno::io)?;
+        Door::open_on(LOCAL, port)
+    }
+
+    /// A door the network reaches too (in iSH, whose listeners are on the
+    /// loopback otherwise): the pairing host, which Settings dials at this
+    /// iPhone's Wi-Fi address.
+    pub fn open_on_network(port: u16) -> std::io::Result<Arc<Door>> {
+        Door::open_on([0, 0, 0, 0], port)
+    }
+
+    fn open_on(ip: [u8; 4], port: u16) -> std::io::Result<Arc<Door>> {
+        let fd = listen(ip, port).map_err(Errno::io)?;
         let now = Instant::now();
         Ok(Arc::new(Door {
-            port, fd: AtomicI32::new(fd), word: rand::random(), knocks: AtomicU64::new(0),
+            port, ip, fd: AtomicI32::new(fd), word: rand::random(), knocks: AtomicU64::new(0),
             waiting: Mutex::default(), waker: Mutex::default(), wanted: AtomicBool::new(false),
             next_knock: Mutex::new(now), lively_until: Mutex::new(now + Duration::from_secs(10)),
             opened: Mutex::new(now),
@@ -259,7 +271,7 @@ impl Door {
 
     fn reopen(&self) {
         rs::close(self.fd.load(Ordering::SeqCst));
-        match listen(self.port) {
+        match listen(self.ip, self.port) {
             Ok(fd) => {
                 self.fd.store(fd, Ordering::SeqCst);
                 *lock(&self.opened) = Instant::now();
@@ -275,9 +287,14 @@ impl Drop for Door {
     }
 }
 
-fn listen(port: u16) -> rs::Result<i32> {
+/// Where a door listens unless it's for the network: rootshell's listener
+/// takes every address whatever it's told (so 0.0.0.0, as ever); iSH's
+/// sockets are the system's, and the page stays on the loopback.
+const LOCAL: [u8; 4] = if cfg!(feature = "ish") { [127, 0, 0, 1] } else { [0, 0, 0, 0] };
+
+fn listen(ip: [u8; 4], port: u16) -> rs::Result<i32> {
     let fd = rs::socket(rs::SOCK_STREAM)?;
-    let opened = rs::bind(fd, [0, 0, 0, 0], port).and_then(|()| rs::listen(fd));
+    let opened = rs::bind(fd, ip, port).and_then(|()| rs::listen(fd));
     if let Err(e) = opened {
         rs::close(fd);
         return Err(e);
@@ -302,12 +319,12 @@ fn idle(wait: Duration) {
                 fd = s;
                 SLEEPER.with(|c| c.set(s));
             }
-            Err(_) => return std::thread::sleep(wait),
+            Err(_) => return rs::nap(wait),
         }
     }
     let mut buf = [0u8; 16];
     if rs::set_recv_timeout(fd, ms).and_then(|()| rs::recv(fd, &mut buf)).is_err_and(|e| e.0 != errno::EAGAIN) {
-        std::thread::sleep(wait);
+        rs::nap(wait);
     }
 }
 

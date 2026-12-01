@@ -252,8 +252,9 @@ const CHECKLIST: &[&str] = &[
     "   › Privacy › Location Services)",
     "4. Local Network: Allow",
     "   (when iSH asks)",
-    "5. Not paired yet? Have a pairing",
-    "   file in Files (see the guide)",
+    "5. The first time, siboot pairs",
+    "   through a DNS setting it shows",
+    "   (set back after: it says when)",
 ];
 
 /// What to set once, before the first start: lines of 34 columns at most.

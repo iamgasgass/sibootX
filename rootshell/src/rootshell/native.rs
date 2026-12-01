@@ -33,6 +33,10 @@ enum Entry {
 struct Socket {
     entry: Entry,
     timeout: Option<Duration>,
+    /// The address `bind` named. Listeners use it only in iSH's build (the
+    /// pairing listener takes the Wi-Fi's connections, the page only the
+    /// loopback's); tests always listen on the loopback.
+    ip: [u8; 4],
 }
 
 fn table() -> &'static Mutex<HashMap<i32, Socket>> {
@@ -47,7 +51,7 @@ fn lock() -> std::sync::MutexGuard<'static, HashMap<i32, Socket>> {
 fn insert(entry: Entry) -> i32 {
     static NEXT: AtomicI32 = AtomicI32::new(100);
     let fd = NEXT.fetch_add(1, Ordering::Relaxed);
-    lock().insert(fd, Socket { entry, timeout: None });
+    lock().insert(fd, Socket { entry, timeout: None, ip: [127, 0, 0, 1] });
     fd
 }
 
@@ -65,6 +69,19 @@ fn errno_of(e: &std::io::Error) -> i32 {
     }
 }
 
+#[cfg(feature = "ish")]
+#[repr(C)]
+struct PollFd {
+    fd: std::os::raw::c_int,
+    events: std::os::raw::c_short,
+    revents: std::os::raw::c_short,
+}
+
+#[cfg(feature = "ish")]
+extern "C" {
+    fn poll(fds: *mut PollFd, nfds: std::os::raw::c_ulong, timeout: std::os::raw::c_int) -> std::os::raw::c_int;
+}
+
 /// Waits until `sock` has something to read, for `timeout` at most
 /// (WouldBlock after it). In iSH the receive time limit can't be set: iSH
 /// hands `SO_RCVTIMEO` to iOS untranslated, and a 32-bit program's timeval
@@ -72,17 +89,8 @@ fn errno_of(e: &std::io::Error) -> i32 {
 /// holding up siboot's one thread. iSH does emulate `poll`, so siboot
 /// waits there first. Elsewhere the socket's own time limit does it.
 #[cfg(feature = "ish")]
-pub(super) fn readable(sock: &impl std::os::fd::AsRawFd, timeout: Option<Duration>) -> std::io::Result<()> {
-    use std::os::raw::{c_int, c_short, c_ulong};
-    #[repr(C)]
-    struct PollFd {
-        fd: c_int,
-        events: c_short,
-        revents: c_short,
-    }
-    extern "C" {
-        fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
-    }
+pub fn readable(sock: &impl std::os::fd::AsRawFd, timeout: Option<Duration>) -> std::io::Result<()> {
+    use std::os::raw::{c_int, c_short};
     const POLLIN: c_short = 1;
     let Some(timeout) = timeout else { return Ok(()) };
     let deadline = std::time::Instant::now() + timeout;
@@ -102,6 +110,27 @@ pub(super) fn readable(sock: &impl std::os::fd::AsRawFd, timeout: Option<Duratio
             }
         }
     }
+}
+
+/// Sleeps for `d`. Not `std::thread::sleep` in iSH: musl sleeps with
+/// `clock_nanosleep`, which iSH doesn't have (ENOSYS), and std then panics;
+/// `poll` with nothing to wait on sleeps there.
+#[cfg(feature = "ish")]
+pub fn nap(d: Duration) {
+    let until = std::time::Instant::now() + d;
+    loop {
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        // SAFETY: no descriptors to look at.
+        unsafe { poll(std::ptr::null_mut(), 0, left.as_millis().clamp(1, i32::MAX as u128) as i32) };
+    }
+}
+
+#[cfg(not(feature = "ish"))]
+pub fn nap(d: Duration) {
+    std::thread::sleep(d);
 }
 
 #[cfg(not(feature = "ish"))]
@@ -158,13 +187,17 @@ pub unsafe fn rootshell_socket_bind(fd: i32, addr: *const u8, addrlen: i32) -> i
     }
     // SAFETY: the caller's 16-byte sockaddr_in.
     let port = unsafe { u16::from_be_bytes([*addr.add(2), *addr.add(3)]) };
-    match lock().get_mut(&fd).map(|s| &mut s.entry) {
-        Some(Entry::Tcp(p)) | Some(Entry::Udp(None, p)) => {
+    // SAFETY: as above.
+    let ip = unsafe { [*addr.add(4), *addr.add(5), *addr.add(6), *addr.add(7)] };
+    let mut t = lock();
+    let Some(s) = t.get_mut(&fd) else { return EBADF };
+    s.ip = ip;
+    match &mut s.entry {
+        Entry::Tcp(p) | Entry::Udp(None, p) => {
             *p = port;
             0
         }
-        Some(_) => EINVAL,
-        None => EBADF,
+        _ => EINVAL,
     }
 }
 
@@ -172,8 +205,9 @@ pub unsafe fn rootshell_socket_listen(fd: i32, _backlog: i32) -> i32 {
     let mut t = lock();
     let Some(s) = t.get_mut(&fd) else { return EBADF };
     let Entry::Tcp(port) = s.entry else { return EINVAL };
-    // Loopback only: tests must not listen on the network.
-    match TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
+    // Loopback only in tests: they must not listen on the network.
+    let ip = if cfg!(all(feature = "ish", not(test))) { Ipv4Addr::from(s.ip) } else { Ipv4Addr::LOCALHOST };
+    match TcpListener::bind((ip, port)) {
         Ok(l) => {
             s.entry = Entry::Listener(l);
             0
@@ -246,7 +280,7 @@ pub unsafe fn rootshell_socket_tls_connect_host(fd: i32, host: *const u8, host_l
     };
     match super::tls::connect(host, stream) {
         Ok(tls) => {
-            lock().insert(fd, Socket { entry: Entry::Tls(tls), timeout: None });
+            lock().insert(fd, Socket { entry: Entry::Tls(tls), timeout: None, ip: [127, 0, 0, 1] });
             0
         }
         Err(e) => {
