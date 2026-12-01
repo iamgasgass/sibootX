@@ -7,7 +7,6 @@
 
 use ed25519_dalek::SigningKey;
 use plist::{Dictionary, Value};
-use std::path::Path;
 
 use crate::siphash::siphash24;
 
@@ -56,7 +55,7 @@ impl HostIdentity {
         out
     }
 
-    fn base_dict(&self) -> Dictionary {
+    pub(crate) fn base_dict(&self) -> Dictionary {
         let mut d = Dictionary::new();
         d.insert("public_key".into(), Value::Data(self.public_key().to_vec()));
         d.insert("private_key".into(), Value::Data(self.seed.to_vec()));
@@ -80,17 +79,6 @@ impl HostIdentity {
             }
         }
         Some(identity)
-    }
-
-    pub fn load_or_create(path: &Path) -> std::io::Result<Self> {
-        if let Ok(Value::Dictionary(d)) = plist::from_file::<_, Value>(path) {
-            if let Some(identity) = Self::from_dict(&d) {
-                return Ok(identity);
-            }
-        }
-        let identity = Self::generate();
-        crate::state::write_private(path, &plist_xml(&identity.base_dict()))?;
-        Ok(identity)
     }
 }
 

@@ -22,8 +22,30 @@ pub const DISPLAY_NAME: &str = "siboot X";
 const TRIES: u32 = 3;
 const WAIT_FOR_DEVICE: Duration = Duration::from_secs(10 * 60);
 const WAIT_FOR_CODE: Duration = Duration::from_secs(5 * 60);
-/// How often the announcement goes out again while pairing waits.
+/// How often the announcement goes out again while pairing waits. In iSH,
+/// as siboot 2.0.0 in a-Shell: every second for the first 30 seconds, every
+/// 3 after. A datagram that didn't come by multicast is taken by the
+/// iPhone's mDNSResponder only while a question of its own is open, which
+/// Settings' Developer Mode page asks only while it is shown, so the
+/// announcement has to be there when it asks.
+#[cfg(not(feature = "ish"))]
 const ANNOUNCE_EVERY: Duration = Duration::from_secs(20);
+#[cfg(feature = "ish")]
+const ANNOUNCE_EVERY: Duration = Duration::from_secs(3);
+#[cfg(feature = "ish")]
+const ANNOUNCE_FAST: Duration = Duration::from_secs(1);
+#[cfg(feature = "ish")]
+const FAST_FOR: Duration = Duration::from_secs(30);
+
+/// When the announcement goes out next, `since` the pairing started.
+fn announce_every(since: Duration) -> Duration {
+    #[cfg(feature = "ish")]
+    if since < FAST_FOR {
+        return ANNOUNCE_FAST;
+    }
+    let _ = since;
+    ANNOUNCE_EVERY
+}
 
 #[derive(Clone, Debug)]
 pub enum Event {
@@ -51,7 +73,12 @@ pub fn new_code() -> String {
 }
 
 pub async fn run(events: mpsc::UnboundedSender<Event>) -> Result<PairingRecord, String> {
-    let identity = HostIdentity::load_or_create(&state::path("host.plist"))
+    // A fresh host identity for every pairing, as siboot 2.0.0 makes one:
+    // the iPhone doesn't list again a host whose identity it already holds
+    // (an earlier try, or an imported pairing file), and tapping an entry it
+    // knows opens pair-verify, which a pairable host doesn't answer.
+    let identity = HostIdentity::generate();
+    state::write_private(&state::path("host.plist"), &crate::pairing::record::plist_xml(&identity.base_dict()))
         .map_err(|e| format!("cannot save the host identity: {e}"))?;
     let (addresses, from) = mdns::own_addresses();
     if addresses.is_empty() {
@@ -83,11 +110,19 @@ pub async fn run(events: mpsc::UnboundedSender<Event>) -> Result<PairingRecord, 
     let started = Instant::now();
     let mut attempt = 0;
     let mut announced = Instant::now();
+    let mut woke = Instant::now();
     loop {
         let left = WAIT_FOR_DEVICE.checked_sub(started.elapsed())
             .ok_or("Settings did not connect within 10 minutes")?;
-        let accepted = rt::time::timeout(Duration::from_secs(3).min(left), listener.accept()).await;
-        if announced.elapsed() >= ANNOUNCE_EVERY {
+        let accepted = rt::time::timeout(announce_every(started.elapsed()).min(left), listener.accept()).await;
+        // Nothing goes out while iOS holds the program: in iSH, without
+        // Location for iSH: Always, that is the whole time Settings is in
+        // front.
+        if woke.elapsed() > announce_every(started.elapsed()) + Duration::from_millis(2500) {
+            logf!("pair: suspended for {} s: nothing was announced meanwhile", woke.elapsed().as_secs());
+        }
+        woke = Instant::now();
+        if announced.elapsed() >= announce_every(started.elapsed()) {
             if let Err(e) = advert.announce() {
                 logf!("pair: announcing again failed: {e}");
             }

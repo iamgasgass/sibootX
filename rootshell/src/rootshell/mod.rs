@@ -358,5 +358,5 @@ mod nudging {
     }
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(test, not(target_arch = "wasm32"), not(feature = "ish")))]
 pub use native::multicast_sent;

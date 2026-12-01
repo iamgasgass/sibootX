@@ -382,7 +382,7 @@ pub unsafe fn rootshell_socket_set_recv_timeout(fd: i32, timeout_ms: u32) -> i32
 static MULTICAST: AtomicUsize = AtomicUsize::new(0);
 
 /// How many datagrams went to the mDNS group (and were dropped).
-#[cfg(test)]
+#[cfg(all(test, not(feature = "ish")))]
 pub fn multicast_sent() -> usize {
     MULTICAST.load(Ordering::SeqCst)
 }

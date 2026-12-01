@@ -28,8 +28,11 @@ use crate::{logf, state};
 
 pub const GROUP: &str = "224.0.0.251";
 pub const PORT: u16 = 5353;
-/// Long enough to find the entry in Settings; the goodbye withdraws it.
-pub const TTL: u32 = 75 * 60;
+/// Long enough to find the entry in Settings; the goodbye withdraws it. In
+/// iSH 120 s, as siboot 2.0.0 announces from a-Shell: it is sent again
+/// every second or three, and an entry left behind when iSH stops dies
+/// within two minutes.
+pub const TTL: u32 = if cfg!(feature = "ish") { 120 } else { 75 * 60 };
 
 const A: u16 = 1;
 const PTR: u16 = 12;

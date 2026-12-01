@@ -46,6 +46,16 @@ sockets are iOS's, so they leave iSH as a-Shell's do; the group is still
 tried last ([`src/mdns.rs`](../rootshell/src/mdns.rs), `ways`). Which ways
 iOS let through is in the log (`sibootx log`, `pair: way …`).
 
+Two more rules come from a-Shell, and matter (1.1.1). mDNSResponder takes a
+datagram that didn't come by multicast **only while a question of its own is
+open**, and Settings' Developer Mode page asks only while it's on screen: so
+the announcement goes out **every second** for the first 30 seconds and every
+3 seconds after, with a TTL of 2 minutes, and siboot X has to keep running
+while Settings is in front (Location for iSH: Always; the log says
+`pair: suspended …` when iOS held it). And every pairing has a **fresh host
+identity**: the iPhone doesn't list again a host it already knows (an earlier
+try, or an imported pairing file).
+
 So the first time, as in a-Shell:
 
 1. Tap **Start pairing**, then open **Settings › Privacy & Security ›
@@ -203,6 +213,14 @@ cd root && ../ish/build/ish -r . /bin/sh -c '/bin/siboot-tests --test-threads=1 
 ```
 
 ## What's been tested
+
+- **siboot X 1.1.1 for iSH** (1 December 2026): 1.1.0 didn't show "Pair with
+  siboot X" on an iPhone (owner, Wi-Fi 192.168.1.x). It announced every 20
+  seconds, as rootshell's multicast could, and reused its host identity; now
+  every second, then every 3, TTL 120 s, a fresh identity each time, as
+  a-Shell. Off an iPhone: 85 tests; `sibootx-i586` run on x86 Linux sent the
+  announcement to its own address and the broadcast, port 5353, 6 datagrams a
+  second (3 copies each way), the same bytes as a-Shell's.
 
 - **siboot X 1.1.0 for iSH** (1 December 2026), off an iPhone: 85 tests natively
   with `--features ish`, all passing, among them the announcement arriving whole
