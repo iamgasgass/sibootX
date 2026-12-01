@@ -1689,9 +1689,13 @@ function questionPopup(q) {
   if (q.kind === 'pairing' || q.kind === 'guide') {
     return popup({art: q.kind === 'pairing' ? 'PairingLogo' : null, icon: q.kind === 'guide' ? 'list' : null, title: q.title,
                   body: [q.message && h('p', {class: 'msg'}, q.message), steps(q.steps), notes(q.notes)],
-                  actions: q.import
+                  actions: q.import && q.button
+                    ? [primary(q.button, () => answer(q.id, true)),
+                       secondary('Import pairing file', () => pickPairingFile(data => answer(q.id, {import: data}))),
+                       secondary('Cancel', cancel)]
+                    : q.import
                     ? [primary('Import pairing file', () => pickPairingFile(data => answer(q.id, {import: data}))),
-                       q.button && secondary(q.button, () => answer(q.id, true)), secondary('Cancel', cancel)]
+                       secondary('Cancel', cancel)]
                     : [primary(q.button || 'Continue', () => answer(q.id, true)), secondary('Cancel', cancel)]});
   }
   return popup({icon: 'about', title: q.title, body: [q.message && h('p', {class: 'msg'}, q.message), steps(q.steps), notes(q.notes)],

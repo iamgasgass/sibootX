@@ -24,7 +24,7 @@ runs Alpine Linux for x86 by emulating it.
 
 | | rootshell (1.0.17 and earlier) | iSH |
 |---|---|---|
-| **Pairing the first time** | Settings › Developer Mode › Pair with siboot X | **a pairing file**, imported once ([below](#pairing-in-ish)) |
+| **Pairing the first time** | Settings › Developer Mode › Pair with siboot X (multicast) | Settings › Developer Mode › Pair with siboot X, announced by unicast and broadcast as in a-Shell, or a pairing file ([below](#pairing-in-ish)) |
 | Keeping siboot X running behind Safari | Location Diary Mode | **Location for iSH: Always** (siboot X reads iSH's `/dev/location`) |
 | Opening the page | rootshell opens Safari | tap **Tap here to open siboot X** in iSH (the address is also copied, to paste) |
 | TLS (Apple, GitHub, anisette) | rootshell's (Network.framework) | siboot X's own (rustls, Mozilla's and Apple's roots) |
@@ -34,35 +34,44 @@ runs Alpine Linux for x86 by emulating it.
 
 Settings › Privacy & Security › Developer Mode lists "Pair with …" for a
 host that announces `_remotepairing-pairable-host._tcp` on the local network.
-iOS lets an app send that announcement only with Apple's multicast
-entitlement, or for a Bonjour type its Info.plist declares. iSH has neither
-(its `iSH.entitlements` and `Info.plist`, read 2026-12-01), a program in iSH
-can't reach the system's Bonjour daemon (iSH's Unix sockets stay inside
-iSH), and it can't share mDNS's port 5353. So iOS refuses siboot X's
-announcement in iSH, and "Pair with siboot X" can't show.
+iSH, like a-Shell, has no multicast entitlement, so iOS refuses an
+announcement sent to the mDNS group (224.0.0.251). siboot X 1.1.0 for iSH
+announces the way siboot 2.0.0 does in a-Shell
+([`../ashell/sibootx/pairing/ways.py`](../ashell/sibootx/pairing/ways.py)):
+the same records go to port 5353 at **this iPhone's own Wi-Fi address**
+(unicast) and at the **Wi-Fi subnet's broadcast address**. iOS lets those
+through, the iPhone's own mDNSResponder (bound to *:5353) takes them while
+Settings' Developer Mode page is open, and "Pair with siboot X" shows. iSH's
+sockets are iOS's, so they leave iSH as a-Shell's do; the group is still
+tried last ([`src/mdns.rs`](../rootshell/src/mdns.rs), `ways`). Which ways
+iOS let through is in the log (`sibootx log`, `pair: way …`).
 
-The first time, siboot X asks for a **pairing file** instead, made once by an
-app that can announce:
+So the first time, as in a-Shell:
 
-1. **[LL Pair: Developer Mode](https://apps.apple.com/app/id6819981217)**
-   (free, App Store, iOS 27). Pair in Settings › Privacy & Security ›
-   Developer Mode as it shows, then save its pairing file to Files (saving
-   the file is a one-time purchase in LL Pair).
-2. In siboot X, tap **Import pairing file** on the pairing popup (or Tools ›
-   Pairing › **Import pairing file**) and pick the file.
+1. Tap **Start pairing**, then open **Settings › Privacy & Security ›
+   Developer Mode**. Keep **Location for iSH: Always**, so siboot X keeps
+   running while you're in Settings.
+2. Tap **Pair with siboot X** at the bottom, and enter your passcode and the
+   6-digit code siboot X shows.
+3. Go back to Safari.
 
-Any RemotePairing file made for this iPhone works: an `rp_pairing_file.plist`
-with `private_key`, `public_key`, `identifier` (and `alt_irk`), the layout of
-idevice's `RpPairingFile`, which siboot X also writes. So does the one SideStore,
-StikDebug or siboot X in rootshell 1.0.17 or earlier (Tools › Pairing ›
-**Export pairing file**) made. An older `.mobiledevicepairing` (lockdown)
-file won't do, and siboot X says so. Importing needs no LocalDevVPN.
+**A pairing file still works**, for a network that lets neither way through
+(or a broadcast address that isn't the /24's, which iSH can't see): tap
+**Import pairing file** on the pairing popup (or Tools › Pairing ›
+**Import pairing file**) and pick one made by
+[LL Pair: Developer Mode](https://apps.apple.com/app/id6819981217) (free, App
+Store; saving the file is a one-time purchase), SideStore, StikDebug or
+siboot X elsewhere. Any RemotePairing file made for this iPhone works: an
+`rp_pairing_file.plist` with `private_key`, `public_key`, `identifier` (and
+`alt_irk`), the layout of idevice's `RpPairingFile`, which siboot X also
+writes. An older `.mobiledevicepairing` (lockdown) file won't do, and siboot X
+says so. Importing needs no LocalDevVPN.
 
 The pairing is kept in `~/.sibootx/rp_pairing_file.plist`, as in rootshell,
 and isn't asked for again until the iPhone forgets it (Developer Mode turned
 off, or Settings › General › Transfer or Reset › Reset Location & Privacy).
 
-**What was tried.** siboot 1.0.0 for iSH (1 December 2026) let Settings
+**What was tried before.** siboot 1.0.0 for iSH (1 December 2026) let Settings
 find "Pair with siboot X" through unicast DNS-SD: the iPhone's Wi-Fi DNS
 pointed at the iPhone, with the search domain `sibootx.home.arpa`, and siboot X
 answered on port 53. On an iPhone, DNS reached siboot X and the search domain
@@ -78,7 +87,8 @@ anyway: Settings › Wi-Fi › ⓘ › Configure DNS › **Automatic**.
 
 Needs iOS 27 or later, Wi-Fi, Developer Mode on, iSH and
 [LocalDevVPN](https://apps.apple.com/app/id6755608044) from the App Store,
-and, the first time, a pairing file ([above](#pairing-in-ish)).
+and, the first time, pairing with Settings as in a-Shell, or a pairing file
+([above](#pairing-in-ish)).
 
 1. **Developer Mode: On** (Settings › Privacy & Security › Developer Mode,
    then Restart).
@@ -103,7 +113,7 @@ and, the first time, a pairing file ([above](#pairing-in-ish)).
 The first time the terminal shows the same list; press Return. Tap **Tap
 here to open siboot X** (or paste the copied address in Safari). Pick the app
 on the Install tab and tap **Install**; the first time, the pairing popup asks
-for the pairing file, then sign in with your Apple Account, and trust it in
+you to pair (**Start pairing**, or **Import pairing file**), then sign in with your Apple Account, and trust it in
 Settings › General › VPN & Device Management after the first install. A free
 account's apps last 7 days (**My apps** refreshes them); a paid team's last a
 year.
@@ -193,6 +203,15 @@ cd root && ../ish/build/ish -r . /bin/sh -c '/bin/siboot-tests --test-threads=1 
 ```
 
 ## What's been tested
+
+- **siboot X 1.1.0 for iSH** (1 December 2026), off an iPhone: 85 tests natively
+  with `--features ish`, all passing, among them the announcement arriving whole
+  by unicast and the ways' destinations (own address, the /24's broadcast, the
+  group). `sibootx-i586` run on x86 Linux: Install asks to pair with **Start
+  pairing** first and **Import pairing file** beside it; Start pairing logs
+  each way open and waits for Settings. Not yet run on an iPhone: whether iOS
+  lets iSH's unicast reach mDNSResponder as it lets a-Shell's is still to be
+  seen there.
 
 - **On an iPhone in iSH** (iOS 27, 1 December 2026): siboot X starts, serves
   its page to Safari, and keeps running behind it (`/dev/location`: "iSH's

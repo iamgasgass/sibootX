@@ -516,14 +516,13 @@ impl App {
     }
 
     /// A new pairing: announced to Settings, the code shown when it asks,
-    /// or a pairing file picked on the page (iSH can't announce: below).
+    /// or a pairing file picked on the page.
     async fn pair_now(&self) -> Result<PairingRecord, String> {
         let answer = self.ask(pairing_question()).await;
         if let Some(data) = answer.as_ref().and_then(|a| a.get("import")).and_then(Json::as_str) {
             return self.import_pairing(data);
         }
-        // In iSH a pairing file is the only way (`pairing_question`).
-        if cfg!(feature = "ish") || answer != Some(json!(true)) {
+        if answer != Some(json!(true)) {
             return Err("Pairing cancelled.".into());
         }
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1639,22 +1638,25 @@ fn host_info() -> Json {
 /// search domain siboot X served on an iPhone, 2026-12-01). So in iSH the one
 /// way is a pairing file made by an app that may announce, imported here.
 fn pairing_question() -> Question {
+    // In iSH as in a-Shell (siboot 2.0.0): "Pair with siboot X" reaches
+    // Settings by unicast and broadcast (mdns.rs `ways`), and a pairing file
+    // stays a way in, for a network that lets neither through.
     #[cfg(feature = "ish")]
     {
         #[allow(clippy::needless_return)]
         return Question {
-            kind: "pairing".into(), title: "Pair this iPhone".into(), import: true,
-            message: "iOS doesn't let iSH show \"Pair with siboot X\" in Settings, so siboot X uses a pairing file \
-                      made once by an app that can.".into(),
+            kind: "pairing".into(), title: "Pair this iPhone".into(), button: "Start pairing".into(), import: true,
             steps: vec![
-                "Get LL Pair: Developer Mode (free, App Store). Pair in Settings › Privacy & Security › Developer \
-                 Mode as it shows, then save its pairing file to Files.".into(),
-                "Tap Import pairing file below and pick that file. siboot X keeps it and doesn't ask again.".into(),
+                "Tap Start pairing, then open Settings › Privacy & Security › Developer Mode.".into(),
+                "Tap Pair with siboot X at the bottom.".into(),
+                "Enter your passcode, then siboot X's code.".into(),
+                "Come back here.".into(),
             ],
             notes: vec![
-                "Saving the file to Files is a one-time purchase in LL Pair. A pairing file from SideStore, \
-                 StikDebug or siboot X in rootshell 1.0.17 or earlier works too.".into(),
-                "It has to be an rp_pairing_file.plist made for this iPhone; siboot X says if it isn't.".into(),
+                "No Developer Mode in Settings? It appears once pairing starts.".into(),
+                "Keep Location for iSH on Always, or siboot X stops while you're in Settings.".into(),
+                "No Pair with siboot X after a minute? Import a pairing file instead (from LL Pair: Developer \
+                 Mode, SideStore or StikDebug).".into(),
             ],
             ..Default::default()
         };

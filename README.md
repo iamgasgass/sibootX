@@ -101,10 +101,11 @@ Connect LocalDevVPN on Wi-Fi, then paste this into iSH and press Return:
 wget -qO- https://raw.githubusercontent.com/iamgasgass/sibootX/main/ish/install.sh | sh
 ```
 
-iOS doesn't let iSH show "Pair with siboot X" in Settings, so the first time siboot X asks for a
-**pairing file**, made once by [LL Pair: Developer Mode](https://apps.apple.com/app/id6819981217),
-SideStore or StikDebug, and imported on siboot X's page. **Location for iSH: Always** keeps it running
-behind Safari. Details: [ish/README.md](ish#readme).
+Pairing works as in a-Shell: tap **Start pairing**, then **Pair with siboot X** in Settings › Privacy &
+Security › Developer Mode (siboot X announces it by unicast and broadcast, as siboot 2.0.0 does in
+a-Shell). **Location for iSH: Always** keeps it running behind Safari. On a network where that doesn't
+show, **Import pairing file** (from [LL Pair: Developer Mode](https://apps.apple.com/app/id6819981217),
+SideStore or StikDebug) still works. Details: [ish/README.md](ish#readme).
 
 ### Then, in both
 
@@ -140,7 +141,7 @@ keeps each download, so later installs work even when GitHub can't be reached.
 | | Is it compatible? |
 | --- | --- |
 | iOS 27+ in a-Shell | ✅ Yes ([`ashell/`](ashell#readme)) |
-| iOS 27+ in iSH | ✅ Yes, with a pairing file the first time ([`ish/`](ish#readme)) |
+| iOS 27+ in iSH | ✅ Yes: pairs as in a-Shell, or with a pairing file ([`ish/`](ish#readme)) |
 | iOS 27+ in a current rootshell | ❌ No: rootshell turned WebAssembly off ([`rootshell/`](rootshell#readme), discontinued) |
 | iOS 26 and older | ❌ No: use [iLoader X's other ways](https://iamgasgass.github.io/iLoaderX/install.html) |
 

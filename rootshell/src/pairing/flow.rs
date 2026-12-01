@@ -72,8 +72,8 @@ pub async fn run(events: mpsc::UnboundedSender<Event>) -> Result<PairingRecord, 
         service: format!("{}.local", host::SERVICE_TYPE), instance: identity.identifier.clone(),
         host: format!("{label}.local"), addresses, port, txt: host::txt_records(&identity, DISPLAY_NAME),
     }).map_err(|e| if cfg!(feature = "ish") {
-        format!("iOS doesn't let iSH announce \"Pair with siboot X\" to Settings ({e}). Import a pairing file instead: \
-                 Tools › Pairing › Import pairing file.")
+        format!("Couldn't announce \"Pair with siboot X\" to Settings from iSH ({e}). Check Wi-Fi, or import a \
+                 pairing file instead: Tools › Pairing › Import pairing file.")
     } else {
         format!("cannot announce the pairing host on the network: {e}")
     })?;

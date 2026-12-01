@@ -6,9 +6,13 @@
 //! multicast entitlement, so a program it runs may send to 224.0.0.251:5353
 //! itself. The device's own mDNSResponder takes the announcement into its
 //! cache and Settings › Developer Mode lists "Pair with siboot X" from
-//! there (device-proven by siboot X's rootshell pairing, MIT, and the programs
+//! there (device-proven by siboot's rootshell pairing, MIT, and the programs
 //! made from it: PTR, SRV, TXT and an A record with the device's Wi-Fi
 //! address, a long TTL, sent more than once; a goodbye with TTL 0 at the end).
+//!
+//! In iSH, which has no multicast entitlement, the same records go by
+//! unicast to this device's own Wi-Fi address and by the subnet's broadcast,
+//! as siboot 2.0.0 sends them from a-Shell (`ways` below).
 //!
 //! The A record needs this device's address, which rootshell does not tell
 //! its programs (`getsockname` says 0.0.0.0). `sibootx` saves the output
@@ -100,6 +104,7 @@ impl Announcement {
 
 /// An announcement out on the network; the goodbye goes when it is dropped.
 pub struct Advert {
+    #[cfg_attr(feature = "ish", allow(dead_code))]
     socket: UdpSocket,
     announcement: Announcement,
 }
@@ -107,6 +112,8 @@ pub struct Advert {
 impl Advert {
     pub fn start(announcement: Announcement) -> std::io::Result<Advert> {
         let advert = Advert { socket: UdpSocket::bind(0)?, announcement };
+        #[cfg(feature = "ish")]
+        ways::log_ways(&advert.announcement.addresses);
         advert.announce()?;
         Ok(advert)
     }
@@ -116,9 +123,20 @@ impl Advert {
     pub fn announce(&self) -> std::io::Result<()> {
         let packet = self.announcement.packet(TTL);
         for _ in 0..3 {
-            self.socket.send_to(&packet, GROUP, PORT)?;
+            self.send(&packet)?;
         }
         Ok(())
+    }
+
+    #[cfg(not(feature = "ish"))]
+    fn send(&self, packet: &[u8]) -> std::io::Result<()> {
+        self.socket.send_to(packet, GROUP, PORT)
+    }
+
+    /// In iSH, as siboot 2.0.0 does in a-Shell (`ways.rs` below).
+    #[cfg(feature = "ish")]
+    fn send(&self, packet: &[u8]) -> std::io::Result<()> {
+        ways::send(&self.announcement.addresses, packet)
     }
 }
 
@@ -126,9 +144,75 @@ impl Drop for Advert {
     fn drop(&mut self) {
         let goodbye = self.announcement.packet(0);
         for _ in 0..2 {
-            let _ = self.socket.send_to(&goodbye, GROUP, PORT);
+            let _ = self.send(&goodbye);
         }
         logf!("pair: announcement withdrawn");
+    }
+}
+
+/// How the announcement gets from iSH to this iPhone's own mDNSResponder:
+/// siboot 2.0.0's ways for a-Shell (`ashell/sibootx/pairing/ways.py`),
+/// which has no multicast entitlement either. iOS refuses a send to the mDNS
+/// group (224.0.0.251) from an app without it, but lets through a datagram
+/// to port 5353 at one of this device's own Wi-Fi addresses, or at the Wi-Fi
+/// subnet's broadcast address: mDNSResponder, bound to *:5353, takes the
+/// records while it has a question of its own open (Settings' Developer Mode
+/// page has one), and "Pair with siboot X" shows. iSH's sockets are iOS's,
+/// so the same datagrams go out from here. The group is still tried, last.
+#[cfg(feature = "ish")]
+mod ways {
+    use super::{GROUP, PORT};
+    use crate::logf;
+    use std::net::{Ipv4Addr, UdpSocket};
+
+    /// (way, destination) for each of this device's Wi-Fi addresses:
+    /// unicast to it, and the subnet's broadcast address. iSH shows no
+    /// netmask, so the broadcast is the /24's, what home Wi-Fi uses; the
+    /// unicast needs none.
+    pub fn destinations(addresses: &[[u8; 4]]) -> Vec<(&'static str, Ipv4Addr)> {
+        let mut out = Vec::new();
+        for a in addresses {
+            out.push(("uni-wifi", Ipv4Addr::from(*a)));
+            out.push(("bc-subnet", Ipv4Addr::new(a[0], a[1], a[2], 255)));
+        }
+        out.push(("group", GROUP.parse().expect("the mDNS group")));
+        out
+    }
+
+    fn socket() -> std::io::Result<UdpSocket> {
+        let s = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+        let _ = s.set_broadcast(true);
+        Ok(s)
+    }
+
+    /// To every way; fine when one of them took it.
+    pub fn send(addresses: &[[u8; 4]], packet: &[u8]) -> std::io::Result<()> {
+        send_to_port(addresses, packet, PORT)
+    }
+
+    pub fn send_to_port(addresses: &[[u8; 4]], packet: &[u8], port: u16) -> std::io::Result<()> {
+        let s = socket()?;
+        let mut last = None;
+        let mut sent = false;
+        for (_, ip) in destinations(addresses) {
+            match s.send_to(packet, (ip, port)) {
+                Ok(_) => sent = true,
+                Err(e) => last = Some(e),
+            }
+        }
+        if sent { Ok(()) } else { Err(last.unwrap_or_else(|| std::io::Error::other("no Wi-Fi address"))) }
+    }
+
+    /// Which ways iOS lets through on this network, for the log.
+    pub fn log_ways(addresses: &[[u8; 4]]) {
+        let Ok(s) = socket() else { return };
+        for (way, ip) in destinations(addresses) {
+            // An empty DNS message: mDNSResponder drops it.
+            match s.send_to(&[0u8; 12], (ip, PORT)) {
+                Ok(_) => logf!("pair: way {way} ({ip}:{PORT}) open"),
+                Err(e) => logf!("pair: way {way} ({ip}:{PORT}) refused: {e}"),
+            }
+        }
     }
 }
 
@@ -258,6 +342,37 @@ fn bonjour_addresses() -> Vec<[u8; 4]> {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "ish")]
+    #[test]
+    fn ish_announces_by_unicast_and_broadcast_as_ashell_does() {
+        let got: Vec<(&str, String)> = ways::destinations(&[[192, 168, 1, 20]]).into_iter()
+            .map(|(w, ip)| (w, ip.to_string())).collect();
+        assert_eq!(got, [("uni-wifi", "192.168.1.20".to_string()), ("bc-subnet", "192.168.1.255".to_string()),
+                         ("group", "224.0.0.251".to_string())]);
+    }
+
+    /// The whole announcement reaches a listener on the device's own
+    /// address by unicast, the way mDNSResponder gets it in iSH (here the
+    /// loopback, on a port of its own instead of 5353).
+    #[cfg(feature = "ish")]
+    #[test]
+    fn ish_announcement_arrives_by_unicast() {
+        let rx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let port = rx.local_addr().unwrap().port();
+        let a = Announcement {
+            service: "_remotepairing-pairable-host._tcp.local".into(), instance: "X".into(), host: "h.local".into(),
+            addresses: vec![[127, 0, 0, 1]], port: 1, txt: vec![("name".into(), "siboot X".into())],
+        };
+        let packet = a.packet(TTL);
+        ways::send_to_port(&a.addresses, &packet, port).unwrap();
+        let mut buf = [0u8; 9000];
+        let (n, from) = rx.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..n], &packet[..]);
+        assert!(from.ip().is_loopback());
+        assert!(parse(&buf[..n]).iter().any(|(_, kind, _, ttl, _)| *kind == SRV && *ttl == TTL));
+    }
+
     /// (owner, type, class, ttl, rdata) of each answer.
     fn parse(packet: &[u8]) -> Vec<(String, u16, u16, u32, Vec<u8>)> {
         fn read_name(p: &[u8], mut i: usize) -> (String, usize) {
@@ -342,7 +457,7 @@ mod tests {
         assert_eq!(ifconfig_addresses(text), vec![[10, 142, 7, 9]]);
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", feature = "ish")))]
     #[test]
     fn announcements_go_to_the_group() {
         let before = crate::rootshell::multicast_sent();
