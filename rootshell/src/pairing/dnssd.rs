@@ -63,6 +63,10 @@ pub struct Zone {
 
 pub struct Server {
     zone: Mutex<Option<Zone>>,
+    /// What the iPhone asked, for the log and the page: every lookup
+    /// counted, only siboot's own names (`_dns-sd._udp` and the zone) kept
+    /// by name: the iPhone's other lookups are its browsing, never logged.
+    seen: Mutex<Seen>,
     upstreams: Vec<SocketAddr>,
     /// This iPhone's address: the name server's, and never an upstream.
     own: [u8; 4],
@@ -100,6 +104,16 @@ fn upstreams(own: [u8; 4]) -> Vec<SocketAddr> {
     found.into_iter().map(|ip| SocketAddr::V4(SocketAddrV4::new(ip, 53))).collect()
 }
 
+#[derive(Default)]
+struct Seen {
+    lookups: u64,
+    passed_on: u64,
+    unanswered: u64,
+    browse: u64,
+    pairing: u64,
+    names: Vec<String>,
+}
+
 static GLOBAL: Mutex<Option<Arc<Server>>> = Mutex::new(None);
 
 /// siboot's server on port 53, started the first time (and kept).
@@ -135,7 +149,7 @@ impl Server {
         let udp = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port))?;
         let port = udp.local_addr()?.port();
         let tcp = TcpListener::bind((Ipv4Addr::UNSPECIFIED, port))?;
-        let server = Arc::new(Server { zone: Mutex::new(None), upstreams, own, port });
+        let server = Arc::new(Server { zone: Mutex::new(None), seen: Mutex::default(), upstreams, own, port });
         let s = server.clone();
         std::thread::Builder::new().name("dns-udp".into()).stack_size(256 * 1024).spawn(move || s.serve_udp(udp))?;
         let s = server.clone();
@@ -169,7 +183,11 @@ impl Server {
                 None => {
                     let (s, udp) = (self.clone(), udp.clone());
                     let _ = std::thread::Builder::new().stack_size(128 * 1024).spawn(move || {
-                        if let Some(reply) = s.forward_udp(&query) {
+                        let reply = s.forward_udp(&query);
+                        let mut seen = lock(&s.seen);
+                        if reply.is_some() { seen.passed_on += 1 } else { seen.unanswered += 1 }
+                        drop(seen);
+                        if let Some(reply) = reply {
                             let _ = udp.send_to(&reply, from);
                         }
                     });
@@ -235,10 +253,51 @@ impl Server {
     /// The reply to a question about siboot's zone (or a browse-domain
     /// question anywhere); None for one to pass on.
     pub fn answer(&self, raw: &[u8]) -> Option<Vec<u8>> {
-        let q = Query::parse(raw)?;
+        let q = Query::parse(raw);
+        lock(&self.seen).lookups += 1;
+        let q = q?;
         let zone = lock(&self.zone).clone();
         let reply = answer(&q, zone.as_ref(), self.own)?;
+        let name = q.name();
+        {
+            let mut seen = lock(&self.seen);
+            if name.contains(&SERVICE.to_ascii_lowercase()) {
+                seen.pairing += 1;
+            } else if name.contains("._dns-sd._udp") {
+                seen.browse += 1;
+            }
+            let shown = format!("{name} ({})", kind_name(q.qtype));
+            if !seen.names.contains(&shown) && seen.names.len() < 40 {
+                logf!("dns: asked {shown}");
+                seen.names.push(shown);
+            }
+        }
         Some(reply.encode(&q, raw))
+    }
+}
+
+impl Server {
+    /// What the iPhone has asked so far, in words for the page.
+    pub fn summary(&self) -> String {
+        let s = lock(&self.seen);
+        let asked = if s.pairing > 0 {
+            format!("Bonjour asked for siboot {} time(s): Settings should list it.", s.pairing)
+        } else if s.browse > 0 {
+            "Bonjour found siboot.home.arpa but hasn't asked for siboot in it yet: open Developer Mode in Settings.".into()
+        } else if s.lookups > 0 {
+            "Bonjour hasn't asked about siboot.home.arpa yet: check the search domain, or turn Wi-Fi off and on.".into()
+        } else {
+            "Nothing has asked siboot's DNS yet: check that Configure DNS is Manual with this iPhone's address only.".into()
+        };
+        format!("{} lookup(s) from this iPhone, {} passed on{}. {asked}", s.lookups, s.passed_on,
+                if s.unanswered > 0 { format!(", {} unanswered upstream", s.unanswered) } else { String::new() })
+    }
+}
+
+fn kind_name(t: u16) -> String {
+    match t {
+        A => "A".into(), NS => "NS".into(), SOA => "SOA".into(), PTR => "PTR".into(), TXT => "TXT".into(),
+        SRV => "SRV".into(), 28 => "AAAA".into(), 65 => "HTTPS".into(), ANY => "ANY".into(), n => n.to_string(),
     }
 }
 

@@ -34,6 +34,9 @@ pub enum Event {
     /// A wrong code: the next try gets a new one.
     WrongCode { attempts_left: u32 },
     Paired { name: String },
+    /// What's happening meanwhile (in iSH: what siboot's DNS has been asked).
+    #[cfg_attr(not(feature = "ish"), allow(dead_code))]
+    Note(String),
 }
 
 /// The pairing: idevice's RemotePairing file (what SideInstaller reads),
@@ -73,13 +76,15 @@ pub async fn run(events: mpsc::UnboundedSender<Event>) -> Result<PairingRecord, 
     // (dnssd.rs); the mDNS announcement is still sent, in case iOS lets it
     // through.
     #[cfg(feature = "ish")]
-    let _published = {
+    let (_published, dns) = {
         let server = super::dnssd::ensure_started(addresses[0])
             .map_err(|e| format!("siboot couldn't answer the iPhone's DNS ({e}). Import a pairing file instead: \
                                   Tools › Pairing › Import pairing file."))?;
-        server.publish(super::dnssd::Zone { instance: identity.identifier.clone(), host: label.clone(),
-                                            ip: addresses[0], port, txt: txt.clone() })
+        (server.publish(super::dnssd::Zone { instance: identity.identifier.clone(), host: label.clone(),
+                                             ip: addresses[0], port, txt: txt.clone() }), server)
     };
+    #[cfg(feature = "ish")]
+    let mut told = String::new();
     let advert = match mdns::Advert::start(mdns::Announcement {
         service: format!("{}.local", host::SERVICE_TYPE), instance: identity.identifier.clone(),
         host: format!("{label}.local"), addresses, port, txt,
@@ -101,6 +106,17 @@ pub async fn run(events: mpsc::UnboundedSender<Event>) -> Result<PairingRecord, 
         let left = WAIT_FOR_DEVICE.checked_sub(started.elapsed())
             .ok_or("Settings did not connect within 10 minutes")?;
         let accepted = rt::time::timeout(Duration::from_secs(3).min(left), listener.accept()).await;
+        #[cfg(feature = "ish")]
+        {
+            let now = dns.summary();
+            if now != told {
+                let _ = events.send(Event::Note(format!("Waiting for Settings. {now}")));
+                if announced.elapsed() >= ANNOUNCE_EVERY {
+                    logf!("pair: {now}");
+                }
+                told = now;
+            }
+        }
         if announced.elapsed() >= ANNOUNCE_EVERY {
             if let Some(Err(e)) = advert.as_ref().map(mdns::Advert::announce) {
                 logf!("pair: announcing again failed: {e}");

@@ -555,6 +555,11 @@ impl App {
                         app.status(format!("Wrong code. Tap Pair with siboot again for a new one ({attempts_left} tries left)."));
                     }
                     flow::Event::Paired { name } => app.status(format!("Paired with {name}")),
+                    flow::Event::Note(text) => {
+                        if lock(&app.inner).pairing == Some(None) {
+                            app.status(text);
+                        }
+                    }
                 }
             }
         });
