@@ -227,14 +227,16 @@ fn open_page(url: &str) {
     say(&style(DIM, "(no Safari? touch and hold it)"));
 }
 
-/// Opens the page in iSH: iSH opens no link for a program, so the address
-/// goes to the clipboard, to paste in Safari, and is printed whole.
+/// Opens the page in iSH: iSH opens no link by itself, but its terminal
+/// (hterm) opens an OSC 8 link in Safari when it's tapped
+/// (hterm_text_attributes.js, `hterm.openUrl` → iSH's `openLink`). The
+/// address also goes to the clipboard and is printed whole, for a paste.
 #[cfg(feature = "ish")]
 fn open_page(url: &str) {
     let copied = rootshell::osc::open_url(url);
-    say(&format!("{} {}", style(GREEN, "▶"), style(BOLD, "Open siboot in Safari:")));
+    say(&format!("{} {}", style(GREEN, "▶"), style(BOLD, &rootshell::osc::link(url, "Tap here to open siboot"))));
+    say(&style(DIM, if copied { "(or paste it in Safari: copied)" } else { "(or copy this into Safari:)" }));
     say(url);
-    say(&style(DIM, if copied { "(copied: paste it in Safari)" } else { "(copy it into Safari)" }));
 }
 
 /// What to set once, before the first start, in iSH: lines of 34 columns
@@ -252,9 +254,9 @@ const CHECKLIST: &[&str] = &[
     "   › Privacy › Location Services)",
     "4. Local Network: Allow",
     "   (when iSH asks)",
-    "5. The first time, siboot pairs",
-    "   through a DNS setting it shows",
-    "   (set back after: it says when)",
+    "5. The first time: a pairing file",
+    "   (LL Pair on the App Store;",
+    "   siboot shows the steps)",
 ];
 
 /// What to set once, before the first start: lines of 34 columns at most.

@@ -102,11 +102,11 @@ Linux program built from the same source. Paste this into iSH and press Return:
 wget -qO- https://raw.githubusercontent.com/iamgasgass/siboot/main/ish/install.sh | sh
 ```
 
-Everything works as in rootshell, with three differences. iSH pairs the iPhone by itself, but iOS doesn't
-let iSH announce "Pair with siboot" over mDNS, so siboot answers Settings through DNS instead: for the minute
-pairing takes, Wi-Fi's DNS points at the iPhone (siboot shows exactly what to set, and when to set it back; a
-pairing file also works). **Location for iSH: Always** keeps it running behind Safari, and the page's address
-is copied for you to paste in Safari. The details are in [ish/README.md](ish#readme).
+Everything works as in rootshell, with three differences. iOS doesn't let iSH show "Pair with siboot" in
+Settings, so the first time siboot asks for a **pairing file**, made once by
+[LL Pair: Developer Mode](https://apps.apple.com/app/id6819981217) (free, App Store; saving the file is a
+one-time purchase), SideStore or StikDebug, and imported on siboot's page. **Location for iSH: Always** keeps it
+running behind Safari, and its page opens with a tap in iSH. The details are in [ish/README.md](ish#readme).
 
 ### Where GitHub is blocked
 
@@ -130,8 +130,9 @@ reached. [Details](rootshell#where-github-is-blocked).
 
 | | Is it compatible? |
 | --- | --- |
-| iOS 27+ in rootshell | ✅ Yes |
-| iOS 27+ in iSH | ✅ Yes: pairs by itself through a DNS setting, or with a pairing file ([`ish/`](ish#readme)) |
+| iOS 27+ in rootshell 1.0.17 or earlier | ✅ Yes |
+| iOS 27+ in rootshell 1.0.18 (1 Dec 2026) or later | ❌ No: rootshell turned WebAssembly off and stopped sending multicast |
+| iOS 27+ in iSH | ✅ Yes, with a pairing file the first time ([`ish/`](ish#readme)) |
 | iOS 27+ in Open Minis | ⚠️ Discontinued: still works where Open Minis 1.16+ is installed, SideInstaller only ([`minis/`](minis#readme)) |
 | iOS 26 and older | ❌ No: use [SideInstaller's other ways](https://github.com/FrizzleM/SideInstaller#compatibility) |
 

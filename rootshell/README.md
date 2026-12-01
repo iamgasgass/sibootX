@@ -16,6 +16,12 @@ removed from the App Store; that build is kept, discontinued.
 The same source builds siboot for iSH too (`--features ish`,
 [`../ish`](../ish#readme)).
 
+> [!IMPORTANT]
+> rootshell 1.0.18 (App Store, 1 December 2026) turned WebAssembly off in
+> its iOS shell and stopped sending multicast (its CHANGELOG; App Store Review
+> Guideline 2.5.2), so this build runs only in rootshell 1.0.17 or earlier.
+> On an up-to-date iPhone, use siboot for iSH ([`../ish`](../ish#readme)).
+
 ## Running it
 
 Needs iOS 27 or later, Wi-Fi, and, from the App Store, rootshell and

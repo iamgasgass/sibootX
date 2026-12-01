@@ -1688,7 +1688,7 @@ function questionPopup(q) {
                   body: [q.message && h('p', {class: 'msg'}, q.message), steps(q.steps), notes(q.notes)],
                   actions: q.import
                     ? [primary('Import pairing file', () => pickPairingFile(data => answer(q.id, {import: data}))),
-                       secondary(q.button || 'Continue', () => answer(q.id, true)), secondary('Cancel', cancel)]
+                       q.button && secondary(q.button, () => answer(q.id, true)), secondary('Cancel', cancel)]
                     : [primary(q.button || 'Continue', () => answer(q.id, true)), secondary('Cancel', cancel)]});
   }
   return popup({icon: 'about', title: q.title, body: [q.message && h('p', {class: 'msg'}, q.message), steps(q.steps), notes(q.notes)],

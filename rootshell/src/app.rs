@@ -518,23 +518,12 @@ impl App {
     /// A new pairing: announced to Settings, the code shown when it asks,
     /// or a pairing file picked on the page (iSH can't announce: below).
     async fn pair_now(&self) -> Result<PairingRecord, String> {
-        // In iSH, siboot's DNS server first, so the iPhone's DNS can point
-        // here before Settings browses (pairing/dnssd.rs).
-        #[cfg(feature = "ish")]
-        let dns = {
-            let (addresses, _) = crate::mdns::own_addresses();
-            match addresses.first() {
-                Some(ip) => crate::pairing::dnssd::ensure_started(*ip).map(|_| std::net::Ipv4Addr::from(*ip).to_string()),
-                None => Err("this iPhone's Wi-Fi address wasn't found: join Wi-Fi".to_string()),
-            }
-        };
-        #[cfg(not(feature = "ish"))]
-        let dns: Result<String, String> = Err(String::new());
-        let answer = self.ask(pairing_question(&dns)).await;
+        let answer = self.ask(pairing_question()).await;
         if let Some(data) = answer.as_ref().and_then(|a| a.get("import")).and_then(Json::as_str) {
             return self.import_pairing(data);
         }
-        if answer != Some(json!(true)) {
+        // In iSH a pairing file is the only way (`pairing_question`).
+        if cfg!(feature = "ish") || answer != Some(json!(true)) {
             return Err("Pairing cancelled.".into());
         }
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -555,11 +544,6 @@ impl App {
                         app.status(format!("Wrong code. Tap Pair with siboot again for a new one ({attempts_left} tries left)."));
                     }
                     flow::Event::Paired { name } => app.status(format!("Paired with {name}")),
-                    flow::Event::Note(text) => {
-                        if lock(&app.inner).pairing == Some(None) {
-                            app.status(text);
-                        }
-                    }
                 }
             }
         });
@@ -567,16 +551,6 @@ impl App {
         let _ = watcher.await;
         lock(&self.inner).pairing = None;
         let record = result?;
-        if cfg!(feature = "ish") && dns.is_ok() {
-            let _ = self.ask(Question {
-                kind: "guide".into(), title: "Set DNS back to Automatic".into(), button: "Done".into(),
-                message: format!("Paired with {}. siboot doesn't need the DNS setting any more.",
-                                 if record.peer.name.is_empty() { "this iPhone" } else { &record.peer.name }),
-                steps: vec!["Settings › Wi-Fi › ⓘ next to your network › Configure DNS.".into(),
-                            "Tap Automatic, then Save.".into()],
-                ..Default::default()
-            }).await;
-        }
         *self.session.lock().await = None;
         {
             let mut i = lock(&self.inner);
@@ -1356,9 +1330,16 @@ impl App {
     }
 
     pub async fn pair_again(&self) -> Result<String, String> {
-        self.check_route().await.map_err(str::to_string)?;
+        // A pairing file needs no route to the iPhone: in iSH, import it at once.
+        if !cfg!(feature = "ish") {
+            self.check_route().await.map_err(str::to_string)?;
+        }
         let record = self.pair_now().await?;
-        Ok(format!("Paired with {}.", record.peer.name))
+        Ok(if record.peer.name.is_empty() {
+            "Pairing file imported: siboot uses it from now on.".into()
+        } else {
+            format!("Paired with {}.", record.peer.name)
+        })
     }
 
     /// Tools › Entitlements: the team's App IDs.
@@ -1637,50 +1618,32 @@ fn host_info() -> Json {
 }
 
 /// The pairing popup. In rootshell, Settings pairs with siboot's mDNS
-/// announcement. iOS refuses iSH's (no multicast entitlement, no Bonjour
-/// type in its Info.plist), so in iSH Settings finds siboot through DNS
-/// (pairing/dnssd.rs): the iPhone's Wi-Fi DNS points at `dns` (this
-/// iPhone's address, siboot's DNS server) while pairing. A pairing file
-/// is the other way.
-fn pairing_question(dns: &Result<String, String>) -> Question {
+/// announcement. iOS refuses iSH's: iSH has neither Apple's multicast
+/// entitlement nor the Bonjour type in its Info.plist, and Settings looks
+/// for pairable hosts on the local link only (it never browsed the DNS
+/// search domain siboot served on an iPhone, 2026-12-01). So in iSH the one
+/// way is a pairing file made by an app that may announce, imported here.
+fn pairing_question() -> Question {
     #[cfg(feature = "ish")]
     {
-        let domain = crate::pairing::dnssd::DOMAIN;
-        let mut q = Question {
-            kind: "pairing".into(), title: "Pair this iPhone".into(), button: "Start pairing".into(),
-            import: true, ..Default::default()
-        };
-        match dns {
-            Ok(ip) => {
-                q.steps = vec![
-                    "Settings › Wi-Fi › ⓘ next to your network › Configure DNS › Manual.".into(),
-                    format!("Delete the servers there. Add Server: {ip}. Add Search Domain: {domain}. Save."),
-                    "Come back, tap Start pairing, then open Settings › Privacy & Security › Developer Mode.".into(),
-                    "Tap Pair with siboot at the bottom, and enter your passcode, then siboot's code.".into(),
-                ];
-                q.notes = vec![
-                    "While DNS points at this iPhone, siboot answers for it and passes every other lookup on, \
-                     so the internet keeps working. siboot says when to set it back to Automatic.".into(),
-                    "No Pair with siboot after a minute? Turn Wi-Fi off and on in Control Center. Still nothing? \
-                     Import pairing file instead (siboot in rootshell exports one).".into(),
-                    "Keep Location for iSH on Always, or siboot stops while you're in Settings.".into(),
-                ];
-            }
-            Err(e) => {
-                q.button = "Try anyway".into();
-                q.message = format!("siboot can't let Settings find it here ({e}).");
-                q.steps = vec![
-                    "Tap Import pairing file and pick an rp_pairing_file.plist from Files.".into(),
-                    "Make one with siboot in rootshell (Tools › Pairing › Export), or take the one SideStore, \
-                     StikDebug or a computer made for this iPhone.".into(),
-                ];
-            }
-        }
         #[allow(clippy::needless_return)]
-        return q;
+        return Question {
+            kind: "pairing".into(), title: "Pair this iPhone".into(), import: true,
+            message: "iOS doesn't let iSH show \"Pair with siboot\" in Settings, so siboot uses a pairing file \
+                      made once by an app that can.".into(),
+            steps: vec![
+                "Get LL Pair: Developer Mode (free, App Store). Pair in Settings › Privacy & Security › Developer \
+                 Mode as it shows, then save its pairing file to Files.".into(),
+                "Tap Import pairing file below and pick that file. siboot keeps it and doesn't ask again.".into(),
+            ],
+            notes: vec![
+                "Saving the file to Files is a one-time purchase in LL Pair. A pairing file from SideStore, \
+                 StikDebug or siboot in rootshell 1.0.17 or earlier works too.".into(),
+                "It has to be an rp_pairing_file.plist made for this iPhone; siboot says if it isn't.".into(),
+            ],
+            ..Default::default()
+        };
     }
-    #[cfg(not(feature = "ish"))]
-    let _ = dns;
     #[allow(unreachable_code)]
     Question {
         kind: "pairing".into(), title: "Pair this iPhone".into(), button: "Start pairing".into(),

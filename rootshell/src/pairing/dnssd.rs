@@ -1,26 +1,21 @@
-//! Pairing in iSH: "Pair with siboot" through unicast DNS (DNS-SD,
-//! RFC 6763), since iOS refuses iSH's mDNS (`crate::mdns`).
+//! DNS in iSH, for iPhones whose DNS still points at themselves.
 //!
-//! Settings › Privacy & Security › Developer Mode lists a host that
-//! announces `_remotepairing-pairable-host._tcp`. An app may send that
-//! announcement over mDNS only with Apple's multicast entitlement or with
-//! the type in its Info.plist; iSH has neither, and it can't share port 5353
-//! with mDNSResponder either (iSH doesn't pass `SO_REUSEPORT` on). But
-//! DNS-SD isn't only multicast: mDNSResponder browses the domains DNS
-//! points it to as well ("wide-area Bonjour": the `b`, `db` and `lb`
-//! `._dns-sd._udp` names under each search domain, §11), with plain DNS
-//! queries to the DNS server, and a program needs no entitlement to answer
-//! those.
+//! siboot 1.0.0 for iSH tried to let Settings find "Pair with siboot"
+//! through unicast DNS-SD (RFC 6763): the iPhone's Wi-Fi DNS pointed at the
+//! iPhone itself, with the search domain `siboot.home.arpa`, and siboot
+//! answered on port 53. On an iPhone (iOS 27, 2026-12-01) DNS reached
+//! siboot and the search domain was used, but Settings never browsed it:
+//! it looks for pairable hosts on the local link only. So siboot for iSH
+//! pairs with a pairing file instead (app.rs `pairing_question`).
 //!
-//! So while pairing, the iPhone's Wi-Fi DNS points at the iPhone itself
-//! (Settings › Wi-Fi › ⓘ › Configure DNS › Manual, its own address, the
-//! search domain `siboot.home.arpa`: RFC 8375's name for a home network),
-//! and siboot answers on port 53: the domain's records (the same PTR, SRV,
-//! TXT and A records as the mDNS announcement) from here, and every other
-//! question passed on to the DNS servers the iPhone had (iSH's
-//! /etc/resolv.conf, saved the first time), so the internet keeps working.
-//! It keeps serving until siboot quits, in case DNS isn't set back to
-//! Automatic at once; the pairing records only while pairing waits.
+//! What stays is for an iPhone left on Configure DNS › Manual by that
+//! version, which has no DNS while nothing answers on port 53: at start
+//! siboot says so and serves DNS meanwhile (`points_here`,
+//! `ensure_started`), passing every question on to the DNS servers the
+//! iPhone had (saved from iSH's /etc/resolv.conf); and siboot's own lookups
+//! go straight to those servers when the system's don't answer (`resolve`).
+//! The zone code below answers nothing while no pairing host is published,
+//! which no build does now; its tests keep the DNS encoding honest.
 
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
@@ -177,8 +172,10 @@ pub fn ensure_started(own: [u8; 4]) -> Result<Arc<Server>, String> {
 }
 
 /// The zone's pairing records while this lives.
+#[cfg(test)]
 pub struct Published(Arc<Server>);
 
+#[cfg(test)]
 impl Drop for Published {
     fn drop(&mut self) {
         *lock(&self.0.zone) = None;
@@ -201,6 +198,7 @@ impl Server {
         Ok(server)
     }
 
+    #[cfg(test)]
     pub fn publish(self: &Arc<Self>, zone: Zone) -> Published {
         logf!("dns: pairing host {} published in {DOMAIN} (port {})", zone.instance, zone.port);
         *lock(&self.zone) = Some(zone);
@@ -317,24 +315,6 @@ impl Server {
             }
         }
         Some(reply.encode(&q, raw))
-    }
-}
-
-impl Server {
-    /// What the iPhone has asked so far, in words for the page.
-    pub fn summary(&self) -> String {
-        let s = lock(&self.seen);
-        let asked = if s.pairing > 0 {
-            format!("Bonjour asked for siboot {} time(s): Settings should list it.", s.pairing)
-        } else if s.browse > 0 {
-            "Bonjour found siboot.home.arpa but hasn't asked for siboot in it yet: open Developer Mode in Settings.".into()
-        } else if s.lookups > 0 {
-            "Bonjour hasn't asked about siboot.home.arpa yet: check the search domain, or turn Wi-Fi off and on.".into()
-        } else {
-            "Nothing has asked siboot's DNS yet: check that Configure DNS is Manual with this iPhone's address only.".into()
-        };
-        format!("{} lookup(s) from this iPhone, {} passed on{}. {asked}", s.lookups, s.passed_on,
-                if s.unanswered > 0 { format!(", {} unanswered upstream", s.unanswered) } else { String::new() })
     }
 }
 

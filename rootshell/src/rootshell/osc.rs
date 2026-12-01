@@ -73,7 +73,6 @@ pub fn notify(title: &str, body: &str) {
 }
 
 /// `text`, as a link to `url`.
-#[cfg_attr(feature = "ish", allow(dead_code))]
 pub fn link(url: &str, text: &str) -> String {
     format!("\x1b]8;;{}\x1b\\{}\x1b]8;;\x1b\\", plain(url), plain(text))
 }

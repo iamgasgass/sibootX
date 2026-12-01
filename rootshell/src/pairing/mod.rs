@@ -9,5 +9,3 @@ pub mod record;
 pub mod tlv8;
 #[cfg(feature = "ish")]
 pub mod dnssd;
-#[cfg(all(test, feature = "ish"))]
-mod settings_e2e;
