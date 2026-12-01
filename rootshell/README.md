@@ -1,5 +1,11 @@
 # siboot X for rootshell
 
+> [!NOTE]
+> **Discontinued in rootshell.** A current rootshell has WebAssembly turned off (below), which this
+> build runs on, so it no longer starts there. siboot X runs in a-Shell now:
+> [`../ashell`](../ashell#readme). The same source still builds siboot X for iSH
+> ([`../ish`](../ish#readme)).
+
 iLoader X, from a terminal. siboot X is a fork of
 [siboot by FrizzleM](https://github.com/FrizzleM/siboot) that installs
 [iLoader X](https://github.com/iamgasgass/iLoaderX) in place of SideInstaller.
