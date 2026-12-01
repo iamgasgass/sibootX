@@ -58,9 +58,7 @@ and certificate where iLoader X reads them, as iLoader X for rootshell does
 `JITLogo`, `PairingLogo`, `SourcesLogo`) and the page's garnet colours are
 iLoader X's (its `Assets.xcassets` and `Theme.swift`), scaled to 128 pixels.
 siboot X's own icon (`SibootLogo`, a terminal with a prompt) is drawn in the
-same tool-tile design, with iLoader X's icon generator (`../tools/icon`:
-`styles.mjs`, `glyph.mjs` and `tools.mjs` are iLoader X's `tools/icon`, with
-siboot X's tile added).
+same tool-tile design.
 siboot X downloads iLoader X's own releases from its GitHub releases; it
 doesn't redistribute them.
 
