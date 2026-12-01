@@ -11,16 +11,27 @@ use std::time::Duration;
 /// The branch siboot for rootshell is published on, as install.sh's BRANCH.
 const BRANCH: &str = "main";
 
+/// The repository each build is published from: rootshell's from
+/// FrizzleM/siboot, iSH's from the fork that carries it (../ish/install.sh's
+/// REPO).
+const REPO: &str = if cfg!(feature = "ish") { "iamgasgass/siboot" } else { "FrizzleM/siboot" };
+/// The install script and the build, in the repository.
+const SCRIPT: &str = if cfg!(feature = "ish") { "ish/install.sh" } else { "rootshell/install.sh" };
+const BUILD: &str = if cfg!(feature = "ish") { "ish/bin/siboot-i586" } else { "rootshell/bin/siboot.wasm" };
+
 /// Where install.sh and the build are published, raw.githubusercontent.com
 /// first and jsDelivr where it's blocked, as install.sh tries them.
 fn bases() -> [String; 2] {
-    [format!("https://raw.githubusercontent.com/FrizzleM/siboot/{BRANCH}"),
-     format!("https://cdn.jsdelivr.net/gh/FrizzleM/siboot@{BRANCH}")]
+    [format!("https://raw.githubusercontent.com/{REPO}/{BRANCH}"),
+     format!("https://cdn.jsdelivr.net/gh/{REPO}@{BRANCH}")]
 }
 
 /// Where `siboot` runs siboot from.
 pub fn executable() -> PathBuf {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"));
+    if cfg!(feature = "ish") {
+        return home.join(".siboot").join("bin").join("siboot-i586");
+    }
     home.join("bin").join("siboot.wasm")
 }
 
@@ -42,7 +53,7 @@ pub async fn run(progress: &dyn Fn(String)) -> Result<String, String> {
     for base in bases() {
         let base = base.as_str();
         progress(format!("Checking {}", crate::catalog::host_of(base)));
-        let script = match http.get(format!("{base}/rootshell/install.sh")).send().await {
+        let script = match http.get(format!("{base}/{SCRIPT}")).send().await {
             Ok(r) if r.status().is_success() => r.text().await.unwrap_or_default(),
             Ok(r) => {
                 last = format!("{} answered HTTP {}", crate::catalog::host_of(base), r.status());
@@ -62,7 +73,7 @@ pub async fn run(progress: &dyn Fn(String)) -> Result<String, String> {
             return Ok(format!("siboot {} is the newest.", env!("CARGO_PKG_VERSION")));
         }
         progress("Downloading siboot".into());
-        let bytes = match http.get(format!("{base}/rootshell/bin/siboot.wasm")).send().await {
+        let bytes = match http.get(format!("{base}/{BUILD}")).send().await {
             Ok(r) if r.status().is_success() => r.bytes().await.map_err(|e| e.to_string())?,
             Ok(r) => {
                 last = format!("HTTP {}", r.status());
@@ -83,6 +94,11 @@ pub async fn run(progress: &dyn Fn(String)) -> Result<String, String> {
         }
         let staged = exe.with_extension("new");
         std::fs::write(&staged, &bytes).map_err(|e| format!("Couldn't write {}: {e}", staged.display()))?;
+        #[cfg(feature = "ish")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755));
+        }
         crate::rootshell::files::replace(&staged, &exe).map_err(|e| format!("Couldn't replace {}: {e}", exe.display()))?;
         return Ok("Updated. Type siboot to open the new one.".into());
     }
@@ -93,7 +109,12 @@ pub async fn run(progress: &dyn Fn(String)) -> Result<String, String> {
 mod tests {
     #[test]
     fn it_updates_from_install_shs_branch() {
+        #[cfg(not(feature = "ish"))]
         let script = include_str!("../install.sh");
+        #[cfg(feature = "ish")]
+        let script = include_str!("../../ish/install.sh");
+        #[cfg(feature = "ish")]
+        assert!(script.lines().any(|l| l == format!("REPO={}", super::REPO)));
         assert!(script.lines().any(|l| l == format!("BRANCH={}", super::BRANCH)));
         assert!(super::bases().iter().all(|b| b.ends_with(super::BRANCH)));
     }

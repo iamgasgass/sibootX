@@ -101,6 +101,9 @@ pub struct Question {
     pub notes: Vec<String>,
     pub button: String,
     pub email: String,
+    /// A pairing question that also takes a pairing file picked on the
+    /// page: answered `{"import": <base64>}`.
+    pub import: bool,
 }
 
 #[derive(Clone, Default, Serialize)]
@@ -249,6 +252,7 @@ impl App {
         json!({
             "version": env!("CARGO_PKG_VERSION"),
             "boot": boot_id(),
+            "host": host_info(),
             "device": i.device,
             "account": i.account,
             "choice": choice,
@@ -511,23 +515,14 @@ impl App {
         }
     }
 
-    /// A new pairing: announced to Settings, the code shown when it asks.
+    /// A new pairing: announced to Settings, the code shown when it asks,
+    /// or a pairing file picked on the page (iSH can't announce: below).
     async fn pair_now(&self) -> Result<PairingRecord, String> {
-        let go = self.ask(Question {
-            kind: "pairing".into(), title: "Pair this iPhone".into(), button: "Start pairing".into(),
-            steps: vec![
-                "Tap Start pairing, then open Settings › Privacy & Security › Developer Mode.".into(),
-                "Tap Pair with siboot at the bottom.".into(),
-                "Enter your passcode, then siboot's code.".into(),
-                "Come back here.".into(),
-            ],
-            notes: vec![
-                "No Developer Mode in Settings? It appears once pairing starts.".into(),
-                "Keep rootshell's Location Diary Mode on, or siboot stops while you're in Settings.".into(),
-            ],
-            ..Default::default()
-        }).await == Some(json!(true));
-        if !go {
+        let answer = self.ask(pairing_question()).await;
+        if let Some(data) = answer.as_ref().and_then(|a| a.get("import")).and_then(Json::as_str) {
+            return self.import_pairing(data);
+        }
+        if answer != Some(json!(true)) {
             return Err("Pairing cancelled.".into());
         }
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -957,7 +952,7 @@ impl App {
                 title: "Turn on Developer Mode".into(),
                 steps: vec!["Turn on Settings › Privacy & Security › Developer Mode.".into(),
                             "The iPhone restarts. Unlock it and tap Turn On.".into(),
-                            "Type siboot in rootshell and install again.".into()],
+                            format!("Type siboot in {} and install again.", crate::rootshell::HOST)],
                 action: Some(("Show Developer Mode in Settings".into(), "devmode_show".into())),
             })));
         }
@@ -1306,6 +1301,33 @@ impl App {
                   "data": base64::engine::general_purpose::STANDARD.encode(record.to_remote_only_xml())}))
     }
 
+    /// A pairing file from elsewhere (siboot in rootshell, SideStore,
+    /// StikDebug, a computer), as base64: idevice's RemotePairing file,
+    /// the one siboot itself keeps and exports. Kept in place of siboot's
+    /// own, and used from the next connection on.
+    pub fn import_pairing(&self, data_b64: &str) -> Result<PairingRecord, String> {
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::STANDARD.decode(data_b64.trim())
+            .map_err(|_| "That file couldn't be read.".to_string())?;
+        let record = PairingRecord::from_bytes(&bytes).ok_or(
+            "That isn't a pairing file siboot can use: it needs an rp_pairing_file.plist (a RemotePairing file, \
+             with private_key and identifier), not an older .mobiledevicepairing file.")?;
+        state::write_private(&flow::record_path(), &record.to_xml())
+            .map_err(|e| format!("The pairing file couldn't be saved: {e}"))?;
+        let _ = std::fs::remove_file(state::path("device-port"));
+        logf!("pair: imported a pairing file ({})", record.host.identifier);
+        if let Ok(mut s) = self.session.try_lock() {
+            *s = None;
+        }
+        let mut i = lock(&self.inner);
+        i.device.paired = true;
+        i.device.udid = record.peer.udid.clone();
+        i.device.name = record.peer.name.clone();
+        i.device.model = record.peer.model.clone();
+        i.targets = None;
+        Ok(record)
+    }
+
     pub async fn pair_again(&self) -> Result<String, String> {
         self.check_route().await.map_err(str::to_string)?;
         let record = self.pair_now().await?;
@@ -1575,6 +1597,55 @@ fn sources_updates(catalog: &[sources::App], installed: &[Installed]) -> Vec<Jso
             && !catalog::version_numbers(&newest.version).is_empty();
         newer.then(|| json!({"bundle_id": e.bundle_id, "key": app.key, "name": app.name, "version": newest.version}))
     }).collect()
+}
+
+/// The terminal siboot runs in, for the page's words: its name, and in iSH
+/// whether siboot keeps running in the background (iSH's location).
+fn host_info() -> Json {
+    #[cfg(feature = "ish")]
+    let background = crate::rootshell::keepalive::working();
+    #[cfg(not(feature = "ish"))]
+    let background = true;
+    json!({"name": crate::rootshell::HOST, "ish": cfg!(feature = "ish"), "background": background})
+}
+
+/// The pairing popup. In rootshell, Settings pairs with siboot's
+/// announcement. iSH has neither Apple's multicast entitlement nor the
+/// Bonjour type in its Info.plist, so iOS refuses the announcement: there
+/// the popup leads with a pairing file, and Settings is still offered in
+/// case the announcement gets through.
+fn pairing_question() -> Question {
+    if cfg!(feature = "ish") {
+        return Question {
+            kind: "pairing".into(), title: "Pair this iPhone".into(), button: "Try pairing in Settings".into(),
+            import: true,
+            steps: vec![
+                "Tap Import pairing file and pick an rp_pairing_file.plist from Files.".into(),
+                "Make one with siboot in rootshell (Tools › Pairing › Export), or take the one SideStore, \
+                 StikDebug or a computer made for this iPhone.".into(),
+            ],
+            notes: vec![
+                "iOS lets only some apps announce \"Pair with …\" to Settings, and iSH isn't one: \
+                 Try pairing in Settings works only if iOS lets it through.".into(),
+                "Keep Location for iSH on Always, or siboot stops while you're in Safari or Settings.".into(),
+            ],
+            ..Default::default()
+        };
+    }
+    Question {
+        kind: "pairing".into(), title: "Pair this iPhone".into(), button: "Start pairing".into(),
+        steps: vec![
+            "Tap Start pairing, then open Settings › Privacy & Security › Developer Mode.".into(),
+            "Tap Pair with siboot at the bottom.".into(),
+            "Enter your passcode, then siboot's code.".into(),
+            "Come back here.".into(),
+        ],
+        notes: vec![
+            "No Developer Mode in Settings? It appears once pairing starts.".into(),
+            "Keep rootshell's Location Diary Mode on, or siboot stops while you're in Settings.".into(),
+        ],
+        ..Default::default()
+    }
 }
 
 /// LiveContainer's certificate import (its `livecontainer://certificate`

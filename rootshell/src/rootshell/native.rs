@@ -1,9 +1,15 @@
-//! rootshell's socket calls on the system's own sockets, for `cargo test`
-//! and debug builds off WebAssembly. They keep rootshell's rules: blocking
-//! calls, `accept` without a time limit, receive time limits answered with
-//! EAGAIN, socket numbers from 100, no TLS (rootshell's own, which only the
-//! device has). Datagrams to the mDNS group are counted and dropped, so a
-//! test never announces "Pair with …" on the network.
+//! rootshell's socket calls on the system's own sockets, for `cargo test`,
+//! debug builds off WebAssembly, and siboot for iSH (`--features ish`),
+//! whose Linux sockets iSH hands to iOS one for one. They keep rootshell's
+//! rules: blocking calls, `accept` without a time limit, receive time limits
+//! answered with EAGAIN, socket numbers from 100, listeners on the loopback
+//! only.
+//!
+//! TLS: rootshell's own, which only the device has, so none in tests; in
+//! iSH, which lends none, rustls (`tls.rs`). Datagrams to the mDNS group
+//! are counted and dropped in tests, so a test never announces "Pair with …"
+//! on the network; iSH sends them (iOS refuses them without Apple's
+//! multicast entitlement, which iSH lacks: ../../../ish/README.md).
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -20,6 +26,8 @@ enum Entry {
     Listener(TcpListener),
     Stream(TcpStream),
     Udp(Option<UdpSocket>, u16),
+    #[cfg(feature = "ish")]
+    Tls(super::tls::Shared),
 }
 
 struct Socket {
@@ -50,8 +58,55 @@ fn errno_of(e: &std::io::Error) -> i32 {
         K::AddrInUse => EADDRINUSE,
         K::WouldBlock | K::TimedOut => EAGAIN,
         K::BrokenPipe => EPIPE,
+        K::PermissionDenied => EACCES,
+        K::NetworkUnreachable | K::HostUnreachable => ENETUNREACH,
+        K::NotFound => ENOENT,
         _ => EIO,
     }
+}
+
+/// Waits until `sock` has something to read, for `timeout` at most
+/// (WouldBlock after it). In iSH the receive time limit can't be set: iSH
+/// hands `SO_RCVTIMEO` to iOS untranslated, and a 32-bit program's timeval
+/// is not iOS's, so iOS refuses it and a receive would wait for ever,
+/// holding up siboot's one thread. iSH does emulate `poll`, so siboot
+/// waits there first. Elsewhere the socket's own time limit does it.
+#[cfg(feature = "ish")]
+pub(super) fn readable(sock: &impl std::os::fd::AsRawFd, timeout: Option<Duration>) -> std::io::Result<()> {
+    use std::os::raw::{c_int, c_short, c_ulong};
+    #[repr(C)]
+    struct PollFd {
+        fd: c_int,
+        events: c_short,
+        revents: c_short,
+    }
+    extern "C" {
+        fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
+    }
+    const POLLIN: c_short = 1;
+    let Some(timeout) = timeout else { return Ok(()) };
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let ms = left.as_millis().min(c_int::MAX as u128) as c_int;
+        let mut p = PollFd { fd: sock.as_raw_fd(), events: POLLIN, revents: 0 };
+        // SAFETY: one pollfd, alive for the call.
+        match unsafe { poll(&mut p, 1, ms) } {
+            0 => return Err(std::io::ErrorKind::WouldBlock.into()),
+            n if n > 0 => return Ok(()),
+            _ => {
+                let e = std::io::Error::last_os_error();
+                if e.kind() != std::io::ErrorKind::Interrupted {
+                    return Err(e);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(feature = "ish"))]
+fn readable<T>(_: &T, _: Option<Duration>) -> std::io::Result<()> {
+    Ok(())
 }
 
 /// What a blocking call works on, cloned so the table is free meanwhile.
@@ -59,6 +114,8 @@ enum Handle {
     Listener(TcpListener),
     Stream(TcpStream, Option<Duration>),
     Udp(UdpSocket, Option<Duration>),
+    #[cfg(feature = "ish")]
+    Tls(super::tls::Shared, Option<Duration>),
 }
 
 fn handle(fd: i32) -> Result<Handle, i32> {
@@ -74,6 +131,8 @@ fn handle(fd: i32) -> Result<Handle, i32> {
             Handle::Udp(sock.as_ref().unwrap().try_clone().map_err(|e| errno_of(&e))?, s.timeout)
         }
         Entry::Tcp(_) => return Err(EINVAL),
+        #[cfg(feature = "ish")]
+        Entry::Tls(t) => Handle::Tls(t.clone(), s.timeout),
     })
 }
 
@@ -165,8 +224,36 @@ pub unsafe fn rootshell_socket_connect_host(fd: i32, host: *const u8, host_len: 
 }
 
 /// rootshell's TLS is Network.framework's: not here.
+#[cfg(not(feature = "ish"))]
 pub unsafe fn rootshell_socket_tls_connect_host(_fd: i32, _host: *const u8, _len: i32, _port: u16) -> i32 {
     ENOSYS
+}
+
+/// In iSH: TCP, then rustls over it (`tls.rs`), the handshake done here as
+/// rootshell's is done before its call returns.
+#[cfg(feature = "ish")]
+pub unsafe fn rootshell_socket_tls_connect_host(fd: i32, host: *const u8, host_len: i32, port: u16) -> i32 {
+    // SAFETY: the caller's string.
+    let code = unsafe { rootshell_socket_connect_host(fd, host, host_len, port) };
+    if code != 0 {
+        return code;
+    }
+    // SAFETY: as above.
+    let host = unsafe { text(host, host_len) };
+    let stream = match lock().remove(&fd) {
+        Some(Socket { entry: Entry::Stream(s), .. }) => s,
+        _ => return EBADF,
+    };
+    match super::tls::connect(host, stream) {
+        Ok(tls) => {
+            lock().insert(fd, Socket { entry: Entry::Tls(tls), timeout: None });
+            0
+        }
+        Err(e) => {
+            crate::logf!("tls: {host}: {e}");
+            EIO
+        }
+    }
 }
 
 pub unsafe fn rootshell_socket_send(fd: i32, buf: *const u8, len: i32, sent: *mut u32) -> i32 {
@@ -174,6 +261,15 @@ pub unsafe fn rootshell_socket_send(fd: i32, buf: *const u8, len: i32, sent: *mu
     let data = unsafe { std::slice::from_raw_parts(buf, len as usize) };
     match handle(fd) {
         Ok(Handle::Stream(mut s, _)) => match s.write_all(data) {
+            Ok(()) => {
+                // SAFETY: the caller's out-parameter.
+                unsafe { *sent = len as u32 };
+                0
+            }
+            Err(_) => EIO,
+        },
+        #[cfg(feature = "ish")]
+        Ok(Handle::Tls(t, _)) => match super::tls::write_all(&t, data) {
             Ok(()) => {
                 // SAFETY: the caller's out-parameter.
                 unsafe { *sent = len as u32 };
@@ -200,12 +296,14 @@ pub unsafe fn rootshell_socket_recv(fd: i32, buf: *mut u8, len: i32, got: *mut u
     let result = match handle(fd) {
         Ok(Handle::Stream(mut s, timeout)) => {
             let _ = s.set_read_timeout(timeout);
-            s.read(buf)
+            readable(&s, timeout).and_then(|()| s.read(buf))
         }
         Ok(Handle::Udp(u, timeout)) => {
             let _ = u.set_read_timeout(timeout);
-            u.recv(buf)
+            readable(&u, timeout).and_then(|()| u.recv(buf))
         }
+        #[cfg(feature = "ish")]
+        Ok(Handle::Tls(t, timeout)) => super::tls::read(&t, buf, timeout),
         Ok(Handle::Listener(_)) => return EINVAL,
         Err(e) => return e,
     };
@@ -249,7 +347,7 @@ pub unsafe fn rootshell_socket_sendto_host(fd: i32, buf: *const u8, len: i32, ho
     // SAFETY: the caller's string and buffer.
     let (host, data) = unsafe { (text(host, host_len), std::slice::from_raw_parts(buf, len as usize)) };
     let Ok(Handle::Udp(u, _)) = handle(fd) else { return EBADF };
-    if host == "224.0.0.251" {
+    if host == "224.0.0.251" && (cfg!(test) || cfg!(not(feature = "ish"))) {
         MULTICAST.fetch_add(1, Ordering::SeqCst);
     } else if let Err(e) = u.send_to(data, (host, port)) {
         return errno_of(&e);
@@ -265,7 +363,7 @@ pub unsafe fn rootshell_socket_recvfrom(fd: i32, buf: *mut u8, len: i32, addr: *
     let _ = u.set_read_timeout(timeout);
     // SAFETY: the caller's buffer.
     let buf = unsafe { std::slice::from_raw_parts_mut(buf, len as usize) };
-    match u.recv_from(buf) {
+    match readable(&u, timeout).and_then(|()| u.recv_from(buf)) {
         Ok((n, from)) => {
             // SAFETY: the caller's out-parameters, `addr` with 16 bytes room.
             unsafe {
@@ -291,6 +389,11 @@ pub unsafe fn rootshell_socket_close(fd: i32) -> i32 {
             let _ = s.shutdown(std::net::Shutdown::Both);
             0
         }
+        #[cfg(feature = "ish")]
+        Some(Socket { entry: Entry::Tls(t), .. }) => {
+            super::tls::close(&t);
+            0
+        }
         Some(_) => 0,
         None => EBADF,
     }
@@ -300,4 +403,18 @@ pub unsafe fn rootshell_socket_close(fd: i32) -> i32 {
 pub unsafe fn rootshell_socket_bonjour_lookup(_kind: *const u8, _kind_len: i32, _timeout_ms: u32, _out: *mut u8,
                                               _out_max: i32, _out_len: *mut u32) -> i32 {
     ETIMEDOUT
+}
+
+/// The address this device sends from toward `ip` (a connected UDP
+/// socket's own address; nothing is sent): in iSH, the iPhone's Wi-Fi
+/// address toward a network on Wi-Fi, which a program can't read from
+/// `ifconfig` there.
+#[cfg(feature = "ish")]
+pub fn local_address_toward(ip: [u8; 4], port: u16) -> Option<[u8; 4]> {
+    let u = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    u.connect((Ipv4Addr::from(ip), port)).ok()?;
+    match u.local_addr().ok()? {
+        SocketAddr::V4(v4) if !v4.ip().is_unspecified() => Some(v4.ip().octets()),
+        _ => None,
+    }
 }

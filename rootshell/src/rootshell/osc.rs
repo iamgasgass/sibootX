@@ -14,6 +14,7 @@
 //! * SGR: bold, dim and colours, for lines short enough for the smallest
 //!   iPhone upright (34 columns: rootshell's 13 pt font).
 
+#[cfg(not(feature = "ish"))]
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use std::io::Write;
 
@@ -42,6 +43,7 @@ fn plain(text: &str) -> String {
 
 /// Asks rootshell to open `url` (http or https) in Safari. No line of its
 /// own: the terminal shows nothing for it.
+#[cfg(not(feature = "ish"))]
 pub fn open_url(url: &str) {
     let mut out = std::io::stdout();
     let _ = out.write_all(format!("\x1b]1337;OpenURL=:{}\x07", B64.encode(url)).as_bytes());
@@ -49,11 +51,29 @@ pub fn open_url(url: &str) {
 }
 
 /// A notification with `title` and `body`.
+#[cfg(not(feature = "ish"))]
 pub fn notify(title: &str, body: &str) {
     say(&format!("\x1b]777;notify;{};{}\x07", plain(title), plain(body)));
 }
 
+/// iSH opens no link a program asks for: `url` goes to the clipboard
+/// (iSH's /dev/clipboard), to paste in Safari's address bar. Whether it got
+/// there.
+#[cfg(feature = "ish")]
+pub fn open_url(url: &str) -> bool {
+    std::fs::OpenOptions::new().write(true).truncate(true).open("/dev/clipboard")
+        .and_then(|mut f| f.write_all(url.as_bytes())).is_ok()
+}
+
+/// iSH posts no notification for a program: the lines stay in the
+/// terminal, which iOS shows again when iSH is opened, with a bell.
+#[cfg(feature = "ish")]
+pub fn notify(title: &str, body: &str) {
+    say(&format!("\x07{} {}", style(BOLD, &plain(title)), plain(body)));
+}
+
 /// `text`, as a link to `url`.
+#[cfg_attr(feature = "ish", allow(dead_code))]
 pub fn link(url: &str, text: &str) -> String {
     format!("\x1b]8;;{}\x1b\\{}\x1b]8;;\x1b\\", plain(url), plain(text))
 }

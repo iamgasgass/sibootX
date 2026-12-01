@@ -13,6 +13,8 @@ It's one WebAssembly program that rootshell runs, the way
 ([below](#how-it-runs-in-rootshell)), and shows its app as a page in Safari.
 The first siboot ran in Open Minis ([`../minis`](../minis)), which Apple
 removed from the App Store; that build is kept, discontinued.
+The same source builds siboot for iSH too (`--features ish`,
+[`../ish`](../ish#readme)).
 
 ## Running it
 
@@ -130,7 +132,7 @@ cut to siboot's own apps, and read when the tab opens once the iPhone is paired.
 
 | Tool | |
 |---|---|
-| **Pairing** | The pairing: pair again, export it as a file, and write it into the apps that read one (SideStore, LiveContainer, Feather, StikDebug and the rest of SideInstaller's list). |
+| **Pairing** | The pairing: pair again, export it as a file, import one (an `rp_pairing_file.plist` from Files: how siboot in iSH pairs, [../ish](../ish#pairing-in-ish)), and write it into the apps that read one (SideStore, LiveContainer, Feather, StikDebug and the rest of SideInstaller's list). |
 | **JIT** | Starts an app with the debugger attached, as StikDebug does, and serves the apps that ask for JIT the iOS 26 way. The first time it puts Apple's Developer Disk Image on the iPhone (asked first). |
 | **Certificates** | The account's development certificates: revoke one, export siboot's as a .p12, or **Use SideStore's certificate**, so on a free account siboot and SideStore stop revoking each other's. |
 | **Entitlements** | Asks Apple for the capabilities a free account can have, App ID by App ID (memory ones first). |

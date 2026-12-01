@@ -220,14 +220,45 @@ async fn join(args: &[String]) -> ExitCode {
 /// Opens the page in Safari: rootshell does it with its Settings › Terminal
 /// › Open Links from Programs on; else the link below opens with a touch
 /// and hold (the address is too long for a line).
+#[cfg(not(feature = "ish"))]
 fn open_page(url: &str) {
     rootshell::osc::open_url(url);
     say(&format!("{} {}", style(GREEN, "▶"), style(BOLD, &rootshell::osc::link(url, "Open siboot"))));
     say(&style(DIM, "(no Safari? touch and hold it)"));
 }
 
+/// Opens the page in iSH: iSH opens no link for a program, so the address
+/// goes to the clipboard, to paste in Safari, and is printed whole.
+#[cfg(feature = "ish")]
+fn open_page(url: &str) {
+    let copied = rootshell::osc::open_url(url);
+    say(&format!("{} {}", style(GREEN, "▶"), style(BOLD, "Open siboot in Safari:")));
+    say(url);
+    say(&style(DIM, if copied { "(copied: paste it in Safari)" } else { "(copy it into Safari)" }));
+}
+
+/// What to set once, before the first start, in iSH: lines of 34 columns
+/// at most. ../ish/README.md says the same in more words.
+#[cfg(feature = "ish")]
+const CHECKLIST: &[&str] = &[
+    "Before you start:",
+    "",
+    "1. Developer Mode: On",
+    "   Settings › Privacy & Security",
+    "2. LocalDevVPN: Connect, on Wi-Fi",
+    "3. Location for iSH: Always",
+    "   (keeps siboot running behind",
+    "   Safari: iSH asks, or Settings",
+    "   › Privacy › Location Services)",
+    "4. Local Network: Allow",
+    "   (when iSH asks)",
+    "5. Not paired yet? Have a pairing",
+    "   file in Files (see the guide)",
+];
+
 /// What to set once, before the first start: lines of 34 columns at most.
 /// The README says the same in more words.
+#[cfg(not(feature = "ish"))]
 const CHECKLIST: &[&str] = &[
     "Before you start:",
     "",
@@ -311,10 +342,12 @@ async fn open() -> i32 {
     running.save();
     let _ = state::write_private(&state::live_path(), app::boot_id().as_bytes());
     device::session::note_wifi();
-    logf!("siboot {} starting on port {}", env!("CARGO_PKG_VERSION"), running.port);
+    #[cfg(feature = "ish")]
+    rootshell::keepalive::start();
+    logf!("siboot {} starting on port {} in {}", env!("CARGO_PKG_VERSION"), running.port, rootshell::HOST);
     open_page(&running.url());
     say("");
-    say("siboot runs in this tab. It quits");
+    say(if cfg!(feature = "ish") { "siboot runs in iSH. It quits" } else { "siboot runs in this tab. It quits" });
     say(&style(DIM, "after 10 idle minutes, with Quit"));
     say(&style(DIM, "in its Settings, or with Ctrl-C."));
     web::serve(app::App::new(), listener, running.key).await;
@@ -337,8 +370,32 @@ siboot() { cd ~ || return 1; if [ -f .siboot/live ] && siboot.wasm --join \"$@\"
 # <<< siboot <<<
 ";
 
+/// The `siboot` command in iSH: a script in /usr/local/bin (iSH's shell
+/// runs as root) that starts siboot again after an update
+/// (`update::UPDATED`), as ~/.rootshellrc's function does.
+#[cfg(feature = "ish")]
+const ISH_COMMAND: &str = "#!/bin/sh
+# siboot for iSH (https://github.com/iamgasgass/siboot/tree/main/ish)
+while \"$HOME/.siboot/bin/siboot-i586\" \"$@\"; [ $? -eq 75 ]; do set --; done
+";
+
+/// `siboot install` in iSH: the `siboot` command.
+#[cfg(feature = "ish")]
+fn set_up_command() {
+    use std::os::unix::fs::PermissionsExt;
+    let path = std::path::Path::new("/usr/local/bin/siboot");
+    let _ = rootshell::files::make_dirs(path.parent().unwrap());
+    let done = std::fs::write(path, ISH_COMMAND)
+        .and_then(|()| std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)));
+    match done {
+        Ok(()) => say(&format!("{} siboot command set up", style(GREEN, "✓"))),
+        Err(e) => say(&format!("Couldn't set up the siboot command: {e}")),
+    }
+}
+
 /// `siboot install`: the `siboot` command in ~/.rootshellrc (an older one
 /// replaced).
+#[cfg(not(feature = "ish"))]
 fn set_up_command() {
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_else(|| "/".into());
     let rc = home.join(".rootshellrc");
@@ -350,6 +407,7 @@ fn set_up_command() {
 }
 
 /// `old` (a ~/.rootshellrc) with siboot's lines in place of any earlier ones.
+#[cfg_attr(feature = "ish", allow(dead_code))]
 fn with_command(old: &str) -> String {
     let mut kept = String::new();
     let mut ours = false;

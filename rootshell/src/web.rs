@@ -355,6 +355,11 @@ async fn action(app: &App, r: &Value) -> Value {
             Ok(file) => json!({"ok": true, "file": file}),
             Err(e) => json!({"ok": false, "message": e}),
         },
+        "import_pairing" => match app.import_pairing(&s(r, "data")) {
+            Ok(record) => json!({"ok": true, "message": format!("Imported the pairing{}.",
+                if record.peer.name.is_empty() { String::new() } else { format!(" with {}", record.peer.name) })}),
+            Err(e) => json!({"ok": false, "message": e}),
+        },
         "pair_again" => reply(app.spawn_task("pairing", "Pairing", |app| async move { app.pair_again().await })),
         "app_ids" => reply(app.spawn_task("entitlements", "Reading the App IDs", |app| async move { app.load_app_ids().await })),
         "capabilities" => {

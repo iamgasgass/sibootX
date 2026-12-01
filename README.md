@@ -93,6 +93,20 @@ type `siboot` in rootshell. `siboot update` gets the newest build.
 The full walkthrough, every tab, and how it works inside rootshell are in
 [rootshell/README.md](rootshell#readme).
 
+### In iSH
+
+siboot also runs in [iSH](https://apps.apple.com/app/id1436902243) (free, App Store), as a 32-bit x86
+Linux program built from the same source. Paste this into iSH and press Return:
+
+```sh
+wget -qO- https://raw.githubusercontent.com/iamgasgass/siboot/main/ish/install.sh | sh
+```
+
+Everything works as in rootshell, with three differences: iOS doesn't let iSH announce "Pair with siboot"
+to Settings, so the first time siboot asks for a **pairing file** (export one from siboot in rootshell, or
+use SideStore's or StikDebug's); **Location for iSH: Always** keeps it running behind Safari; and the
+page's address is copied for you to paste in Safari. The details are in [ish/README.md](ish#readme).
+
 ### Where GitHub is blocked
 
 The install line falls back to jsDelivr when `raw.githubusercontent.com` doesn't answer. iOS runs one
@@ -116,6 +130,7 @@ reached. [Details](rootshell#where-github-is-blocked).
 | | Is it compatible? |
 | --- | --- |
 | iOS 27+ in rootshell | ✅ Yes |
+| iOS 27+ in iSH | ✅ Yes, with a pairing file the first time ([`ish/`](ish#readme)) |
 | iOS 27+ in Open Minis | ⚠️ Discontinued: still works where Open Minis 1.16+ is installed, SideInstaller only ([`minis/`](minis#readme)) |
 | iOS 26 and older | ❌ No: use [SideInstaller's other ways](https://github.com/FrizzleM/SideInstaller#compatibility) |
 
@@ -146,6 +161,7 @@ runs nothing that doesn't match.
 | Path | What's in it |
 | :-- | :-- |
 | `rootshell/` | siboot 1.0: one WebAssembly program for rootshell, its page, and `install.sh` |
+| `ish/` | siboot for iSH: the same source as `rootshell/`, built as a 32-bit x86 Linux program, and its `install.sh` |
 | `minis/` | The first siboot, for Open Minis's Linux shell (discontinued) |
 | `SideInstaller/` | [SideInstaller](https://github.com/FrizzleM/SideInstaller) as a submodule, pinned to one commit, for its vendored crates |
 
@@ -160,7 +176,7 @@ Pushing `main` publishes siboot: the install line and `siboot update` read `root
 - [idevice](https://github.com/jkcoxson/idevice): device protocols (MIT)
 - [StikDebug](https://github.com/StephenDev0/StikDebug): JIT
 - SideStore, LiveContainer, AltStore and Madeira: the apps siboot installs
-- rootshell: the terminal siboot runs in
+- rootshell and [iSH](https://github.com/ish-app/ish): the terminals siboot runs in
 
 <div align="center">
 

@@ -26,6 +26,16 @@ pub mod files;
 pub mod osc;
 #[cfg(not(target_arch = "wasm32"))]
 mod native;
+#[cfg(feature = "ish")]
+mod tls;
+#[cfg(feature = "ish")]
+pub mod keepalive;
+#[cfg(feature = "ish")]
+pub use native::local_address_toward;
+
+/// The App Store terminal siboot runs in, as its words name it: rootshell,
+/// or iSH for the build made with `--features ish` (../ish).
+pub const HOST: &str = if cfg!(feature = "ish") { "iSH" } else { "rootshell" };
 
 pub const AF_INET: i32 = 2;
 pub const SOCK_STREAM: i32 = 1;
@@ -84,7 +94,8 @@ impl std::fmt::Display for Errno {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let words = match self.0 {
             errno::EADDRINUSE => "address in use",
-            errno::EACCES => "not allowed (Local Network access for rootshell?)",
+            errno::EACCES => if cfg!(feature = "ish") { "not allowed (Local Network access for iSH?)" }
+                             else { "not allowed (Local Network access for rootshell?)" },
             errno::EAGAIN => "nothing came in time",
             errno::EBADF => "no such socket",
             errno::ECONNREFUSED => "refused",
@@ -99,7 +110,7 @@ impl std::fmt::Display for Errno {
             errno::ETIMEDOUT => "timed out",
             _ => "error",
         };
-        write!(f, "{words} (rootshell errno {})", self.0)
+        write!(f, "{words} ({HOST} errno {})", self.0)
     }
 }
 

@@ -720,6 +720,33 @@ async function act(action, args, quiet) {
 }
 const answer = (id, value) => act('answer', {id, value});
 
+/** The terminal siboot runs in: rootshell, or iSH (siboot's iSH build). */
+const HOST = () => (S && S.host && S.host.name) || 'rootshell';
+const IN_ISH = () => !!(S && S.host && S.host.ish);
+
+/** A pairing file picked from Files, handed to `done` as base64. */
+function pickPairingFile(done) {
+  const input = h('input', {type: 'file', style: 'display:none'});
+  input.onchange = () => {
+    const file = input.files[0];
+    input.remove();
+    if (!file) return;
+    if (file.size > 256 * 1024) { toast('That’s too big for a pairing file.', true); return; }
+    const reader = new FileReader();
+    reader.onload = () => done(String(reader.result).replace(/^data:[^,]*,/, ''));
+    reader.onerror = () => toast('That file couldn’t be read.', true);
+    reader.readAsDataURL(file);
+  };
+  document.body.appendChild(input);
+  input.click();
+}
+async function importPairing() {
+  pickPairingFile(async data => {
+    const j = await act('import_pairing', {data});
+    if (j.ok) toast(j.message || 'Imported.');
+  });
+}
+
 /** Picks what to install, shown at once; siboot's next state confirms it. */
 function choose(build, channel) {
   S.choice = {build, channel, version: null};
@@ -1245,6 +1272,7 @@ function pairingBody() {
                : meta('Not paired yet.'),
       h('div', {class: 'btns'},
         primary(d.paired ? 'Pair again' : 'Pair this iPhone', () => act('pair_again'), {disabled: busy()}),
+        secondary('Import pairing file', importPairing, {icon: 'link', disabled: busy()}),
         d.paired && secondary('Export pairing file', async () => {
           const j = await act('export_pairing');
           if (j.ok && j.file) offerFile(j.file);
@@ -1384,7 +1412,8 @@ function aboutBody() {
   return [
     card(h('p', null, 'siboot installs SideInstaller, SideStore, LiveContainer, Madeira, AltStore or any IPA on this iPhone, ' +
                       'with no computer, and has SideInstaller’s tools.'),
-      meta('It runs in rootshell and shows this page in Safari. Keep rootshell’s Location Diary Mode on so it keeps running. ' +
+      meta((IN_ISH() ? 'It runs in iSH and shows this page in Safari. Keep Location for iSH on Always so it keeps running. '
+                     : 'It runs in rootshell and shows this page in Safari. Keep rootshell’s Location Diary Mode on so it keeps running. ') +
            'Side by Side and Location spoofing are only in SideInstaller.')),
     card(sectionTitle('about', 'siboot ' + S.version), taskBox('about'),
       h('div', {class: 'btns'}, secondary('Check for updates', () => act('update'), {icon: 'refresh', disabled: busy()}))),
@@ -1393,7 +1422,8 @@ function aboutBody() {
       credit('idevice', 'Device protocols (MIT)', 'https://github.com/jkcoxson/idevice'),
       credit('StikDebug', 'JIT', 'https://github.com/StephenDev0/StikDebug'),
       credit('SideStore, LiveContainer, AltStore, Madeira', 'The apps siboot installs', null),
-      credit('rootshell', 'The terminal siboot runs in', null))),
+      IN_ISH() ? credit('iSH', 'The terminal siboot runs in', 'https://github.com/ish-app/ish')
+               : credit('rootshell', 'The terminal siboot runs in', null))),
   ];
 }
 
@@ -1494,7 +1524,7 @@ function settingsBody() {
       h('div', {class: 'btns'},
         secondary('Check for updates', () => act('update'), {disabled: busy()}),
         secondary('Quit siboot', () => localPopup({title: 'Quit siboot?', ok: 'Quit', danger: true,
-          message: 'Type siboot in rootshell to open it again.',
+          message: 'Type siboot in ' + HOST() + ' to open it again.',
           onok: async () => { quit = true; await act('quit'); }}), {danger: true}))),
   ];
 }
@@ -1564,12 +1594,12 @@ function drawOverlay() {
   let sig, shape, build;
   if (quit) {
     sig = shape = 'quit';
-    build = () => popup({art: 'SibootLogo', title: 'siboot has quit', body: h('p', {class: 'msg'}, 'Type siboot in rootshell to open it again.'),
+    build = () => popup({art: 'SibootLogo', title: 'siboot has quit', body: h('p', {class: 'msg'}, 'Type siboot in ' + HOST() + ' to open it again.'),
                          actions: null});
   } else if (lost >= 3 || (!S && lost >= 1)) {
     sig = shape = 'lost';
     build = () => popup({icon: 'warn', tone: 'warning', title: 'siboot isn’t answering',
-      body: h('p', {class: 'msg'}, 'Type siboot in rootshell. This page reconnects.'),
+      body: h('p', {class: 'msg'}, 'Type siboot in ' + HOST() + '. This page reconnects.'),
       actions: secondary('Try again', poll)});
   } else if (!S) {
     sig = shape = 'none';
@@ -1656,7 +1686,10 @@ function questionPopup(q) {
   if (q.kind === 'pairing' || q.kind === 'guide') {
     return popup({art: q.kind === 'pairing' ? 'PairingLogo' : null, icon: q.kind === 'guide' ? 'list' : null, title: q.title,
                   body: [q.message && h('p', {class: 'msg'}, q.message), steps(q.steps), notes(q.notes)],
-                  actions: [primary(q.button || 'Continue', () => answer(q.id, true)), secondary('Cancel', cancel)]});
+                  actions: q.import
+                    ? [primary('Import pairing file', () => pickPairingFile(data => answer(q.id, {import: data}))),
+                       secondary(q.button || 'Continue', () => answer(q.id, true)), secondary('Cancel', cancel)]
+                    : [primary(q.button || 'Continue', () => answer(q.id, true)), secondary('Cancel', cancel)]});
   }
   return popup({icon: 'about', title: q.title, body: [q.message && h('p', {class: 'msg'}, q.message), steps(q.steps), notes(q.notes)],
                 actions: [primary(q.button || 'OK', () => answer(q.id, true)), secondary('Cancel', cancel)]});

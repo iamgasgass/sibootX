@@ -71,7 +71,12 @@ pub async fn run(events: mpsc::UnboundedSender<Event>) -> Result<PairingRecord, 
     let advert = mdns::Advert::start(mdns::Announcement {
         service: format!("{}.local", host::SERVICE_TYPE), instance: identity.identifier.clone(),
         host: format!("{label}.local"), addresses, port, txt: host::txt_records(&identity, DISPLAY_NAME),
-    }).map_err(|e| format!("cannot announce the pairing host on the network: {e}"))?;
+    }).map_err(|e| if cfg!(feature = "ish") {
+        format!("iOS doesn't let iSH announce \"Pair with siboot\" to Settings ({e}). Import a pairing file instead: \
+                 Tools › Pairing › Import pairing file.")
+    } else {
+        format!("cannot announce the pairing host on the network: {e}")
+    })?;
     logf!("pair: announced {} on port {port}", identity.identifier);
     let _ = events.send(Event::Waiting);
 

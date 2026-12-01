@@ -3,3 +3,12 @@
 # 1 MiB): signing and plists nest deeply.
 [target.wasm32-wasip1]
 rustflags = ["-C", "link-arg=-zstack-size=8388608"]
+
+# iSH (App Store) emulates a 32-bit x86 that says it has SSE2 but runs only
+# part of it: siboot for iSH is built for i586 (x87, no SSE), and every
+# crypto crate that would pick SIMD or AES-NI by CPUID takes its portable
+# code (../ish/README.md, Building).
+[target.i586-unknown-linux-musl]
+rustflags = ["-C", "target-feature=+crt-static",
+             "--cfg", "aes_force_soft", "--cfg", "polyval_force_soft", "--cfg", "chacha20_force_soft",
+             "--cfg", 'sha2_backend="soft"', "--cfg", 'sha1_backend="soft"', "--cfg", 'curve25519_dalek_backend="serial"']

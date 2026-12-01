@@ -45,7 +45,22 @@ futures-util = "0.3"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 # Gzip answers (http.rs) and the IPA's zip entries. zlib-rs inflates about
 # twice as fast as miniz_oxide.
-flate2 = { version = "1", features = ["zlib-rs"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+# iSH's build only (`--features ish`, ../ish): rootshell lends siboot its
+# TLS, iSH lends none, so TLS is rustls with RustCrypto's pure-Rust
+# algorithms (no assembly, no CPU features iSH's emulated x86 lacks), trusting
+# Mozilla's roots and Apple's.
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"], optional = true }
+rustls-rustcrypto = { version = "0.1.0-pre.0", optional = true }
+webpki-roots = { version = "1", optional = true }
+
+[features]
+default = ["zlib-rs"]
+# zlib-rs picks SIMD code by what the CPU says it has; iSH says SSE2 and
+# emulates only part of it, so iSH's build inflates with miniz_oxide.
+zlib-rs = ["flate2/zlib-rs"]
+# siboot for iSH (App Store): a 32-bit x86 Linux binary (../ish/README.md).
+ish = ["dep:rustls", "dep:rustls-rustcrypto", "dep:webpki-roots"]
 
 [profile.release]
 opt-level = 3
