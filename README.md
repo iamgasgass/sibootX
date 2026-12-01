@@ -163,6 +163,7 @@ they carry, and run nothing that doesn't match.
 | :-- | :-- |
 | `rootshell/` | siboot X's Rust source; for rootshell a WebAssembly program (`bin/sibootx.wasm`), its page, and `install.sh` |
 | `ish/` | siboot X for iSH: the same source built as a 32-bit x86 Linux program (`bin/sibootx-i586`), and its `install.sh` |
+| `tools/icon/` | siboot X's icon and the tools' tiles, drawn in iLoader X's tool-tile design (`node tools/icon/render.mjs build/icon`, then `python3 tools/icon/build_assets.py build/icon`) |
 
 Pushing `main` publishes siboot X: the install lines and `sibootx update` read `rootshell/install.sh`,
 `rootshell/bin/sibootx.wasm`, `ish/install.sh` and `ish/bin/sibootx-i586` straight from it.
