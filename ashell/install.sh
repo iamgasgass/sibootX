@@ -17,7 +17,7 @@
 # the same file comes from jsDelivr; every copy is checked against SHA256 by
 # the Python below, before anything in it runs. SIBOOTX_NO_START=1 installs
 # without starting it.
-SHA256=6c3cb90bc0958b40e729fc34200d2d80eb4a724abbe04e4aaf0931f9be333aae
+SHA256=72266907e69955c416ea38164c9aa0f0a49f038b6f236dad15ff9170c54d2070
 VERSION=2.0.0
 BRANCH=main
 FILE=ashell/bin/sibootx.zip
