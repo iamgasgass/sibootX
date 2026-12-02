@@ -258,6 +258,6 @@ cargo test --locked
 
 <div align="center">
 
-**siboot X by [iamgasgass](https://github.com/iamgasgass)** · based on siboot by [FrizzleM](https://github.com/FrizzleM)
+**by [iamgasgass](https://github.com/iamgasgass)**
 
 </div>

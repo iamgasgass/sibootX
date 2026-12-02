@@ -59,7 +59,7 @@ const BOX_MAX: usize = 60;
 const INDENT: &str = "      ";
 /// Under the live area for as long as it's there, and after the version in
 /// plain output.
-const CREDIT: &str = "by iamgasgass, from siboot";
+const CREDIT: &str = "by iamgasgass";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Mode {
@@ -2490,10 +2490,11 @@ mod tests {
             assert!(!lines.contains(&credit), "{rows}: {lines:#?}");
             assert_eq!(lines.len(), 3.min(rows - 1), "{rows}: {lines:#?}");
         }
-        // On a narrow one it's cut like any other line (to 20 columns at least).
+        // On a narrow one (20 columns at least) every line fits; this credit
+        // fits there whole.
         let (lines, _) = ui.compose(20, 40);
         assert!(lines.iter().all(|l| width(l) <= 20), "{lines:#?}");
-        assert_eq!(lines.last().map(String::as_str), Some("  by iamgasgass, fr…"));
+        assert_eq!(lines.last().map(String::as_str), Some("  by iamgasgass"));
     }
 
     #[test]

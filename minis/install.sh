@@ -27,7 +27,7 @@ SOURCES="${SIBOOTX_BASE:-$SOURCES}"
 # Of bin/sibootx-aarch64, updated with it: a download that doesn't match (an
 # error page, a cut-off transfer, a stale mirror) is never run. SIZE only
 # draws the progress bar.
-SHA256="b1ceb537f75d7093c4ca7bb63cd8201d8129228d992d96e0d355c2474bef6e71"
+SHA256="0fb990d00158dfddfb205ac68cf28c60b75397f85c0869447023d857ed1f8b96"
 SIZE=12317728
 
 DIR="$HOME/.sibootx/bin"

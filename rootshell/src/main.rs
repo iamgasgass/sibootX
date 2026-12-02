@@ -328,7 +328,7 @@ async fn open() -> i32 {
         }
     }
     say(&style(BOLD, &format!("siboot X {}", env!("CARGO_PKG_VERSION"))));
-    say(&style(DIM, "by iamgasgass, based on siboot by FrizzleM"));
+    say(&style(DIM, "by iamgasgass"));
     say("");
     first_start();
     let running = Running {

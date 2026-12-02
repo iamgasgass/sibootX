@@ -866,7 +866,7 @@ function render() {
     fill('req', J([S.device.vpn, S.run.running]), requirement);
     fill('surface', J([S.run, S.choice, S.custom, busy(), !!ui.upload, S.builds, ui.runPopup]), surface);
     fill('advanced', J([ui.advanced, S.choice, S.versions, S.builds, S.run.running]), advanced);
-    fill('footer', 'footer', () => h('p', {class: 'footer'}, 'by iamgasgass · based on siboot by FrizzleM'));
+    fill('footer', 'footer', () => h('p', {class: 'footer'}, 'by iamgasgass'));
   } else if (r === 'myapps') {
     fill('top', 'top', topBar);
     fill('header', J(myApps()), myAppsHeader);
@@ -879,7 +879,7 @@ function render() {
     fill('top', 'top', topBar);
     fill('header', 'header', () => brand('SibootLogo', 'siboot X', null, 'iLoader X, from a terminal'));
     fill('body', J([S.version, taskFor('about'), busy()]), aboutBody);
-    fill('footer', 'footer', () => h('p', {class: 'footer'}, 'by iamgasgass · based on siboot by FrizzleM'));
+    fill('footer', 'footer', () => h('p', {class: 'footer'}, 'by iamgasgass'));
   } else if (r.startsWith('tools/sources/')) {
     const key = r.slice('tools/sources/'.length);
     fill('top', 'back', () => topBar('Sources', 'tools/sources'));

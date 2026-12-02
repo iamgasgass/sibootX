@@ -277,7 +277,7 @@ def serve(saved, restarted, kept):
     from . import web
     if not restarted:
         say(style(BOLD, "siboot X %s" % VERSION))
-        say(style(DIM, "by iamgasgass, from siboot"))
+        say(style(DIM, "by iamgasgass"))
         say()
         first_start()
         local_network_first()
