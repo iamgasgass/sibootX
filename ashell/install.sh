@@ -1,5 +1,5 @@
 #!/bin/sh
-# siboot X for a-Shell (App Store). Paste into a-Shell and press Return:
+# siboot X for a-Shell or a-Shell mini (App Store). Paste into either and press Return:
 #   curl -fsSL https://raw.githubusercontent.com/iamgasgass/sibootX/main/ashell/install.sh | sh
 # It installs siboot X and opens it. BRANCH below is where it downloads from.
 #
@@ -17,8 +17,12 @@
 # the same file comes from jsDelivr; every copy is checked against SHA256 by
 # the Python below, before anything in it runs. SIBOOTX_NO_START=1 installs
 # without starting it.
-SHA256=72266907e69955c416ea38164c9aa0f0a49f038b6f236dad15ff9170c54d2070
-VERSION=2.0.0
+#
+# a-Shell and a-Shell mini name themselves in TERM_PROGRAM, as siboot X reads it
+# (sibootx/ashell.py). Pasted anywhere else (Open Minis, a computer), the line
+# installs nothing and says where siboot X runs (as BariStore 1.3.0's does).
+SHA256=e0d8cb6d1b3fcb09c79b58345294a5be489b939ab8e56bb1e78ebc9b3c05d486
+VERSION=2.0.1
 BRANCH=main
 FILE=ashell/bin/sibootx.zip
 BASES="${SIBOOTX_BASE:-https://raw.githubusercontent.com/iamgasgass/sibootX/$BRANCH https://cdn.jsdelivr.net/gh/iamgasgass/sibootX@$BRANCH https://fastly.jsdelivr.net/gh/iamgasgass/sibootX@$BRANCH https://gcore.jsdelivr.net/gh/iamgasgass/sibootX@$BRANCH}"
@@ -27,10 +31,20 @@ DOCS="$HOME/Documents"
 WORK="$DOCS/.sibootx/install"
 ok=1
 installed=0
-rm -rf "$WORK"
-if ! mkdir -p "$WORK" "$DOCS/bin" 2>/dev/null; then
-  echo "siboot X can't write in $DOCS."
+if [ "$TERM_PROGRAM" != "a-Shell" ]; then
+  echo "siboot X runs in a-Shell or a-Shell mini, free on the"
+  echo "App Store. Open one of them and paste this line there:"
+  echo "  curl -fsSL https://raw.githubusercontent.com/iamgasgass/sibootX/main/ashell/install.sh | sh"
+  echo "On iSH (recommended), use this line instead:"
+  echo "  wget -qO- https://raw.githubusercontent.com/iamgasgass/sibootX/main/ish/install.sh | sh"
   ok=0
+fi
+if [ "$ok" = 1 ]; then
+  rm -rf "$WORK"
+  if ! mkdir -p "$WORK" "$DOCS/bin" 2>/dev/null; then
+    echo "siboot X can't write in $DOCS."
+    ok=0
+  fi
 fi
 if [ "$ok" = 1 ]; then
   # check.py: the SHA-256 checked, then the build put in place (siboot X's
@@ -81,8 +95,8 @@ if [ "$ok" = 1 ]; then
     echo "connection, wait a few minutes after an"
     echo "update, and paste the line again."
   fi
+  rm -rf "$WORK"
 fi
-rm -rf "$WORK"
 if [ "$installed" = 1 ] && [ -z "$SIBOOTX_NO_START" ]; then
   python3 "$DOCS/bin/sibootx"
 fi

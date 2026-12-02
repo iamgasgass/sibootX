@@ -43,7 +43,8 @@ without a PC. But iLoader X is itself a sideloaded app, so something has to inst
 iOS 27 that something can be siboot X.
 
 siboot X is one small program that runs in [iSH](https://apps.apple.com/app/id1436902243), a free
-terminal on the App Store (or in [a-Shell](https://apps.apple.com/app/id1473805438)). It pairs the iPhone
+terminal on the App Store (or in [a-Shell](https://apps.apple.com/app/id1473805438) or
+[a-Shell mini](https://apps.apple.com/app/id1543537943)). It pairs the iPhone
 with itself, signs iLoader X with **your own Apple Account**, installs it onto the iPhone it's running
 on, and then **hands iLoader X what it needs**:
 
@@ -67,8 +68,9 @@ tools:
 
 - An iPhone or iPad on **iOS 27 or later**
 - Wi-Fi
-- [iSH](https://apps.apple.com/app/id1436902243) (or [a-Shell](https://apps.apple.com/app/id1473805438))
-  and [LocalDevVPN](https://apps.apple.com/app/id6755608044), all free on the App Store
+- [iSH](https://apps.apple.com/app/id1436902243) (or [a-Shell](https://apps.apple.com/app/id1473805438) /
+  [a-Shell mini](https://apps.apple.com/app/id1543537943)) and
+  [LocalDevVPN](https://apps.apple.com/app/id6755608044), all free on the App Store
 - Your Apple Account (a free one works; it's never stored)
 
 ## How to use it
@@ -100,17 +102,18 @@ siboot X announces "Pair with siboot X" by unicast and broadcast, as siboot 2.0.
 file** on the same popup (from [LL Pair: Developer Mode](https://apps.apple.com/app/id6819981217),
 SideStore or StikDebug) still works. The full walkthrough is in [ish/README.md](ish#readme).
 
-### In a-Shell
+### In a-Shell or a-Shell mini
 
-Connect LocalDevVPN on Wi-Fi, then paste this into a-Shell and press Return:
+Connect LocalDevVPN on Wi-Fi, then paste this into a-Shell (or a-Shell mini) and press Return:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/iamgasgass/sibootX/main/ashell/install.sh | sh
 ```
 
-It installs siboot X and opens its page in a-Shell. Pairing is the same: **Start pairing**, then **Pair
-with siboot X** in Settings; a Picture in Picture keeps siboot X running meanwhile. Keep a-Shell open
-while siboot X works: iOS stops it in the background. Details: [ashell/README.md](ashell#readme).
+It installs siboot X and opens its page there. Pairing is the same: **Start pairing**, then **Pair
+with siboot X** in Settings; a Picture in Picture keeps siboot X running meanwhile. Keep the app open
+while siboot X works: iOS stops it in the background. Pasted anywhere else, the line installs nothing
+and says where siboot X runs. Details: [ashell/README.md](ashell#readme).
 
 ### In rootshell (outdated)
 
@@ -178,7 +181,7 @@ keeps each download, so later installs work even when GitHub can't be reached.
 | | Is it compatible? |
 | --- | --- |
 | iOS 27+ in iSH | ✅ Yes, recommended: pairing and installing confirmed on an iPhone ([`ish/`](ish#readme)) |
-| iOS 27+ in a-Shell | ✅ Yes ([`ashell/`](ashell#readme)) |
+| iOS 27+ in a-Shell or a-Shell mini | ✅ Yes ([`ashell/`](ashell#readme)) |
 | iOS 27+ in Open Minis 1.16+ | ⚠️ Discontinued (Open Minis left the App Store): still works where it is installed ([`minis/`](minis#readme)) |
 | iOS 27+ in a current rootshell | ❌ No: rootshell turned WebAssembly off ([`rootshell/`](rootshell#readme), discontinued) |
 | iOS 26 and older | ❌ No: use [iLoader X's other ways](https://iamgasgass.github.io/iLoaderX/install.html) |
@@ -202,7 +205,7 @@ against the SHA-256 they carry, and run nothing that doesn't match.
 | Path | What's in it |
 | :-- | :-- |
 | `ish/` | siboot X 1.1.1 for iSH (recommended): the Rust source in `rootshell/` built as a 32-bit x86 Linux program (`bin/sibootx-i586`), and its `install.sh` |
-| `ashell/` | siboot X 2.0.0 for a-Shell: a Python package (`sibootx/`), built into `bin/sibootx.zip` by `build.py`, its page, tests and `install.sh` |
+| `ashell/` | siboot X 2.0.1 for a-Shell and a-Shell mini: a Python package (`sibootx/`), built into `bin/sibootx.zip` by `build.py`, its page, tests and `install.sh` |
 | `rootshell/` | siboot X's Rust source (the iSH build's too); for rootshell a WebAssembly program (`bin/sibootx.wasm`), discontinued there |
 | `minis/` | siboot X 0.23.0 for Open Minis (discontinued): its own Rust program on SideInstaller's vendored idevice and isideload, built for aarch64 Linux (`bin/sibootx-aarch64`), and its `install.sh` |
 

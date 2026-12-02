@@ -11,7 +11,8 @@ and hands it its pairing file and the certificate it was signed with.
 siboot X installs iLoader X, SideStore,
 LiveContainer + SideStore, Madeira, AltStore or any IPA onto the iPhone it
 runs on, signed with your own Apple Account, from
-[a-Shell](https://apps.apple.com/app/id1473805438) (free, App Store): no
+[a-Shell](https://apps.apple.com/app/id1473805438) or
+[a-Shell mini](https://apps.apple.com/app/id1543537943) (free, App Store): no
 computer, no certificate, no other app to pair with. It also has iLoader X's
 tools, in iLoader X's design: sideloaded apps and their refresh,
 certificates, pairing, JIT, entitlements and sources.
@@ -25,7 +26,8 @@ and the same source also builds siboot X for iSH ([`../ish`](../ish#readme)).
 
 ## Running it
 
-Needs iOS 27 or later, Wi-Fi, and, from the App Store, a-Shell and
+Needs iOS 27 or later, Wi-Fi, and, from the App Store, a-Shell (or a-Shell
+mini, much smaller) and
 [LocalDevVPN](https://apps.apple.com/app/id6755608044). Before the first run:
 
 1. **Developer Mode: On** (Settings › Privacy & Security › Developer Mode, then
@@ -167,6 +169,12 @@ and on its owner's iPhone):
   the tap (a-Shell's browser would play it full screen otherwise).
 - iOS takes a suspended app's sockets: siboot X asks its own address every 3 s
   and makes the listener again when it stops answering.
+- a-Shell mini is built from the same Swift: `TERM_PROGRAM=a-Shell`, the
+  same commands and browser, and Python with `cryptography` (it lacks only
+  Pillow, which siboot X doesn't use). siboot X names the app as the iPhone does
+  (`APPNAME`, `ashell.app_name()`), in Files, Local Network and its texts.
+- Pasted anywhere but a-Shell or a-Shell mini, the install line installs
+  nothing and says where siboot X runs, with iSH's line too.
 - `shutil.rmtree` hung the whole program in a-Shell: siboot X deletes files one
   by one.
 
@@ -245,6 +253,15 @@ cd ashell && python3 -c "import sys; sys.path.insert(0, '.'); from sibootx impor
 
 ## What's been tested
 
+- **siboot X 2.0.1** (2 December 2026), siboot 2.0.1 merged (`057802a`):
+  a code Apple sends by text message or call signs in again (2.0.0's HTTP
+  client failed every such request with "'Headers' object is not iterable"),
+  a-Shell mini named as the iPhone names it, and the install line outside
+  a-Shell says where siboot X runs (iSH's line included). Off an iPhone, with
+  Python 3.13 and `cryptography` 50: 114 tests, all passing (5 skipped without
+  the Rust peers), among them BariStore's test of Apple's text-message and call
+  endpoints over the real client. Not yet run in a-Shell mini.
+
 - **siboot X 2.0.0** (1 December 2026), off an iPhone, with Python 3.13 and
   `cryptography` 50: 109 tests, all passing (5 skipped without the Rust
   peers), among them iLoader X recognized by its bundle id and handed its
@@ -256,6 +273,13 @@ cd ashell && python3 -c "import sys; sys.path.insert(0, '.'); from sibootx impor
 
 The entries below are siboot's, which siboot X is built from:
 
+- **2.0.1** (December 2026), BariStore 1.3.0 and 1.3.1's fixes for what siboot
+  shares: a code Apple sends by text message or call signs in (2.0.0's HTTP
+  client failed every such request with "'Headers' object is not iterable";
+  BariStore's test of Apple's endpoints over the real client now runs here
+  too, and failed on 2.0.0), a-Shell mini named as the iPhone names it, and
+  the install lines outside a-Shell. 113 tests pass on a Mac. Not yet run in
+  a-Shell mini.
 - **2.0.0** (December 2026), on a Mac, with Python 3.15 and 3.12 and
   `cryptography` 3.4.8: 108 tests, none skipped. BariStore's engine tests:
   sign-in against a scripted GrandSlam, the tunnel and TLS-PSK against a
