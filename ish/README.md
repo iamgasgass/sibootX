@@ -2,7 +2,8 @@
 
 > [!TIP]
 > **The recommended siboot X.** Pairing with Settings ("Pair with siboot X") and installing iLoader X
-> are confirmed on an iPhone in iSH (siboot X 1.1.1, December 2026).
+> are confirmed on an iPhone in iSH (siboot X 1.1.1, December 2026). siboot X 1.2.0 for iSH has
+> everything siboot X for a-Shell 2.3.0 has, BariStore 1.3.3's engine included ([below](#whats-new-in-120)).
 
 siboot X, the same app as [in rootshell](../rootshell#readme), running in
 [iSH](https://apps.apple.com/app/id1436902243) (free, App Store). It installs
@@ -97,6 +98,38 @@ its own lookups through the servers the iPhone had
 ([`src/pairing/dnssd.rs`](../rootshell/src/pairing/dnssd.rs)). Set it back
 anyway: Settings › Wi-Fi › ⓘ › Configure DNS › **Automatic**.
 
+## What's new in 1.2.0
+
+Everything [siboot X for a-Shell](../ashell#readme) 2.3.0 took from BariStore 1.3.3, now in iSH too:
+
+- **Settings:** theme (System, Light, Dark) and an OLED black background; your own anisette servers
+  (added, checked, removed); storage (Clear cache, Clear stored IPAs); **Log** with **Run checks**
+  (network, tunnel, anisette, a test sign-in: one block of text to share, without passwords or keys);
+  **Reset siboot X**; and an install that stopped half-way (iSH closed) is said at the next start.
+- **Install options** (Install tab) and **an app's own** (My apps): remove extensions, Increased
+  Memory Limit off, a custom App ID, your own icon, LiveContainer2 / LiveContainer3 copies; **Sign
+  again** applies a change.
+- **Updates** (My apps): apps from your sources update over themselves (App ID, data and options
+  kept), one by one or **Update all**; a beta track per app when its source has one; a newer siboot X
+  is listed there too. Apps deleted on the Home Screen are forgotten.
+- **LiveContainer:** **Install to LiveContainer** for a source's app (through LiveContainer's own
+  Sources) or the IPA you picked (siboot X hands it over from its own address while iSH runs
+  behind), and **Give it the certificate** for its JIT-less mode. iSH can't open other apps: the
+  page opens LiveContainer's link, and Safari asks first.
+- **Enterprise certificate** (Settings): a .p12 and its provisioning profile sign every install,
+  refresh and update instead of the Apple ID.
+- **Import a certificate** (.p12) another signer uses, so neither revokes the other's.
+- **Switching from another version?** (Settings): the switch file another siboot X or BariStore
+  (Options › Switch to a-Shell) made, with its password: pairing, Apple ID, certificate, apps and
+  sources come over. siboot X lists the files saved in iSH's home (Files › iSH › root) or its
+  Downloads; any other can be chosen.
+- **JIT as StikDebug:** each app gets the script it needs (universal, legacy, Geode, maciOS),
+  read from its code, or the one you pick; apps with TXM keep being served while they run.
+- **Finding the iPhone's pairing service as BariStore 1.3.3:** after the saved port and 49152,
+  mDNSResponder is asked, then every dynamic port is tried (64 at a time, the silent ones again
+  slower), with no time limit and its progress shown.
+- **Commands for Shortcuts** (iSH's "Run Command" action): `sibootx refresh`, `sibootx openjit APP`.
+
 ## Running it
 
 Needs iOS 27 or later, Wi-Fi, Developer Mode on, iSH and
@@ -133,8 +166,8 @@ account's apps last 7 days (**My apps** refreshes them); a paid team's last a
 year.
 
 While siboot X runs it has iSH's terminal: what you type there isn't run. Its
-log is in its Settings › **Show log** (**Copy** to share it); or quit siboot X
-and type `sibootx log`.
+log is in its Settings › Log › **Show log** (**Run checks** adds network and
+sign-in checks; **Copy** to share it); or quit siboot X and type `sibootx log`.
 
 [`install.sh`](install.sh) downloads [`bin/sibootx-i586`](bin) (from jsDelivr
 when GitHub doesn't answer), runs it only if it matches the SHA-256 the
@@ -144,6 +177,8 @@ command in `/usr/local/bin`.
 | Command | |
 |---|---|
 | `sibootx` | Opens siboot X. |
+| `sibootx refresh` | Refreshes every app siboot X installed, without the page (for a Shortcut). |
+| `sibootx openjit APP` | Opens APP (its bundle ID) with JIT; a script name after it picks the script. |
 | `sibootx update` | Puts the published build in place of this one (also About › Check for updates). |
 | `sibootx log` | Prints siboot X's log. |
 | `sibootx --version` | Its version. |
