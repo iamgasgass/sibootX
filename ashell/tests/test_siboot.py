@@ -17,6 +17,8 @@ import sys
 import threading
 import time
 import unittest
+import urllib.parse
+import urllib.request
 import zipfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -294,6 +296,23 @@ class Install(unittest.TestCase):
             self.assertEqual(png.size_of(out["Payload/Emu.app/" + f]), (px, px), f)
         with self.assertRaises(install.InstallError):
             self.sign(self.APP_WITH_WIDGET, opts=install.Options(icon="0" * 24 + ".png"))
+
+    def test_livecontainer2_made_as_livecontainer_makes_it(self):
+        lc = [("Payload/LiveContainer.app/Info.plist", info("com.kdt.livecontainer", "LiveContainer", {
+                  "CFBundleURLTypes": [{"CFBundleURLSchemes": ["livecontainer"]}]}), 0o644),
+              ("Payload/LiveContainer.app/LiveContainer", macho(0x8000), 0o755),
+              ("Payload/LiveContainer.app/PlugIns/X.appex/Info.plist", info("com.kdt.livecontainer.X", "X"), 0o644),
+              ("Payload/LiveContainer.app/PlugIns/X.appex/X", macho(0x8000), 0o755)]
+        prepared, fake, out = self.sign(lc, opts=install.Options(copy="LiveContainer2"))
+        self.assertEqual(prepared.bundle_id, "com.kdt.LiveContainer2.TEAM123456")
+        i = plistlib.loads(out["Payload/LiveContainer.app/Info.plist"])
+        self.assertEqual((i["CFBundleDisplayName"], i["CFBundleExecutable"], i["CFBundleURLTypes"][0]["CFBundleURLSchemes"]),
+                         ("LiveContainer2", "LiveContainer2", ["livecontainer2"]))
+        self.assertEqual(i["PrimaryLiveContainerTeamId"], "TEAM123456")
+        self.assertIn("Payload/LiveContainer.app/LiveContainer2", out)
+        self.assertFalse(any("PlugIns/" in n for n in out), "LiveContainer leaves its extensions out of a copy")
+        with self.assertRaises(install.InstallError):
+            self.sign(self.APP_WITH_WIDGET, opts=install.Options(copy="LiveContainer3"))
 
     def test_options_are_kept_with_the_app(self):
         self.assertEqual(install.custom_identifier("com.me.app", "TEAM123456"), "com.me.app.TEAM123456")
@@ -1355,6 +1374,71 @@ class InstallOptionsOnThePage(unittest.TestCase):
             a.set_install_options({"app_id": "not an id"})
         a.set_install_options({"app_id": "com.me.app"})
         self.assertEqual(a.install_options().app_id, "com.me.app")
+
+
+
+def free_tcp_port():
+    with socket.socket() as so:
+        so.bind(("127.0.0.1", 0))
+        return so.getsockname()[1]
+
+
+class ToLiveContainer(unittest.TestCase):
+    """Install to LiveContainer (BariStore's): a source's app through LiveContainer's Sources or its own download,
+    a picked IPA served from siboot X's own address until LiveContainer took it all."""
+
+    def setUp(self):
+        self.saved = []
+
+    def patch(self, owner, name, value):
+        self.saved.append((owner, name, getattr(owner, name)))
+        setattr(owner, name, value)
+
+    def tearDown(self):
+        for owner, name, value in reversed(self.saved):
+            setattr(owner, name, value)
+
+    def test_a_sources_app_goes_through_livecontainers_sources(self):
+        opened = []
+        self.patch(app_mod.App, "open_app", lambda a, url: opened.append(url) or True)
+        self.patch(sources, "sources", lambda: [{"url": "https://s.example/apps.json", "name": "S", "error": ""}])
+        a = app_mod.App()
+        with a.lock:
+            a.i["catalog"] = [{"key": "k", "bundle_id": "com.example.a", "name": "A", "versions": [
+                {"url": "https://s.example/a.ipa", "source_url": "https://s.example/apps.json", "channel": "",
+                 "version": "1"}]}]
+        self.patch(app_mod.App, "lc_sources", lambda x: [])
+        self.assertIn("in its Sources now", a.lc_install("k", 0))
+        self.assertEqual(opened[-1], "livecontainer://source?url=https%3A%2F%2Fs.example%2Fapps.json")
+        self.patch(app_mod.App, "lc_sources", lambda x: ["https://s.example/apps.json/"])
+        self.assertEqual(a.lc_install("k", 0), "LiveContainer downloads and installs A.")
+        self.assertEqual(opened[-1], "livecontainer://install?url=https%3A%2F%2Fs.example%2Fa.ipa")
+
+    def test_a_picked_ipa_is_served_until_livecontainer_took_it_all(self):
+        from sibootx import web
+        ipa = os.path.join(scratch("lc-local"), "Custom.ipa")
+        make_ipa(ipa, [("Payload/A.app/Info.plist", info("com.example.a", "A"), 0o644)])
+        a = app_mod.App()
+        a.set_custom(ipa)
+        server = web.Web(a, free_tcp_port(), "k" * 32, lambda: None)
+        server.start()
+        self.addCleanup(server.server.shutdown)
+
+        def take(url):
+            assert url.startswith("livecontainer://install?url=")
+            link = urllib.parse.unquote(url.split("url=", 1)[1])
+            threading.Thread(target=lambda: urllib.request.urlopen(link, timeout=10).read(), daemon=True).start()
+            return True
+
+        self.patch(app_mod.App, "open_app", lambda x, url: take(url))
+        self.assertTrue(a.spawn_task("lc", "A to LiveContainer", lambda x: x.lc_install_local()))
+        for _ in range(200):
+            t = a.snapshot()["task"]
+            if not t["running"]:
+                break
+            time.sleep(0.05)
+        self.assertEqual((t["error"], t["result"]), ("", "LiveContainer received A and installs it now."))
+        self.assertEqual(web.Share.shares, {}, "the address is closed")
 
 
 if __name__ == "__main__":

@@ -1181,6 +1181,106 @@ class App:
             return "Refreshed %s." % (", ".join(done) if done else "nothing")
         raise Failure("Refreshed %d of %d. %s" % (len(done), len(done) + len(failed), " ".join(failed)))
 
+    # --- Install to LiveContainer (BariStore's) ------------------------------------------------------
+
+    def open_livecontainer(self, url):
+        if not self.open_app(url):
+            raise Failure("LiveContainer didn't open. Is it installed and trusted (Settings › General › VPN & Device "
+                          "Management)?")
+
+    def lc_sources(self):
+        """The AltSources LiveContainer lists (LCAltStoreSourceURLs in its
+        preferences, read through house_arrest: a development-signed app's
+        container)."""
+        import plistlib
+        s = self.device_for_tool()
+        ids = [_text(a, "CFBundleIdentifier") for a in services.installed_apps(s)]
+        lc = next((i for i in ids if i.startswith("com.kdt.livecontainer")), None) or next(
+            (e.bundle_id for e in install.installed() if e.build == catalog.LIVECONTAINER
+             or e.original_id.startswith("com.kdt.livecontainer")), None)
+        if lc is None:
+            raise Failure("LiveContainer isn't on this iPhone: install it from the Install tab first.")
+        afc = services.app_container(s, lc, False)
+        try:
+            try:
+                prefs = afc.read_file("/Library/Preferences/%s.plist" % lc, 4 << 20)
+            except services.ServiceError:
+                prefs = b""
+        finally:
+            afc.close()
+        if not prefs:
+            return []
+        d = plistlib.loads(prefs)
+        listed = d.get("LCAltStoreSourceURLs") if isinstance(d, dict) else None
+        return [u for u in listed if isinstance(u, str)] if isinstance(listed, list) else []
+
+    def lc_install(self, key, index):
+        """Install to LiveContainer, for an app from a source (BariStore's): an
+        app from one of the user's sources goes through LiveContainer's own
+        Sources, which get that source when they don't list it yet
+        (livecontainer://source?url=) and show its apps, this one installed
+        from there with a tap. Otherwise LiveContainer downloads the IPA
+        itself (livecontainer://install?url=). iOS lets an app open only one
+        other app at a time, so both can't be sent."""
+        with self.lock:
+            app = next((a for a in self.i["catalog"] if a["key"] == key), None)
+            if app is None:
+                raise Failure("That app is no longer listed.")
+            if not 0 <= index < len(app["versions"]):
+                raise Failure("That version is no longer listed.")
+            v = dict(app["versions"][index])
+        source = next((x for x in sources.sources() if x["url"] == v.get("source_url")), None)
+        if source:
+            self.status("Checking LiveContainer's sources")
+            try:
+                listed = self.lc_sources()
+                if not any(u.rstrip("/") == source["url"].rstrip("/") for u in listed):
+                    self.status("Opening LiveContainer")
+                    self.open_livecontainer("livecontainer://source?url=" + percent_encode(source["url"]))
+                    return "LiveContainer has %s in its Sources now and shows its apps: tap %s there to install it." % (
+                        source["name"], app["name"])
+            except Failure:
+                raise
+            except Exception as e:
+                log("livecontainer: its sources can't be read (%s); installing %s directly" % (e, app["name"]))
+        self.status("Opening LiveContainer")
+        self.open_livecontainer("livecontainer://install?url=" + percent_encode(v["url"]))
+        return "LiveContainer downloads and installs %s." % app["name"]
+
+    def lc_install_local(self):
+        """Install to LiveContainer, for the IPA picked on the Install tab
+        (BariStore's): siboot X hands the file to LiveContainer from its own
+        address (one made for this one file) and stays until it was all sent;
+        the page's Picture in Picture keeps a-Shell running behind
+        LiveContainer meanwhile."""
+        from . import web
+        with self.lock:
+            custom = dict(self.i["custom"]) if self.i["custom"] else None
+        if custom is None or not os.path.isfile(custom["path"]):
+            raise Failure("Choose an IPA first.")
+        share = web.Share(custom["path"])
+        name = custom["name"] or "the app"
+        try:
+            self.status("Opening LiveContainer")
+            self.open_livecontainer("livecontainer://install?url=" + percent_encode(share.url()))
+            self.status("Waiting for LiveContainer to ask for %s" % name)
+            last_sent, last_at = 0, time.monotonic()
+            while not share.done():
+                time.sleep(0.5)
+                self.check_cancel()
+                sent, size = share.sent(), share.size
+                if sent != last_sent:
+                    last_sent, last_at = sent, time.monotonic()
+                    self.progress("LiveContainer is receiving %s: %d of %d MB" % (name, sent // 1000000, size // 1000000),
+                                  sent * 100 // max(size, 1))
+                elif time.monotonic() - last_at > (120 if sent == 0 else 60):
+                    raise Failure("LiveContainer didn't ask for the app. Open LiveContainer, then try again."
+                                  if sent == 0 else "LiveContainer stopped receiving the app. Try again.")
+        finally:
+            share.close()
+        log("livecontainer: %s sent (%d MB)" % (name, share.size // 1000000))
+        return "LiveContainer received %s and installs it now." % name
+
     # --- Updates (BariStore's My Apps › Updates) ------------------------------------------------------
 
     def updates(self):

@@ -192,6 +192,9 @@ class Handler(BaseHTTPRequestHandler):
         return self.rfile.read(n) if n else b""
 
     def do_GET(self):
+        if self.path.startswith("/share/") and (self.headers.get("Host") or "").startswith(("127.0.0.1:",
+                                                                                            "localhost:")):
+            return self._share(self.path[len("/share/"):])
         r = self._route()
         if r is None:
             return
@@ -235,6 +238,34 @@ class Handler(BaseHTTPRequestHandler):
             text = state.read_text("sibootx.log")
             return self._send(200, "".join(l + "\n" for l in text.splitlines()[-400:]), "text/plain; charset=utf-8")
         self._send(404)
+
+    def _share(self, rest):
+        """A share's address answered with the file, a mebibyte at a time."""
+        with Share.lock:
+            share = Share.shares.get(rest.split("/", 1)[0])
+        if share is None:
+            return self._send(404)
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(share.size))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            done = 0
+            share.bytes = 0
+            with open(share.path, "rb") as f:
+                while done < share.size:
+                    piece = f.read(1 << 20)
+                    if not piece:
+                        break
+                    self.wfile.write(piece)
+                    done += len(piece)
+                    share.bytes = done
+            self.wfile.flush()
+            if done == share.size:
+                share.whole = True
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, socket.timeout, TimeoutError):
+            pass
 
     def do_POST(self):
         r = self._route()
@@ -311,6 +342,38 @@ class Handler(BaseHTTPRequestHandler):
             return {"ok": False, "message": str(e)}
 
 
+class Share:
+    """A file handed to another app on this iPhone by address (Install to
+    LiveContainer: LiveContainer downloads it like any other IPA), as
+    BariStore's. Served at /share/<128-bit random>/<file name> to whoever
+    asks 127.0.0.1 for it, without the page's key, until closed."""
+
+    shares = {}
+    lock = threading.Lock()
+    port = 0
+
+    def __init__(self, path):
+        self.path, self.size = path, os.path.getsize(path)
+        self.id = os.urandom(16).hex()
+        self.name = os.path.basename(path).replace(" ", "-")
+        self.bytes, self.whole = 0, False
+        with Share.lock:
+            Share.shares[self.id] = self
+
+    def url(self):
+        return "http://127.0.0.1:%d/share/%s/%s" % (Share.port, self.id, urllib.parse.quote(self.name))
+
+    def sent(self):
+        return self.bytes
+
+    def done(self):
+        return self.whole
+
+    def close(self):
+        with Share.lock:
+            Share.shares.pop(self.id, None)
+
+
 class Web:
     """The page's server at 127.0.0.1:`port`, under `key`."""
 
@@ -320,6 +383,7 @@ class Web:
         self.app, self.port, self.key, self.quit = app, port, key, on_quit
         self.server = None
         self.stopped = threading.Event()
+        Share.port = port
 
     def start(self):
         """Raises OSError when the port can't be taken."""
@@ -529,6 +593,12 @@ def action(app, r, web):
             return {"ok": ashell.copy(_s(r, "text"))}
         if a == "save_file":
             return {"ok": True, "message": save_file(_s(r, "name"), _s(r, "data"))}
+        if a == "lc_install":
+            key, index, title = _s(r, "key"), _index(r, "index") or 0, _s(r, "name")
+            return task("lc", "%s to LiveContainer" % title, lambda x: x.lc_install(key, index))
+        if a == "lc_install_local":
+            title = _s(r, "name")
+            return task("lc", "%s to LiveContainer" % title, lambda x: x.lc_install_local())
         if a == "update_app":
             bid, title = _s(r, "bundle_id"), _s(r, "name")
             return task("apps", "Updating %s" % title, lambda x: x.update_app(bid))
