@@ -37,6 +37,7 @@ mod state;
 mod update;
 mod web;
 
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -52,6 +53,10 @@ static ALLOCATOR: rootshell::Nudging = rootshell::Nudging;
 pub const COLUMNS: usize = 34;
 
 const USAGE: &str = "sibootx          open siboot X
+sibootx refresh  refresh apps
+sibootx openjit APP
+                 open APP with JIT
+                 (its bundle id)
 sibootx update   update siboot X
 sibootx log      print the log
 sibootx --version";
@@ -61,6 +66,10 @@ enum Command {
     Open,
     Update,
     Log,
+    /// `sibootx refresh`: every app refreshed, without the page.
+    Refresh,
+    /// `sibootx openjit APP [script]`: an app opened with JIT.
+    OpenJit { app: String, script: Option<String> },
     Version,
     Help,
     /// The install line's step (install.sh): the `sibootx` command.
@@ -76,6 +85,12 @@ fn parse(args: &[String]) -> Result<Command, String> {
         [] => Ok(Command::Open),
         ["update"] => Ok(Command::Update),
         ["log"] => Ok(Command::Log),
+        ["refresh"] => Ok(Command::Refresh),
+        ["openjit", app] => Ok(Command::OpenJit { app: app.to_string(), script: None }),
+        ["openjit", app, script] if device::jit::SCRIPTS.contains(script) =>
+            Ok(Command::OpenJit { app: app.to_string(), script: Some(script.to_string()) }),
+        ["openjit", ..] => Err("openjit takes an app's bundle id, and a script \
+                               (detach, universal, legacy, geode or macios)".into()),
         ["install"] => Ok(Command::Install),
         ["-V" | "--version"] => Ok(Command::Version),
         ["-h" | "--help" | "help"] => Ok(Command::Help),
@@ -132,6 +147,49 @@ fn main() -> ExitCode {
             set_up_command();
             ExitCode::SUCCESS
         }
+        Ok(Command::Refresh) => rt::block_on(async {
+            match Running::load() {
+                Some(r) if answers(&r).await => follow_there(&r, json!({"action": "refresh"}), "Can't refresh").await,
+                _ => {
+                    logf!("siboot X {} refreshing all apps, without the page", env!("CARGO_PKG_VERSION"));
+                    #[cfg(feature = "ish")]
+                    rootshell::keepalive::start();
+                    let app = app::App::new();
+                    if app.spawn_task("apps", "Refreshing", |a| async move { a.refresh(None).await }).is_err() {
+                        say("Can't refresh: siboot X is busy.");
+                        return ExitCode::from(1);
+                    }
+                    follow_here(&app, "Can't refresh").await
+                }
+            }
+        }),
+        Ok(Command::OpenJit { app: name, script }) => rt::block_on(async move {
+            let (bundle_id, shown) = app::jit_target(&name);
+            let failing = format!("Can't open {shown} with JIT");
+            if let Some(r) = Running::load() {
+                if answers(&r).await {
+                    let request = json!({"action": "jit", "bundle_id": bundle_id, "name": shown,
+                                         "script": script.clone().unwrap_or_default()});
+                    return follow_there(&r, request, &failing).await;
+                }
+            }
+            #[cfg(feature = "ish")]
+            rootshell::keepalive::start();
+            let app = app::App::new();
+            let title = format!("JIT for {shown}");
+            let (id, shown2) = (bundle_id.clone(), shown.clone());
+            if app.spawn_task("jit", &title, move |a| async move { a.enable_jit(&id, &shown2, script).await }).is_err() {
+                say(&format!("{failing}: siboot X is busy."));
+                return ExitCode::from(1);
+            }
+            let code = follow_here(&app, &failing).await;
+            // An app that is served (an emulator's JIT requests) is served
+            // until it lets go or quits, before the command ends.
+            while device::jit::serving() > 0 {
+                rt::time::sleep(Duration::from_millis(500)).await;
+            }
+            code
+        }),
         Ok(Command::Update) => rt::block_on(async {
             match update::run(&|line| say(&line)).await {
                 Ok(msg) => {
@@ -183,6 +241,96 @@ impl Running {
 
     fn url(&self) -> String {
         format!("http://127.0.0.1:{}/{}/", self.port, self.key)
+    }
+}
+
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The answer of a task the command followed, in one plain line (a
+/// Shortcut gets the command's output, as BariStore's).
+fn ended(task: &serde_json::Value, failing: &str, asked: Option<&str>) -> ExitCode {
+    let error = one_line(task["error"].as_str().unwrap_or(""));
+    if let Some(q) = asked {
+        say(&format!("{failing}: {q} needs an answer on siboot X's page. Open siboot X and try there."));
+        ExitCode::from(1)
+    } else if !error.is_empty() {
+        let mut c = error.chars();
+        let first = c.next().map(|f| f.to_lowercase().collect::<String>()).unwrap_or_default();
+        say(&format!("{failing}: {first}{}", c.as_str()));
+        ExitCode::from(1)
+    } else {
+        let result = one_line(task["result"].as_str().unwrap_or(""));
+        say(if result.is_empty() { "Done." } else { &result });
+        ExitCode::SUCCESS
+    }
+}
+
+/// A task of a siboot X without the page (none ran): its answer. A question
+/// it asks (a certificate to revoke, a download to confirm) needs the page:
+/// it's answered with Cancel and said.
+async fn follow_here(app: &app::App, failing: &str) -> ExitCode {
+    let mut asked: Option<String> = None;
+    loop {
+        rt::time::sleep(Duration::from_millis(300)).await;
+        let snapshot = app.snapshot();
+        if let Some(q) = snapshot["question"].as_object() {
+            asked = Some(q.get("title").and_then(|t| t.as_str()).filter(|t| !t.is_empty()).unwrap_or("A question").to_string());
+            if let Some(id) = q.get("id").and_then(|i| i.as_u64()) {
+                app.answer(id, None);
+            }
+        }
+        let task = &snapshot["task"];
+        if task.is_object() && task["running"] == false {
+            return ended(task, failing, asked.as_deref());
+        }
+    }
+}
+
+/// A task of the running siboot X: started there, its answer here; its page
+/// shows a question it asks.
+async fn follow_there(r: &Running, request: serde_json::Value, failing: &str) -> ExitCode {
+    let client = http::Client::builder().timeout(Duration::from_secs(8)).fresh_connections().build();
+    let get = |path: &str| {
+        let (client, url) = (client.clone(), format!("{}{path}", r.url()));
+        async move {
+            client.get(url).send().await.ok()?.json::<serde_json::Value>().await.ok()
+        }
+    };
+    if get("api/ping").await.is_some_and(|p| p["busy"] == true) {
+        say(&format!("{failing}: siboot X is busy with something else."));
+        return ExitCode::from(1);
+    }
+    let started = async {
+        client.post(format!("{}api/action", r.url())).json(&request).send().await.ok()?
+            .json::<serde_json::Value>().await.ok()
+    }.await;
+    if started.as_ref().map(|s| s["ok"] == true) != Some(true) {
+        let why = started.as_ref().and_then(|s| s["message"].as_str()).unwrap_or("siboot X didn't answer").to_string();
+        say(&format!("{failing}: {why}"));
+        return ExitCode::from(1);
+    }
+    let (mut lost, mut shown) = (0, false);
+    loop {
+        rt::time::sleep(Duration::from_millis(500)).await;
+        let Some(snapshot) = get("api/state").await else {
+            lost += 1;
+            if lost == 10 {
+                say(&format!("{failing}: siboot X stopped answering."));
+                return ExitCode::from(1);
+            }
+            continue;
+        };
+        lost = 0;
+        if snapshot["question"].is_object() && !shown {
+            shown = true;
+            open_page(&r.url());
+        }
+        let task = &snapshot["task"];
+        if task.is_object() && task["running"] == false {
+            return ended(task, failing, None);
+        }
     }
 }
 
@@ -503,7 +651,11 @@ mod tests {
         assert_eq!(parse(&line("log")).unwrap(), Command::Log);
         assert_eq!(parse(&line("verify bin/x.wasm ABC")).unwrap(),
                    Command::Verify { file: "bin/x.wasm".into(), sha256: "abc".into() });
-        for bad in ["check", "log now", "pair", "verify x"] {
+        assert_eq!(parse(&line("refresh")).unwrap(), Command::Refresh);
+        assert_eq!(parse(&line("openjit com.a.b")).unwrap(), Command::OpenJit { app: "com.a.b".into(), script: None });
+        assert_eq!(parse(&line("openjit com.a.b geode")).unwrap(),
+                   Command::OpenJit { app: "com.a.b".into(), script: Some("geode".into()) });
+        for bad in ["check", "log now", "pair", "verify x", "openjit", "openjit a nonsense", "refresh all"] {
             assert!(parse(&line(bad)).is_err(), "{bad}");
         }
     }

@@ -9,8 +9,10 @@
 //! 3. debugserver (`com.apple.internal.dt.remote.debugproxy`, there once the
 //!    image is installed) attaches. Apps that ask for JIT pages the iOS 26
 //!    way (`brk #0xf00d`, StikDebug's universal.js, or the older `brk #0x69`,
-//!    legacy.js) are served until they detach; any other app is detached
-//!    at once, which is all JIT needed before iOS 26.
+//!    legacy.js, Geode.js, maciOS.js) are served on a tunnel of their own,
+//!    with the device's heartbeat answered, until they let go; without TXM
+//!    (before iOS 26, older iPhones) the app is detached at once, which is
+//!    all JIT needs there (BariStore 1.3.3, as StikDebug).
 //!
 //! Protocols read from jkcoxson/idevice (MIT): cryptexd, tss, core_device
 //! app_service, debug_proxy. Script behaviour from StikDebug (AGPL), not code.
@@ -400,62 +402,172 @@ async fn prepare_region(gdb: &mut Gdb, start: u64, size: u64) -> Result<(), Stri
     Ok(())
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Script {
-    /// Attach and detach: JIT before iOS 26.
-    Detach,
-    /// universal.js: brk #0xf00d commands until the app detaches.
-    Universal,
-    /// legacy.js: one brk #0x69 region request, then detach.
-    Legacy,
-}
-
-fn script_for(name: &str) -> Script {
-    if UNIVERSAL.contains(&name) {
-        Script::Universal
-    } else if LEGACY.contains(&name) {
-        Script::Legacy
-    } else {
-        Script::Detach
+/// Geode's `brk #0x70`: `size` bytes copied from `src` to `dest` in the
+/// app's memory, 16 KiB at a time (Geode.js).
+async fn copy_memory(gdb: &mut Gdb, dest: u64, src: u64, size: u64) -> Result<(), String> {
+    if size > 0x40_0000 {
+        logf!("jit: a copy of {size} bytes asked for: too big, skipped");
+        return Ok(());
     }
+    let mut at = 0;
+    while at < size {
+        let n = (size - at).min(0x4000);
+        let data = gdb.command(&format!("m{:x},{n:x}", src + at)).await?;
+        if data.is_empty() || data.starts_with('E')
+            || gdb.command(&format!("M{:x},{n:x}:{data}", dest + at)).await? != "OK" {
+            logf!("jit: the copy stopped at {at:#x}");
+            return Ok(());
+        }
+        at += n;
+    }
+    Ok(())
 }
 
-/// Serves the app's JIT requests until it detaches (or for the one legacy one).
-async fn serve(gdb: &mut Gdb, script: Script) -> Result<(), String> {
-    let mut served = 0;
+// StikDebug's scripts (StikDebug/Scripts, read 2026-12-03) and "attach only".
+pub const DETACH: &str = "detach";
+pub const UNIVERSAL_JS: &str = "universal";
+pub const LEGACY_JS: &str = "legacy";
+pub const GEODE_JS: &str = "geode";
+pub const MACIOS_JS: &str = "macios";
+pub const SCRIPTS: [&str; 5] = [DETACH, UNIVERSAL_JS, LEGACY_JS, GEODE_JS, MACIOS_JS];
+/// The apps StikDebug gives each script (AutoScriptAssignments.swift, the
+/// same day), by their name on the device.
+const ASSIGNED: [(&str, &[&str]); 4] = [
+    (UNIVERSAL_JS, &UNIVERSAL),
+    (GEODE_JS, &["Geode"]),
+    (LEGACY_JS, &LEGACY),
+    (MACIOS_JS, &["maciOS"]),
+];
+/// LiveContainer runs its apps in its own process: they ask through it,
+/// legacy ones and universal ones alike (StikDebug serves it with the script
+/// the user gave the app inside LiveContainer, which siboot X cannot see).
+/// Its copies too: com.kdt.LiveContainer2, 3 (compared without case).
+const SERVED_HOSTS: [&str; 1] = ["com.kdt.livecontainer"];
+// The requests: `brk #0xf00d` with a command in x16 (universal.js), `brk
+// #0x69` for one region (legacy.js, maciOS.js, Geode.js), `brk #0x68` with
+// a script for StikDebug's JavaScript engine, Geode's `brk #0x70` (copy) and
+// `brk #0x71` (let go).
+const UNIVERSAL_BRK: u32 = 0xF00D;
+const LEGACY_BRK: u32 = 0x69;
+const SCRIPT_BRK: u32 = 0x68;
+const COPY_BRK: u32 = 0x70;
+const LET_GO_BRK: u32 = 0x71;
+
+/// A name compared without case and accents ("MeloCafé" is "melocafe").
+fn plain(name: &str) -> String {
+    name.trim().chars().map(|c| match c {
+        'à' | 'á' | 'â' | 'ä' | 'ã' | 'å' => 'a', 'è' | 'é' | 'ê' | 'ë' => 'e', 'ì' | 'í' | 'î' | 'ï' => 'i',
+        'ò' | 'ó' | 'ô' | 'ö' | 'õ' => 'o', 'ù' | 'ú' | 'û' | 'ü' => 'u', 'ç' => 'c', 'ñ' => 'n',
+        'À' | 'Á' | 'Â' | 'Ä' | 'Ã' | 'Å' => 'a', 'È' | 'É' | 'Ê' | 'Ë' => 'e', 'Ì' | 'Í' | 'Î' | 'Ï' => 'i',
+        'Ò' | 'Ó' | 'Ô' | 'Ö' | 'Õ' => 'o', 'Ù' | 'Ú' | 'Û' | 'Ü' => 'u', 'Ç' => 'c', 'Ñ' => 'n',
+        c => c,
+    }).flat_map(char::to_lowercase).collect()
+}
+
+/// Whether the device has TXM, which makes executable memory only through
+/// a debugger that answers the app's requests (plain attach and detach is
+/// enough without it): StikDebug's rule (ProcessInfo+TXM.swift), from the
+/// device's model and iOS (RSD's ProductType and OSVersion). From iOS 27
+/// every device but iPad8,11 and iPad8,12; on iOS 26 an iPhone from 14,2 and
+/// an iPad from 14,5 (its numbers read as StikDebug does: 14,10 is 14.1);
+/// before iOS 26 none.
+pub fn has_txm(product: &str, os: &str) -> bool {
+    let Some(major) = os.split('.').next().and_then(|m| m.trim().parse::<u32>().ok()) else { return false };
+    if major >= 27 {
+        return !matches!(product, "iPad8,11" | "iPad8,12");
+    }
+    let (kind, rest) = if let Some(r) = product.strip_prefix("iPhone") { ("iPhone", r) }
+                       else if let Some(r) = product.strip_prefix("iPad") { ("iPad", r) }
+                       else { return false };
+    let Some((a, b)) = rest.split_once(',') else { return false };
+    let (Ok(a), Ok(b)) = (a.parse::<u32>(), b.parse::<u32>()) else { return false };
+    if major < 26 {
+        return false;
+    }
+    let version = a as f64 + b as f64 / 10f64.powi(b.to_string().len() as i32);
+    version >= if kind == "iPad" { 14.5 } else { 14.2 }
+}
+
+/// The script for an app: the user's (`chosen`), else StikDebug's choice:
+/// none without TXM, its lists by name, LiveContainer served; for apps it
+/// does not list, what siboot X found in the app's code when it signed it
+/// (`requests`, codesign::jit_requests), so that any app made to ask is
+/// answered; else attach only. `facts` (ProductType, OSVersion) None: no
+/// connection yet, as with TXM.
+pub fn choose(name: &str, bundle_id: &str, requests: &[String], facts: Option<(&str, &str)>, chosen: Option<&str>)
+    -> &'static str
+{
+    if let Some(c) = chosen.and_then(|c| SCRIPTS.iter().find(|s| **s == c)) {
+        return c;
+    }
+    if let Some((product, os)) = facts {
+        if !has_txm(product, os) {
+            return DETACH;
+        }
+    }
+    let lower = bundle_id.to_lowercase();
+    if SERVED_HOSTS.iter().any(|h| lower.starts_with(h)) {
+        return UNIVERSAL_JS;
+    }
+    let name = plain(name);
+    for (script, names) in ASSIGNED {
+        if names.iter().any(|n| plain(n) == name) {
+            return script;
+        }
+    }
+    [UNIVERSAL_JS, LEGACY_JS].into_iter().find(|s| requests.iter().any(|r| r == s)).unwrap_or(DETACH)
+}
+
+/// How serving ended.
+#[derive(Debug, PartialEq, Eq)]
+enum Served {
+    Detached,
+    /// The app quit meanwhile.
+    Ended,
+}
+
+/// Answers the app's JIT requests until `script` lets go. Every script
+/// answers a universal and a legacy request alike (an app's universal
+/// request under legacy.js, a legacy app inside LiveContainer); what
+/// differs is when it lets go, as StikDebug's scripts do: universal.js when
+/// the app says so (and, as legacy.js, after a legacy request that came
+/// first), legacy.js after one legacy request, maciOS.js after three,
+/// Geode.js when Geode says so. Anything else that stops the app goes back
+/// to it, as without a debugger (a brk of its own included: kept, it would
+/// trap again at once, forever).
+async fn serve(gdb: &mut Gdb, script: &str) -> Result<Served, String> {
+    let mut left: Option<u32> = match script { LEGACY_JS => Some(1), MACIOS_JS => Some(3), _ => None };
+    let mut universal = false;
+    let mut stop = gdb.command("c").await?;
     loop {
-        let stop = gdb.command("c").await?;
         let (Some(tid), Some(pc)) = (thread_of(&stop).map(str::to_string), register(&stop, "20")) else {
             if stop.starts_with('W') || stop.starts_with('X') {
-                return Err("the app quit".into());
+                return Ok(Served::Ended);
             }
+            stop = gdb.command("c").await?;
             continue;
         };
         let word = gdb.command(&format!("m{pc:x},4")).await?;
         let insn = u32::from_le_bytes(hex::decode(word.get(..8).unwrap_or("")).ok()
             .and_then(|b| b.try_into().ok()).unwrap_or([0; 4]));
-        if insn & 0xFFE0_001F != 0xD420_0000 {
-            // Not a brk: hand the signal back to the app.
-            if let Some(sig) = stop.get(1..3) {
-                let _ = gdb.command(&format!("vCont;S{sig}:{tid}")).await;
-            }
+        let immediate = (insn >> 5) & 0xFFFF;
+        let ours = matches!(immediate, UNIVERSAL_BRK | LEGACY_BRK | SCRIPT_BRK)
+            || (script == GEODE_JS && matches!(immediate, COPY_BRK | LET_GO_BRK));
+        if insn & 0xFFE0_001F != 0xD420_0000 || !ours {
+            // The stop's own reply is the next stop: none is lost (a signal
+            // sent to a thread included).
+            stop = gdb.command(&format!("vCont;S{}:{tid}", stop.get(1..3).unwrap_or("00"))).await?;
             continue;
         }
-        let immediate = (insn >> 5) & 0xFFFF;
-        let (x0, x1, x16) = (register(&stop, "00").unwrap_or(0), register(&stop, "01").unwrap_or(0),
-                             register(&stop, "10").unwrap_or(0));
+        let r = |n: &str| register(&stop, n).unwrap_or(0);
+        let (x0, x1, x2, x16) = (r("00"), r("01"), r("02"), r("10"));
         // Moves the thread past the brk.
-        let skip = format!("P20={};thread:{tid};", le_hex(pc + 4));
-        match (script, immediate) {
-            (Script::Legacy, 0x69) => {
-                prepare_region(gdb, x0, x1).await?;
-                gdb.command(&skip).await?;
-                return Ok(());
-            }
-            (Script::Universal, 0xF00D) => {
-                gdb.command(&skip).await?;
+        gdb.command(&format!("P20={};thread:{tid};", le_hex(pc + 4))).await?;
+        match immediate {
+            UNIVERSAL_BRK => {
+                universal = true;
                 match x16 {
-                    0 => return Ok(()),
+                    0 => return Ok(Served::Detached),
                     1 if x0 != 0 || x1 != 0 => {
                         let mut page = x0;
                         if page == 0 {
@@ -464,33 +576,84 @@ async fn serve(gdb: &mut Gdb, script: Script) -> Result<(), String> {
                         }
                         prepare_region(gdb, page, x1).await?;
                         gdb.command(&format!("P0={};thread:{tid};", le_hex(page))).await?;
-                        served += 1;
-                        logf!("jit: region {served} ready at {page:#x} ({x1} bytes)");
+                        logf!("jit: region ready at {page:#x} ({x1} bytes)");
                     }
-                    other => logf!("jit: command {other} is not supported (needs StikDebug's script engine)"),
+                    1 => {}
+                    2 => logf!("jit: the app sent a script for StikDebug's script engine: not run"),
+                    other => logf!("jit: command {other} is unknown"),
                 }
             }
-            (Script::Universal, 0x69) => {
-                gdb.command(&skip).await?;
-                gdb.command(&format!("P0={};thread:{tid};", le_hex(0xE000_0069))).await?;
+            LEGACY_BRK => {
+                let size = if x1 == 0 && script == GEODE_JS { 0x10000 } else { x1 };
+                prepare_region(gdb, x0, size).await?;
+                logf!("jit: legacy region ready at {x0:#x} ({size} bytes)");
+                if let Some(n) = left.as_mut() {
+                    *n -= 1;
+                    if *n == 0 {
+                        return Ok(Served::Detached);
+                    }
+                } else if script == UNIVERSAL_JS && !universal {
+                    return Ok(Served::Detached);
+                }
             }
-            _ => {}
+            SCRIPT_BRK => logf!("jit: the app sent a script for StikDebug's script engine: not run"),
+            COPY_BRK => copy_memory(gdb, x0, x1, x2).await?,
+            _ => return Ok(Served::Detached),
         }
+        stop = gdb.command("c").await?;
     }
 }
 
-/// Enables JIT for `bundle_id` (`name` is its display name) and starts it.
-pub async fn enable(session: &Session, bundle_id: &str, name: &str, progress: &dyn Fn(String))
-    -> Result<String, String>
-{
-    let script = script_for(name);
+static SERVING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// How many apps siboot X serves now (`sibootx openjit` waits for them
+/// before it ends).
+pub fn serving() -> usize {
+    SERVING.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Serves on the app's own tunnel (`own`), with what StikDebug keeps for a
+/// debug session: the device's heartbeat answered.
+async fn serve_on(own: std::sync::Arc<Session>, mut gdb: Gdb, script: &'static str, name: String) {
+    let beat = {
+        let own = own.clone();
+        crate::rt::spawn(async move {
+            if let Err(e) = super::services::heartbeat(&own).await {
+                logf!("jit: heartbeat: {e}");
+            }
+        })
+    };
+    match serve(&mut gdb, script).await {
+        Ok(how) => {
+            if how != Served::Ended {
+                let _ = crate::rt::time::timeout(Duration::from_secs(20), gdb.command("D")).await;
+            }
+            logf!("jit: {name} {}", if how == Served::Ended { "ended" } else { "detached" });
+        }
+        // The tunnel went (iSH stopped, the device locked and slept): the app
+        // runs on with what it was given.
+        Err(e) => logf!("jit: serving {name} ended: {e}"),
+    }
+    beat.abort();
+    SERVING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Enables JIT for `bundle_id` (`name`: its display name) with `script`
+/// (`choose`) and starts it. A served app is served on a task of its own and
+/// its own tunnel (`own`, as StikDebug's debug sessions have): siboot X's
+/// tasks may close theirs meanwhile. The task ends once the app runs.
+pub async fn enable(session: &Session, own: Option<std::sync::Arc<Session>>, bundle_id: &str, name: &str,
+                    script: &'static str, progress: &dyn Fn(String)) -> Result<String, String> {
+    logf!("jit: {bundle_id} with {script}");
+    let served = script != DETACH;
+    let on: &Session = own.as_deref().unwrap_or(session);
     progress(format!("Starting {name}"));
     // An app that is only attached and detached starts running: one started
     // stopped stayed frozen after the detach (owner: JITProbe hung).
-    let pid = launch(session, bundle_id, script != Script::Detach).await?;
+    let pid = launch(on, bundle_id, served).await?;
     logf!("jit: {bundle_id} launched as pid {pid}");
     progress("Attaching the debugger".into());
-    let mut gdb = Gdb { conn: session.connect(&[DEBUG_PROXY]).await?, ack: true };
+    let mut gdb = Gdb { conn: on.connect(&[DEBUG_PROXY]).await?, ack: true };
     let step = Duration::from_secs(20);
     let attach = crate::rt::time::timeout(step, async {
         gdb.send_raw(b"++").await?;
@@ -502,18 +665,19 @@ pub async fn enable(session: &Session, bundle_id: &str, name: &str, progress: &d
     if attach.starts_with('E') {
         return Err(format!("debugserver could not attach ({attach})."));
     }
-    if script != Script::Detach {
-        progress(format!("{name} is running; serving its JIT requests"));
-        serve(&mut gdb, script).await?;
+    match own.filter(|_| served) {
+        None => {
+            // All JIT takes without TXM (StikDebug runs no script there): the
+            // app is marked as debugged and makes its pages itself.
+            let _ = crate::rt::time::timeout(step, gdb.command("D")).await;
+            Ok(format!("{name} started with JIT."))
+        }
+        Some(own) => {
+            SERVING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            crate::rt::spawn(serve_on(own, gdb, script, name.to_string()));
+            Ok(format!("{name} started with JIT. Keep {} open in the background.", crate::rootshell::HOST))
+        }
     }
-    let _ = crate::rt::time::timeout(step, gdb.command("D")).await;
-    if script == Script::Detach {
-        // Attach and detach is all JIT took before iOS 26. On iPhones with
-        // TXM it only marks the app as debugged: memory becomes executable
-        // only through the brk requests apps made for iOS 26 send.
-        return Ok(format!("{name} started with JIT."));
-    }
-    Ok(format!("JIT is on for {name}."))
 }
 
 #[cfg(test)]
@@ -533,8 +697,33 @@ mod tests {
 
     #[test]
     fn scripts_follow_stikdebug_assignments() {
-        assert!(script_for("MeloNX") == Script::Universal);
-        assert!(script_for("UTM") == Script::Legacy);
-        assert!(script_for("Delta") == Script::Detach);
+        let txm = Some(("iPhone17,1", "26.1"));
+        assert_eq!(choose("MeloNX", "a.b", &[], txm, None), UNIVERSAL_JS);
+        assert_eq!(choose("MeloCafé", "a.b", &[], txm, None), UNIVERSAL_JS);
+        assert_eq!(choose("UTM", "a.b", &[], txm, None), LEGACY_JS);
+        assert_eq!(choose("Geode", "a.b", &[], txm, None), GEODE_JS);
+        assert_eq!(choose("maciOS", "a.b", &[], txm, None), MACIOS_JS);
+        assert_eq!(choose("Delta", "a.b", &[], txm, None), DETACH);
+        assert_eq!(choose("Delta", "a.b", &["legacy".into()], txm, None), LEGACY_JS);
+        assert_eq!(choose("Delta", "a.b", &["legacy".into(), "universal".into()], None, None), UNIVERSAL_JS);
+        assert_eq!(choose("X", "com.kdt.LiveContainer2.T", &[], txm, None), UNIVERSAL_JS);
+        // Without TXM, attach and detach is all it takes.
+        assert_eq!(choose("MeloNX", "a.b", &[], Some(("iPhone12,1", "26.1")), None), DETACH);
+        assert_eq!(choose("MeloNX", "a.b", &[], Some(("iPhone17,1", "18.5")), None), DETACH);
+        assert_eq!(choose("Delta", "a.b", &[], txm, Some("geode")), GEODE_JS);
+        assert_eq!(choose("Delta", "a.b", &[], txm, Some("nonsense")), DETACH);
+    }
+
+    #[test]
+    fn txm_as_stikdebug_reads_it() {
+        assert!(has_txm("iPhone14,2", "26.0"));
+        assert!(!has_txm("iPhone14,10", "26.0")); // 14.1
+        assert!(!has_txm("iPhone13,4", "26.2"));
+        assert!(has_txm("iPad14,5", "26.0"));
+        assert!(!has_txm("iPad14,3", "26.0"));
+        assert!(has_txm("iPhone11,2", "27.0"));
+        assert!(!has_txm("iPad8,11", "27.1"));
+        assert!(!has_txm("iPhone17,1", "18.6"));
+        assert!(!has_txm("iPhone17,1", ""));
     }
 }

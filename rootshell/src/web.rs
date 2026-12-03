@@ -218,7 +218,7 @@ async fn handle(mut stream: TcpStream, app: App) -> std::io::Result<()> {
             stream.write_all(head.as_bytes()).await
         }
         ("GET", "/api/state") => json_reply(&mut stream, &app.snapshot()).await,
-        ("GET", "/api/ping") => json_reply(&mut stream, &json!({"siboot X": true, "boot": crate::app::boot_id()})).await,
+        ("GET", "/api/ping") => json_reply(&mut stream, &json!({"siboot X": true, "boot": crate::app::boot_id(), "busy": app.busy()})).await,
         ("GET", "/api/log") => {
             let text = std::fs::read_to_string(crate::state::path("sibootx.log")).unwrap_or_default();
             let tail: String = text.lines().rev().take(400).collect::<Vec<_>>().into_iter().rev()
@@ -378,8 +378,9 @@ async fn action(app: &App, r: &Value) -> Value {
         }
         "jit_apps" => reply(app.spawn_task("jit", "Reading the apps", |app| async move { app.load_jit_apps().await })),
         "jit" => {
-            let (id, name) = (s(r, "bundle_id"), s(r, "name"));
-            reply(app.spawn_task("jit", &format!("JIT for {name}"), move |app| async move { app.enable_jit(&id, &name).await }))
+            let (id, name, script) = (s(r, "bundle_id"), s(r, "name"), s(r, "script"));
+            reply(app.spawn_task("jit", &format!("JIT for {name}"),
+                                 move |app| async move { app.enable_jit(&id, &name, Some(script)).await }))
         }
         "sources_refresh" => {
             app.refresh_catalog();
@@ -422,6 +423,11 @@ async fn action(app: &App, r: &Value) -> Value {
             json!({"ok": true})
         }
         // Settings: the theme, the black background and the install defaults (BariStore's Options).
+        "import_certificate" => {
+            let (data, password) = (s(r, "p12"), s(r, "password"));
+            reply(app.spawn_task("certs", "Importing the certificate",
+                                 move |app| async move { app.import_certificate(&data, &password).await }))
+        }
         "settings" => {
             crate::state::save_settings(r.get("settings").unwrap_or(&Value::Null));
             json!({"ok": true})

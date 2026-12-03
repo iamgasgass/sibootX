@@ -12,6 +12,7 @@ pub const INSTALL: &[&str] = &["com.apple.mobile.installation_proxy.shim.remote"
 pub const HOUSE_ARREST: &[&str] = &["com.apple.mobile.house_arrest.shim.remote"];
 pub const MISAGENT: &[&str] = &["com.apple.misagent.shim.remote"];
 pub const AMFI: &[&str] = &["com.apple.amfi.lockdown.shim.remote"];
+pub const HEARTBEAT: &[&str] = &["com.apple.mobile.heartbeat.shim.remote"];
 
 fn io(e: std::io::Error) -> String {
     e.to_string()
@@ -77,6 +78,24 @@ fn dict(pairs: &[(&str, Value)]) -> Dictionary {
         d.insert((*k).into(), v.clone());
     }
     d
+}
+
+/// Answers the iPhone's heartbeat ("Marco", then "Polo") until the task is
+/// stopped or the iPhone goes to sleep: iOS closes the service connections
+/// of a host that stops answering it (jkcoxson/idevice heartbeat.rs), and
+/// StikDebug keeps it answered for as long as a debug session lasts.
+pub async fn heartbeat(session: &Session) -> Result<(), String> {
+    let mut s = ServiceConn::open(session, HEARTBEAT).await?;
+    loop {
+        let d = s.recv().await?;
+        if d.get("Command").and_then(Value::as_string) == Some("SleepyTime") {
+            crate::logf!("heartbeat: the iPhone goes to sleep");
+            return Ok(());
+        }
+        if d.contains_key("Interval") {
+            s.send(&dict(&[("Command", Value::String("Polo".into()))])).await?;
+        }
+    }
 }
 
 // --- lockdown --------------------------------------------------------------

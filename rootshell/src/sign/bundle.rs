@@ -237,6 +237,26 @@ pub fn peek(path: &std::path::Path) -> Result<Peek, String> {
     Ok(Peek { name, id, version: text("CFBundleShortVersionString") })
 }
 
+/// The kinds of JIT request in the code of the app an IPA holds
+/// (codesign::jit_requests over its executable), for an app signed before
+/// siboot X looked (1.1.2 and older).
+pub fn jit_requests(path: &std::path::Path) -> Result<Vec<String>, String> {
+    let mut zip = zip::ZipArchive::new(open(path)?).map_err(|_| "This file is not an IPA.".to_string())?;
+    let info_name = (0..zip.len()).filter_map(|i| zip.name_for_index(i).map(str::to_string))
+        .find(|n| n.starts_with("Payload/") && n.ends_with(".app/Info.plist") && n.matches('/').count() == 2)
+        .ok_or("This IPA has no app in Payload/.")?;
+    let mut data = Vec::new();
+    zip.by_name(&info_name).map_err(|e| e.to_string())?.read_to_end(&mut data).map_err(|e| e.to_string())?;
+    let info = plist::from_bytes::<Value>(&data).ok().and_then(Value::into_dictionary)
+        .ok_or("The app's Info.plist cannot be read.")?;
+    let exe = info.get("CFBundleExecutable").and_then(Value::as_string).ok_or("The app has no executable.")?;
+    let exe_name = format!("{}{exe}", &info_name[..info_name.len() - "Info.plist".len()]);
+    let mut code = Vec::new();
+    zip.by_name(&exe_name).map_err(|_| "The app's executable is missing.".to_string())?
+        .read_to_end(&mut code).map_err(|e| e.to_string())?;
+    Ok(codesign::jit_requests(&code))
+}
+
 impl Ipa {
     /// Reads the IPA at `path`. Only what signing changes or reads is kept in
     /// memory (Mach-O files, plists, profiles, symlinks); every other file is

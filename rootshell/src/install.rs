@@ -159,6 +159,8 @@ pub struct Prepared {
     pub info: Dictionary,
     pub executable: Vec<u8>,
     pub sidestore_executable: Option<Vec<u8>>,
+    /// The kinds of JIT request found in its code (codesign::jit_requests).
+    pub requests: Vec<String>,
 }
 
 /// The identifier the app gets: its own with the team after it.
@@ -377,10 +379,12 @@ pub async fn sign(ctx: &Context<'_>, shared: &mut Shared, ipa_path: &Path, build
     let info: Dictionary = plist::from_bytes(&read(&format!("{}/Info.plist", main.dir))).unwrap_or_default();
     let sidestore_executable = bundles.iter().find(|b| b.kind == Kind::Framework && b.id == "com.SideStore.SideStore")
         .map(|b| read(&format!("{}/{}", b.dir, b.executable)));
+    let executable = read(&format!("{}/{}", main.dir, main.executable));
+    let requests = crate::sign::codesign::jit_requests(&executable);
     Ok(Prepared {
         ipa: out, bundle_id: main_new, original_id: main.id.clone(), name: main.name.clone(),
         version: main.version.clone(), build, expires, cert_serial: cert.serial.clone(), info,
-        executable: read(&format!("{}/{}", main.dir, main.executable)), sidestore_executable,
+        executable, sidestore_executable, requests,
     })
 }
 
@@ -408,6 +412,7 @@ pub async fn install(session: &Session, prepared: &Prepared, status: &dyn Fn(&st
 
 /// What siboot X remembers about an app it installed, for a refresh.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Installed {
     pub bundle_id: String,
     pub original_id: String,
@@ -422,6 +427,10 @@ pub struct Installed {
     pub cert_serial: String,
     pub expires: u64,
     pub installed_at: u64,
+    /// The kinds of JIT request in its code, and whether it was read
+    /// (apps signed by 1.1.2 and older weren't).
+    pub jit_requests: Vec<String>,
+    pub jit_read: bool,
 }
 
 fn registry() -> PathBuf {

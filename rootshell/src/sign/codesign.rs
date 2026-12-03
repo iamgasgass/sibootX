@@ -464,6 +464,36 @@ fn page_hashes(body: &[u8]) -> Vec<[u8; 32]> {
     }).collect()
 }
 
+/// The JIT requests an app makes of a debugger, as the little-endian words
+/// of their instructions: `brk #0xf00d` (StikDebug's universal.js) and
+/// `brk #0x69` (legacy.js). Found in an app's code when it is signed, they
+/// say how to answer its JIT when StikDebug's lists do not name it
+/// (device/jit.rs).
+pub const JIT_REQUESTS: [([u8; 4], &str); 2] = [([0xa0, 0x01, 0x3e, 0xd4], "universal"), ([0x20, 0x0d, 0x20, 0xd4], "legacy")];
+
+/// The kinds of JIT request in a Mach-O's code (its __TEXT; a fat one's
+/// first slice), sorted.
+pub fn jit_requests(data: &[u8]) -> Vec<String> {
+    let thin = if data.get(..4) == Some(&[0xCA, 0xFE, 0xBA, 0xBE]) && data.len() >= 28 {
+        let be = |o: usize| u32::from_be_bytes(data[o..o + 4].try_into().unwrap()) as usize;
+        let (off, size) = (be(16), be(20));
+        match data.get(off..off.saturating_add(size)) {
+            Some(slice) => slice,
+            None => return Vec::new(),
+        }
+    } else {
+        data
+    };
+    let Ok(mach) = Thin::parse(thin) else { return Vec::new() };
+    let start = mach.text.fileoff as usize;
+    let end = (start + mach.text.filesize as usize).min(thin.len());
+    let code = thin.get(start..end).unwrap_or(&[]);
+    let mut found: Vec<String> = JIT_REQUESTS.iter()
+        .filter(|(word, _)| code.chunks_exact(4).any(|w| w == word)).map(|(_, kind)| kind.to_string()).collect();
+    found.sort();
+    found
+}
+
 /// Signs a thin or fat (32-bit header) Mach-O.
 pub fn sign_macho(data: &[u8], t: &Target, id: &Identity) -> Result<Vec<u8>, String> {
     let magic = u32::from_be_bytes(data.get(..4).ok_or("empty binary")?.try_into().unwrap());

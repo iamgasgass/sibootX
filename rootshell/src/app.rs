@@ -1085,6 +1085,7 @@ impl App {
             channel: serde_json::to_value(choice.channel).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default(),
             ipa: ipa.to_string_lossy().into_owned(), team: team.id.clone(), cert_serial: prepared.cert_serial.clone(),
             expires: prepared.expires, installed_at: install::now(),
+            jit_requests: prepared.requests.clone(), jit_read: true,
         });
         {
             let mut i = lock(&self.inner);
@@ -1157,6 +1158,9 @@ impl App {
     pub async fn refresh(&self, only: Option<String>) -> Result<String, String> {
         let list: Vec<Installed> = install::installed().into_iter()
             .filter(|e| only.as_ref().is_none_or(|b| *b == e.bundle_id)).collect();
+        if list.is_empty() && only.is_none() {
+            return Ok("Nothing to refresh: siboot X hasn't installed an app yet.".into());
+        }
         if list.is_empty() {
             return Err("siboot X didn't install this app, so it has no IPA to sign it again from.".into());
         }
@@ -1204,6 +1208,8 @@ impl App {
                                     app.progress(format!("{stage} {pct}%"), pct);
                                 }).await.map(|()| {
                                     entry.cert_serial = prepared.cert_serial.clone();
+                                    entry.jit_requests = prepared.requests.clone();
+                                    entry.jit_read = true;
                                     prepared.expires
                                 })
                             }
@@ -1279,6 +1285,40 @@ impl App {
         logf!("certs: signing with {} ({}) from now on", cert.name, cert.serial);
         let _ = self.load_certs().await;
         Ok(format!("siboot X now signs with “{}”.", cert.name))
+    }
+
+    /// Tools › Certificates › Import a certificate (BariStore's Options ›
+    /// Apple ID › Certificates › Import): a .p12 exported where it signs
+    /// (siboot X or BariStore on another iPhone or iPad with this Apple ID,
+    /// iLoader X, SideStore…), checked against the team's certificates, then
+    /// signed with from now on once the user says yes: both sign with one
+    /// certificate, and on a free Apple ID neither revokes the other's.
+    pub async fn import_certificate(&self, data_b64: &str, password: &str) -> Result<String, String> {
+        use base64::Engine;
+        let data = base64::engine::general_purpose::STANDARD.decode(data_b64.trim())
+            .map_err(|_| "That file isn't a .p12.".to_string())?;
+        let key = crate::sign::p12::key(&data, password)?;
+        let apple = self.apple().await?;
+        let team = self.team(&apple).await?;
+        self.status("Checking the certificate with Apple");
+        let portal = portal::Portal { gs: &apple.0, account: &apple.1 };
+        let Some(cert) = portal.certificate_with_key(&team.id, &key).await.map_err(|e| e.to_string())? else {
+            return Err("This Apple ID doesn't list that certificate: it belongs to another Apple ID, or it was \
+                        revoked. Export it again where it signs.".into());
+        };
+        if portal::signs_with(&key) {
+            return Ok(format!("siboot X already signs with “{}”.", cert.name));
+        }
+        let message = format!("siboot X will sign with “{}” (…{}), as the app it came from does, so neither revokes \
+                               the other's. Nothing is revoked.", cert.name, &cert.serial[cert.serial.len().saturating_sub(6)..]);
+        if !self.confirm("Sign with this certificate?", &message, "Use it").await {
+            return Err("Nothing changed.".into());
+        }
+        portal::use_key(&key)?;
+        logf!("certs: imported {}; signing with it from now on", cert.serial);
+        let _ = self.load_certs().await;
+        Ok(format!("siboot X signs with “{}” now. Apps installed here with another certificate are signed again at \
+                    their next refresh.", cert.name))
     }
 
     pub async fn revoke(&self, serial: &str) -> Result<String, String> {
@@ -1415,21 +1455,32 @@ impl App {
         if ok.is_empty() { Err(msg.trim().to_string()) } else { Ok(msg) }
     }
 
-    /// Tools › JIT: the apps that can be debugged (get-task-allow).
+    /// Tools › JIT: the apps that can be debugged (get-task-allow), each
+    /// with the script Auto would pick.
     pub async fn load_jit_apps(&self) -> Result<String, String> {
         let s = self.device_for_tool().await?;
         self.status("Reading the apps");
         let apps = services::installed_apps(&s).await?;
+        let facts = facts_of(&s);
         let mut list: Vec<Json> = apps.iter().filter(|a| a.get("Entitlements").and_then(Value::as_dictionary)
             .and_then(|e| e.get("get-task-allow")).and_then(Value::as_boolean) == Some(true))
-            .map(|a| json!({"bundle_id": text(a, "CFBundleIdentifier"),
-                            "name": display_name(a)})).collect();
+            .map(|a| {
+                let (id, name) = (text(a, "CFBundleIdentifier"), display_name(a));
+                let auto = jit::choose(&name, &id, &jit_requests_of(&id), Some((&facts.0, &facts.1)), None);
+                json!({"bundle_id": id, "name": name, "jit_auto": auto})
+            }).collect();
         list.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
         lock(&self.inner).jit_apps = Some(list);
         Ok(String::new())
     }
 
-    pub async fn enable_jit(&self, bundle_id: &str, name: &str) -> Result<String, String> {
+    /// JIT for an app: the developer disk image (once), then the app started
+    /// under the debugger. `script`: the user's choice (`sibootx openjit APP
+    /// script`), else the one saved for the app (Tools › JIT), else from
+    /// StikDebug's lists (BariStore's).
+    pub async fn enable_jit(&self, bundle_id: &str, name: &str, script: Option<String>) -> Result<String, String> {
+        let chosen = script.filter(|s| !s.is_empty())
+            .or_else(|| state::settings()["jit_scripts"][bundle_id].as_str().map(str::to_string));
         let s = self.device_for_tool().await?;
         if !jit::ddi_installed(&s).await.unwrap_or(false) && !state::path("ddi").join("BuildManifest.plist").is_file() {
             let size = jit::ddi_download_size().await.unwrap_or(0);
@@ -1448,7 +1499,40 @@ impl App {
         } else {
             s
         };
-        jit::enable(&s, bundle_id, name, &progress).await
+        let entry = install::installed().into_iter().find(|e| e.bundle_id == bundle_id);
+        if let Some(e) = entry.filter(|e| !e.jit_read && chosen.is_none() && std::path::Path::new(&e.ipa).is_file()) {
+            // Signed before siboot X looked (1.1.2 and older): its code is read once now.
+            self.status(format!("Reading {name}"));
+            let path = std::path::PathBuf::from(&e.ipa);
+            match rt::block_in_place(|| crate::sign::bundle::jit_requests(&path)) {
+                Ok(found) => {
+                    logf!("jit: {name} asks for JIT as {}", if found.is_empty() { "no script".into() } else { found.join(" and ") });
+                    let mut saved = install::installed();
+                    for x in saved.iter_mut().filter(|x| x.bundle_id == bundle_id) {
+                        x.jit_requests = found.clone();
+                        x.jit_read = true;
+                    }
+                    install::save(&saved);
+                }
+                Err(err) => logf!("jit: {name}'s code not read: {err}"),
+            }
+        }
+        let facts = facts_of(&s);
+        let script = jit::choose(name, bundle_id, &jit_requests_of(bundle_id), Some((&facts.0, &facts.1)),
+                                 chosen.as_deref());
+        // A served app gets a tunnel of its own, as StikDebug's debug sessions have.
+        let own = if script != jit::DETACH {
+            self.status(format!("Connecting for {name}"));
+            let record = flow::load_record().ok_or(NO_DEVICE)?;
+            match rt::time::timeout(Duration::from_secs(45), Session::open(&record)).await {
+                Ok(Ok(own)) => Some(Arc::new(own)),
+                Ok(Err(e)) => return Err(e.to_string()),
+                Err(_) => return Err(session::NO_ROUTE.into()),
+            }
+        } else {
+            None
+        };
+        jit::enable(&s, own, bundle_id, name, script, &progress).await
     }
 
     /// Tools › Sources.
@@ -1764,6 +1848,31 @@ fn remove_ipas(which: impl Fn(&std::path::Path) -> bool, busy: bool) -> u64 {
         }
     }
     freed
+}
+
+/// The device's model and iOS, as RSD names them (JIT's TXM rule).
+fn facts_of(s: &Session) -> (String, String) {
+    let get = |k: &str| s.properties.get(k).and_then(Value::as_string).unwrap_or("").to_string();
+    (get("ProductType"), get("OSVersion"))
+}
+
+/// The kinds of JIT request found in the code of an app siboot X signed
+/// (codesign::jit_requests), else none known.
+pub fn jit_requests_of(bundle_id: &str) -> Vec<String> {
+    install::installed().into_iter().find(|e| e.bundle_id == bundle_id).map(|e| e.jit_requests).unwrap_or_default()
+}
+
+/// `sibootx openjit APP`: the app named by its bundle id as installed (with
+/// the team) or as published, in any case, among the apps siboot X
+/// installed; else the id as typed (an app another tool installed).
+/// (bundle id, name to show).
+pub fn jit_target(name: &str) -> (String, String) {
+    let entries = install::installed();
+    let want = name.trim().to_lowercase();
+    entries.iter().find(|e| e.bundle_id.to_lowercase() == want)
+        .or_else(|| entries.iter().find(|e| e.original_id.to_lowercase() == want))
+        .map(|e| (e.bundle_id.clone(), e.name.clone()))
+        .unwrap_or_else(|| (name.trim().to_string(), name.trim().to_string()))
 }
 
 fn steps_for(build: Build) -> Vec<StepView> {
