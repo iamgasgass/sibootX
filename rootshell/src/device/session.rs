@@ -135,6 +135,19 @@ enum Knock {
 }
 
 /// Does `port` answer an RPPairing handshake (the RemotePairing service)?
+/// The RemotePairing handshake a knock sends: the service answers with
+/// its own "RPPairing" frame.
+pub fn knock_frame() -> Vec<u8> {
+    let body = serde_json::to_vec(&json!({"message": {"plain": {"_0": {"request": {"_0": {"handshake": {"_0": {
+        "hostOptions": {"attemptPairVerify": true},
+        "wireProtocolVersion": super::rppairing::WIRE_VERSION}}}}}}},
+        "originatedBy": "host", "sequenceNumber": 0})).unwrap();
+    let mut frame = b"RPPairing".to_vec();
+    frame.extend_from_slice(&(body.len() as u16).to_be_bytes());
+    frame.extend_from_slice(&body);
+    frame
+}
+
 async fn knock(host: &str, port: u16, answer: Duration) -> Knock {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut s = match TcpStream::connect(host, port).await {
@@ -144,13 +157,7 @@ async fn knock(host: &str, port: u16, answer: Duration) -> Knock {
         }
         Err(_) => return Knock::Silent,
     };
-    let body = serde_json::to_vec(&json!({"message": {"plain": {"_0": {"request": {"_0": {"handshake": {"_0": {
-        "hostOptions": {"attemptPairVerify": true},
-        "wireProtocolVersion": super::rppairing::WIRE_VERSION}}}}}}},
-        "originatedBy": "host", "sequenceNumber": 0})).unwrap();
-    let mut frame = b"RPPairing".to_vec();
-    frame.extend_from_slice(&(body.len() as u16).to_be_bytes());
-    frame.extend_from_slice(&body);
+    let frame = knock_frame();
     let mut magic = [0u8; 9];
     let answered = s.write_all(&frame).await.is_ok()
         && matches!(rt::time::timeout(answer, s.read_exact(&mut magic)).await, Ok(Ok(_)))
@@ -163,6 +170,7 @@ pub const NO_ROUTE: &str = "Can't reach this iPhone. Check Wi-Fi and LocalDevVPN
 /// The ports Bonjour lists for `_remotepairing._tcp` (rootshell 1.0.16-177
 /// browses it): this device's RemotePairing service among them, the ports
 /// at one of this device's own addresses (ifconfig.txt) first.
+#[cfg(not(feature = "ish"))]
 fn bonjour_ports() -> Vec<u16> {
     let Ok(found) = crate::rootshell::bonjour_lookup("_remotepairing._tcp", 3000) else { return Vec::new() };
     let own: Vec<String> = crate::mdns::ifconfig_addresses(&std::fs::read_to_string(state::path("ifconfig.txt"))
@@ -176,51 +184,118 @@ fn bonjour_ports() -> Vec<u16> {
     list
 }
 
+pub const NOT_FOUND: &str = "The iPhone's pairing service does not answer. Restart the iPhone, then try again.";
+pub const SEARCHING: &str = "Looking for the iPhone's pairing service";
+
+/// How far the search of the dynamic ports is (0–100), or None when none
+/// runs (iSH; rootshell knocks in its own time).
+pub fn searching() -> Option<u32> {
+    #[cfg(feature = "ish")]
+    return super::sweep::searching();
+    #[cfg(not(feature = "ish"))]
+    None
+}
+
+fn save_port(port: u16) {
+    let _ = std::fs::write(state::path("device-port"), port.to_string());
+}
+
 /// Where the RemotePairing service answers. Usually 49152, but iOS takes
-/// the first free dynamic port at boot: then the ports Bonjour lists, and
-/// last the other dynamic ports one by one (as siboot X 0.19.1 does, but
-/// rootshell connects one at a time); the port found is remembered.
+/// the first free dynamic port at boot: then mDNSResponder is asked (iSH;
+/// rootshell browses Bonjour), then every other dynamic port is tried, and
+/// the port found is remembered; restarting the iPhone gives it 49152
+/// again. `progress(pct)` while the ports are searched (BariStore 1.3.3).
 pub async fn endpoint() -> Result<(String, u16), OpenError> {
+    endpoint_progress(&|_| {}).await
+}
+
+pub async fn endpoint_progress(progress: &dyn Fn(u32)) -> Result<(String, u16), OpenError> {
     if let Some(e) = override_endpoint() {
         return Ok(e);
     }
     let saved = std::fs::read_to_string(state::path("device-port")).ok()
         .and_then(|s| s.trim().parse::<u16>().ok()).filter(|p| *p != PAIRING_PORT);
+    let mut tried = Vec::new();
     for port in saved.into_iter().chain([PAIRING_PORT]) {
         match knock(LOOPBACK, port, Duration::from_secs(5)).await {
-            Knock::Answered => return Ok((LOOPBACK.to_string(), port)),
+            Knock::Answered => {
+                if port == PAIRING_PORT && saved.is_some() {
+                    let _ = std::fs::remove_file(state::path("device-port"));
+                }
+                return Ok((LOOPBACK.to_string(), port));
+            }
             // Silence is no route at all (siboot X): knocking on 16 000 more
             // ports would only wait longer.
             Knock::Silent => return Err(OpenError::NoVpn(NO_ROUTE.into())),
-            Knock::Closed => {}
+            Knock::Closed => {
+                logf!("device: port {port} refused");
+                tried.push(port);
+            }
         }
     }
-    for port in bonjour_ports().into_iter().filter(|p| *p != PAIRING_PORT) {
+    #[cfg(feature = "ish")]
+    let listed = crate::rt::block_in_place(|| crate::mdns::advertised_ports(Duration::from_secs(1)));
+    #[cfg(not(feature = "ish"))]
+    let listed = bonjour_ports();
+    let listed: Vec<u16> = listed.into_iter().filter(|p| !tried.contains(p)).collect();
+    for port in listed {
         if knock(LOOPBACK, port, Duration::from_secs(5)).await == Knock::Answered {
-            logf!("device: the pairing service answers on {port} (Bonjour)");
-            let _ = std::fs::write(state::path("device-port"), port.to_string());
+            logf!("device: the pairing service answers on {port} (mDNS)");
+            save_port(port);
             return Ok((LOOPBACK.to_string(), port));
         }
+        tried.push(port);
     }
-    logf!("device: {PAIRING_PORT} is not the pairing service; knocking on the other dynamic ports");
-    let started = std::time::Instant::now();
-    let ports: Vec<u16> = (PAIRING_PORT + 1..=u16::MAX).filter(|p| *p != 62078).collect();
-    for chunk in ports.chunks(32) {
-        if started.elapsed() > Duration::from_secs(90) {
-            break;
-        }
-        let probes = chunk.iter().map(|&p| async move { (p, knock(LOOPBACK, p, Duration::from_millis(300)).await) });
-        let results = futures_util::future::join_all(probes).await;
-        if let Some((port, _)) = results.iter().find(|(_, k)| *k == Knock::Answered) {
-            logf!("device: the pairing service answers on {port}");
-            let _ = std::fs::write(state::path("device-port"), port.to_string());
-            return Ok((LOOPBACK.to_string(), *port));
-        }
-        if results.iter().all(|(_, k)| *k == Knock::Silent) {
-            return Err(OpenError::NoVpn(NO_ROUTE.into()));
+    logf!("device: {PAIRING_PORT} is not the pairing service; searching the other dynamic ports");
+    let ports: Vec<u16> = (PAIRING_PORT + 1..=u16::MAX).filter(|p| *p != 62078 && !tried.contains(p)).collect();
+    #[cfg(feature = "ish")]
+    {
+        use super::sweep::Found;
+        let host: std::net::Ipv4Addr = LOOPBACK.parse().unwrap_or(std::net::Ipv4Addr::new(10, 7, 0, 1));
+        let search = super::sweep::start(host.octets(), ports);
+        let mut shown = None;
+        let found = loop {
+            if let Some(found) = search.result() {
+                break found;
+            }
+            let pct = search.pct();
+            if shown != Some(pct) {
+                shown = Some(pct);
+                progress(pct);
+            }
+            rt::time::sleep(Duration::from_millis(250)).await;
+        };
+        match found {
+            Found::Port(port) => {
+                logf!("device: the pairing service answers on {port}");
+                save_port(port);
+                Ok((LOOPBACK.to_string(), port))
+            }
+            Found::NoRoute => Err(OpenError::NoVpn(NO_ROUTE.into())),
+            Found::Nothing => Err(OpenError::Failed(NOT_FOUND.into())),
         }
     }
-    Err(OpenError::Failed("LocalDevVPN is on, but this iPhone doesn't answer. Restart it and try again.".into()))
+    #[cfg(not(feature = "ish"))]
+    {
+        let _ = progress;
+        let started = std::time::Instant::now();
+        for chunk in ports.chunks(32) {
+            if started.elapsed() > Duration::from_secs(90) {
+                break;
+            }
+            let probes = chunk.iter().map(|&p| async move { (p, knock(LOOPBACK, p, Duration::from_millis(300)).await) });
+            let results = futures_util::future::join_all(probes).await;
+            if let Some((port, _)) = results.iter().find(|(_, k)| *k == Knock::Answered) {
+                logf!("device: the pairing service answers on {port}");
+                save_port(*port);
+                return Ok((LOOPBACK.to_string(), *port));
+            }
+            if results.iter().all(|(_, k)| *k == Knock::Silent) {
+                return Err(OpenError::NoVpn(NO_ROUTE.into()));
+            }
+        }
+        Err(OpenError::Failed(NOT_FOUND.into()))
+    }
 }
 
 pub struct Tunnel {
@@ -230,10 +305,9 @@ pub struct Tunnel {
 }
 
 impl Tunnel {
-    /// Pair-verify, createListener, TLS-PSK, CDTunnel, and our TCP stack on it.
-    pub async fn open(record: &PairingRecord) -> Result<Tunnel, OpenError> {
-        let (host, pairing_port) = endpoint().await?;
-        let host = host.as_str();
+    /// Pair-verify, createListener, TLS-PSK, CDTunnel, and our TCP stack on it,
+    /// through the pairing service at `host`:`pairing_port`.
+    pub async fn open_at(record: &PairingRecord, host: &str, pairing_port: u16) -> Result<Tunnel, OpenError> {
         let mut control = match Control::open(host, pairing_port, record).await {
             Ok(c) => c,
             Err(VerifyError::NotPaired) => return Err(OpenError::NotPaired),
@@ -328,7 +402,13 @@ impl Tunnel {
 
 impl Session {
     pub async fn open(record: &PairingRecord) -> Result<Session, OpenError> {
-        let Tunnel { control, stack, rsd_port, .. } = Tunnel::open(record).await?;
+        let (host, port) = endpoint().await?;
+        Session::open_at(record, &host, port).await
+    }
+
+    /// A session through the pairing service at `host`:`port` (endpoint).
+    pub async fn open_at(record: &PairingRecord, host: &str, port: u16) -> Result<Session, OpenError> {
+        let Tunnel { control, stack, rsd_port, .. } = Tunnel::open_at(record, host, port).await?;
         let rsd = stack.connect(rsd_port).await.map_err(|e| OpenError::Failed(format!("RSD: {e}")))?;
         let (services, properties) = xpc::rsd_handshake(rsd, host_uuid()).await.map_err(OpenError::Failed)?;
         let udid = properties.get("UniqueDeviceID").and_then(plist::Value::as_string)

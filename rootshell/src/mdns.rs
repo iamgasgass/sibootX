@@ -307,6 +307,113 @@ pub fn own_addresses() -> (Vec<[u8; 4]>, &'static str) {
     (Vec::new(), "nowhere")
 }
 
+/// A name in an mDNS message at `at` (compression followed): the name and
+/// where the field after it starts.
+#[cfg_attr(not(feature = "ish"), allow(dead_code))]
+fn read_name(msg: &[u8], mut at: usize) -> Option<(String, usize)> {
+    let (mut labels, mut end, mut jumps) = (Vec::new(), None, 0);
+    loop {
+        let len = *msg.get(at)? as usize;
+        if len & 0xC0 == 0xC0 {
+            let to = ((len & 0x3F) << 8) | *msg.get(at + 1)? as usize;
+            end.get_or_insert(at + 2);
+            jumps += 1;
+            if jumps > 32 {
+                return None;
+            }
+            at = to;
+        } else if len == 0 {
+            return Some((labels.join("."), end.unwrap_or(at + 1)));
+        } else {
+            labels.push(String::from_utf8_lossy(msg.get(at + 1..at + 1 + len)?).into_owned());
+            at += 1 + len;
+        }
+    }
+}
+
+/// The records of an mDNS answer: (owner, kind, rdata offset, rdata).
+#[cfg_attr(not(feature = "ish"), allow(dead_code))]
+fn records(msg: &[u8]) -> Vec<(String, u16, usize, &[u8])> {
+    let mut out = Vec::new();
+    let count = |i: usize| msg.get(i..i + 2).map_or(0, |b| u16::from_be_bytes([b[0], b[1]]) as usize);
+    let (questions, answers) = (count(4), count(6) + count(8) + count(10));
+    let mut at = 12;
+    for _ in 0..questions {
+        let Some((_, next)) = read_name(msg, at) else { return out };
+        at = next + 4;
+    }
+    for _ in 0..answers {
+        let Some((owner, next)) = read_name(msg, at) else { return out };
+        let Some(head) = msg.get(next..next + 10) else { return out };
+        let kind = u16::from_be_bytes([head[0], head[1]]);
+        let len = u16::from_be_bytes([head[8], head[9]]) as usize;
+        let Some(rdata) = msg.get(next + 10..next + 10 + len) else { return out };
+        out.push((owner.to_lowercase(), kind, next + 10, rdata));
+        at = next + 10 + len;
+    }
+    out
+}
+
+/// The ports this device's mDNSResponder gives for its RemotePairing
+/// service (`_remotepairing._tcp`, which StikDebug browses for): a question
+/// sent as a legacy unicast one (from a port other than 5353, answered to
+/// it) to this device's own Wi-Fi address, the way the pairing announcement
+/// reaches mDNSResponder (a-Shell's advertised_ports). [] when nothing
+/// answers.
+#[cfg_attr(not(feature = "ish"), allow(dead_code))]
+pub fn advertised_ports(wait: Duration) -> Vec<u16> {
+    const SERVICE: &str = "_remotepairing._tcp.local";
+    let (own, _) = own_addresses();
+    let Some(addr) = own.first().map(|a| std::net::Ipv4Addr::from(*a).to_string()) else { return Vec::new() };
+    let Ok(socket) = UdpSocket::bind(0) else { return Vec::new() };
+    let ask = |owner: &str, kind: u16| {
+        let mut q = vec![0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        q.extend(name(owner));
+        q.extend_from_slice(&kind.to_be_bytes());
+        q.extend_from_slice(&1u16.to_be_bytes());
+        let _ = socket.send_to(&q, &addr, PORT);
+    };
+    ask(SERVICE, PTR);
+    let (mut ports, mut instances): (Vec<u16>, Vec<String>) = (Vec::new(), Vec::new());
+    let (mut end, mut asked) = (std::time::Instant::now() + wait, false);
+    let mut buf = [0u8; 9000];
+    loop {
+        let left = end.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            if asked || instances.is_empty() {
+                break;
+            }
+            // PTR answers without their SRV: ask for each instance's.
+            for i in &instances {
+                ask(i, SRV);
+            }
+            (end, asked) = (std::time::Instant::now() + wait, true);
+            continue;
+        }
+        let Ok(Some((n, _))) = socket.recv_from(&mut buf, left) else { continue };
+        let msg = &buf[..n];
+        for (owner, kind, at, rdata) in records(msg) {
+            if kind == PTR && owner == SERVICE {
+                if let Some((target, _)) = read_name(msg, at) {
+                    let target = target.to_lowercase();
+                    if !instances.contains(&target) {
+                        instances.push(target);
+                    }
+                }
+            } else if kind == SRV && owner.ends_with(&format!(".{SERVICE}")) && rdata.len() >= 6 {
+                let port = u16::from_be_bytes([rdata[4], rdata[5]]);
+                if port != 0 && !ports.contains(&port) {
+                    ports.push(port);
+                }
+            }
+        }
+        if !ports.is_empty() {
+            break;
+        }
+    }
+    ports
+}
+
 /// A question only this run asks, sent to the mDNS group from a socket on
 /// 5353 (shared with mDNSResponder): the group sends it back to this
 /// device too, from the device's own address.
@@ -344,6 +451,30 @@ fn bonjour_addresses() -> Vec<[u8; 4]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An answer as mDNSResponder gives it, names compressed: the PTR's
+    /// instance and the SRV's port are read.
+    #[test]
+    fn reads_an_answer() {
+        let a = Announcement {
+            service: "_remotepairing._tcp.local".into(), instance: "iPhone".into(), host: "h.local".into(),
+            addresses: vec![[10, 0, 0, 2]], port: 49153, txt: vec![],
+        };
+        let packet = a.packet(TTL);
+        let found = records(&packet);
+        let ptr = found.iter().find(|r| r.1 == PTR).unwrap();
+        assert_eq!(ptr.0, "_remotepairing._tcp.local");
+        assert_eq!(read_name(&packet, ptr.2).unwrap().0, "iPhone._remotepairing._tcp.local");
+        let srv = found.iter().find(|r| r.1 == SRV).unwrap();
+        assert_eq!(u16::from_be_bytes([srv.3[4], srv.3[5]]), 49153);
+        // A pointer back to the question's name.
+        let mut msg = vec![0, 0, 0x84, 0, 0, 1, 0, 1, 0, 0, 0, 0];
+        msg.extend(name("_x._tcp.local"));
+        msg.extend_from_slice(&[0, 12, 0, 1, 0xC0, 12, 0, 12, 0, 1, 0, 0, 0, 10, 0, 2, 0xC0, 12]);
+        let r = records(&msg);
+        assert_eq!((r[0].0.as_str(), r[0].1), ("_x._tcp.local", PTR));
+        assert_eq!(read_name(&msg, r[0].2).unwrap().0, "_x._tcp.local");
+    }
 
     #[cfg(feature = "ish")]
     #[test]

@@ -5,6 +5,8 @@ pub mod jit;
 pub mod rppairing;
 pub mod services;
 pub mod session;
+#[cfg(feature = "ish")]
+pub mod sweep;
 pub mod tcp;
 pub mod tls_psk;
 pub mod xpc;

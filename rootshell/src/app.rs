@@ -507,7 +507,14 @@ impl App {
         }
         self.check_route().await.map_err(|e| OpenError::NoVpn(e.into()))?;
         let record = flow::load_record().ok_or(OpenError::NotPaired)?;
-        let s = match rt::time::timeout(Duration::from_secs(45), Session::open(&record)).await {
+        // Looking for the pairing service can take a minute or more (the saved port, 49152, mDNS, then
+        // every dynamic port): the install or task shows how far, unbounded; the tunnel then has 45 s
+        // (BariStore 1.3.3).
+        let me = self.clone();
+        let (host, port) = session::endpoint_progress(&move |pct| {
+            me.progress(format!("{} ({pct}%).", session::SEARCHING), pct);
+        }).await?;
+        let s = match rt::time::timeout(Duration::from_secs(45), Session::open_at(&record, &host, port)).await {
             Ok(opened) => Arc::new(opened?),
             Err(_) => return Err(OpenError::NoVpn(session::NO_ROUTE.into())),
         };

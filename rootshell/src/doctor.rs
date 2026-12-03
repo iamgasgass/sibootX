@@ -40,9 +40,12 @@ pub async fn report(checks: bool) -> String {
     add!("device port", port.unwrap_or_else(|| format!("{} (none saved)", session::PAIRING_PORT)));
     let vpn = route.is_ok();
     if checks && vpn {
-        add!("pairing svc", match session::endpoint().await {
-            Ok((host, port)) => format!("{host}:{port}"),
-            Err(e) => e.to_string(),
+        add!("pairing svc", match session::searching() {
+            Some(pct) => format!("searching the dynamic ports ({pct}%)"),
+            None => match session::endpoint().await {
+                Ok((host, port)) => format!("{host}:{port}"),
+                Err(e) => e.to_string(),
+            },
         });
     }
     match flow::load_record() {
