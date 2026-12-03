@@ -31,7 +31,9 @@ the user's as an app's icon); `enterprise.py`; and, following its `app.py`,
 install options, storage, the log and its checks, Shortcuts, Reset), the
 certificate import, an app's options and Sign again, updates from sources and
 their tracks, Install to LiveContainer (its `Share`), `sibootx refresh` and
-`sibootx openjit`, and JIT scripts per app. BariStore's own notices
+`sibootx openjit`, and JIT scripts per app. siboot X 2.2.0 adds `switch.py` (taking BariStore's
+switch files too) and, following its `app.py`, LiveContainer given the
+certificate, deleted apps forgotten and the newer build listed in Updates. BariStore's own notices
 (`THIRD_PARTY_NOTICES.md` on its `ashell` branch) say which projects its code
 reads protocols and behaviour from, a-Shell's source among them; siboot X adds
 none.

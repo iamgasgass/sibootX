@@ -119,7 +119,7 @@ hands it ([`sibootx/install.py`](sibootx/install.py),
 IPA, once installed, is kept under its own name, so a later refresh that signs
 it again still has it.
 
-### What comes from BariStore (2.1.0)
+### What comes from BariStore (2.1.0, 2.2.0)
 
 Everything BariStore 1.3.2 has for a store that fits siboot X's tabs:
 
@@ -136,6 +136,14 @@ Everything BariStore 1.3.2 has for a store that fits siboot X's tabs:
   (password, made for that certificate, not expired, this iPhone). Nothing
   needs refreshing until the profile ends. A profile for one App ID signs one
   app, and siboot X asks before an install replaces the app there.
+- **Switching from another version?** (Settings): the switch file BariStore
+  makes (Options › Switch to a-Shell, on Open Minis or rootshell) or another
+  siboot X, opened with its password: siboot X takes over its pairing, Apple ID
+  session, team, certificate, anisette identity, sources, settings and app list
+  (BariStore's written again in siboot X's fields). A file saved in a-Shell's
+  folder is listed and deleted once taken; otherwise choose it in Files. IPAs
+  stay behind. siboot X's iSH, Minis and rootshell builds don't make this file
+  yet.
 - **Install options** on the Install tab, for the next install: extensions,
   Increased Memory Limit, a picture of yours as the app's icon, an App ID typed
   or reused, a LiveContainer copy (LiveContainer2, LiveContainer3…) to keep
@@ -143,7 +151,11 @@ Everything BariStore 1.3.2 has for a store that fits siboot X's tabs:
 - **My Apps**: per app, Increased Memory Limit and its icon, kept for every
   later signing, and **Sign again** over itself (its data stays); **Updates**
   from your sources (one app or all), each app following the source's track
-  you pick (stable or beta).
+  you pick (stable or beta); a newer siboot X is listed there too, with
+  **Check for updates** (the sources read again). **Give it the certificate**
+  on LiveContainer (its JIT-less mode), whenever. Apps deleted on the Home
+  Screen are forgotten when the list is read, so no refresh installs them
+  again.
 - **Tools › Certificates › Import a certificate**: a `.p12` exported where it
   signs (siboot X or BariStore on another device, iLoader X, SideStore), checked
   with Apple, then signed with, so neither revokes the other's.
@@ -151,8 +163,10 @@ Everything BariStore 1.3.2 has for a store that fits siboot X's tabs:
 - **Sources**: an app's page has **To LiveContainer** (through LiveContainer's
   own Sources when the app comes from one).
 
-Not ported: BariStore's Featured store (siboot X's Sources tool lists apps
-from your sources) and its import from the Minis or rootshell builds' files.
+Not ported: BariStore's Featured store, which is siboot X's Install tab (its
+builds) and Sources tool; its plain LiveContainer pick, whose repository is
+gone (siboot X installs LiveContainer + SideStore from the mirror iLoader X
+uses, and LiveContainer2/3 copies from it).
 
 ### How the page is kept to this iPhone, and to itself
 
@@ -292,6 +306,15 @@ cd ashell && python3 -c "import sys; sys.path.insert(0, '.'); from sibootx impor
 ```
 
 ## What's been tested
+
+- **siboot X 2.2.0** (3 December 2026): the rest of BariStore 1.3.2 (switching
+  from another version, LiveContainer's certificate whenever, deleted apps
+  forgotten, siboot X in Updates). Off an iPhone, with Python 3.13 and
+  `cryptography` 50: 145 tests, all passing (5 skipped without the Rust
+  peers), among them a BariStore switch file taken over (wrong password,
+  not a switch file, a path outside a-Shell's folder refused) and its route
+  on the page's server. The page checked in a headless browser. Not yet run
+  on an iPhone.
 
 - **siboot X 2.1.0** (3 December 2026), BariStore 1.3.2's features (above).
   Off an iPhone, with Python 3.13 and `cryptography` 50: 139 tests, all passing
