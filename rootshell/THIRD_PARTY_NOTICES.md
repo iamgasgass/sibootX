@@ -2,6 +2,10 @@
 
 ## BariStore
 
+The page's tab bar (`src/web.html`: its CSS, the glass lens and sliding it with a
+finger) is BariStore's, from `baristore/page.html` at BariStore 1.3.2 (`24d6ae6`),
+under the same MIT licence below, in siboot X's colours and with its tabs.
+
 Most of this program's engine is [BariStore](https://github.com/barismd/BariStore)'s
 code, from its 1.2.0 for rootshell (main, 2026-11-28), under the MIT licence
 below: `src/rt`, `src/rootshell`, `src/net.rs`, `src/http.rs`, `src/mdns.rs`,

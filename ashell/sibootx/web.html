@@ -36,7 +36,10 @@
   --positive: #4cc38a; --warning: #e5a140; --negative: #ff8a4c;
   --text: #fbf3f5; --secondary: rgb(245 226 231 / .64);
   --r-control: 12px; --r-card: 20px; --r-popup: 24px;
-  --tabbar: 50px;
+  --tabbar: 74px;
+  /* Liquid Glass, as BariStore's tab bar has it, in the dark. */
+  --glass: color-mix(in srgb, var(--card) 64%, transparent); --glass-edge: rgba(255,255,255,.14);
+  --glass-shade: 0 10px 32px rgba(0,0,0,.55); --spring: cubic-bezier(.2,.9,.25,1.12);
   --ease: cubic-bezier(.2, .85, .25, 1);
   --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", system-ui, sans-serif;
   --mono: ui-monospace, "SF Mono", Menlo, monospace;
@@ -240,16 +243,31 @@ a { color: var(--accent); text-decoration: none; }
 .x { background: none; border: 0; color: var(--muted); padding: 0; margin-left: auto; display: grid; }
 .x .icon { width: 18px; height: 18px; }
 
-#tabbar { position: fixed; left: 0; right: 0; bottom: 0; z-index: 20; display: flex; justify-content: center;
-          padding-bottom: env(safe-area-inset-bottom); background: rgb(33 12 17 / .84);
-          -webkit-backdrop-filter: saturate(180%) blur(20px); backdrop-filter: saturate(180%) blur(20px);
-          border-top: 1px solid var(--hairline); }
-#tabbar button { flex: 1; max-width: 200px; height: var(--tabbar); background: none; border: 0; display: flex;
-                 flex-direction: column; align-items: center; justify-content: center; gap: 2px; color: var(--muted);
-                 font-size: 10px; font-weight: 500; transition: color .3s; }
-#tabbar button .icon { width: 25px; height: 25px; transition: transform .35s var(--ease); }
+/* The tab bar, as BariStore draws it (baristore/page.html, MIT): Liquid Glass, as iOS 26 draws it, a pill that
+   floats over the page, and a glass lens that slides under the tab that's on, and can be held and slid to
+   another tab. */
+#tabbar { position: fixed; z-index: 20; display: flex; left: 50%; right: auto; bottom: calc(10px + env(safe-area-inset-bottom));
+          transform: translateX(-50%); width: min(420px, calc(100% - 32px)); padding: 6px; border: 0; border-radius: 999px;
+          background: var(--glass); backdrop-filter: blur(22px) saturate(180%); -webkit-backdrop-filter: blur(22px) saturate(180%);
+          box-shadow: var(--glass-shade), inset 0 0 0 .5px var(--glass-edge), inset 0 1px 0 var(--glass-edge);
+          justify-content: space-between; touch-action: none; user-select: none; -webkit-user-select: none; }
+#tabbar[hidden] { display: none; }
+#tabbar button { flex: 1; position: relative; z-index: 1; display: flex; flex-direction: column; align-items: center;
+                 font: inherit; font-size: 11px; color: var(--muted); padding: 6px 0 5px; border: 0; background: none;
+                 border-radius: 999px; cursor: pointer; transition: color .3s; -webkit-tap-highlight-color: transparent; }
 #tabbar button.on { color: var(--accent); }
-#tabbar button:active .icon { transform: scale(.88); }
+#tabbar button .icon { width: 26px; height: 26px; margin-bottom: 2px; transition: transform .2s var(--spring); }
+#tabbar button:active .icon { transform: scale(.9); }
+/* The lens only slides; its look is a layer inside it, which grows while it is held. */
+#tabbar .lens { position: absolute; top: 6px; bottom: 6px; left: 0; width: 0; pointer-events: none;
+                transition: transform .5s var(--spring), width .5s var(--spring); }
+#tabbar .lens::before { content: ""; position: absolute; inset: 0; border-radius: 999px;
+                        background: color-mix(in srgb, var(--accent) 14%, transparent);
+                        box-shadow: inset 0 0 0 .5px color-mix(in srgb, var(--accent) 28%, transparent);
+                        transition: transform .3s var(--spring), background-color .2s; }
+/* Held and slid, the lens follows the finger, a little bigger, as iOS 26's does. */
+#tabbar.dragging .lens { transition: none; will-change: transform; }
+#tabbar.dragging .lens::before { transform: scale(1.06); background-color: color-mix(in srgb, var(--accent) 20%, transparent); }
 
 /* Popups: the backdrop fades; a popup rises in, sinks out, and one that
    replaces another crosses over it in the same place. */
@@ -1079,20 +1097,92 @@ function topBar(backLabel, backRoute) {
 
 // ---------------------------------------------------------------- tab bar
 
-const TABS = [['install', 'Install', 'install'], ['myapps', 'My apps', 'apps'], ['tools', 'Tools', 'tools'],
+const TABS = [['install', 'Install', 'install'], ['myapps', 'My Apps', 'apps'], ['tools', 'Tools', 'tools'],
               ['about', 'About', 'about']];
 function drawTabbar() {
   const bar = document.getElementById('tabbar');
+  // Made once, as BariStore's: a tab change moves the glass lens under the tab instead of drawing the bar again.
   if (!bar.firstChild) {
-    bar.replaceChildren(...TABS.map(([id, label, ic]) => h('button', {type: 'button', 'data-tab': id, onclick: () => go(id)},
-      icon(ic), h('span', null, label))));
+    bar.replaceChildren(h('span', {class: 'lens'}), ...TABS.map(([id, label, ic]) =>
+      h('button', {type: 'button', 'data-tab': id, onclick: () => switchTab(id)}, icon(ic), h('span', null, label))));
   }
   const tab = ui.route.startsWith('tools') ? 'tools' : ui.route;
-  for (const b of bar.children) {
+  for (const b of bar.querySelectorAll('button')) {
     const on = b.getAttribute('data-tab') === tab;
     b.classList.toggle('on', on);
     if (on) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
   }
+  placeLens();
+}
+
+/** The lens under the tab that's on. */
+function placeLens() {
+  const on = document.querySelector('#tabbar button.on'), lens = document.querySelector('#tabbar .lens');
+  if (!on || !lens || !on.offsetWidth) return;
+  lens.style.width = on.offsetWidth + 'px';
+  lens.style.transform = `translateX(${on.offsetLeft}px)`;
+}
+window.addEventListener('resize', placeLens);
+document.fonts?.ready.then(placeLens);
+
+/** The tab under `x`, else the nearest. */
+function tabAt(x) {
+  const tabs = [...document.querySelectorAll('#tabbar button')];
+  const mid = b => { const r = b.getBoundingClientRect(); return (r.left + r.right) / 2; };
+  return tabs.reduce((best, b) => Math.abs(mid(b) - x) < Math.abs(mid(best) - x) ? b : best, tabs[0]);
+}
+
+// The lens can be held and slid to another tab, as BariStore's; a tap still taps its button. Where the bar and its
+// tabs are is measured once, when the slide starts, and the lens moves once a frame.
+let lensDrag = null, dragEndedAt = 0;
+function switchTab(t) {
+  const tab = ui.route.startsWith('tools') ? 'tools' : ui.route;
+  if (Date.now() - dragEndedAt < 300 && !lensDrag && t !== tab) return;   // the click a slide leaves behind
+  go(t);
+}
+{
+  const bar = document.getElementById('tabbar');
+  bar.addEventListener('pointerdown', e => { lensDrag = {x0: e.clientX, x: e.clientX, id: e.pointerId, moved: false}; });
+  bar.addEventListener('pointermove', e => {
+    const d = lensDrag, lens = bar.querySelector('.lens');
+    if (!d || e.pointerId !== d.id || !lens) return;
+    if (!d.moved) {
+      if (Math.abs(e.clientX - d.x0) < 8) return;
+      const r = bar.getBoundingClientRect();
+      d.moved = true;
+      d.left = r.left; d.width = r.width; d.w = lens.offsetWidth;
+      d.tabs = [...bar.querySelectorAll('button')].map(b => { const br = b.getBoundingClientRect(); return [b, (br.left + br.right) / 2]; });
+      d.under = null;
+      bar.setPointerCapture(e.pointerId);
+      bar.classList.add('dragging');
+    }
+    d.x = e.clientX;
+    if (d.frame) return;
+    d.frame = requestAnimationFrame(() => {
+      d.frame = 0;
+      const x = Math.max(6, Math.min(d.width - 6 - d.w, d.x - d.left - d.w / 2));
+      lens.style.transform = `translateX(${x}px)`;
+      const under = d.tabs.reduce((best, t) => Math.abs(t[1] - d.x) < Math.abs(best[1] - d.x) ? t : best)[0];
+      if (under !== d.under) {
+        d.under = under;
+        d.tabs.forEach(([b]) => b.classList.toggle('on', b === under));
+      }
+    });
+  });
+  const endLensDrag = e => {
+    const d = lensDrag;
+    if (!d || e.pointerId !== d.id) return;
+    lensDrag = null;
+    if (d.frame) cancelAnimationFrame(d.frame);
+    if (!d.moved) return;
+    bar.classList.remove('dragging');
+    const under = tabAt(e.clientX);
+    const tab = ui.route.startsWith('tools') ? 'tools' : ui.route;
+    if (under && under.getAttribute('data-tab') !== tab) go(under.getAttribute('data-tab')); else drawTabbar();
+    dragEndedAt = Date.now();
+  };
+  bar.addEventListener('pointerup', endLensDrag);
+  bar.addEventListener('pointercancel', endLensDrag);
 }
 
 // ------------------------------------------------------------- Install tab
@@ -1279,7 +1369,7 @@ function myAppsHeader() {
     dot = soon ? dotLine(soon === 1 ? '1 app needs refreshing' : soon + ' apps need refreshing', 'warning')
                : dotLine(mine.length === 1 ? '1 app' : mine.length + ' apps', 'positive');
   }
-  return brand('AppsLogo', 'My apps', dot);
+  return brand('AppsLogo', 'My Apps', dot);
 }
 
 /** An app's own art when it's one of siboot X's, its source's icon when it came from one. */

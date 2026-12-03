@@ -21,7 +21,7 @@
 # a-Shell and a-Shell mini name themselves in TERM_PROGRAM, as siboot X reads it
 # (sibootx/ashell.py). Pasted anywhere else (Open Minis, a computer), the line
 # installs nothing and says where siboot X runs (as BariStore 1.3.0's does).
-SHA256=7fea4c301bb25d44bacb6d50443ae30e455f3de6fc91cfe13d3466c343f70693
+SHA256=1f4a398bb80caf4f118316b9d628de6460c5abf22f442145f3b6f24984a969df
 VERSION=2.0.1
 BRANCH=main
 FILE=ashell/bin/sibootx.zip

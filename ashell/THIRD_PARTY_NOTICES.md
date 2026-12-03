@@ -2,6 +2,10 @@
 
 ## BariStore
 
+The page's tab bar (`sibootx/web.html`: its CSS, the glass lens and sliding it with a
+finger) is BariStore's, from `baristore/page.html` at BariStore 1.3.2 (`24d6ae6`),
+under the same MIT licence below, in siboot X's colours and with its tabs.
+
 Most of this program's engine is [BariStore](https://github.com/barismd/BariStore)'s
 code for a-Shell, from its `ashell` branch at 1.2.4-alpha.6 (2026-12-01), in
 Python, under the MIT licence below: `sibootx/apple`, `sibootx/device` (JIT and
