@@ -521,6 +521,9 @@ def action(app, r, web):
             return {"ok": ashell.copy(_s(r, "text"))}
         if a == "save_file":
             return {"ok": True, "message": save_file(_s(r, "name"), _s(r, "data"))}
+        if a == "import_certificate":
+            data, password = _s(r, "p12"), _s(r, "password")
+            return task("certs", "Importing the certificate", lambda x: x.import_certificate(data, password))
         if a == "cache_size":
             cache, ipas = app.cache_sizes()
             return {"ok": True, "cache": cache, "ipas": ipas}

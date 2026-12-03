@@ -8,6 +8,7 @@ thread from outside, so Cancel ends the run on the page at once and the
 thread stops at its next step, question or download piece."""
 
 import base64
+import binascii
 import json
 import os
 import threading
@@ -1173,6 +1174,40 @@ class App:
         except Exception:
             pass
         return "siboot X now signs with “%s”." % cert.name
+
+    def import_certificate(self, data_base64, password):
+        """Tools › Certificates › Import a certificate (BariStore's Options ›
+        Apple ID › Certificates › Import): a .p12 exported where it signs (siboot
+        X or BariStore on another iPhone or iPad with this Apple ID, iLoader X,
+        SideStore…), checked against the team's certificates, then signed with
+        from now on once the user says yes: both sign with one certificate,
+        and on a free Apple ID neither revokes the other's."""
+        try:
+            data = base64.b64decode(data_base64.strip(), validate=True)
+        except (ValueError, binascii.Error):
+            raise Failure("That file isn't a .p12.")
+        _, key = p12.open_p12(data, password)
+        apple = self.apple()
+        team = self.team(apple)
+        self.status("Checking the certificate with Apple")
+        cert = self.portal(apple).certificate_with_key(team.id, key)
+        if cert is None:
+            raise Failure("This Apple ID doesn't list that certificate: it belongs to another Apple ID, or it was "
+                          "revoked. Export it again where it signs.")
+        if portal_mod.signs_with(key):
+            return "siboot X already signs with “%s”." % cert.name
+        if not self.confirm("Sign with this certificate?", "siboot X will sign with “%s” (…%s), as the app it came "
+                            "from does, so neither revokes the other's. Nothing is revoked."
+                            % (cert.name, cert.serial[-6:]), "Use it"):
+            raise Failure("Nothing changed.")
+        portal_mod.use_key(key)
+        log("certs: imported %s; signing with it from now on" % cert.serial)
+        try:
+            self.load_certs()
+        except Exception:
+            pass
+        return ("siboot X signs with “%s” now. Apps installed here with another certificate are signed again at "
+                "their next refresh." % cert.name)
 
     def revoke(self, serial):
         apple = self.apple()

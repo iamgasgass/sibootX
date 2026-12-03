@@ -975,6 +975,39 @@ class Tools(unittest.TestCase):
         with self.assertRaises(p12.P12Error):
             siboot.use_certificate(data, "wrong")
 
+    def test_a_certificate_imported_from_files(self):
+        password = "exported"
+        data = base64.b64encode(p12.pkcs12(self.cert.der, self.cert.key, password, "BariStore")).decode()
+        self.fake.certificate_list = lambda team, key=None: [portal.CertSummary("SERIALY", "iPad", 0, True)]
+        self.fake.certificate_with_key = lambda team, key: portal.Portal.certificate_with_key(self.fake, team, key)
+        self.patch(portal, "signs_with", lambda key: False)
+        used = []
+        self.patch(portal, "use_key", lambda key: used.append(key))
+        siboot = app_mod.App()
+        self.assertTrue(siboot.spawn_task("certs", "Importing", lambda a: a.import_certificate(data, password)))
+        for _ in range(100):
+            q = siboot.snapshot()["question"]
+            if q:
+                break
+            time.sleep(0.05)
+        self.assertEqual((q["kind"], q["title"]), ("confirm", "Sign with this certificate?"))
+        siboot.answer(q["id"], True)
+        for _ in range(100):
+            if not siboot.snapshot()["task"]["running"]:
+                break
+            time.sleep(0.05)
+        self.assertTrue(siboot.snapshot()["task"]["result"].startswith("siboot X signs with “iPad” now."))
+        self.assertEqual(len(used), 1)
+        with self.assertRaises(app_mod.Failure):
+            siboot.import_certificate("not base64!", password)
+        with self.assertRaises(p12.P12Error):
+            siboot.import_certificate(data, "wrong")
+        # Another Apple ID's certificate: nothing changes.
+        self.fake.certificate_list = lambda team, key=None: []
+        with self.assertRaises(app_mod.Failure):
+            siboot.import_certificate(data, password)
+        self.assertEqual(len(used), 1)
+
     def test_pairing_into_apps_and_developer_mode(self):
         self.on_device.append("com.example.feather")
         self.patch(services, "installed_apps", lambda s: [

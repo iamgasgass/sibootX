@@ -1555,10 +1555,44 @@ function certsBody() {
     taskBox('certs'),
     card(h('div', {class: 'btns'}, secondary(certs ? 'Reload' : 'Load certificates', () => act('certs'), {disabled: busy()})),
       certs && (certs.length ? h('div', {class: 'rows'}, certs.map(row)) : meta('No certificates.'))),
+    card(sectionTitle('file', 'Import a certificate'),
+      meta('A .p12 exported where it signs (siboot X or BariStore on your iPad, iLoader X, SideStore…): siboot X ' +
+           'signs with it too, so neither revokes the other’s.'),
+      secondary('Import a certificate (.p12)', importCert, {icon: 'file', disabled: busy()})),
     card(sectionTitle('seal', 'SideStore’s certificate'),
       meta('Sign with SideStore’s certificate so neither app revokes the other’s.'),
       secondary('Use SideStore’s certificate', askSideStore, {icon: 'seal', disabled: busy()})),
   ];
+}
+
+/** A small file picked in Files, as base64 (a .p12). */
+function pickSmallFile(accept) {
+  return new Promise(done => {
+    const input = h('input', {type: 'file', accept, style: 'display:none'});
+    input.onchange = () => {
+      const f = input.files && input.files[0];
+      input.remove();
+      if (!f) return done(null);
+      if (f.size > 1 << 20) { toast('That file is too big for a certificate.', true); return done(null); }
+      const r = new FileReader();
+      r.onload = () => done(String(r.result).split(',')[1] || '');
+      r.onerror = () => { toast('Couldn’t read that file.', true); done(null); };
+      r.readAsDataURL(f);
+    };
+    document.body.append(input);
+    input.click();
+  });
+}
+/** Tools › Certificates › Import a certificate: the .p12, then its password. */
+async function importCert() {
+  const p12 = await pickSmallFile('.p12,.pfx,application/x-pkcs12');
+  if (p12 == null) return;
+  localPopup({
+    art: 'CertsLogo', title: 'Import certificate', ok: 'Import',
+    message: 'The password it was exported with (empty if none).',
+    input: {type: 'password', placeholder: 'Password', autocomplete: 'off'},
+    onok: password => act('import_certificate', {p12, password: password || ''}),
+  });
 }
 
 function exportCert() {
