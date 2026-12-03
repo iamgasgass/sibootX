@@ -1000,5 +1000,63 @@ class Tools(unittest.TestCase):
         self.assertEqual(siboot.snapshot()["jit_apps"], [])
 
 
+
+# ---------------------------------------------------------------- settings (BariStore's Options)
+
+class Settings(unittest.TestCase):
+    def setUp(self):
+        for name in ("settings.json", "anisette-choice"):
+            try:
+                os.remove(state.path(name))
+            except OSError:
+                pass
+
+    def test_defaults_and_only_known_keys_of_the_same_type(self):
+        self.assertEqual(state.settings()["theme"], "system")
+        state.save_settings({"theme": "light", "oled": True, "nonsense": 1, "increased_memory": "yes"})
+        s = state.settings()
+        self.assertEqual((s["theme"], s["oled"], s["increased_memory"]), ("light", True, False))
+        self.assertNotIn("nonsense", s)
+        state.save_settings({"theme": "purple"})
+        self.assertEqual(state.settings()["theme"], "system")
+
+    def test_anisette_servers_added_checked_chosen_and_removed(self):
+        from sibootx.apple import anisette
+
+        class Answers(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = json.dumps({"client_info": "<MacBookPro18,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 "
+                                                  "(com.apple.akd/1.0)>", "user_agent": "akd/1.0"}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Answers)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        url = "http://127.0.0.1:%d" % server.server_port
+        # A choice siboot X 2.0.1 kept in its own file moves into the settings.
+        state.write_private(state.path("anisette-choice"), "https://old.example")
+        self.assertEqual((anisette.chosen(), anisette.added()), ("https://old.example", ["https://old.example"]))
+        self.assertFalse(os.path.exists(state.path("anisette-choice")))
+        a = app_mod.App()
+        self.assertIn("answers as MacBookPro18,3", a.add_anisette(url + "/"))
+        self.assertEqual(anisette.chosen(), url)
+        self.assertEqual(anisette.added(), ["https://old.example", url])
+        with self.assertRaises(app_mod.Failure):
+            a.set_anisette("https://not-added.example")
+        with self.assertRaises(app_mod.Failure):
+            a.add_anisette("ani.example.com")
+        a.set_anisette("")
+        self.assertIsNone(anisette.chosen())
+        a.set_anisette(url)
+        a.remove_anisette(url)
+        self.assertEqual((anisette.chosen(), anisette.added()), (None, ["https://old.example"]))
+
+
 if __name__ == "__main__":
     unittest.main()

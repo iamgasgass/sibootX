@@ -45,25 +45,48 @@ CURRENT_MAC_USER_AGENT = "AuthKit/1 (Macintosh; OS X 26.6) (com.apple.akd/1.0)"
 STOCK_CLIENTS = ("<MacBookPro13,2> <macOS;13.1;22C65>", "<MacBookPro15,1> <Mac OS X;10.15.2;19C57>")
 
 
+def _migrate():
+    """A choice siboot X 2.0.1 and earlier kept in anisette-choice moves into
+    the settings (BariStore keeps it there), added to the user's servers when
+    it's none of siboot X's."""
+    old = state.read_text("anisette-choice").strip().rstrip("/")
+    if not old:
+        return
+    try:
+        os.remove(state.path("anisette-choice"))
+    except OSError:
+        pass
+    if old.startswith(("https://", "http://")):
+        listed = [u for u in state.settings().get("anisette_servers") or [] if isinstance(u, str)]
+        if old not in SERVERS and old not in listed:
+            listed.append(old)
+        state.save_settings({"anisette": old, "anisette_servers": listed})
+
+
 def chosen():
-    """The server picked under Settings › Anisette server, if any: sign-in
-    then uses only it ("Auto" tries them all)."""
-    url = state.read_text("anisette-choice").strip().rstrip("/")
+    """The server chosen under Settings › Anisette server, if any: sign-in then
+    uses only it ("Auto" tries them all)."""
+    _migrate()
+    url = str(state.settings().get("anisette") or "").strip().rstrip("/")
     return url if url.startswith(("https://", "http://")) else None
 
 
+def added():
+    """The servers the user added (with one chosen before that list existed)."""
+    _migrate()
+    out = [u for u in state.settings().get("anisette_servers") or [] if isinstance(u, str)]
+    c = chosen()
+    if c and c not in SERVERS and c not in out:
+        out.append(c)
+    return out
+
+
 def choose(url):
-    """Picks `url`, or Auto for ""."""
+    """Picks `url` (one of siboot X's servers or the user's), or Auto for ""."""
     url = url.strip().rstrip("/")
-    if not url:
-        try:
-            os.remove(state.path("anisette-choice"))
-        except OSError:
-            pass
-        return
-    if not url.startswith(("https://", "http://")):
+    if url and not url.startswith(("https://", "http://")):
         raise ValueError("An anisette server's address starts with https://")
-    state.write_private(state.path("anisette-choice"), url)
+    state.save_settings({"anisette": url})
 
 
 def android_adi(info):

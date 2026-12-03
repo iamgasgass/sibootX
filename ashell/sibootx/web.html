@@ -217,6 +217,10 @@ a { color: var(--accent); text-decoration: none; }
 
 .badge { display: inline-block; margin-left: 8px; padding: 2px 7px; border-radius: 6px; font-size: 12px;
          font-weight: 600; color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); vertical-align: 1px; }
+.banner { margin-top: 4px; padding: 12px 14px; border-radius: var(--r-control); background: var(--control); font-size: 14px;
+          color: var(--secondary); display: flex; flex-direction: column; gap: 10px; }
+.banner[data-tone=warn] { background: color-mix(in srgb, var(--warning) 9%, transparent);
+                          box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warning) 35%, transparent); color: var(--text); }
 .subhead { font-size: 13px; font-weight: 600; color: var(--secondary); margin-top: 4px; }
 .or { display: flex; align-items: center; gap: 12px; color: var(--muted); font-size: 13px; }
 .or::before, .or::after { content: ""; flex: 1; height: 1px; background: var(--hairline); }
@@ -1773,7 +1777,8 @@ function drawSheet() {
     el.getBoundingClientRect();
     el.classList.add('show');
   }
-  const sig = JSON.stringify([S.account, S.anisette, S.anisette_servers, S.device, S.downloads, ui.log, S.settings,
+  const sig = JSON.stringify([S.account, S.anisette, S.anisette_servers, S.anisette_added, ui.anisette && [ui.anisette.http, ui.anisette.busy, ui.anisette.error], ui.sheetRedraw,
+                             S.device, S.downloads, ui.log, S.settings,
                              taskFor('settings'), taskFor('about'), S.version, busy()]);
   if (el._body._sig !== sig) {
     const at = el._body._sig === undefined ? null : measure(el._body);
@@ -1786,12 +1791,37 @@ function settingsBody() {
   const a = S.account, d = S.device;
   const radio = (label, on, pick) => h('button', {class: 'row choice' + (on ? ' on' : ''), type: 'button', 'data-k': label, onclick: pick},
     h('span', {class: 'grow'}, label), on && icon('check', 'accent'));
-  const custom = S.anisette && !S.anisette_servers.includes(S.anisette);
-  const useAnisette = () => {
-    const url = ui.anisetteUrl.trim();
-    if (!url) return;
-    act('anisette', {url}).then(j => { if (j.ok) { ui.anisetteUrl = ''; render(); } });
+  // Anisette servers, as BariStore's Options › Anisette server: Auto, siboot X's, and the user's own (checked
+  // first; plain HTTP only after a warning), each of those removable.
+  const an = ui.anisette || (ui.anisette = {adding: '', http: false, busy: '', error: ''});
+  const redraw = () => { ui.sheetRedraw = (ui.sheetRedraw || 0) + 1; render(); };
+  const pickAnisette = async url => {
+    if (an.busy || url === (S.anisette || '')) return;
+    an.busy = url; an.error = ''; redraw();
+    const j = await act('anisette', {url}, true);
+    an.busy = '';
+    if (j.ok) { S.anisette = url; if (j.message) toast(j.message); } else an.error = j.message || 'That server didn’t answer.';
+    redraw();
   };
+  const addAnisette = async anyway => {
+    const url = an.adding.trim();
+    an.error = '';
+    if (!/^https?:\/\/[^\s\/]+/i.test(url)) { an.http = false; an.error = 'Enter the server’s address, starting with https://'; redraw(); return; }
+    if (/^http:\/\//i.test(url) && !anyway) { an.http = true; redraw(); return; }
+    an.http = false; an.busy = 'add'; redraw();
+    const j = await act('anisette_add', {url}, true);
+    an.busy = '';
+    if (j.ok) { an.adding = ''; S.anisette = url.replace(/\/+$/, ''); if (j.message) toast(j.message); }
+    else an.error = j.message || 'That server didn’t answer.';
+    redraw();
+  };
+  const serverRow = (u, own) => h('div', {class: 'row choice' + ((S.anisette || '') === u ? ' on' : ''), 'data-k': u,
+      role: 'button', onclick: () => pickAnisette(u)},
+    h('div', {class: 'grow text'}, h('div', {class: 'strong ellipsis'}, hostOf(u)),
+      h('div', {class: 'meta'}, an.busy === u ? 'Checking the server…' : own ? (u.startsWith('http://')
+        ? 'Added by you · not secure (HTTP)' : 'Added by you') : 'siboot X’s')),
+    own ? secondary('Remove', () => { act('anisette_remove', {url: u}); }, {small: true, danger: true})
+        : (S.anisette || '') === u && icon('check', 'accent'));
   return [
     card(sectionTitle('person', 'Apple ID'),
       a.email ? h('div', {class: 'rows'}, kv('Apple ID', a.email), kv('Team', a.team ? a.team_name + ' (' + a.team + ')' : ''),
@@ -1802,13 +1832,20 @@ function settingsBody() {
         secondary('Sign out', () => localPopup({title: 'Sign out?', ok: 'Sign out', danger: true,
           message: 'Installed apps keep working until they expire.', onok: () => act('sign_out')}), {danger: true}))),
     card(sectionTitle('lock', 'Anisette server'),
-      meta('Auto tries each server in turn.'),
-      h('div', {class: 'rows'}, radio('Auto', !S.anisette, () => act('anisette', {url: ''})),
-        S.anisette_servers.map(u => radio(hostOf(u), S.anisette === u, () => act('anisette', {url: u}))),
-        custom && radio(hostOf(S.anisette), true, () => {})),
-      h('div', {class: 'linkrow'}, textInput('anisette', {type: 'url', placeholder: 'Custom server URL', value: ui.anisetteUrl,
-        inputmode: 'url', oninput: e => { ui.anisetteUrl = e.target.value; }, onkeydown: e => { if (e.key === 'Enter') useAnisette(); }}),
-        secondary('Use', useAnisette))),
+      meta('Apple asks for device-identity data (anisette) at sign-in. A server makes it from a random identifier: it never sees your Apple ID or password.'),
+      h('div', {class: 'rows'}, radio('Auto', !S.anisette, () => pickAnisette('')),
+        S.anisette_servers.map(u => serverRow(u, false)),
+        (S.anisette_added || []).map(u => serverRow(u, true))),
+      an.error && h('p', {class: 'meta negative'}, an.error),
+      h('div', {class: 'subhead'}, 'Add your own'),
+      h('div', {class: 'linkrow'}, textInput('anisette', {type: 'url', placeholder: 'https://ani.example.com', value: an.adding,
+        inputmode: 'url', autocapitalize: 'none', spellcheck: 'false', oninput: e => { an.adding = e.target.value; },
+        onkeydown: e => { if (e.key === 'Enter') addAnisette(false); }}),
+        secondary(an.busy === 'add' ? 'Checking…' : 'Add server', () => addAnisette(false), {disabled: !!an.busy})),
+      an.http && h('div', {class: 'banner', 'data-tone': 'warn'},
+        h('p', null, 'This address uses HTTP, which is not secure: anyone on the network can read and change what the server sends. Use https:// if the server offers it.'),
+        h('div', {class: 'btns'}, secondary('Add anyway', () => addAnisette(true), {danger: true}))),
+      a.email && meta('Used from the next sign-in.')),
     card(sectionTitle('phone', 'iPhone'),
       h('div', {class: 'rows'},
         kv('Paired', d.paired ? d.name || 'Yes' : 'No'),

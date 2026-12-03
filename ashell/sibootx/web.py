@@ -491,8 +491,15 @@ def action(app, r, web):
         if a == "forget_pairing":
             app.forget_pairing()
             return ok
-        if a == "anisette":
-            anisette.choose(_s(r, "url"))
+        if a in ("anisette", "anisette_add"):
+            # Checked against the server first (a few seconds), as BariStore does.
+            url = _s(r, "url")
+            try:
+                return {"ok": True, "message": app.add_anisette(url) if a == "anisette_add" else app.set_anisette(url)}
+            except app_mod.Failure as e:
+                return {"ok": False, "message": str(e)}
+        if a == "anisette_remove":
+            app.remove_anisette(_s(r, "url"))
             return ok
         if a == "delete_download":
             catalog.delete_kept(_s(r, "file"))

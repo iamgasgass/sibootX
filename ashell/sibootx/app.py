@@ -240,6 +240,7 @@ class App:
                 "installed": [e.json() for e in entries], "downloads": downloads,
                 "settings": state.settings(),
                 "anisette": anisette.chosen() or "", "anisette_servers": anisette.SERVERS,
+                "anisette_added": anisette.added(),
             }
 
     # ------------------------------------------------------------ popups
@@ -1339,6 +1340,50 @@ class App:
         with self.lock:
             self.i["account"] = {"email": "", "team": "", "team_name": "", "free": None}
             self.i["certs"] = self.i["app_ids"] = None
+
+    # --- Settings › Anisette server (BariStore's Options › Anisette server) --------------------
+
+    def set_anisette(self, url):
+        """"" for Auto, else one of siboot X's servers or one the user added,
+        which must answer as an anisette v3 server (asked first)."""
+        url = url.strip().rstrip("/")
+        if not url:
+            anisette.choose("")
+            return "Auto: siboot X tries its servers in turn."
+        if url not in anisette.SERVERS and url not in anisette.added():
+            raise Failure("Add the server first.")
+        return self._choose_anisette(url)
+
+    def add_anisette(self, url):
+        """A server of the user's own (http:// too, after the page's warning):
+        checked, kept in the list and chosen."""
+        url = url.strip().rstrip("/")
+        host = url[len("https://"):] if url.startswith("https://") else \
+            url[len("http://"):] if url.startswith("http://") else ""
+        if not host or any(c.isspace() for c in host):
+            raise Failure("Enter the server's address, starting with https://")
+        message = self._choose_anisette(url)
+        # The saved list, not added(): that one counts the chosen server already (BariStore 1.3.2 kept only
+        # the choice then, and the server was gone once Auto was picked).
+        listed = [u for u in state.settings()["anisette_servers"] if isinstance(u, str)]
+        if url not in anisette.SERVERS and url not in listed:
+            state.save_settings({"anisette_servers": listed + [url]})
+        return message
+
+    def remove_anisette(self, url):
+        state.save_settings({"anisette_servers": [s for s in anisette.added() if s != url]})
+        if anisette.chosen() == url:
+            anisette.choose("")
+
+    def _choose_anisette(self, url):
+        try:
+            info = anisette.advertised(gsa.http_client(), url)
+        except RuntimeError as e:
+            raise Failure(str(e))
+        anisette.choose(url)
+        log("anisette: chosen %s (%s)" % (url, info["client_info"]))
+        shown = info["client_info"].split(">")[0].lstrip("<")
+        return "Saved. %s answers as %s." % (url.split("://", 1)[-1], shown)
 
     def forget_team(self):
         try:
