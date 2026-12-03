@@ -10,7 +10,7 @@
 [![Version](https://img.shields.io/badge/iSH-1.2.0-AC1A32?style=for-the-badge)](ish#whats-been-tested)
 [![Platform](https://img.shields.io/badge/platform-iOS%2027%2B-lightgrey?style=for-the-badge&logo=apple)](#requirements)
 [![Runs in](https://img.shields.io/badge/runs%20in-iSH-orange?style=for-the-badge)](https://apps.apple.com/app/id1436902243)
-[![iLoader X](https://img.shields.io/badge/installs-iLoader%20X-AC1A32?style=for-the-badge)](https://github.com/iamgasgass/iLoaderX)
+[![Runs in](https://img.shields.io/badge/runs%20in-a--Shell-orange?style=for-the-badge)](https://apps.apple.com/app/id1473805438)
 
 </div>
 
@@ -18,8 +18,8 @@
 
 **siboot X** ([iamgasgass/sibootX](https://github.com/iamgasgass/sibootX)) is a fork of
 [siboot by FrizzleM](https://github.com/FrizzleM/siboot), kept up to date with it (siboot 2.0.0,
-`c1a963e`), that installs **[iLoader X](https://github.com/iamgasgass/iLoaderX)** instead of
-SideInstaller. It is not the official siboot and is not affiliated with FrizzleM.
+`c1a963e`), that installs **[iLoader X](https://github.com/iamgasgass/iLoaderX)**. It is not the official siboot
+and is not affiliated with FrizzleM.
 
 > [!CAUTION]
 > **Only run siboot X from its official source.**
