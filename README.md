@@ -7,7 +7,7 @@
 **iLoader X from a terminal. Sideload straight from your iPhone. No PC, no certificate.**
 
 [![Install](https://img.shields.io/badge/Install-siboot%20X-AC1A32?style=for-the-badge)](#how-to-use-it)
-[![Version](https://img.shields.io/badge/iSH-1.1.1-AC1A32?style=for-the-badge)](ish#whats-been-tested)
+[![Version](https://img.shields.io/badge/iSH-1.1.2-AC1A32?style=for-the-badge)](ish#whats-been-tested)
 [![Platform](https://img.shields.io/badge/platform-iOS%2027%2B-lightgrey?style=for-the-badge&logo=apple)](#requirements)
 [![Runs in](https://img.shields.io/badge/runs%20in-iSH-orange?style=for-the-badge)](https://apps.apple.com/app/id1436902243)
 [![iLoader X](https://img.shields.io/badge/installs-iLoader%20X-AC1A32?style=for-the-badge)](https://github.com/iamgasgass/iLoaderX)
@@ -204,7 +204,7 @@ against the SHA-256 they carry, and run nothing that doesn't match.
 
 | Path | What's in it |
 | :-- | :-- |
-| `ish/` | siboot X 1.1.1 for iSH (recommended): the Rust source in `rootshell/` built as a 32-bit x86 Linux program (`bin/sibootx-i586`), and its `install.sh` |
+| `ish/` | siboot X 1.1.2 for iSH (recommended): the Rust source in `rootshell/` built as a 32-bit x86 Linux program (`bin/sibootx-i586`), and its `install.sh` |
 | `ashell/` | siboot X 2.0.1 for a-Shell and a-Shell mini: a Python package (`sibootx/`), built into `bin/sibootx.zip` by `build.py`, its page, tests and `install.sh` |
 | `rootshell/` | siboot X's Rust source (the iSH build's too); for rootshell a WebAssembly program (`bin/sibootx.wasm`), discontinued there |
 | `minis/` | siboot X 0.23.0 for Open Minis (discontinued): its own Rust program on SideInstaller's vendored idevice and isideload, built for aarch64 Linux (`bin/sibootx-aarch64`), and its `install.sh` |

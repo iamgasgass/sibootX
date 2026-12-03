@@ -218,6 +218,17 @@ cd root && ../ish/build/ish -r . /bin/sh -c '/bin/siboot-tests --test-threads=1 
 
 ## What's been tested
 
+- **siboot X 1.1.2 for iSH** (3 December 2026), after a feature-by-feature
+  comparison with siboot X 2.0.1 for a-Shell (its page's actions and state,
+  its tools, its catalog, Apple's sign-in with codes by text message or
+  call, the anisette servers, the hand-off to iLoader X): two things a-Shell
+  had and iSH lacked, now here. A custom IPA, once installed, is kept as
+  `downloads/Custom (<bundle id>).ipa` (a-Shell's `keep_custom`): before, the
+  next custom IPA took `Custom.ipa`'s place, and refreshing the first one
+  signed the wrong file. And pasted anywhere but iSH, the install line installs
+  nothing and gives iSH's line and a-Shell's. Off an iPhone: 86 tests, all
+  passing, among them the kept custom IPA.
+
 - **siboot X 1.1.1 on an iPhone in iSH** (iOS 27, Wi-Fi, LocalDevVPN, Location
   for iSH: Always; owner, December 2026): **works**. "Pair with siboot X" shows
   in Settings › Developer Mode and pairs, and installing (sideloading) through

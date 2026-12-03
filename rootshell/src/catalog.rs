@@ -285,6 +285,33 @@ pub fn all_kept() -> Vec<(PathBuf, Kept)> {
     list
 }
 
+/// A custom IPA once installed, kept under a name of its own, as siboot's
+/// a-Shell build keeps it (`App.keep_custom`): the next one picked would take
+/// downloads/Custom.ipa's place, and a refresh that signs the app again needs
+/// this one. Listed with the other downloads. Where it is now (where it was,
+/// when it can't be moved).
+pub fn keep_custom(src: &Path, original_id: &str, version: &str) -> PathBuf {
+    keep_custom_in(&downloads_dir(), src, original_id, version)
+}
+
+fn keep_custom_in(dir: &Path, src: &Path, original_id: &str, version: &str) -> PathBuf {
+    let dest = dir.join(format!("Custom ({}).ipa", original_id.replace('/', "-")));
+    if !src.is_file() {
+        return src.to_path_buf();
+    }
+    if src != dest {
+        if let Err(e) = files::replace(src, &dest) {
+            logf!("install: the custom IPA stays at {} ({e})", src.display());
+            return src.to_path_buf();
+        }
+    }
+    let size = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
+    let kept = Kept { build: Build::Custom, channel: Channel::Stable, version: version.to_string(), key: String::new(), size,
+                      sha256: String::new() };
+    let _ = state::write_private(&info_path(&dest), &serde_json::to_vec_pretty(&kept).unwrap_or_default());
+    dest
+}
+
 /// Deletes a kept download by its file name.
 pub fn delete_kept(name: &str) -> Result<(), String> {
     if name.contains('/') || !name.ends_with(".ipa") {
@@ -651,6 +678,32 @@ pub fn is_zip(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A custom IPA, once installed, moves to a name of its own, with what it
+    /// is beside it, so the next custom one can't take its place.
+    #[test]
+    fn an_installed_custom_ipa_is_kept_under_its_own_name() {
+        let dir = state::scratch("keep-custom");
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("Custom.ipa");
+        std::fs::write(&first, b"PK\x03\x04first").unwrap();
+        let kept = keep_custom_in(&dir, &first, "com.example.one", "1.0");
+        assert_eq!(kept, dir.join("Custom (com.example.one).ipa"));
+        assert!(!first.exists());
+        let info: Kept = serde_json::from_slice(&std::fs::read(info_path(&kept)).unwrap()).unwrap();
+        assert_eq!((info.build, info.version.as_str(), info.size), (Build::Custom, "1.0", 9));
+        // The next custom IPA lands at Custom.ipa again and leaves the first alone.
+        std::fs::write(&first, b"PK\x03\x04second").unwrap();
+        let second = keep_custom_in(&dir, &first, "com.example.two", "2.0");
+        assert_eq!(std::fs::read(&kept).unwrap(), b"PK\x03\x04first");
+        assert_eq!(std::fs::read(&second).unwrap(), b"PK\x03\x04second");
+        // Kept already (a refresh signing it again): it stays where it is.
+        assert_eq!(keep_custom_in(&dir, &kept, "com.example.one", "1.0"), kept);
+        // Gone: where it was is all there is to say.
+        let gone = dir.join("nothing.ipa");
+        assert_eq!(keep_custom_in(&dir, &gone, "com.example.three", "3"), gone);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn tags_and_versions() {

@@ -25,8 +25,8 @@ https://cdn.jsdelivr.net/gh/$REPO@$BRANCH/ish"
 SOURCES="${SIBOOTX_BASE:-$SOURCES}"
 # Of bin/sibootx-i586, updated with it: a download that doesn't match (an
 # error page, a cut-off transfer, a stale mirror) is never run.
-SHA256=74a5d8a3a3206cab52cd82564d09f1e1cd0dc8d6802530b07cf044d16618fb9b
-SIZE=6441820
+SHA256=87f0869e666320bf8ab80b382cf9f005016366cb2a785b3e3ec6408030205396
+SIZE=6396764
 
 DIR="$HOME/.sibootx/bin"
 BIN="$DIR/sibootx-i586"
@@ -41,7 +41,16 @@ fail() {
 # iSH runs 32-bit x86 Linux (Alpine): uname says i686.
 case "$(uname -m)" in
   i386 | i486 | i586 | i686 | x86) ;;
-  *) fail "This is siboot X for iSH (32-bit x86); this is $(uname -m). In rootshell use rootshell/install.sh." ;;
+  *)
+    # Pasted anywhere but iSH (a-Shell, Open Minis, a computer): nothing is
+    # installed, and the line says where siboot X runs, as a-Shell's does.
+    echo "siboot X for iSH runs in iSH (free, App Store), on an iPhone; this is $(uname -m)."
+    echo "Open iSH and paste this line there:"
+    echo "  wget -qO- https://raw.githubusercontent.com/iamgasgass/sibootX/main/ish/install.sh | sh"
+    echo "In a-Shell or a-Shell mini, use this one instead:"
+    echo "  curl -fsSL https://raw.githubusercontent.com/iamgasgass/sibootX/main/ashell/install.sh | sh"
+    exit 1
+    ;;
 esac
 
 # A connection to a blocked host can hang instead of failing: give up on

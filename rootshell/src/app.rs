@@ -1046,6 +1046,15 @@ impl App {
                 Err(e) => notes.push(format!("Couldn't give {} the pairing file ({e}).", prepared.name)),
             }
         }
+        let ipa = if build == Build::Custom {
+            let kept = catalog::keep_custom(&ipa, &prepared.original_id, &prepared.version);
+            if let Some(c) = lock(&self.inner).custom.as_mut().filter(|c| std::path::Path::new(&c.path) == ipa.as_path()) {
+                c.path = kept.to_string_lossy().into_owned();
+            }
+            kept
+        } else {
+            ipa
+        };
         let first = install::installed().iter().all(|e| e.team != team.id);
         install::remember(Installed {
             bundle_id: prepared.bundle_id.clone(), original_id: prepared.original_id.clone(), name: prepared.name.clone(),
