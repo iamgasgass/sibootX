@@ -1124,5 +1124,51 @@ class Housekeeping(unittest.TestCase):
             self.assertNotIn(word, text)
 
 
+
+class Commands(unittest.TestCase):
+    """`sibootx refresh` and `sibootx openjit APP` (BariStore's commands, for Shortcuts)."""
+
+    def run_main(self, argv):
+        import contextlib
+        import io
+        from sibootx import main
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = main.main(argv)
+        return code, out.getvalue()
+
+    def setUp(self):
+        for f in (state.path("running"), state.path("pairing.plist"), state.path("rp_pairing_file.plist")):
+            try:
+                os.remove(f)
+            except OSError:
+                pass
+
+    def test_usage_fits_the_terminal_and_names_the_commands(self):
+        from sibootx import main
+        self.assertTrue(all(len(l) <= main.COLUMNS for l in main.USAGE.splitlines()), main.USAGE)
+        for cmd in ("sibootx refresh", "sibootx openjit APP"):
+            self.assertIn(cmd, main.USAGE)
+        self.assertEqual(self.run_main(["openjit"])[0], 2)
+        self.assertEqual(self.run_main(["openjit", "a.b", "nonsense"])[0], 2)
+
+    def test_refresh_without_the_page_says_why_in_one_line(self):
+        code, out = self.run_main(["refresh"])
+        self.assertEqual(code, 1)
+        lines = [l for l in out.splitlines() if l.strip()]
+        self.assertTrue(lines[-1].startswith("Can't refresh: "), out)
+
+    def test_openjit_finds_the_app_by_either_id(self):
+        install.save([install.Installed(bundle_id="com.example.emu.ABCDE12345", original_id="com.example.emu",
+                                        name="Emu")])
+        self.assertEqual(app_mod.jit_target("COM.EXAMPLE.EMU"), ("com.example.emu.ABCDE12345", "Emu"))
+        self.assertEqual(app_mod.jit_target("com.example.emu.abcde12345"), ("com.example.emu.ABCDE12345", "Emu"))
+        self.assertEqual(app_mod.jit_target("com.other.app"), ("com.other.app", "com.other.app"))
+        code, out = self.run_main(["openjit", "com.example.emu"])
+        self.assertEqual(code, 1)
+        self.assertTrue([l for l in out.splitlines() if l.strip()][-1].startswith("Can't open Emu with JIT: "), out)
+        install.save([])
+
+
 if __name__ == "__main__":
     unittest.main()

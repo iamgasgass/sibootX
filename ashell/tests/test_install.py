@@ -257,6 +257,13 @@ class InstallLine(unittest.TestCase):
             r = subprocess.run([sys.executable, command], capture_output=True, text=True, env=env, timeout=30)
             self.assertIn("siboot X is running already.", r.stdout)
             self.assertIn(url, r.stdout)
+            # `sibootx refresh` (a Shortcut) while it runs: the running one refreshes, the answer comes here in
+            # one line (no iPhone is paired, so it can't).
+            r = subprocess.run([sys.executable, command, "refresh"], capture_output=True, text=True, env=env, timeout=60)
+            self.assertEqual(r.returncode, 1, r.stdout)
+            self.assertTrue(r.stdout.strip().splitlines()[-1].startswith("Can't refresh: "), r.stdout)
+            log_text = urllib.request.urlopen(url + "api/log", timeout=10).read().decode()
+            self.assertIn("page: refresh", log_text, "the running siboot X did it")
             p.stdin.write("\n\nlog\n")
             p.stdin.flush()
             wait_for("siboot X " + build.version() + " starting on port")

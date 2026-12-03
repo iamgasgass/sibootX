@@ -1272,7 +1272,8 @@ class App:
         """Tools › JIT: the apps that can be debugged (get-task-allow)."""
         s = self.device_for_tool()
         self.status("Reading the apps")
-        listed = sorted(({"bundle_id": _text(a, "CFBundleIdentifier"), "name": display_name(a)}
+        listed = sorted(({"bundle_id": _text(a, "CFBundleIdentifier"), "name": display_name(a),
+                          "jit_auto": jit.script_for(display_name(a), _text(a, "CFBundleIdentifier"))}
                          for a in services.installed_apps(s)
                          if isinstance(a.get("Entitlements"), dict) and a["Entitlements"].get("get-task-allow") is True),
                         key=lambda a: a["name"])
@@ -1280,7 +1281,12 @@ class App:
             self.i["jit_apps"] = listed
         return ""
 
-    def enable_jit(self, bundle_id, name):
+    def enable_jit(self, bundle_id, name, script=None):
+        """JIT for an app: the developer disk image (once), then the app started
+        under the debugger. `script`: the user's choice (`sibootx openjit APP
+        script`), else the one saved for the app (Tools › JIT), else from
+        StikDebug's lists (BariStore's)."""
+        script = script or state.settings()["jit_scripts"].get(bundle_id) or None
         s = self.device_for_tool()
         if not jit.ddi_installed(s) and not os.path.isfile(os.path.join(state.path("ddi"), "BuildManifest.plist")):
             try:
@@ -1295,7 +1301,7 @@ class App:
             # debugserver appears with the image: RSD is asked again.
             self.drop_session()
             s = self.device_for_tool()
-        return jit.enable(s, bundle_id, name, self.status)
+        return jit.enable(s, bundle_id, name, self.status, script)
 
     def refresh_catalog(self):
         with self.lock:
@@ -1626,3 +1632,15 @@ def remove_ipas(which, busy):
         except OSError:
             pass
     return freed
+
+
+def jit_target(name):
+    """`sibootx openjit APP`: the app named by its bundle id as installed (with
+    the team) or as published, in any case, among the apps siboot X
+    installed; else the id as typed (an app another tool installed).
+    (bundle id, name to show)."""
+    entries = install.installed()
+    want = name.strip().lower()
+    e = next((x for x in entries if x.bundle_id.lower() == want), None) or next(
+        (x for x in entries if x.original_id.lower() == want), None)
+    return (e.bundle_id, e.name) if e else (name.strip(), name.strip())

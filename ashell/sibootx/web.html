@@ -221,6 +221,9 @@ a { color: var(--accent); text-decoration: none; }
           color: var(--secondary); display: flex; flex-direction: column; gap: 10px; }
 .banner[data-tone=warn] { background: color-mix(in srgb, var(--warning) 9%, transparent);
                           box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warning) 35%, transparent); color: var(--text); }
+select.pick { appearance: none; -webkit-appearance: none; font: inherit; font-size: 13px; font-weight: 600;
+              color: var(--accent); background: var(--control); border: 0; border-radius: 999px; padding: 5px 11px;
+              margin-top: 4px; max-width: 100%; }
 code.cmd { display: block; font: 13px/1.35 var(--mono); color: var(--text); word-break: break-all; margin-bottom: 2px; }
 .subhead { font-size: 13px; font-weight: 600; color: var(--secondary); margin-top: 4px; }
 .or { display: flex; align-items: center; gap: 12px; color: var(--muted); font-size: 13px; }
@@ -1605,14 +1608,28 @@ function pairingBody() {
   ];
 }
 
+const JIT_NAMES = {universal: 'Universal', legacy: 'Legacy', detach: 'Attach only'};
+/** The app's JIT script, as StikDebug's (BariStore's): Universal and Legacy answer the app's JIT requests while it
+ *  runs (an emulator, LiveContainer's apps), Attach only marks it debugged and lets go. Automatic: StikDebug's
+ *  lists. Kept for the app, `sibootx openjit` too. */
+function jitScriptPick(a) {
+  const saved = ((S.settings || {}).jit_scripts || {})[a.bundle_id] || '';
+  const opt = (v, label) => h('option', {value: v, selected: saved === v}, label);
+  return h('select', {class: 'pick', 'aria-label': 'JIT script for ' + a.name, onchange: e => {
+    const m = Object.assign({}, (S.settings || {}).jit_scripts || {});
+    if (e.target.value) m[a.bundle_id] = e.target.value; else delete m[a.bundle_id];
+    saveSetting({jit_scripts: m});
+  }}, opt('', 'Auto (' + (JIT_NAMES[a.jit_auto] || 'Attach only') + ')'), opt('universal', 'Universal'),
+     opt('legacy', 'Legacy'), opt('detach', 'Attach only'));
+}
 function jitBody() {
   const list = S.jit_apps;
   return [
     taskBox('jit'),
     card(meta('For emulators and other apps that need JIT.'),
       h('div', {class: 'btns'}, secondary(list ? 'Reload' : 'Load apps', () => act('jit_apps'), {disabled: busy()})),
-      list && (list.length ? h('div', {class: 'rows'}, list.map(a => h('div', {class: 'row', 'data-k': a.bundle_id},
-          h('div', {class: 'grow strong ellipsis'}, a.name),
+      list && (list.length ? h('div', {class: 'rows'}, list.map(a => h('div', {class: 'row jitrow', 'data-k': a.bundle_id},
+          h('div', {class: 'grow text'}, h('div', {class: 'strong ellipsis'}, a.name), jitScriptPick(a)),
           secondary('Enable JIT', () => act('jit', {bundle_id: a.bundle_id, name: a.name}), {small: true, icon: 'bolt', disabled: busy()}))))
         : meta('No app here can use JIT. Apps siboot X installs can.'))),
   ];

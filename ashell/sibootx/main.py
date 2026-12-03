@@ -27,7 +27,11 @@ from .log import line as log
 
 UPDATED = 75        # main()'s answer when siboot X is to start again into a new build
 
-USAGE = """siboot X          open siboot X
+USAGE = """sibootx          open siboot X
+sibootx refresh  refresh apps
+sibootx openjit APP
+                 open APP with JIT
+                 (its bundle id)
 sibootx update   update siboot X
 sibootx log      print the log
 sibootx --version"""
@@ -163,6 +167,18 @@ class Running:
     def url(self):
         return "http://127.0.0.1:%d/%s/" % (self.port, self.key)
 
+    def ask(self, path, body=None, timeout=8):
+        """The running siboot X's answer (JSON) to a GET, or to a POST of
+        `body`; None when it doesn't answer."""
+        from . import http
+        try:
+            client = http.Client(timeout=timeout, fresh=True)
+            r = client.get(self.url() + path) if body is None else client.request("POST", self.url() + path,
+                                                                                   json=body)
+            return r.json() if r.ok else None
+        except Exception:
+            return None
+
     def answers(self):
         """Whether a siboot X answers here (one running in another window)."""
         from . import http
@@ -221,7 +237,9 @@ def main(argv, restarted=False, kept=None):
     if command in ("--version", "-V"):
         say("siboot X %s" % VERSION)
         return 0
-    if command in ("-h", "--help", "help") or (command not in (None, "update", "log")) or len(argv) > 1:
+    known = {None: 1, "update": 1, "log": 1, "refresh": 1, "openjit": 3}
+    if command in ("-h", "--help", "help") or command not in known or len(argv) > known[command] or \
+            (command == "openjit" and len(argv) < 2):
         say(USAGE)
         return 0 if command in ("-h", "--help", "help") else 2
     if command == "log":
@@ -230,6 +248,10 @@ def main(argv, restarted=False, kept=None):
         return 0
     running = Running.load()
     there = running if running and running.answers() else None
+    if command == "refresh":
+        return refresh_there(there) if there else refresh()
+    if command == "openjit":
+        return open_jit(argv[1], argv[2] if len(argv) > 2 else None, there)
     if command == "update":
         if there:
             say(style(BOLD, "siboot X is running: update it"))
@@ -242,6 +264,117 @@ def main(argv, restarted=False, kept=None):
         show_page(there.url())
         return 0
     return serve(running, restarted, {} if kept is None else kept)
+
+
+def one_line(text):
+    return " ".join(str(text).split())
+
+
+def ended(task, failing, asked=None):
+    """The answer of a task the command followed, in one plain line (a
+    Shortcut gets the command's output, as BariStore's); whether it went
+    well."""
+    error = task.get("error") or ""
+    if asked:
+        say("%s: %s needs an answer on siboot X's page. Open siboot X and try there." % (failing, asked))
+    elif error:
+        error = one_line(error)
+        say("%s: %s" % (failing, error[:1].lower() + error[1:]))
+    else:
+        say(one_line(task.get("result") or "Done."))
+    return not error and not asked
+
+
+def follow_here(app, failing):
+    """A task of a siboot X without the page (none ran): its answer. A question
+    it asks (a certificate to revoke, a download to confirm) needs the page:
+    it's answered with Cancel and said."""
+    import time
+    asked = None
+    while True:
+        time.sleep(0.3)
+        snapshot = app.snapshot()
+        q = snapshot.get("question")
+        if q:
+            asked = q.get("title") or "A question"
+            app.answer(q["id"], None)
+        task = snapshot.get("task")
+        if task and not task.get("running"):
+            return 0 if ended(task, failing, asked) else 1
+
+
+def follow_there(r, request, failing):
+    """A task of the running siboot X: started there, its answer here; its page
+    shows a question it asks."""
+    import time
+    if (r.ask("api/ping") or {}).get("busy"):
+        say("%s: siboot X is busy with something else." % failing)
+        return 1
+    if (r.ask("api/action", request) or {}).get("ok") is not True:
+        say("%s: siboot X didn't answer." % failing)
+        return 1
+    lost, asked = 0, False
+    while True:
+        time.sleep(0.5)
+        snapshot = r.ask("api/state")
+        if snapshot is None:
+            lost += 1
+            if lost == 10:
+                say("%s: siboot X stopped answering." % failing)
+                return 1
+            continue
+        lost = 0
+        if snapshot.get("question") and not asked:
+            asked = True
+            show_page(r.url())
+        task = snapshot.get("task")
+        if task and not task.get("running"):
+            return 0 if ended(task, failing) else 1
+
+
+def refresh():
+    """`sibootx refresh` with no siboot X running: every app refreshed, without
+    the page (the Refresh all Shortcut; in the background too, where a-Shell
+    gives the output to Shortcuts)."""
+    from . import app as app_mod
+    log("siboot X %s refreshing all apps, without the page" % VERSION)
+    held.start()
+    app = app_mod.App()
+    if not app.spawn_task("apps", "Refreshing", lambda a: a.refresh(None)):
+        say("Can't refresh: siboot X is busy.")
+        return 1
+    return follow_here(app, "Can't refresh")
+
+
+def refresh_there(r):
+    """`sibootx refresh` while siboot X runs: that one refreshes."""
+    return follow_there(r, {"action": "refresh"}, "Can't refresh")
+
+
+def open_jit(name, script, there):
+    """`sibootx openjit APP [script]`: a Shortcut on the Home Screen opens an
+    app with JIT, through the running siboot X or here. Here, an app that is
+    served (an emulator's JIT requests) is served until it detaches or quits,
+    before the command ends."""
+    from . import app as app_mod
+    from .device import jit
+    if script is not None and script not in jit.SCRIPTS:
+        say(USAGE)
+        return 2
+    bundle_id, shown = app_mod.jit_target(name)
+    failing = "Can't open %s with JIT" % shown
+    if there:
+        return follow_there(there, {"action": "jit", "bundle_id": bundle_id, "name": shown, "script": script or ""},
+                            failing)
+    held.start()
+    app = app_mod.App()
+    if not app.spawn_task("jit", "JIT for %s" % shown, lambda a: a.enable_jit(bundle_id, shown, script)):
+        say("%s: siboot X is busy." % failing)
+        return 1
+    code = follow_here(app, failing)
+    for t in jit.serving():
+        t.join()
+    return code
 
 
 def update():

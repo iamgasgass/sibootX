@@ -468,8 +468,8 @@ def action(app, r, web):
         if a == "jit_apps":
             return task("jit", "Reading the apps", lambda x: x.load_jit_apps())
         if a == "jit":
-            bid, name = _s(r, "bundle_id"), _s(r, "name")
-            return task("jit", "JIT for %s" % name, lambda x: x.enable_jit(bid, name))
+            bid, name, script = _s(r, "bundle_id"), _s(r, "name"), _s(r, "script") or None
+            return task("jit", "JIT for %s" % name, lambda x: x.enable_jit(bid, name, script))
         if a == "sources_refresh":
             app.refresh_catalog()
             return ok
