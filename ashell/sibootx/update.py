@@ -43,6 +43,36 @@ def published_sha256(install_sh):
     return m.group(1).lower() if m else None
 
 
+def published_version(install_sh):
+    """The version install.sh carries."""
+    m = re.search(r"^VERSION=(\S+)\s*$", install_sh, re.M)
+    return m.group(1) if m else None
+
+
+def version_key(v):
+    """A version compared by its numbers (2.10.0 after 2.9.1)."""
+    return tuple(int(n) for n in re.findall(r"\d+", v or ""))
+
+
+def newer_available():
+    """The version published on the branch when it's newer than this one,
+    else None (BariStore's: My Apps › Updates lists siboot X then). Nothing
+    answering is None too: only the check says so."""
+    c = catalog.client(30)
+    for base in bases():
+        try:
+            r = c.get(base + "/ashell/install.sh")
+            text = r.text()
+        except http.HttpError as e:
+            log("update: %s: %s" % (catalog.host_of(base), e))
+            continue
+        if not r.ok:
+            continue
+        v = published_version(text)
+        return v if v and version_key(v) > version_key(VERSION) else None
+    return None
+
+
 def version_in(zip_path):
     """The version a build says it is, read from its __init__.py."""
     try:

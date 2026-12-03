@@ -40,7 +40,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import app as app_mod
-from . import ashell, catalog, state
+from . import ashell, catalog, state, switch
 from .apple import anisette
 from .log import line as log
 
@@ -283,6 +283,17 @@ class Handler(BaseHTTPRequestHandler):
             self._body(1 << 10)
             app.hidden_at = time.time()
             return self._send(204)
+        if route == "/api/switch":
+            # Settings › Switching from another version?: the switch file's
+            # text (or a file found in a-Shell's folder) and its password.
+            body = self._body(switch.MOST + (1 << 20))
+            if body is None:
+                return
+            try:
+                request = json.loads(body or b"null")
+            except ValueError:
+                request = None
+            return self._json(switch_in(app, request if isinstance(request, dict) else {}))
         if route == "/api/use":
             self._body(1 << 10)
             return self._json({})
@@ -461,6 +472,20 @@ def sidestore_certificate_link(web):
     return "sidestore://certificate?callback_template=" + app_mod.percent_encode(back)
 
 
+def switch_in(app, r):
+    """/api/switch: what the page sent, put in place (app.switch_in)."""
+    try:
+        done = app.switch_in(_s(r, "text"), _s(r, "password"), _s(r, "path"))
+    except app_mod.Failure as e:
+        log("switch: %s" % e)
+        return {"ok": False, "message": str(e)}
+    except Exception as e:
+        log("switch: failed: %r" % e)
+        return {"ok": False, "message": "The switch failed: %s" % (str(e) or type(e).__name__)}
+    done["ok"] = True
+    return done
+
+
 def action(app, r, web):
     """What a tap on the page asks for. Long work runs as a task, and the page
     follows it in the state."""
@@ -542,6 +567,17 @@ def action(app, r, web):
         if a == "jit":
             bid, name, script = _s(r, "bundle_id"), _s(r, "name"), _s(r, "script") or None
             return task("jit", "JIT for %s" % name, lambda x: x.enable_jit(bid, name, script))
+        if a == "switch_files":
+            return {"ok": True, "files": switch.found()}
+        if a == "check_self_update":
+            try:
+                return {"ok": True, "version": app.check_self_update()}
+            except Exception as e:
+                return {"ok": False, "message": str(e)}
+        if a == "check_updates":
+            return task("apps", "Checking for updates", lambda x: x.check_updates())
+        if a == "lc_certificate":
+            return task("apps", "Certificate for LiveContainer", lambda x: x.lc_certificate())
         if a == "sources_refresh":
             app.refresh_catalog()
             return ok

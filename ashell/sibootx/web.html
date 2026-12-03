@@ -1131,7 +1131,7 @@ function render() {
   } else if (r === 'myapps') {
     fill('top', 'top', topBar);
     fill('header', J(myApps()), myAppsHeader);
-    fill('body', J([S.task, S.run.running, S.device.paired, S.apps, S.installed, S.catalog.length, S.updates, S.tracks, ui.appOpen, busy()]), myAppsBody);
+    fill('body', J([S.task, S.run.running, S.device.paired, S.apps, S.installed, S.catalog.length, S.updates, S.tracks, S.self_update, ui.appOpen, busy()]), myAppsBody);
   } else if (r === 'tools') {
     fill('top', 'top', topBar);
     fill('title', 'title', () => h('h1', {class: 'page-title'}, 'Tools'));
@@ -1171,6 +1171,8 @@ function autoload(r) {
   const d = S.device, a = S.account;
   const load = (action, when) => { if (when) { ui.loaded[r] = true; act(action, null, true); } };
   if (r === 'myapps' || r === 'tools/apps') load('apps', S.apps == null && d.paired);
+  // Whether a newer siboot X is published, once a run (BariStore's).
+  if (r === 'myapps' && !ui.selfChecked) { ui.selfChecked = true; act('check_self_update', null, true); }
   if (r === 'tools/jit') load('jit_apps', S.jit_apps == null && d.paired);
   if (r === 'tools/pairing') load('targets', S.targets == null && d.paired);
   if (r === 'tools/certs') load('certs', S.certs == null && a.email);
@@ -1575,14 +1577,23 @@ function myAppIcon(a) {
 
 /** Updates the sources offer for apps siboot X installed (BariStore's My Apps › Updates): each installed over
  *  itself, its App ID, data and options kept. */
-function updatesCard() {
-  if (!S.updates.length) return null;
+function updatesCard(check) {
+  const self = S.self_update;
+  if (!S.updates.length && !self && !check) return null;
   return card(sectionTitle('refresh', 'Updates', S.updates.length > 1 &&
       secondary('Update all', () => act('update_all'), {small: true, disabled: busy()})),
-    h('div', {class: 'rows'}, S.updates.map(u => h('div', {class: 'row', 'data-k': u.bundle_id}, remoteIcon(u.icon),
-      h('div', {class: 'grow text'}, h('div', {class: 'strong ellipsis'}, u.name),
-        h('div', {class: 'meta'}, (u.from ? u.from + ' → ' : '') + u.version + (u.channel ? ' · ' + cap(u.channel) : ''))),
-      secondary('Update', () => act('update_app', {bundle_id: u.bundle_id, name: u.name}), {small: true, disabled: busy()})))));
+    (S.updates.length || self) ? h('div', {class: 'rows'},
+      // siboot X itself, when a newer build is published (BariStore's): About's update, which starts it again.
+      self && h('div', {class: 'row', 'data-k': 'sibootx'}, h('img', {class: 'appicon', src: 'assets/AppLogo.png', alt: ''}),
+        h('div', {class: 'grow text'}, h('div', {class: 'strong ellipsis'}, 'siboot X'),
+          h('div', {class: 'meta'}, S.version + ' → ' + self)),
+        secondary('Update', () => act('update'), {small: true, disabled: busy()})),
+      S.updates.map(u => h('div', {class: 'row', 'data-k': u.bundle_id}, remoteIcon(u.icon),
+        h('div', {class: 'grow text'}, h('div', {class: 'strong ellipsis'}, u.name),
+          h('div', {class: 'meta'}, (u.from ? u.from + ' → ' : '') + u.version + (u.channel ? ' · ' + cap(u.channel) : ''))),
+        secondary('Update', () => act('update_app', {bundle_id: u.bundle_id, name: u.name}), {small: true, disabled: busy()}))))
+      : meta('Your apps and siboot X are up to date.'),
+    check && h('div', {class: 'btns'}, secondary('Check for updates', () => act('check_updates'), {disabled: busy()})));
 }
 /** My Apps › an app › Updates: the track it follows, when its source offers more than one (BariStore's beta). */
 function trackPick(k) {
@@ -1636,12 +1647,15 @@ function myAppsBody() {
           {small: true, disabled: busy()}),
         o.icon && secondary('App’s own icon', () => change({icon: ''}), {small: true, disabled: busy()}),
         secondary('Sign again', () => act('sign_again', {bundle_id: a.bundle_id, name: a.name}), {small: true, icon: 'refresh', disabled: busy()})),
+      /^com\.kdt\.livecontainer/i.test(k.original_id || '') && h('div', null, h('div', {class: 'subhead'}, 'LiveContainer'),
+        meta('Its JIT-less mode signs apps with the certificate siboot X signs with.'),
+        h('div', {class: 'btns'}, secondary('Give it the certificate', () => act('lc_certificate'), {small: true, icon: 'seal', disabled: busy()}))),
       trackPick(k),
       meta([o.remove_extensions && 'Extensions removed', o.app_id && 'App ID ' + o.app_id, o.copy].filter(Boolean).join(' · ')));
   };
   return [
     taskBox('apps'),
-    updatesCard(),
+    updatesCard(true),
     card(h('div', {class: 'btns'},
         primary(mine.length > 1 ? 'Refresh all' : 'Refresh', () => act('refresh'), {icon: 'refresh', disabled: busy()}),
         secondary('Reload', () => act('apps'), {disabled: busy()})),
@@ -1998,7 +2012,7 @@ function aboutBody() {
 
 // ----------------------------------------------------------------- Settings
 
-function openSettings() { ui.settings = true; render(); loadSizes(); }
+function openSettings() { ui.settings = true; render(); loadSizes(); loadSwitchFiles(); }
 function closeSettings() { ui.settings = false; render(); }
 
 let sheetOpen = false;
@@ -2030,7 +2044,7 @@ function drawSheet() {
     el.classList.add('show');
   }
   const sig = JSON.stringify([S.account, S.anisette, S.anisette_servers, S.anisette_added, ui.anisette && [ui.anisette.http, ui.anisette.busy, ui.anisette.error], ui.sheetRedraw,
-                             S.device, S.downloads, ui.log, ui.sizes, ui.checking, S.settings, S.enterprise,
+                             S.device, S.downloads, ui.log, ui.sizes, ui.checking, S.settings, S.enterprise, ui.switchFiles,
                              taskFor('settings'), taskFor('about'), S.version, busy()]);
   if (el._body._sig !== sig) {
     const at = el._body._sig === undefined ? null : measure(el._body);
@@ -2084,6 +2098,7 @@ function settingsBody() {
         secondary('Sign out', () => localPopup({title: 'Sign out?', ok: 'Sign out', danger: true,
           message: 'Installed apps keep working until they expire.', onok: () => act('sign_out')}), {danger: true}))),
     enterpriseCard(),
+    switchCard(),
     card(sectionTitle('lock', 'Anisette server'),
       meta('Apple asks for device-identity data (anisette) at sign-in. A server makes it from a random identifier: it never sees your Apple ID or password.'),
       h('div', {class: 'rows'}, radio('Auto', !S.anisette, () => pickAnisette('')),
@@ -2180,6 +2195,60 @@ async function loadLog(checks) {
   render();
 }
 /** Settings › Storage's sizes, asked for when Settings opens. */
+/** Settings › Switching from another version? (BariStore's): the sealed file another siboot X or BariStore made
+ *  (found in a-Shell's folder, or chosen in Files) and its password; siboot X takes over its pairing, Apple ID,
+ *  certificate and apps. */
+function switchCard() {
+  const found = ui.switchFiles || [];
+  return card(sectionTitle('install', 'Switching from another version?'),
+    meta('Take over the pairing, the Apple ID, the certificate and the app list of BariStore (Options › Switch to ' +
+         'a-Shell) or another siboot X, from the switch file it made. What siboot X has now is replaced.'),
+    found.length > 0 && h('div', {class: 'rows'}, found.map(f => h('div', {class: 'row', 'data-k': f.path},
+      h('div', {class: 'grow text'}, h('div', {class: 'strong ellipsis'}, f.name),
+        h('div', {class: 'meta'}, f.where + ' · ' + fmtDate(f.made))),
+      secondary('Use', () => askSwitch({path: f.path}, f.name), {small: true, disabled: busy()})))),
+    h('div', {class: 'btns'}, secondary('Choose the switch file', pickSwitch, {icon: 'file', disabled: busy()})));
+}
+async function loadSwitchFiles() {
+  const j = await act('switch_files', null, true);
+  if (j.ok) { ui.switchFiles = j.files || []; ui.sheetRedraw = (ui.sheetRedraw || 0) + 1; render(); }
+}
+function pickSwitch() {
+  const input = h('input', {type: 'file', accept: '.json,application/json', style: 'display:none'});
+  input.onchange = () => {
+    const f = input.files && input.files[0];
+    input.remove();
+    if (!f) return;
+    if (f.size > 32 << 20) { toast('That file is too big for a switch file.', true); return; }
+    const r = new FileReader();
+    r.onload = () => askSwitch({text: String(r.result)}, f.name);
+    r.onerror = () => toast('Couldn’t read that file.', true);
+    r.readAsText(f);
+  };
+  document.body.append(input);
+  input.click();
+}
+function askSwitch(what, name) {
+  localPopup({
+    icon: 'install', title: 'Switch from ' + name + '?', ok: 'Switch', danger: true,
+    message: 'The password the switch file was made with. siboot X’s pairing, Apple ID and app list are replaced.',
+    input: {type: 'password', placeholder: 'Password', autocomplete: 'off'},
+    onok: async password => {
+      ui.switching = true; toast('Opening the switch file…');
+      let j = {};
+      try {
+        const r = await fetch('api/switch', {method: 'POST', headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify(Object.assign({password: (password || '').normalize('NFC')}, what))});
+        j = await r.json();
+      } catch (e) { j = {ok: false, message: 'siboot X isn’t answering.'}; }
+      ui.switching = false;
+      if (!j.ok) { toast(j.message || 'The switch failed.', true); return; }
+      toast('Took over from ' + j.origin + ': ' + j.what + '.' + (j.deleted ? ' The file is deleted.' : ''));
+      ui.loaded = {}; loadSwitchFiles(); pollSoon();
+    },
+  });
+}
+
 async function loadSizes() {
   const j = await act('cache_size', null, true);
   if (j.ok) ui.sizes = {cache: j.cache, ipas: j.ipas};

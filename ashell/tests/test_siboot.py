@@ -650,6 +650,18 @@ class Page(unittest.TestCase):
                                   {"Content-Type": "application/json", "Origin": "http://127.0.0.1:%d" % self.port})
         return json.loads(body)
 
+    def test_a_switch_file_over_its_own_route(self):
+        # Bigger than an action may be (BariStore's /api/switch), and checked as any request is.
+        o = {"Content-Type": "application/json", "Origin": "http://127.0.0.1:%d" % self.port}
+        body = json.dumps({"text": "x" * (2 << 20), "password": "p"}).encode()
+        status, _, data = self.request("POST", "/%s/api/switch" % self.key, body, o)
+        self.assertEqual((status, json.loads(data)["ok"]), (200, False))
+        self.assertIn("isn't a switch file", json.loads(data)["message"])
+        status, _, _ = self.request("POST", "/%s/api/switch" % self.key, b"{}",
+                                    dict(o, Origin="http://evil.example"))
+        self.assertEqual(status, 403)
+        self.assertEqual(self.action(action="switch_files"), {"ok": True, "files": []})
+
     def test_sidestores_answer_is_read(self):
         data = bytes(i * 7 % 256 for i in range(300))
         b64 = base64.b64encode(data).decode()
@@ -1628,6 +1640,123 @@ class EnterpriseTools(unittest.TestCase):
         siboot.stop_enterprise()
         self.assertIsNone(enterprise.load())
         self.assertIsNone(siboot.snapshot()["enterprise"])
+
+
+class MoreOfBariStore(unittest.TestCase):
+    """BariStore's My Apps extras: apps deleted on the Home Screen forgotten
+    when the list is read, a newer siboot X listed in Updates, and
+    LiveContainer given the certificate whenever it's asked."""
+
+    setUpClass = classmethod(Tools.setUpClass.__func__)
+    setUp, tearDown, task = Tools.setUp, Tools.tearDown, Tools.task
+
+    def test_deleted_apps_are_forgotten(self):
+        siboot = app_mod.App()
+        t = self.task(siboot, "apps", lambda a: a.load_apps())
+        self.assertEqual(t["error"], "")
+        self.assertEqual(sorted(e.bundle_id for e in install.installed()),
+                         ["com.example.quick.TEAM123456", "com.example.slow.TEAM123456"])
+        self.assertEqual(len(app_mod.forget_missing(install.installed(), [])), 2, "no list, no change")
+        self.assertEqual(len(install.installed()), 2)
+
+    def test_a_newer_siboot_x_is_listed(self):
+        from sibootx import VERSION, update
+        server = Server({"/ashell/install.sh": (200, {}, b"#!/bin/sh\nSHA256=" + b"0" * 64 + b"\nVERSION=99.0.0\n")})
+        self.addCleanup(server.close)
+        saved = os.environ.get("SIBOOTX_BASE")
+        os.environ["SIBOOTX_BASE"] = server.url
+        self.addCleanup(lambda: os.environ.pop("SIBOOTX_BASE") if saved is None else
+                        os.environ.__setitem__("SIBOOTX_BASE", saved))
+        siboot = app_mod.App()
+        self.assertEqual(siboot.check_self_update(), "99.0.0")
+        self.assertEqual(siboot.snapshot()["self_update"], "99.0.0")
+        server.routes["/ashell/install.sh"] = (200, {}, ("VERSION=%s\n" % VERSION).encode())
+        self.assertIsNone(siboot.check_self_update())
+        self.assertTrue(update.version_key("2.10.0") > update.version_key("2.9.1"))
+        # Check for updates: the sources read again, and siboot X.
+        self.patch(sources, "refresh", lambda: ([], []))
+        t = self.task(siboot, "apps", lambda a: a.check_updates())
+        self.assertEqual((t["error"], t["result"]), ("", "Everything is up to date."))
+
+    def test_livecontainer_is_given_the_certificate(self):
+        opened = []
+        self.patch(app_mod.App, "open_app", lambda a, url: opened.append(url) or True)
+        siboot = app_mod.App()
+        t = self.task(siboot, "apps", lambda a: a.lc_certificate())
+        self.assertEqual((t["error"], t["result"]), ("", "Sent to LiveContainer: its Settings tab shows the certificate."))
+        url = urllib.parse.urlparse(opened[0])
+        q = urllib.parse.parse_qs(url.query)
+        self.assertEqual((url.scheme, url.netloc), ("livecontainer", "certificate"))
+        cert, _ = p12.open_p12(base64.b64decode(q["cert"][0]), q["password"][0])
+        self.assertEqual(cert, self.cert.der)
+
+
+class Switching(unittest.TestCase):
+    """BariStore's "Switching from another version?": a switch file opened
+    with its password, checked, and put in place of what siboot X keeps;
+    BariStore's app list written again in siboot X's fields."""
+
+    def tearDown(self):
+        app_mod.App().reset()
+
+    def files(self, installed):
+        import plistlib as pl
+        b = lambda d: base64.b64encode(d).decode()
+        return {"pairing.plist": b(record().to_xml()),
+                "account.plist": b(pl.dumps({"email": "me@example.com", "adsid": "A", "GsIdmsToken": "T"})),
+                "team": b(b"TEAM123456\nTest\nfree\n"),
+                "installed.json": b(json.dumps(installed).encode()),
+                "sources.json": b(json.dumps([{"url": "https://example.com/src.json", "name": "Ex"},
+                                              {"url": "javascript:x", "name": "bad"}]).encode()),
+                "settings.json": b(json.dumps({"theme": "dark", "setup_done": True}).encode()),
+                "../../evil": b(b"no")}
+
+    def test_from_baristore(self):
+        from sibootx import switch
+        installed = [{"bundle_id": "com.SideStore.SideStore.TEAM123456", "original_id": "com.SideStore.SideStore",
+                      "name": "SideStore", "version": "0.6.2", "ipa_path": "/var/mobile/BariStore/ipas/SideStore.ipa",
+                      "team": "TEAM123456", "expires": 1900000000, "kind": "sidestore", "cert_serial": "AB",
+                      "increased_memory": False, "custom_icon": "", "channel": "nightly"}]
+        text = switch.seal({"from": "minis", "version": "1.1.3", "made": 1764600000, "files": self.files(installed)},
+                           "pässwörd", "baristore_switch", 100000)
+        siboot = app_mod.App()
+        for words, args in (("Wrong password", (text, "nope")), ("isn't a switch file", ("{}", "x")),
+                            ("Enter the file's password", (text, ""))):
+            with self.assertRaises(app_mod.Failure) as e:
+                siboot.switch_in(*args)
+            self.assertIn(words, str(e.exception))
+        done = siboot.switch_in(text, "pässwörd")
+        self.assertEqual(done["origin"], "BariStore on Open Minis")
+        self.assertEqual(done["what"], "paired with Test iPhone, signed in as me@example.com, 1 app")
+        s = siboot.snapshot()
+        self.assertEqual((s["device"]["paired"], s["account"]["email"], s["account"]["team"]),
+                         (True, "me@example.com", "TEAM123456"))
+        e = install.installed()[0]
+        self.assertEqual((e.bundle_id, e.build, e.channel, e.cert_serial, e.expires, e.options.increased_memory),
+                         ("com.SideStore.SideStore.TEAM123456", "sidestore", "nightly", "AB", 1900000000, False))
+        self.assertEqual(e.ipa, os.path.join(catalog.downloads_dir(), "SideStore.ipa"))
+        self.assertEqual([x["url"] for x in sources.sources() if x["url"] != sources.BUILT_IN],
+                         ["https://example.com/src.json"])
+        self.assertEqual(state.settings()["theme"], "dark")
+        self.assertFalse(os.path.exists(os.path.join(state.home(), "..", "..", "evil")))
+
+    def test_a_file_found_in_a_shells_folder(self):
+        from sibootx import switch
+        entry = install.Installed(bundle_id="com.a.TEAM123456", original_id="com.a", name="A", ipa="/x/y/A.ipa")
+        text = switch.seal({"from": "ish", "version": "1.1.2", "files": self.files([entry.json()])}, "pw")
+        folder = state.exports()
+        path = os.path.join(folder, "sibootX-Switch.json")
+        with open(path, "w") as f:
+            f.write(text)
+        self.addCleanup(lambda: os.path.exists(path) and os.remove(path))
+        found = switch.found()
+        self.assertEqual([f["name"] for f in found], ["sibootX-Switch.json"])
+        with self.assertRaises(app_mod.Failure):
+            app_mod.App().switch_in("", "pw", "/etc/passwd")
+        done = app_mod.App().switch_in("", "pw", path)
+        self.assertEqual((done["origin"], done["deleted"]), ("siboot X on iSH", True))
+        self.assertFalse(os.path.exists(path))
+        self.assertEqual(install.installed()[0].ipa, os.path.join(catalog.downloads_dir(), "A.ipa"))
 
 
 if __name__ == "__main__":

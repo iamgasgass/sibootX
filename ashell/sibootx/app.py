@@ -16,7 +16,7 @@ import threading
 import time
 import traceback
 
-from . import VERSION, ashell, catalog, enterprise, handoff, held, install, sources, state
+from . import VERSION, ashell, catalog, enterprise, handoff, held, install, sources, state, switch
 from .apple import anisette, gsa, portal as portal_mod
 from .device import jit, services, session as session_mod, tcp, tls_psk, xpc
 from .log import line as log
@@ -244,7 +244,7 @@ class App:
                        "vpn": None},
             "account": {"email": "", "team": "", "team_name": "", "free": None},
             "choice": None, "custom": None, "custom_source": None, "options": {},
-            "enterprise": None,
+            "enterprise": None, "self_update": None,
             "run": self._run(catalog.ILOADERX), "task": None,
             "question": None, "next_id": 0, "pairing": None, "versions": None, "madeira_stable": None,
             "apps": None, "certs": None, "targets": None, "app_ids": None, "jit_apps": None,
@@ -300,6 +300,7 @@ class App:
                 "settings": state.settings(), "options": self.install_options().json(),
                 "anisette": anisette.chosen() or "", "anisette_servers": anisette.SERVERS,
                 "anisette_added": anisette.added(), "enterprise": i["enterprise"],
+                "self_update": i["self_update"],
             }
 
     # ------------------------------------------------------------ popups
@@ -1169,7 +1170,7 @@ class App:
         except Exception as e:
             log("apps: no profiles (%s)" % e)
             profiles = []
-        kept = install.installed()
+        kept = forget_missing(install.installed(), [_text(a, "CFBundleIdentifier") for a in apps])
         listed = []
         for a in apps:
             if a.get("ProfileValidated") is not True or _text(a, "SignerIdentity") == \
@@ -1252,6 +1253,28 @@ class App:
         raise Failure("Refreshed %d of %d. %s" % (len(done), len(done) + len(failed), " ".join(failed)))
 
     # --- Install to LiveContainer (BariStore's) ------------------------------------------------------
+
+    def lc_certificate(self):
+        """My Apps › LiveContainer › Give it the certificate (BariStore's):
+        LiveContainer keeps the certificate siboot X signs with, for its
+        JIT-less mode, from its livecontainer://certificate link, the way
+        SideStore hands it over."""
+        ent = enterprise.load()
+        if ent is not None:
+            der, key, password = ent.cert_der, ent.key, secrets.token_hex(8)
+        else:
+            apple = self.apple()
+            team = self.team(apple)
+            try:
+                sh = install.shared(self.context(apple, team))
+            except (install.InstallError, portal_mod.PortalError) as e:
+                raise sign_failure(e)
+            der, key, password = sh.cert.der, sh.cert.key, sh.cert.machine_id
+        url = livecontainer_certificate_url(p12.pkcs12(der, key, password, "siboot X"), password)
+        self.status("Opening LiveContainer")
+        self.open_livecontainer(url)
+        log("livecontainer: given the certificate")
+        return "Sent to LiveContainer: its Settings tab shows the certificate."
 
     def open_livecontainer(self, url):
         if not self.open_app(url):
@@ -1935,6 +1958,43 @@ class App:
             self.i = self._fresh_inner()
         log("reset: siboot X forgot everything; apps stay on the iPhone")
 
+    def switch_in(self, text, password, path=""):
+        """Settings › Switching from another version? (BariStore's): the file
+        another siboot X or BariStore made (switch.py), opened with its
+        password and put in place of what siboot X keeps: no pairing, no
+        sign-in. A file taken from a-Shell's folder is deleted once it
+        worked."""
+        try:
+            if path:
+                text = switch.read_found(path)
+            payload, kind = switch.open_file(text, password)
+            files = switch.checked(payload, kind)
+        except switch.SwitchError as e:
+            raise Failure(str(e))
+        if not self.busy_lock.acquire(blocking=False):
+            raise Failure(BUSY)
+        try:
+            with self.apple_lock:
+                self.apple_pair = None
+            self.drop_session()
+            switch.forget_current()
+            switch.put_in_place(files)
+            with self.lock:
+                self.i = self._fresh_inner()
+        finally:
+            self.busy_lock.release()
+        origin, what, when = switch.summary(payload, kind, files)
+        log("switch: took over %d files from %s %s%s: %s" % (len(files), origin, payload.get("version") or "",
+                                                              when, what))
+        deleted = False
+        if path:
+            try:
+                os.remove(path)
+                deleted = True
+            except OSError:
+                pass
+        return {"origin": origin, "what": what, "deleted": deleted}
+
     def report(self, checks):
         """Settings › Log (BariStore's doctor): the recent log as one block of
         text to share, and with `checks` the network, tunnel and sign-in
@@ -2021,6 +2081,30 @@ class App:
             return "The iPhone is restarting. Unlock it and tap Turn On."
         return "Developer Mode is now in Settings › Privacy & Security."
 
+    def check_self_update(self):
+        """Whether the branch siboot X is published on holds a newer build
+        (My Apps › Updates lists siboot X then, BariStore's)."""
+        from . import update
+        newer = update.newer_available()
+        with self.lock:
+            self.i["self_update"] = newer
+        return newer
+
+    def check_updates(self):
+        """My Apps › Updates › Check for updates: every source again, and
+        whether a newer siboot X is published."""
+        self.status("Reading your sources")
+        try:
+            listed, kept = sources.refresh()
+        except Exception as e:
+            raise Failure("The sources couldn't be read (%s)." % words(e))
+        with self.lock:
+            self.i["catalog"], self.i["sources"] = listed, kept
+        self.status("Checking for a newer siboot X")
+        newer = self.check_self_update()
+        n = len(sources_updates(listed, install.installed())) + (1 if newer else 0)
+        return "%d update%s." % (n, "" if n == 1 else "s") if n else "Everything is up to date."
+
     def update_siboot(self):
         """About › Check for updates: the published build in place of this
         one, then siboot X starts again into it at the same address (the page
@@ -2054,6 +2138,21 @@ def certificate_only(team, cert):
         log("handoff: no .p12 for iLoader X: %s" % e)
         return None
     return handoff.SignIn("", "", team, "", 0, data, cert.machine_id, bytes(16), b"", [])
+
+
+def forget_missing(entries, on_device):
+    """Apps deleted on the Home Screen are forgotten when the iPhone's list
+    is read (BariStore's, as AltStore does): no refresh installs them again.
+    An empty list is no answer (the iPhone always lists some apps)."""
+    if not on_device:
+        return entries
+    kept = [e for e in entries if e.bundle_id in on_device]
+    if len(kept) != len(entries):
+        for e in entries:
+            if e.bundle_id not in on_device:
+                log("apps: %s (%s) is no longer on the iPhone; siboot X forgets it" % (e.name, e.bundle_id))
+        install.save(kept)
+    return kept
 
 
 def resigned(entry, prepared, team):
