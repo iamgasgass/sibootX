@@ -1727,6 +1727,41 @@ function certsBody() {
   ];
 }
 
+/** Settings › Enterprise certificate (BariStore's): a .p12 and the profile made for it sign every app,
+ *  without the Apple ID. */
+function enterpriseCard() {
+  const e = S.enterprise, d = S.device || {};
+  if (e) return card(sectionTitle('seal', 'Enterprise certificate'),
+    h('div', {class: 'rows'}, kv('Certificate', e.name), kv('Team', e.team_name + ' (' + e.team + ')'),
+      kv('App ID', e.app_id), kv('Signs until', e.expires ? fmtDate(e.expires) : 'Unknown')),
+    meta(e.one_app ? 'The profile is for one App ID: each app you install replaces the last one.'
+                   : 'Installs, refreshes and updates sign with it, without your Apple ID: nothing needs refreshing until it ends.'),
+    h('div', {class: 'btns'}, secondary('Stop using it', () => localPopup({title: 'Stop using it?', ok: 'Stop', danger: true,
+      message: 'siboot X signs with your Apple ID again. Apps signed with this certificate keep working until it ends.',
+      onok: () => act('enterprise_stop')}), {danger: true, disabled: busy()})));
+  return card(sectionTitle('seal', 'Enterprise certificate'),
+    meta('Sign with a certificate of your own and its provisioning profile instead of an Apple ID: no weekly refresh, no App ID limit.'),
+    !d.paired && meta('Pair this iPhone first: the profile has to include it.'),
+    h('div', {class: 'btns'}, secondary('Use an enterprise certificate', useEnterprise,
+      {icon: 'file', disabled: busy() || !d.paired})));
+}
+/** The .p12, its password, then the .mobileprovision made for it. */
+async function useEnterprise() {
+  const p12 = await pickSmallFile('.p12,.pfx,application/x-pkcs12');
+  if (p12 == null) return;
+  localPopup({
+    art: 'CertsLogo', title: 'Certificate password', ok: 'Next',
+    message: 'The password of the .p12 (empty if none). Then choose its provisioning profile (.mobileprovision).',
+    input: {type: 'password', placeholder: 'Password', autocomplete: 'off'},
+    onok: async password => {
+      const profile = await pickSmallFile('.mobileprovision,application/x-apple-aspen-mobileprovision');
+      if (profile == null) return;
+      const j = await act('enterprise', {p12, password: password || '', profile});
+      if (j.ok && j.message) toast(j.message);
+    },
+  });
+}
+
 /** A small file picked in Files, as base64 (a .p12). */
 function pickSmallFile(accept) {
   return new Promise(done => {
@@ -1995,7 +2030,7 @@ function drawSheet() {
     el.classList.add('show');
   }
   const sig = JSON.stringify([S.account, S.anisette, S.anisette_servers, S.anisette_added, ui.anisette && [ui.anisette.http, ui.anisette.busy, ui.anisette.error], ui.sheetRedraw,
-                             S.device, S.downloads, ui.log, ui.sizes, ui.checking, S.settings,
+                             S.device, S.downloads, ui.log, ui.sizes, ui.checking, S.settings, S.enterprise,
                              taskFor('settings'), taskFor('about'), S.version, busy()]);
   if (el._body._sig !== sig) {
     const at = el._body._sig === undefined ? null : measure(el._body);
@@ -2048,6 +2083,7 @@ function settingsBody() {
         a.team && secondary('Change team', () => act('forget_team')),
         secondary('Sign out', () => localPopup({title: 'Sign out?', ok: 'Sign out', danger: true,
           message: 'Installed apps keep working until they expire.', onok: () => act('sign_out')}), {danger: true}))),
+    enterpriseCard(),
     card(sectionTitle('lock', 'Anisette server'),
       meta('Apple asks for device-identity data (anisette) at sign-in. A server makes it from a random identifier: it never sees your Apple ID or password.'),
       h('div', {class: 'rows'}, radio('Auto', !S.anisette, () => pickAnisette('')),

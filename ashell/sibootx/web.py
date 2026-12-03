@@ -629,6 +629,14 @@ def action(app, r, web):
         if a == "import_certificate":
             data, password = _s(r, "p12"), _s(r, "password")
             return task("certs", "Importing the certificate", lambda x: x.import_certificate(data, password))
+        if a == "enterprise":
+            try:
+                return {"ok": True, "message": app.use_enterprise(_s(r, "p12"), _s(r, "password"), _s(r, "profile"))}
+            except app_mod.Failure as e:
+                return {"ok": False, "message": str(e)}
+        if a == "enterprise_stop":
+            app.stop_enterprise()
+            return ok
         if a == "cache_size":
             cache, ipas = app.cache_sizes()
             return {"ok": True, "cache": cache, "ipas": ipas}

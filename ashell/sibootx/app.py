@@ -11,11 +11,12 @@ import base64
 import binascii
 import json
 import os
+import secrets
 import threading
 import time
 import traceback
 
-from . import VERSION, ashell, catalog, handoff, held, install, sources, state
+from . import VERSION, ashell, catalog, enterprise, handoff, held, install, sources, state
 from .apple import anisette, gsa, portal as portal_mod
 from .device import jit, services, session as session_mod, tcp, tls_psk, xpc
 from .log import line as log
@@ -243,6 +244,7 @@ class App:
                        "vpn": None},
             "account": {"email": "", "team": "", "team_name": "", "free": None},
             "choice": None, "custom": None, "custom_source": None, "options": {},
+            "enterprise": None,
             "run": self._run(catalog.ILOADERX), "task": None,
             "question": None, "next_id": 0, "pairing": None, "versions": None, "madeira_stable": None,
             "apps": None, "certs": None, "targets": None, "app_ids": None, "jit_apps": None,
@@ -252,6 +254,8 @@ class App:
         if record is not None:
             i["device"].update(paired=True, udid=record.peer.udid, name=record.peer.name,
                                     model=record.peer.model)
+        ent = enterprise.load()
+        i["enterprise"] = ent.json() if ent else None
         account = gsa.Account.load()
         if account is not None:
             i["account"]["email"] = account.email
@@ -295,7 +299,7 @@ class App:
                 "installed": [e.json() for e in entries], "downloads": downloads,
                 "settings": state.settings(), "options": self.install_options().json(),
                 "anisette": anisette.chosen() or "", "anisette_servers": anisette.SERVERS,
-                "anisette_added": anisette.added(),
+                "anisette_added": anisette.added(), "enterprise": i["enterprise"],
             }
 
     # ------------------------------------------------------------ popups
@@ -685,6 +689,37 @@ class App:
         return handoff.SignIn(account.email, account.adsid, team.id, account.xcode_token,
                               account.xcode_expiry_ms // 1000, data, cert.machine_id, identifier, adi_pb, servers)
 
+    def signer(self):
+        """How apps are signed now: (sign(ipa, build, opts) -> Prepared, the
+        team, the enterprise certificate or None). With an enterprise
+        certificate nothing is asked of Apple; else the Apple ID signs in and
+        what Apple has for it is read once, for every app the task signs."""
+        ent = enterprise.load()
+        if ent is not None:
+            def sign(ipa, build, opts):
+                try:
+                    return enterprise.sign(ent, ipa, build, opts, self.status, self.progress)
+                except (install.InstallError, portal_mod.PortalError, bundle.BundleError, p12.P12Error) as e:
+                    raise sign_failure(e)
+            sign.team = ent.team
+            return sign, ent.team, ent
+        apple = self.apple()
+        team = self.team(apple)
+        ctx = self.context(apple, team)
+        try:
+            sh = install.shared(ctx)
+        except (install.InstallError, portal_mod.PortalError) as e:
+            raise sign_failure(e)
+        record = flow.load_record()
+
+        def sign(ipa, build, opts):
+            try:
+                return install.sign(ctx, sh, ipa, build, record, opts)
+            except (install.InstallError, portal_mod.PortalError, bundle.BundleError, p12.P12Error) as e:
+                raise sign_failure(e)
+        sign.ctx, sign.sh, sign.team = ctx, sh, team.id
+        return sign, team.id, None
+
     def context(self, apple, team):
         with self.lock:
             udid, name = self.i["device"]["udid"], self.i["device"]["name"] or "iPhone"
@@ -987,10 +1022,17 @@ class App:
             raise Failure("%s needs iOS %d or later." % (catalog.NAMES[build], need))
         self.set_step("connect", DONE)
 
-        # 4 · Sign in to Apple ID.
+        # 4 · Sign in to Apple ID (not with an enterprise certificate: it
+        # and its profile sign without Apple).
         self.set_step("signin", ACTIVE)
-        apple = self.apple()
-        team = self.team(apple)
+        ent = enterprise.load()
+        if ent is not None:
+            apple, sh = None, None
+            team = portal_mod.Team(ent.team, ent.team_name, "enterprise", False)
+            log("install: signing with the enterprise certificate %s" % ent.name)
+        else:
+            apple = self.apple()
+            team = self.team(apple)
         self.set_step("signin", DONE)
 
         # 5 · Download (done already when it came before LocalDevVPN).
@@ -1006,13 +1048,29 @@ class App:
         # 6 · Sign the app.
         self.set_step("sign", ACTIVE)
         record = flow.load_record()
-        ctx = self.context(apple, team)
-        try:
-            sh = install.shared(ctx)
-        except (install.InstallError, portal_mod.PortalError) as e:
-            raise sign_failure(e)
         known = (custom or {}).get("recognized") if build == catalog.CUSTOM else build
-        if build == catalog.CUSTOM:
+        if ent is None:
+            ctx = self.context(apple, team)
+            try:
+                sh = install.shared(ctx)
+            except (install.InstallError, portal_mod.PortalError) as e:
+                raise sign_failure(e)
+        else:
+            self.status("Reading the iPhone's apps")
+            original = custom["bundle_id"] if build == catalog.CUSTOM else catalog.BUNDLE_IDS.get(build, "")
+            try:
+                gone = enterprise.replaced(ent, original, install.installed(),
+                                           lambda: services.installed_apps(session))
+            except services.ServiceError as e:
+                log("install: the iPhone's apps can't be read (%s)" % e)
+                gone = None
+            if gone:
+                self.set_step("sign", WAITING)
+                if not self.confirm("Replace %s?" % gone, "The enterprise profile is for one App ID, %s, which %s "
+                                    "has now. Installing replaces it and its data." % (ent.app_id, gone), "Replace"):
+                    raise Cancelled("Install cancelled.")
+                self.set_step("sign", ACTIVE)
+        if build == catalog.CUSTOM and ent is None:
             cost = install.app_id_cost(sh, custom["bundle_id"], team)
             if cost:
                 new, left, nxt = cost
@@ -1024,7 +1082,8 @@ class App:
                 self.set_step("sign", ACTIVE)
         opts = self.install_options()
         try:
-            prepared = install.sign(ctx, sh, ipa, known, record, opts)
+            prepared = enterprise.sign(ent, ipa, known, opts, self.status, self.progress) if ent else \
+                install.sign(ctx, sh, ipa, known, record, opts)
         except (install.InstallError, portal_mod.PortalError, bundle.BundleError, p12.P12Error) as e:
             raise sign_failure(e)
         self.set_step("sign", DONE)
@@ -1044,9 +1103,9 @@ class App:
         self.status("Handing over the pairing")
         notes = []
         if prepared.build and record is not None:
-            sign_in = self.sign_in_handoff(apple, team, sh.cert) if prepared.build in (
+            sign_in = None if ent else self.sign_in_handoff(apple, team, sh.cert) if prepared.build in (
                 catalog.ILOADERX, catalog.SIDESTORE, catalog.LIVECONTAINER, catalog.MADEIRA) else None
-            if sign_in is None and prepared.build == catalog.ILOADERX:
+            if sign_in is None and prepared.build == catalog.ILOADERX and ent is None:
                 # iLoader X takes only the certificate, which needs no
                 # anisette identity.
                 sign_in = certificate_only(team.id, sh.cert)
@@ -1082,8 +1141,13 @@ class App:
         lc_certificate = None
         if prepared.build == catalog.LIVECONTAINER or prepared.original_id == "com.kdt.livecontainer":
             try:
-                lc_certificate = livecontainer_certificate_url(
-                    p12.pkcs12(sh.cert.der, sh.cert.key, sh.cert.machine_id, "siboot X"), sh.cert.machine_id)
+                if ent is not None:
+                    password = secrets.token_hex(8)
+                    lc_certificate = livecontainer_certificate_url(
+                        p12.pkcs12(ent.cert_der, ent.key, password, "siboot X"), password)
+                else:
+                    lc_certificate = livecontainer_certificate_url(
+                        p12.pkcs12(sh.cert.der, sh.cert.key, sh.cert.machine_id, "siboot X"), sh.cert.machine_id)
             except Exception as e:
                 log("install: no certificate link for LiveContainer: %s" % e)
         return {"title": "%s is installed" % prepared.name, "notes": notes, "trust": first,
@@ -1137,32 +1201,35 @@ class App:
         if not entries:
             raise Failure("siboot X didn't install this app, so it has no IPA to sign it again from.")
         session = self.device_for_tool()
-        apple = self.apple()
-        team = self.team(apple)
-        ctx = self.context(apple, team)
-        sh = install.shared(ctx)
+        sign, team, ent = self.signer()
         try:
             on_device = [_text(a, "CFBundleIdentifier") for a in services.installed_apps(session)]
         except Exception:
             on_device = []
         done, failed = [], []
-        record = flow.load_record()
         for entry in entries:
             if on_device and entry.bundle_id not in on_device:
                 log("refresh: %s is gone from the iPhone; forgetting it" % entry.bundle_id)
                 install.save([e for e in install.installed() if e.bundle_id != entry.bundle_id])
                 continue
+            if ent is not None and entry.cert_serial == ent.serial:
+                continue        # signed with it already: nothing to renew before the profile ends
             self.status("Refreshing %s" % entry.name)
             try:
                 try:
-                    expires = install.refresh_profile(ctx, session, sh, entry)
+                    if ent is not None:
+                        raise install.InstallError("signed before the enterprise certificate")
+                    expires = install.refresh_profile(sign.ctx, session, sign.sh, entry)
                 except install.InstallError as why:
                     log("refresh: %s needs signing again: %s" % (entry.name, why))
                     if not os.path.isfile(entry.ipa):
                         raise Failure("%s: its IPA is gone; install it again from the Install tab" % entry.name)
-                    prepared = install.sign(ctx, sh, entry.ipa, catalog.from_key(entry.build), record, entry.options)
+                    opts = install.Options.of(entry.options.json())
+                    if ent is not None:
+                        opts.app_id = entry.bundle_id
+                    prepared = sign(entry.ipa, catalog.from_key(entry.build), opts)
                     install.install(session, prepared, lambda stage, pct: self.progress("%s %d%%" % (stage, pct), pct))
-                    entry.cert_serial = prepared.cert_serial
+                    resigned(entry, prepared, team)
                     expires = prepared.expires
                 entry.expires = expires
                 done.append(entry.name)
@@ -1178,6 +1245,9 @@ class App:
             with self.lock:
                 self.i["apps"] = None
         if not failed:
+            if ent is not None and not done:
+                return "Every app is signed with the enterprise certificate, until %s." % day(ent.until()) \
+                    if ent.until() else "Every app is signed with the enterprise certificate."
             return "Refreshed %s." % (", ".join(done) if done else "nothing")
         raise Failure("Refreshed %d of %d. %s" % (len(done), len(done) + len(failed), " ".join(failed)))
 
@@ -1292,10 +1362,7 @@ class App:
         """Installs the version its source offers over the app, keeping its App
         ID, its data and its options."""
         session = self.device_for_tool()
-        apple = self.apple()
-        team = self.team(apple)
-        ctx = self.context(apple, team)
-        return self._update_one(session, ctx, install.shared(ctx), bundle_id)
+        return self._update_one(session, self.signer()[0], bundle_id)
 
     def update_all(self):
         """Every update in one task: the iPhone, the Apple ID and what Apple
@@ -1304,17 +1371,14 @@ class App:
         if not listed:
             return "No updates."
         session = self.device_for_tool()
-        apple = self.apple()
-        team = self.team(apple)
-        ctx = self.context(apple, team)
-        sh = install.shared(ctx)
+        sign = self.signer()[0]
         failed = []
         for n, u in enumerate(listed):
             with self.lock:
                 if self.i["task"]:
                     self.i["task"]["title"] = "Updating %d of %d" % (n + 1, len(listed))
             try:
-                self._update_one(session, ctx, sh, u["bundle_id"])
+                self._update_one(session, sign, u["bundle_id"])
             except Cancelled:
                 raise
             except Exception as err:
@@ -1324,7 +1388,7 @@ class App:
             raise Failure("Updated %d of %d. %s" % (len(listed) - len(failed), len(listed), " ".join(failed)))
         return "%d app%s updated." % (len(listed), "" if len(listed) == 1 else "s")
 
-    def _update_one(self, session, ctx, sh, bundle_id):
+    def _update_one(self, session, sign, bundle_id):
         entries = install.installed()
         e = next((x for x in entries if x.bundle_id == bundle_id), None)
         if e is None:
@@ -1354,16 +1418,12 @@ class App:
         old = e.ipa
         opts = install.Options.of(e.options.json())
         opts.app_id = e.bundle_id       # over itself: its App ID and data stay
-        try:
-            prepared = install.sign(ctx, sh, dest, catalog.from_key(e.build), flow.load_record(), opts)
-        except (install.InstallError, portal_mod.PortalError, bundle.BundleError, p12.P12Error) as err:
-            raise sign_failure(err)
+        prepared = sign(dest, catalog.from_key(e.build), opts)
         install.install(session, prepared, lambda stage, pct: self.progress("%s %d%%" % (stage, pct), pct))
         e.ipa, e.version, e.source_url = dest, prepared.version or v["version"], v["url"]
-        e.cert_serial, e.expires = prepared.cert_serial, prepared.expires
         e.origin = e.origin or v.get("source_url") or ""
         e.store_key = e.store_key or a["key"]
-        install.remember(e)
+        resigned(e, prepared, sign.team)
         if old and os.path.abspath(old) != os.path.abspath(dest) and \
                 not any(x.bundle_id != e.bundle_id and x.ipa == old for x in install.installed()):
             for f in (old, old[:-len(".ipa")] + ".json" if old.endswith(".ipa") else ""):
@@ -1454,20 +1514,13 @@ class App:
         if not os.path.isfile(e.ipa):
             raise Failure("siboot X no longer has this app's IPA. The change is kept for its next update.")
         session = self.device_for_tool()
-        apple = self.apple()
-        team = self.team(apple)
-        ctx = self.context(apple, team)
-        sh = install.shared(ctx)
+        sign = self.signer()[0]
         opts = install.Options.of(e.options.json())
         # Over itself: under the App ID it has, whatever it was installed under.
         opts.app_id = e.bundle_id
-        try:
-            prepared = install.sign(ctx, sh, e.ipa, catalog.from_key(e.build), flow.load_record(), opts)
-        except (install.InstallError, portal_mod.PortalError, bundle.BundleError, p12.P12Error) as err:
-            raise sign_failure(err)
+        prepared = sign(e.ipa, catalog.from_key(e.build), opts)
         install.install(session, prepared, lambda stage, pct: self.progress("%s %d%%" % (stage, pct), pct))
-        e.cert_serial, e.expires = prepared.cert_serial, prepared.expires
-        install.remember(e)
+        resigned(e, prepared, sign.team)
         try:
             self.load_apps()
         except Exception:
@@ -1569,6 +1622,40 @@ class App:
             pass
         return ("siboot X signs with “%s” now. Apps installed here with another certificate are signed again at "
                 "their next refresh." % cert.name)
+
+    def use_enterprise(self, p12_base64, password, profile_base64):
+        """Settings › Signing › Use an enterprise certificate (BariStore's): a
+        .p12 and the profile made for it, checked and kept; installs,
+        refreshes and updates sign with them from now on, without the Apple
+        ID."""
+        with self.lock:
+            udid = self.i["device"]["udid"]
+        if not udid:
+            raise Failure("Pair this iPhone first: the profile has to include it.")
+        try:
+            data = base64.b64decode(p12_base64, validate=True)
+            profile = base64.b64decode(profile_base64, validate=True)
+        except (ValueError, binascii.Error):
+            raise Failure("The files weren't received whole.")
+        try:
+            ent = enterprise.save(data, password, profile, udid)
+        except enterprise.EnterpriseError as e:
+            raise Failure(str(e))
+        with self.lock:
+            self.i["enterprise"] = ent.json()
+        until = day(ent.until()) if ent.until() else "its profile ends"
+        if ent.one_app():
+            return "%s signs one app until %s: each app you install replaces the last one." % (ent.team_name, until)
+        return "%s signs your apps until %s." % (ent.team_name, until)
+
+    def stop_enterprise(self):
+        """Back to the Apple ID: apps signed with the enterprise certificate
+        keep working until it ends, and are signed with the Apple ID at their
+        next refresh."""
+        enterprise.forget()
+        with self.lock:
+            self.i["enterprise"] = None
+        log("enterprise: no longer in use")
 
     def revoke(self, serial):
         apple = self.apple()
@@ -1835,6 +1922,7 @@ class App:
         except OSError:
             pass
         state.remove_tree(catalog.downloads_dir())
+        enterprise.forget()
         from . import icons
         state.remove_tree(icons.custom_dir())
         try:
@@ -1966,6 +2054,16 @@ def certificate_only(team, cert):
         log("handoff: no .p12 for iLoader X: %s" % e)
         return None
     return handoff.SignIn("", "", team, "", 0, data, cert.machine_id, bytes(16), b"", [])
+
+
+def resigned(entry, prepared, team):
+    """Keeps what signing `entry` again gave: its certificate, its end, and
+    (with an enterprise certificate, whose profile can give it another) its
+    identifier and team, in place of the record it had."""
+    old = entry.bundle_id
+    entry.cert_serial, entry.expires = prepared.cert_serial, prepared.expires
+    entry.bundle_id, entry.team = prepared.bundle_id, team
+    install.save([e for e in install.installed() if e.bundle_id not in (old, entry.bundle_id)] + [entry])
 
 
 def mark_task(title, tool, build=""):

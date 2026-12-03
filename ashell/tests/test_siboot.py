@@ -881,6 +881,42 @@ class Run(unittest.TestCase):
         self.assertIn("A", [x["name"] for x in siboot.snapshot()["downloads"]])
         self.assertEqual(self.handed, [])
 
+    def test_an_install_with_an_enterprise_certificate(self):
+        # No Apple ID; a profile for one App ID asks before it replaces the app there.
+        from sibootx import enterprise
+        ident, _, _ = identity()
+        enterprise.save(p12.pkcs12(ident.leaf, ident.key, "", "T"), "", enterprise_profile(ident.leaf, Entitlements={
+            "application-identifier": "ENTTEAM123.com.corp.one"}), "00008140-TEST")
+        self.addCleanup(enterprise.forget)
+        ent = enterprise.load()
+
+        def no_apple(a):
+            raise AssertionError("the Apple ID was asked for")
+
+        self.patch(app_mod.App, "apple", no_apple)
+        self.patch(services, "installed_apps", lambda s: [{"CFBundleIdentifier": "com.corp.one",
+                                                           "CFBundleDisplayName": "Old app"}])
+        used = []
+        self.patch(enterprise, "sign", lambda e, ipa, build, opts, status, progress: used.append(e.serial) or
+                   install.Prepared(ipa=ipa, source=ipa, bundle_id="com.corp.one", original_id="com.SideStore.SideStore",
+                                    name="SideStore", version="0.6.2", build=catalog.SIDESTORE, expires=e.until(),
+                                    cert_serial=e.serial, info={}, executable="Payload/A.app/A",
+                                    sidestore_executable=None))
+        siboot = app_mod.App()
+        siboot.choose_build(catalog.SIDESTORE, catalog.STABLE)
+        siboot.start_install()
+        self.wait(siboot, lambda s: s["question"], "the replace question")
+        q = siboot.snapshot()["question"]
+        self.assertEqual((q["kind"], q["title"], q["button"]), ("confirm", "Replace Old app?", "Replace"))
+        siboot.answer(q["id"], True)
+        self.wait(siboot, lambda s: not s["run"]["running"], "the run's end")
+        run = siboot.snapshot()["run"]
+        self.assertEqual((run["error"], run["done"]["title"]), ("", "SideStore is installed"))
+        self.assertEqual((used, self.signed), ([ent.serial], []))
+        self.assertEqual(self.handed, [(catalog.SIDESTORE, "com.corp.one")], "the pairing still handed over")
+        kept = install.installed()
+        self.assertEqual([(e.bundle_id, e.team, e.cert_serial) for e in kept], [("com.corp.one", "ENTTEAM123", ent.serial)])
+
     def test_cancel_while_a_popup_waits(self):
         self.patch(app_mod.App, "apple", lambda a: a.ask("signin", "Sign in") or (_ for _ in ()).throw(
             app_mod.Cancelled("Sign-in cancelled.")))
@@ -1439,6 +1475,159 @@ class ToLiveContainer(unittest.TestCase):
             time.sleep(0.05)
         self.assertEqual((t["error"], t["result"]), ("", "LiveContainer received A and installs it now."))
         self.assertEqual(web.Share.shares, {}, "the address is closed")
+
+
+def enterprise_profile(cert, **change):
+    d = {"TeamIdentifier": ["ENTTEAM123"], "TeamName": "Example Corp", "ProvisionsAllDevices": True,
+         "DeveloperCertificates": [cert], "ExpirationDate": datetime.datetime.now(datetime.timezone.utc)
+         + datetime.timedelta(days=300),
+         "Entitlements": {"application-identifier": "ENTTEAM123.*", "keychain-access-groups": ["ENTTEAM123.*"],
+                          "get-task-allow": False, "com.apple.developer.team-identifier": "ENTTEAM123"}}
+    d.update(change)
+    # A .mobileprovision is CMS around this plist; siboot X reads the plist from inside.
+    return b"\x30\x80" + plistlib.dumps(d) + b"\x00\x00"
+
+
+class Enterprise(unittest.TestCase):
+    """BariStore's enterprise certificate: the .p12 and its profile checked
+    (password, made for it, not expired, this iPhone) and kept; apps signed
+    with the profile's entitlements, no Apple ID; a profile for one App ID
+    signs one app, asking before it replaces another."""
+
+    UDID = "00008140-TEST"
+
+    @classmethod
+    def setUpClass(cls):
+        ident, _, _ = identity()
+        cls.cert, cls.key = ident.leaf, ident.key
+        cls.p12 = p12.pkcs12(cls.cert, cls.key, "secret", "Test")
+        cls.chain = install.chain
+        install.chain = lambda leaf: []
+
+    @classmethod
+    def tearDownClass(cls):
+        install.chain = cls.chain
+
+    def tearDown(self):
+        from sibootx import enterprise
+        enterprise.forget()
+
+    def test_refused(self):
+        from sibootx import enterprise
+        other, _, _ = identity()
+        cases = [("wrong", enterprise_profile(self.cert), "doesn't open"),
+                 ("secret", enterprise_profile(other.leaf), "wasn't made for this certificate"),
+                 ("secret", enterprise_profile(self.cert, ExpirationDate=datetime.datetime(2020, 1, 1)), "expired"),
+                 ("secret", enterprise_profile(self.cert, ProvisionsAllDevices=False, ProvisionedDevices=["other"]),
+                  "doesn't include this iPhone"),
+                 ("secret", b"not a profile", "isn't a provisioning profile")]
+        for password, prof, words in cases:
+            with self.assertRaises(enterprise.EnterpriseError) as e:
+                enterprise.save(self.p12, password, prof, self.UDID)
+            self.assertIn(words, str(e.exception))
+        self.assertIsNone(enterprise.load())
+        enterprise.save(self.p12, "secret", enterprise_profile(self.cert, ProvisionsAllDevices=False,
+                                                               ProvisionedDevices=[self.UDID]), self.UDID)
+        self.assertIsNotNone(enterprise.load())
+
+    def sign(self, ent, files, opts=None):
+        from sibootx import enterprise
+        src = os.path.join(scratch("ent"), "in.ipa")
+        make_ipa(src, files)
+        prepared = enterprise.sign(ent, src, None, opts or install.Options(), lambda t: None, lambda t, p: None)
+        with zipfile.ZipFile(prepared.ipa) as z:
+            return prepared, {n: z.read(n) for n in z.namelist()}
+
+    def test_every_app_signed_with_the_profile(self):
+        from sibootx import enterprise
+        ent = enterprise.save(self.p12, "secret", enterprise_profile(self.cert), self.UDID)
+        again = enterprise.load()
+        self.assertEqual((again.team, again.app_id, again.serial, again.one_app()), ("ENTTEAM123", "*", ent.serial, False))
+        prepared, out = self.sign(again, Install.APP_WITH_WIDGET)
+        self.assertEqual(prepared.bundle_id, "com.example.emu.ENTTEAM123")
+        self.assertEqual(prepared.cert_serial, ent.serial)
+        self.assertEqual(prepared.expires, ent.until())
+        self.assertEqual(out["Payload/Emu.app/embedded.mobileprovision"], ent.profile)
+        self.assertEqual(plistlib.loads(out["Payload/Emu.app/PlugIns/W.appex/Info.plist"])["CFBundleIdentifier"],
+                         "com.example.emu.ENTTEAM123.Widget")
+        # Signed again over itself: its own identifier, which the profile covers, stays (and its data).
+        prepared, _ = self.sign(again, Install.APP_WITH_WIDGET, install.Options(app_id="com.example.emu.TEAM123456"))
+        self.assertEqual(prepared.bundle_id, "com.example.emu.TEAM123456")
+        self.assertEqual(again.json()["team_name"], "Example Corp")
+
+    def test_a_prefix_profile_and_a_one_app_profile(self):
+        from sibootx import enterprise
+        ent = enterprise.save(self.p12, "secret", enterprise_profile(self.cert, Entitlements={
+            "application-identifier": "ENTTEAM123.com.corp.*"}), self.UDID)
+        prepared, _ = self.sign(ent, Install.APP_WITH_WIDGET)
+        self.assertEqual(prepared.bundle_id, "com.corp.com.example.emu.ENTTEAM123")
+        prepared, _ = self.sign(ent, Install.APP_WITH_WIDGET, install.Options(app_id="com.corp.emu"))
+        self.assertEqual(prepared.bundle_id, "com.corp.emu")
+        ent = enterprise.save(self.p12, "secret", enterprise_profile(self.cert, Entitlements={
+            "application-identifier": "ENTTEAM123.com.corp.one"}), self.UDID)
+        self.assertTrue(ent.one_app())
+        prepared, out = self.sign(ent, Install.APP_WITH_WIDGET)
+        self.assertEqual(prepared.bundle_id, "com.corp.one")
+        self.assertFalse(any("PlugIns/" in n for n in out), "the profile can't sign the widget")
+        # Which app an install would replace.
+        on_phone = lambda: [{"CFBundleIdentifier": "com.corp.one", "CFBundleDisplayName": "Old"}]
+        self.assertEqual(enterprise.replaced(ent, "com.example.emu", [], on_phone), "Old")
+        self.assertIsNone(enterprise.replaced(ent, "com.example.emu", [], lambda: []))
+        mine = install.Installed(bundle_id="com.corp.one", original_id="com.example.emu", name="Emu")
+        self.assertIsNone(enterprise.replaced(ent, "com.example.emu", [mine], on_phone), "the same app, updated")
+        self.assertEqual(enterprise.replaced(ent, "com.other", [mine], on_phone), "Emu")
+
+
+class EnterpriseTools(unittest.TestCase):
+    """My Apps with an enterprise certificate in use: no Apple ID is asked
+    for, apps signed with it already are left alone, the others are signed
+    with it over themselves."""
+
+    setUpClass = classmethod(Tools.setUpClass.__func__)
+    setUp, tearDown, task = Tools.setUp, Tools.tearDown, Tools.task
+
+    def test_refresh_signs_with_it(self):
+        from sibootx import enterprise
+        ident, _, _ = identity()
+        data = p12.pkcs12(ident.leaf, ident.key, "", "Test")
+        siboot = app_mod.App()
+        b64 = lambda b: base64.b64encode(b).decode()
+        siboot.i["device"]["udid"] = None
+        with self.assertRaises(app_mod.Failure):
+            siboot.use_enterprise(b64(data), "", b64(enterprise_profile(ident.leaf)))
+        siboot.i["device"]["udid"] = "00008140-TEST"
+        self.assertIn("Example Corp signs your apps until",
+                      siboot.use_enterprise(b64(data), "", b64(enterprise_profile(ident.leaf))))
+        self.addCleanup(enterprise.forget)
+        ent = enterprise.load()
+        self.assertEqual(siboot.snapshot()["enterprise"]["team"], "ENTTEAM123")
+
+        def no_apple(a):
+            raise AssertionError("the Apple ID was asked for")
+
+        self.patch(app_mod.App, "apple", no_apple)
+        signed = []
+        self.patch(enterprise, "sign", lambda e, ipa, build, opts, status, progress: signed.append(opts.app_id) or
+                   install.Prepared(ipa=ipa, source=ipa, bundle_id=opts.app_id, original_id="com.example.slow",
+                                    name="Slow", version="1", build=None, expires=ent.until(), cert_serial=ent.serial,
+                                    info={}, executable="", sidestore_executable=None))
+        entries = install.installed()
+        entries[0].cert_serial = ent.serial         # Quick: signed with it already
+        install.save(entries)
+        t = self.task(siboot, "apps", lambda a: a.refresh())
+        self.assertEqual((t["error"], t["result"]), ("", "Refreshed Slow."))
+        self.assertEqual(signed, ["com.example.slow.TEAM123456"], "over itself")
+        kept = {e.bundle_id: e for e in install.installed()}
+        self.assertEqual((kept["com.example.slow.TEAM123456"].team, kept["com.example.slow.TEAM123456"].cert_serial),
+                         ("ENTTEAM123", ent.serial))
+        t = self.task(siboot, "apps", lambda a: a.refresh())
+        self.assertTrue(t["result"].startswith("Every app is signed with the enterprise certificate, until "), t)
+        # Sign again goes through it too.
+        t = self.task(siboot, "apps", lambda a: a.sign_again("com.example.slow.TEAM123456"))
+        self.assertEqual((t["error"], t["result"]), ("", "Slow is signed again."))
+        siboot.stop_enterprise()
+        self.assertIsNone(enterprise.load())
+        self.assertIsNone(siboot.snapshot()["enterprise"])
 
 
 if __name__ == "__main__":
