@@ -52,6 +52,89 @@ pub enum MemoryLimit {
     Preferred,
 }
 
+/// LiveContainer's own copies, which run more apps at once (BariStore's).
+pub const LIVECONTAINER_COPIES: [&str; 2] = ["LiveContainer2", "LiveContainer3"];
+
+/// What the user chose for an install (BariStore's install options), kept
+/// with the app so every later signing applies them: `remove_extensions`
+/// leaves app extensions out (no widgets; fewer bundles to sign);
+/// `increased_memory` asks Apple for Increased Memory Limit (siboot X turns
+/// it on where it's safe unless this is off; Madeira always needs it);
+/// `icon`, a picture of the user's as the app's icon (a file in
+/// app-icons/), "" keeps the app's own; `app_id`, an App ID the user typed
+/// or picked to reuse (with the team), "" for siboot X's own; `copy`,
+/// "LiveContainer2" or "LiveContainer3" made from LiveContainer as
+/// LiveContainer makes them, "" for the app as it is.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Options {
+    pub remove_extensions: bool,
+    pub increased_memory: bool,
+    pub icon: String,
+    pub app_id: String,
+    pub copy: String,
+}
+
+impl Default for Options {
+    fn default() -> Options {
+        Options { remove_extensions: false, increased_memory: true, icon: String::new(), app_id: String::new(),
+                  copy: String::new() }
+    }
+}
+
+impl Options {
+    /// From what the page or installed.json has; what's missing from
+    /// `defaults` (Settings › Install options), else siboot X's.
+    pub fn of(d: &serde_json::Value, defaults: &serde_json::Value) -> Options {
+        let flag = |k: &str, default: bool| d[k].as_bool().or_else(|| defaults[k].as_bool()).unwrap_or(default);
+        let text = |k: &str| d[k].as_str().unwrap_or("").to_string();
+        let copy = text("copy");
+        Options { remove_extensions: flag("remove_extensions", false), increased_memory: flag("increased_memory", true),
+                  icon: text("icon"), app_id: text("app_id"),
+                  copy: if LIVECONTAINER_COPIES.contains(&copy.as_str()) { copy } else { String::new() } }
+    }
+}
+
+/// An identifier typed for a custom App ID (BariStore's): letters, digits,
+/// '-' and '.', with the team appended as siboot X's own are (an App ID
+/// belongs to one team everywhere).
+pub fn custom_identifier(typed: &str, team: &str) -> Result<String, String> {
+    let i = typed.trim();
+    let ok = i.contains('.') && !i.starts_with('.') && !i.ends_with('.') && !i.contains("..")
+        && i.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-');
+    if !ok {
+        return Err("A custom App ID looks like com.example.app: letters, digits, '-' and dots.".into());
+    }
+    let full = if i.ends_with(&format!(".{team}")) { i.to_string() } else { new_identifier(i, team) };
+    if full.len() > 155 {
+        return Err("That App ID is too long.".into());
+    }
+    Ok(full)
+}
+
+/// Where the pictures the user chose as app icons are kept.
+pub fn icons_dir() -> PathBuf {
+    state::path("app-icons")
+}
+
+/// The picture called `name` in app-icons/ (names siboot X made only).
+pub fn custom_icon(name: &str) -> Option<Vec<u8>> {
+    let ours = name.len() == 28 && name.ends_with(".png") && name[..24].chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase());
+    if !ours {
+        return None;
+    }
+    std::fs::read(icons_dir().join(name)).ok()
+}
+
+/// Keeps a picture the page sent as an app's icon (a square PNG it drew),
+/// once it is known to be a PNG siboot X can read; its name in app-icons/.
+pub fn save_custom_icon(data: &[u8]) -> Result<String, String> {
+    crate::png::decode(data).map_err(|_| "That picture cannot be read: choose a PNG or JPEG.".to_string())?;
+    let name = format!("{}.png", hex::encode(rand::random::<[u8; 12]>()));
+    state::write_private(&icons_dir().join(&name), data).map_err(|e| e.to_string())?;
+    Ok(name)
+}
+
 /// The apps signing sets up as AltServer does (isideload's `SpecialApp`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Special {
@@ -161,6 +244,10 @@ pub struct Prepared {
     pub sidestore_executable: Option<Vec<u8>>,
     /// The kinds of JIT request found in its code (codesign::jit_requests).
     pub requests: Vec<String>,
+    /// Whether its profile has Increased Memory Limit.
+    pub increased_memory: bool,
+    /// A store that renews its own App ID (never asked Increased Memory Limit).
+    pub store: bool,
 }
 
 /// The identifier the app gets: its own with the team after it.
@@ -224,10 +311,10 @@ pub fn app_id_cost(shared: &Shared, original_id: &str, team: &Team) -> Option<(u
     Some((1, FREE_APP_IDS.saturating_sub(shared.app_ids.len()), next))
 }
 
-/// Signs the IPA at `ipa_path` for this iPhone. `record` is the pairing,
-/// which AltStore 2.3 takes sealed in its bundle.
+/// Signs the IPA at `ipa_path` for this iPhone, with the user's `opts`.
+/// `record` is the pairing, which AltStore 2.3 takes sealed in its bundle.
 pub async fn sign(ctx: &Context<'_>, shared: &mut Shared, ipa_path: &Path, build: Option<Build>,
-                  record: Option<&PairingRecord>) -> Result<Prepared, String> {
+                  record: Option<&PairingRecord>, opts: &Options) -> Result<Prepared, String> {
     let team = ctx.team.id.as_str();
     (ctx.status)("Reading the app".into());
     let shown = std::cell::Cell::new(u32::MAX);
@@ -237,6 +324,16 @@ pub async fn sign(ctx: &Context<'_>, shared: &mut Shared, ipa_path: &Path, build
             (ctx.progress)("Reading the app".into(), pct);
         }
     }))?;
+    if !opts.copy.is_empty() {
+        if !ipa.main_app()?.id.to_lowercase().starts_with("com.kdt.livecontainer") {
+            return Err(format!("Only LiveContainer can be made into {}.", opts.copy));
+        }
+        (ctx.status)(format!("Making {}", opts.copy));
+        ipa.livecontainer_copy(&opts.copy, team)?;
+    }
+    if opts.remove_extensions {
+        logf!("install: {} extension files left out", ipa.drop_extensions()?);
+    }
     let main = ipa.main_app()?;
     let bundles = ipa.bundles()?;
     let special = special_of(&main, &bundles);
@@ -244,13 +341,16 @@ pub async fn sign(ctx: &Context<'_>, shared: &mut Shared, ipa_path: &Path, build
     let madeira = build == Some(Build::Madeira);
     let memory = if madeira {
         MemoryLimit::Required
+    } else if !opts.increased_memory {
+        // The user turned it off.
+        MemoryLimit::Off
     } else if matches!(special, Some(Special::SideStore | Special::SideStoreLc | Special::AltStore | Special::StikStore)) {
         // Stores that register their App ID again each week without it.
         MemoryLimit::Off
     } else {
         MemoryLimit::Preferred
     };
-    let main_new = new_identifier(&main.id, team);
+    let main_new = if opts.app_id.is_empty() { new_identifier(&main.id, team) } else { custom_identifier(&opts.app_id, team)? };
 
     // The App ID: the team's, or a new one.
     let app_id = match shared.app_ids.iter().find(|a| a.identifier == main_new) {
@@ -359,6 +459,13 @@ pub async fn sign(ctx: &Context<'_>, shared: &mut Shared, ipa_path: &Path, build
         }
     }
 
+    if !opts.icon.is_empty() {
+        let picture = custom_icon(&opts.icon)
+            .ok_or_else(|| format!("The icon chosen for {} is gone: choose it again.", main.name))?;
+        (ctx.status)("Putting in its new icon".into());
+        ipa.replace_icon(&main, &picture).map_err(|e| format!("That picture can't be an icon ({e}): choose a PNG or JPEG."))?;
+    }
+
     let leaf = cert.der.clone();
     let common_name = der::cert_info(&leaf).ok().and_then(|i| der::name_value(i.subject, "2.5.4.3")).unwrap_or_default();
     let plan = Plan {
@@ -384,7 +491,8 @@ pub async fn sign(ctx: &Context<'_>, shared: &mut Shared, ipa_path: &Path, build
     Ok(Prepared {
         ipa: out, bundle_id: main_new, original_id: main.id.clone(), name: main.name.clone(),
         version: main.version.clone(), build, expires, cert_serial: cert.serial.clone(), info,
-        executable, sidestore_executable, requests,
+        executable, sidestore_executable, requests, increased_memory,
+        store: matches!(special, Some(Special::SideStore | Special::SideStoreLc | Special::AltStore | Special::StikStore)),
     })
 }
 
@@ -431,6 +539,13 @@ pub struct Installed {
     /// (apps signed by 1.1.2 and older weren't).
     pub jit_requests: Vec<String>,
     pub jit_read: bool,
+    /// Where it came from, for its updates: the version's download, the
+    /// source it was listed in, and its key in the sources' list.
+    pub source_url: String,
+    pub origin: String,
+    pub store_key: String,
+    /// The install options it was signed with, applied again at every signing.
+    pub options: Options,
 }
 
 fn registry() -> PathBuf {
@@ -516,5 +631,24 @@ mod tests {
             assert!(ROOTS.iter().any(|r| der::cert_info(r).unwrap().subject == info.issuer));
         }
         assert_eq!(date(0), "1970-01-01");
+    }
+
+    #[test]
+    fn install_options_and_typed_app_ids() {
+        let o = Options::of(&serde_json::json!({"remove_extensions": true, "icon": "x", "copy": "LiveContainer9"}),
+                            &serde_json::json!({"increased_memory": false}));
+        assert_eq!(o, Options { remove_extensions: true, increased_memory: false, icon: "x".into(), app_id: String::new(),
+                                copy: String::new() });
+        assert!(Options::of(&serde_json::Value::Null, &serde_json::Value::Null).increased_memory);
+        assert_eq!(Options::of(&serde_json::json!({"copy": "LiveContainer3"}), &serde_json::Value::Null).copy, "LiveContainer3");
+        assert_eq!(custom_identifier(" com.me.app ", "T1").unwrap(), "com.me.app.T1");
+        assert_eq!(custom_identifier("com.me.app.T1", "T1").unwrap(), "com.me.app.T1");
+        for bad in ["app", ".com.a", "com.a.", "com..a", "com.a b", "com.é.a"] {
+            assert!(custom_identifier(bad, "T1").is_err(), "{bad}");
+        }
+        // An old installed.json (no options) reads with siboot X's.
+        let e: Installed = serde_json::from_str(r#"{"bundle_id": "a.T", "expires": 5}"#).unwrap();
+        assert!(e.options.increased_memory && !e.jit_read);
+        assert!(custom_icon("../x.png").is_none() && custom_icon("ABCDEF000000000000000000.png").is_none());
     }
 }

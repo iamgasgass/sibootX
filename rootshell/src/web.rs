@@ -34,7 +34,7 @@ use crate::{logf, rt};
 
 const PAGE: &str = include_str!("web.html");
 const CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; \
-                   img-src 'self' data: https:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+                   img-src 'self' data: blob: https:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 /// iLoader X's art.
 const ART: &[(&str, &[u8])] = &[
     ("SibootLogo", include_bytes!("../assets/art/SibootLogo.png")),
@@ -179,7 +179,10 @@ async fn handle(mut stream: TcpStream, app: App) -> std::io::Result<()> {
         used();
         return json_reply(&mut stream, &reply).await;
     }
-    if length > 1 << 20 {
+    // An action's body: a picture for an icon, a certificate, a switch file
+    // (32 MB at most, base64) are the big ones.
+    let most = if route == "/api/switch" { 48 << 20 } else { 4 << 20 };
+    if length > most {
         return respond(&mut stream, "413 Too Large", "text/plain", b"", "no-store").await;
     }
     let mut body = buf[end..].to_vec();
@@ -218,6 +221,15 @@ async fn handle(mut stream: TcpStream, app: App) -> std::io::Result<()> {
             stream.write_all(head.as_bytes()).await
         }
         ("GET", "/api/state") => json_reply(&mut stream, &app.snapshot()).await,
+        ("GET", "/api/icon") => {
+            // A picture the user chose as an app's icon (app-icons/), by its name.
+            let name = query.split('&').find_map(|p| p.strip_prefix("name=")).map(percent_decode)
+                .map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+            match crate::install::custom_icon(&name) {
+                Some(png) => respond(&mut stream, "200 OK", "image/png", &png, "private, max-age=86400").await,
+                None => respond(&mut stream, "404 Not Found", "text/plain", b"", "no-store").await,
+            }
+        }
         ("GET", "/api/ping") => json_reply(&mut stream, &json!({"siboot X": true, "boot": crate::app::boot_id(), "busy": app.busy()})).await,
         ("GET", "/api/log") => {
             let text = std::fs::read_to_string(crate::state::path("sibootx.log")).unwrap_or_default();
@@ -423,6 +435,31 @@ async fn action(app: &App, r: &Value) -> Value {
             json!({"ok": true})
         }
         // Settings: the theme, the black background and the install defaults (BariStore's Options).
+        "install_options" => reply(app.set_install_options(r.get("options").unwrap_or(&Value::Null))),
+        "icon_upload" => match app.save_icon(&s(r, "data")) {
+            Ok(name) => json!({"ok": true, "name": name}),
+            Err(e) => json!({"ok": false, "message": e}),
+        },
+        // My Apps › an app: Increased Memory Limit or its icon. With its IPA still here it's signed again at once
+        // (its data stays); without, the change waits for its next signing.
+        "app_options" => {
+            let (id, name) = (s(r, "bundle_id"), s(r, "name"));
+            let memory = r.get("increased_memory").and_then(Value::as_bool);
+            let icon = r.get("icon").and_then(Value::as_str).map(str::to_string);
+            if app.busy() {
+                return json!({"ok": false, "message": "siboot X is busy. Try again when it’s done."});
+            }
+            match app.set_app_options(&id, memory, icon) {
+                Ok(true) => reply(app.spawn_task("apps", &format!("Signing {name} again"),
+                                                 move |app| async move { app.sign_again(&id).await })),
+                Ok(false) => json!({"ok": true, "message": format!("Saved: {name} gets it when it's next signed.")}),
+                Err(e) => json!({"ok": false, "message": e}),
+            }
+        }
+        "sign_again" => {
+            let (id, name) = (s(r, "bundle_id"), s(r, "name"));
+            reply(app.spawn_task("apps", &format!("Signing {name} again"), move |app| async move { app.sign_again(&id).await }))
+        }
         "import_certificate" => {
             let (data, password) = (s(r, "p12"), s(r, "password"));
             reply(app.spawn_task("certs", "Importing the certificate",

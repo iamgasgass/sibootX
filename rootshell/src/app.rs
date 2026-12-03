@@ -144,6 +144,10 @@ pub struct Custom {
     pub size: u64,
     /// One of iLoader X's builds, set up as its download is.
     pub recognized: Option<Build>,
+    /// Its bundles besides the app that need an App ID of their own, and how
+    /// many of them Remove extensions takes out.
+    pub extensions: usize,
+    pub removable: usize,
 }
 
 #[derive(Default)]
@@ -169,6 +173,11 @@ struct Inner {
     catalog: Vec<sources::App>,
     sources: Vec<sources::Source>,
     refreshing: bool,
+    /// The Install tab's Install options for the next install, over the
+    /// defaults (Settings).
+    options: Json,
+    /// Where Custom's IPA came from (a source's version): its updates follow it.
+    custom_source: Option<Json>,
 }
 
 type Apple = (gsa::GrandSlam, gsa::Account);
@@ -294,6 +303,7 @@ impl App {
             "anisette_servers": anisette::SERVERS,
             "anisette_added": anisette::added(),
             "settings": state::settings(),
+            "options": install_options(&i.options),
         })
     }
 
@@ -729,14 +739,16 @@ impl App {
         let names = crate::sign::bundle::names(path).unwrap_or_default();
         let sidestore_inside = names.iter().any(|n| n.contains("/Frameworks/SideStoreApp.framework/")
                                                    || n.contains("/Frameworks/SideStore.framework/"));
+        let (extensions, removable) = crate::sign::bundle::extension_counts(&names);
         let custom = Custom {
             path: path.to_string_lossy().into_owned(), name: peek.name, bundle_id: peek.id.clone(), version: peek.version,
             size: std::fs::metadata(path).map(|m| m.len()).unwrap_or(0),
-            recognized: Build::recognize(&peek.id, sidestore_inside),
+            recognized: Build::recognize(&peek.id, sidestore_inside), extensions, removable,
         };
         let reply = json!(custom);
         let mut i = lock(&self.inner);
         i.custom = Some(custom);
+        i.custom_source = None;
         i.choice = Some(Choice { build: Build::Custom, channel: Channel::Stable, version: None });
         Ok(reply)
     }
@@ -1019,8 +1031,10 @@ impl App {
         };
         let mut shared = install::shared(&ctx).await.map_err(|e| sign_failure(&e))?;
         let known = custom.as_ref().and_then(|c| c.recognized).or((build != Build::Custom).then_some(build));
+        let opts = install_options(&lock(&self.inner).options);
         if let (Build::Custom, Some(c)) = (build, &custom) {
-            if let Some((new, left, next)) = install::app_id_cost(&shared, &c.bundle_id, &team) {
+            let wanted = if opts.app_id.is_empty() { c.bundle_id.clone() } else { opts.app_id.clone() };
+            if let Some((new, left, next)) = install::app_id_cost(&shared, &wanted, &team) {
                 self.set_step("sign", StepState::Waiting);
                 let when = next.map(|e| format!(" Another frees up on {}.", day(e))).unwrap_or_default();
                 let message = format!("{} uses {new} of your {left} App IDs left this week.{when}", c.name);
@@ -1030,7 +1044,8 @@ impl App {
                 self.set_step("sign", StepState::Active);
             }
         }
-        let prepared = install::sign(&ctx, &mut shared, &ipa, known, record.as_ref()).await.map_err(|e| sign_failure(&e))?;
+        let prepared = install::sign(&ctx, &mut shared, &ipa, known, record.as_ref(), &opts).await
+            .map_err(|e| sign_failure(&e))?;
         self.set_step("sign", StepState::Done);
 
         // 7 · Install.
@@ -1079,13 +1094,20 @@ impl App {
             ipa
         };
         let first = install::installed().iter().all(|e| e.team != team.id);
+        let source = if build == Build::Custom { lock(&self.inner).custom_source.clone().unwrap_or_default() } else { Json::Null };
+        let field = |k: &str| source[k].as_str().unwrap_or("").to_string();
+        let channel = serde_json::to_value(choice.channel).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
+        if opts.increased_memory && !prepared.increased_memory && prepared.build != Some(Build::Madeira) && !prepared.store {
+            notes.push("Apple didn't add Increased Memory Limit to its profile.".into());
+        }
         install::remember(Installed {
             bundle_id: prepared.bundle_id.clone(), original_id: prepared.original_id.clone(), name: prepared.name.clone(),
             version: prepared.version.clone(), build: prepared.build.map(|b| b.key().to_string()).unwrap_or_default(),
-            channel: serde_json::to_value(choice.channel).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default(),
+            channel: if field("channel").is_empty() { channel } else { field("channel") },
             ipa: ipa.to_string_lossy().into_owned(), team: team.id.clone(), cert_serial: prepared.cert_serial.clone(),
             expires: prepared.expires, installed_at: install::now(),
             jit_requests: prepared.requests.clone(), jit_read: true,
+            source_url: field("url"), origin: field("origin"), store_key: field("key"), options: opts.clone(),
         });
         {
             let mut i = lock(&self.inner);
@@ -1201,7 +1223,7 @@ impl App {
                         Err(format!("{}: its IPA is gone; install it again from the Install tab", entry.name))
                     } else {
                         let build = Build::from_key(&entry.build);
-                        match install::sign(&ctx, &mut shared, &path, build, record.as_ref()).await {
+                        match install::sign(&ctx, &mut shared, &path, build, record.as_ref(), &entry.options).await {
                             Ok(prepared) => {
                                 let app = self.clone();
                                 install::install(&session, &prepared, &move |stage, pct| {
@@ -1636,6 +1658,111 @@ impl App {
         i.jit_apps = None;
     }
 
+    // --- Install options and an app's own (BariStore's) ---
+
+    /// The Install tab's Install options for the next install: remove
+    /// extensions, Increased Memory Limit, an icon of the user's, an App ID
+    /// typed or reused, a LiveContainer copy.
+    pub fn set_install_options(&self, patch: &Json) -> Result<(), String> {
+        let Some(patch) = patch.as_object() else { return Ok(()) };
+        let mut i = lock(&self.inner);
+        let mut o = i.options.as_object().cloned().unwrap_or_default();
+        for k in ["remove_extensions", "increased_memory"] {
+            if let Some(v) = patch.get(k).filter(|v| v.is_boolean()) {
+                o.insert(k.into(), v.clone());
+            }
+        }
+        for k in ["icon", "app_id", "copy"] {
+            if let Some(v) = patch.get(k).filter(|v| v.is_string()) {
+                o.insert(k.into(), v.clone());
+            }
+        }
+        if let Some(id) = o.get("app_id").and_then(Json::as_str).filter(|id| !id.is_empty()) {
+            if !i.account.team.is_empty() {
+                install::custom_identifier(id, &i.account.team)?;
+            }
+        }
+        i.options = Json::Object(o);
+        Ok(())
+    }
+
+    /// My Apps › an app › Increased Memory Limit or Change icon, kept in its
+    /// options (every later signing applies them). Whether siboot X still
+    /// has its IPA to sign it again now; nothing is downloaded for this.
+    pub fn set_app_options(&self, bundle_id: &str, memory: Option<bool>, icon: Option<String>) -> Result<bool, String> {
+        let mut entries = install::installed();
+        let e = entries.iter_mut().find(|x| x.bundle_id == bundle_id).ok_or("siboot X didn't install this app.")?;
+        if let Some(icon) = icon {
+            if !icon.is_empty() && install::custom_icon(&icon).is_none() {
+                return Err("The icon you chose is gone: choose it again.".into());
+            }
+            e.options.icon = icon;
+        }
+        if let Some(memory) = memory {
+            e.options.increased_memory = memory;
+        }
+        let has_ipa = std::path::Path::new(&e.ipa).is_file();
+        install::save(&entries);
+        Ok(has_ipa)
+    }
+
+    /// My Apps › an app › Sign again: signed from the IPA siboot X still
+    /// has, with its options, and installed over itself: its data and App
+    /// ID stay.
+    pub async fn sign_again(&self, bundle_id: &str) -> Result<String, String> {
+        let mut e = install::installed().into_iter().find(|x| x.bundle_id == bundle_id)
+            .ok_or("siboot X didn't install this app.")?;
+        let path = std::path::PathBuf::from(&e.ipa);
+        if !path.is_file() {
+            return Err("siboot X no longer has this app's IPA. The change is kept for its next update.".into());
+        }
+        let session = self.device_for_tool().await?;
+        let apple = self.apple().await?;
+        let team = self.team(&apple).await?;
+        let (udid, device_name) = {
+            let i = lock(&self.inner);
+            (i.device.udid.clone(), i.device.name.clone())
+        };
+        let ask = self.asker();
+        let (app1, app2) = (self.clone(), self.clone());
+        let status = move |t: String| app1.status(t);
+        let progress = move |t: String, p: u32| app2.progress(t, p);
+        let ctx = install::Context { portal: portal::Portal { gs: &apple.0, account: &apple.1 }, team: &team, udid: &udid,
+                                     device_name: &device_name, ask: ask.as_ref(), status: &status, progress: &progress };
+        let mut shared = install::shared(&ctx).await?;
+        // Over itself: under the App ID it has, whatever it was installed under.
+        let mut opts = e.options.clone();
+        opts.app_id = e.bundle_id.clone();
+        let prepared = install::sign(&ctx, &mut shared, &path, Build::from_key(&e.build), flow::load_record().as_ref(), &opts)
+            .await.map_err(|err| sign_failure(&err).0)?;
+        let app = self.clone();
+        install::install(&session, &prepared, &move |stage, pct| app.progress(format!("{stage} {pct}%"), pct)).await?;
+        e.cert_serial = prepared.cert_serial.clone();
+        e.expires = prepared.expires;
+        e.jit_requests = prepared.requests.clone();
+        e.jit_read = true;
+        let (name, memory_wanted) = (e.name.clone(), e.options.increased_memory);
+        install::remember(e);
+        if self.load_apps().await.is_err() {
+            lock(&self.inner).apps = None;
+        }
+        let memory = if memory_wanted && !prepared.increased_memory && !prepared.store && prepared.build != Some(Build::Madeira) {
+            " Apple didn't add Increased Memory Limit to its profile."
+        } else {
+            ""
+        };
+        Ok(format!("{name} is signed again.{memory}"))
+    }
+
+    /// A picture the page sent as an app's icon (square PNG, 512 px): its
+    /// name in app-icons/.
+    pub fn save_icon(&self, data_b64: &str) -> Result<String, String> {
+        use base64::Engine;
+        let data = base64::engine::general_purpose::STANDARD.decode(data_b64.trim())
+            .map_err(|_| "The picture wasn't received whole.".to_string())?;
+        install::save_custom_icon(&data)
+    }
+
     // --- Settings › Anisette server (BariStore's Options › Anisette server) ---
 
     /// "" for Auto, else one of siboot X's servers or one the user added,
@@ -1848,6 +1975,12 @@ fn remove_ipas(which: impl Fn(&std::path::Path) -> bool, busy: bool) -> u64 {
         }
     }
     freed
+}
+
+/// What the Install tab's Install options say for the next install, over
+/// Settings › Install options (the defaults).
+fn install_options(chosen: &Json) -> install::Options {
+    install::Options::of(chosen, &state::settings())
 }
 
 /// The device's model and iOS, as RSD names them (JIT's TXM rule).

@@ -27,6 +27,7 @@ mod log;
 mod mdns;
 mod net;
 mod pairing;
+mod png;
 mod rootshell;
 mod rt;
 mod sign;

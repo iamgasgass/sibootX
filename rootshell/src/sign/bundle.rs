@@ -218,6 +218,21 @@ pub fn names(path: &std::path::Path) -> Result<Vec<String>, String> {
     Ok(zip.file_names().map(str::to_string).collect())
 }
 
+/// From an IPA's file names: how many bundles besides the app need an App
+/// ID of their own (extensions, a watch app), and how many of them Remove
+/// extensions takes out (the app's PlugIns/ and Extensions/).
+pub fn extension_counts(names: &[String]) -> (usize, usize) {
+    let mut dirs: Vec<&str> = names.iter().filter(|n| n.starts_with("Payload/") && n.ends_with("/Info.plist"))
+        .map(|n| &n[..n.len() - "/Info.plist".len()])
+        .filter(|d| matches!(is_bundle_dir(d.rsplit('/').next().unwrap_or("")), Some(Kind::App | Kind::Extension)))
+        .collect();
+    dirs.sort();
+    dirs.dedup();
+    let Some(main) = dirs.iter().find(|d| d.matches('/').count() == 1).copied() else { return (0, 0) };
+    let removable = dirs.iter().filter(|d| d.starts_with(&format!("{main}/PlugIns/")) || d.starts_with(&format!("{main}/Extensions/"))).count();
+    (dirs.len() - 1, removable)
+}
+
 pub fn peek(path: &std::path::Path) -> Result<Peek, String> {
     let mut zip = zip::ZipArchive::new(open(path)?).map_err(|_| "This file is not an IPA.".to_string())?;
     let name = (0..zip.len()).filter_map(|i| zip.name_for_index(i).map(str::to_string))
@@ -255,6 +270,54 @@ pub fn jit_requests(path: &std::path::Path) -> Result<Vec<String>, String> {
     zip.by_name(&exe_name).map_err(|_| "The app's executable is missing.".to_string())?
         .read_to_end(&mut code).map_err(|e| e.to_string())?;
     Ok(codesign::jit_requests(&code))
+}
+
+/// The icon files a picture of the user's becomes, at the sizes iOS shows
+/// an app's icon on an iPhone (60 pt @2x, @3x) and an iPad (76 pt, 83.5 pt).
+const ICON_FILES: [(&str, u32); 4] = [("SibootXIcon60x60@2x.png", 120), ("SibootXIcon60x60@3x.png", 180),
+                                       ("SibootXIcon76x76@2x~ipad.png", 152), ("SibootXIcon83.5x83.5@2x~ipad.png", 167)];
+
+/// What LiveContainer leaves out of its own copies (LCUtils.m,
+/// archiveIPAWithBundleName, read 2026-12-01).
+const COPY_LEAVES_OUT: [&str; 8] = ["PlugIns/", "Frameworks/SideStoreSupport.framework/", "Frameworks/SideStore.framework/",
+    "Frameworks/SideStoreApp.framework/", "Intents.intentdefinition", "ViewApp.intentdefinition",
+    "Metadata.appintents/", "Metadata.appintents"];
+
+/// The Mach-O with a new LC_UUID in each architecture (as LiveContainer's
+/// LCChangeMachOUUID: two copies of one app must not share it).
+pub fn new_uuid(macho: &[u8]) -> Vec<u8> {
+    let mut data = macho.to_vec();
+    let le = |d: &[u8], o: usize| d.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize);
+    let thin = |data: &mut Vec<u8>, at: usize| {
+        if data.get(at..at + 4) != Some(&[0xCF, 0xFA, 0xED, 0xFE]) {
+            return;
+        }
+        let Some(ncmds) = le(data, at + 16) else { return };
+        let mut off = at + 32;
+        for _ in 0..ncmds {
+            let (Some(cmd), Some(size)) = (le(data, off), le(data, off + 4)) else { return };
+            if cmd == 0x1B && size >= 24 && off + 24 <= data.len() {
+                let fresh: [u8; 16] = rand::random();
+                data[off + 8..off + 24].copy_from_slice(&fresh);
+            }
+            if size < 8 {
+                return;
+            }
+            off += size;
+        }
+    };
+    if data.get(..4) == Some(&[0xCA, 0xFE, 0xBA, 0xBE]) {
+        let count = u32::from_be_bytes(data[4..8].try_into().unwrap()) as usize;
+        for i in 0..count.min(16) {
+            let b = 8 + i * 20 + 8;
+            if let Some(at) = data.get(b..b + 4).map(|x| u32::from_be_bytes(x.try_into().unwrap()) as usize) {
+                thin(&mut data, at);
+            }
+        }
+    } else {
+        thin(&mut data, 0);
+    }
+    data
 }
 
 impl Ipa {
@@ -341,6 +404,91 @@ impl Ipa {
     pub fn main_app(&self) -> Result<Bundle, String> {
         self.bundles()?.into_iter().find(|b| b.kind == Kind::App && b.depth() == 1)
             .ok_or_else(|| "no app found in Payload/".into())
+    }
+
+    /// Removes app extensions (PlugIns/ and Extensions/) of the main app.
+    pub fn drop_extensions(&mut self) -> Result<usize, String> {
+        let app = self.main_app()?;
+        let before = self.files.len();
+        let plugins = format!("{}/PlugIns/", app.dir);
+        let extensions = format!("{}/Extensions/", app.dir);
+        self.files.retain(|p, _| !p.starts_with(&plugins) && !p.starts_with(&extensions));
+        self.order.retain(|p| !p.starts_with(&plugins) && !p.starts_with(&extensions));
+        Ok(before - self.files.len())
+    }
+
+    /// LiveContainer2 or LiveContainer3 made from LiveContainer as
+    /// LiveContainer makes them (LCUtils.m, archiveIPAWithBundleName), for a
+    /// store it does not know: it offers its own copies only when SideStore
+    /// or AltStore installed it, and hands them to their URL schemes, which
+    /// iSH cannot answer. The copies find each other by their URL schemes
+    /// (livecontainer2, …) and share LiveContainer's app group (the same
+    /// team).
+    pub fn livecontainer_copy(&mut self, name: &str, team: &str) -> Result<(), String> {
+        let app = self.main_app()?;
+        let mut info = app.info.clone();
+        let text = |v: &str| Value::String(v.to_string());
+        info.insert("CFBundleDisplayName".into(), text(name));
+        info.insert("CFBundleName".into(), text(name));
+        info.insert("CFBundleIdentifier".into(), text(&format!("com.kdt.{name}")));
+        let mut first = info.get("CFBundleURLTypes").and_then(Value::as_array).and_then(|t| t.first())
+            .and_then(Value::as_dictionary).cloned().unwrap_or_default();
+        first.insert("CFBundleURLSchemes".into(), Value::Array(vec![text(&name.to_lowercase())]));
+        info.insert("CFBundleURLTypes".into(), Value::Array(vec![Value::Dictionary(first)]));
+        for key in ["UTExportedTypeDeclarations", "INIntentsSupported", "NSUserActivityTypes"] {
+            info.remove(key);
+        }
+        info.insert("CFBundleIconName".into(), text("AppIconGrey"));
+        for (key, files) in [("CFBundleIcons", vec!["AppIconGrey60x60"]),
+                             ("CFBundleIcons~ipad", vec!["AppIconGrey60x60", "AppIconGrey76x76"])] {
+            let mut icons = info.get(key).and_then(Value::as_dictionary).cloned().unwrap_or_default();
+            let mut primary = Dictionary::new();
+            primary.insert("CFBundleIconFiles".into(), Value::Array(files.into_iter().map(text).collect()));
+            primary.insert("CFBundleIconName".into(), text("AppIconGrey"));
+            icons.insert("CFBundlePrimaryIcon".into(), Value::Dictionary(primary));
+            info.insert(key.into(), Value::Dictionary(icons));
+        }
+        info.insert("PrimaryLiveContainerTeamId".into(), text(team));
+        let gone: Vec<String> = COPY_LEAVES_OUT.iter().map(|p| format!("{}/{p}", app.dir)).collect();
+        self.files.retain(|p, _| !gone.iter().any(|g| p.starts_with(g.as_str())));
+        self.order.retain(|p| !gone.iter().any(|g| p.starts_with(g.as_str())));
+        // The executable takes the copy's name and a new UUID.
+        let (old, new) = (format!("{}/{}", app.dir, app.executable), format!("{}/{name}", app.dir));
+        let entry = self.files.remove(&old).ok_or("LiveContainer's executable is missing")?;
+        for p in self.order.iter_mut().filter(|p| **p == old) {
+            *p = new.clone();
+        }
+        self.files.insert(new, Entry::new(new_uuid(&entry.data), entry.mode, false, None));
+        info.insert("CFBundleExecutable".into(), text(name));
+        self.write_info(&app.dir, &info)
+    }
+
+    /// Replaces the app's icon with `picture` (the square PNG the page
+    /// made): icon files at each size in the app, named in Info.plist
+    /// (CFBundleIcons and ~ipad). The asset catalog's icon
+    /// (CFBundleIconName) is no longer named, so iOS takes these files;
+    /// alternate icons stay.
+    pub fn replace_icon(&mut self, app: &Bundle, picture: &[u8]) -> Result<(), String> {
+        let sizes: Vec<u32> = ICON_FILES.iter().map(|(_, px)| *px).collect();
+        for ((name, _), data) in ICON_FILES.iter().zip(crate::png::icon_files(picture, &sizes)?) {
+            self.put(&format!("{}/{name}", app.dir), data, 0o644);
+        }
+        let names = |list: &[&str]| Value::Array(list.iter().map(|n| Value::String(n.to_string())).collect());
+        let mut info = self.files.get(&format!("{}/Info.plist", app.dir))
+            .and_then(|e| plist::from_bytes::<Value>(&e.data).ok()).and_then(Value::into_dictionary)
+            .ok_or("the app's Info.plist cannot be read")?;
+        for (key, files) in [("CFBundleIcons", names(&["SibootXIcon60x60"])),
+                             ("CFBundleIcons~ipad", names(&["SibootXIcon60x60", "SibootXIcon76x76", "SibootXIcon83.5x83.5"]))] {
+            let mut icons = info.get(key).and_then(Value::as_dictionary).cloned().unwrap_or_default();
+            let mut primary = Dictionary::new();
+            primary.insert("CFBundleIconFiles".into(), files);
+            icons.insert("CFBundlePrimaryIcon".into(), Value::Dictionary(primary));
+            info.insert(key.into(), Value::Dictionary(icons));
+        }
+        for key in ["CFBundleIconFiles", "CFBundleIconFile", "CFBundleIconName"] {
+            info.remove(key);
+        }
+        self.write_info(&app.dir, &info)
     }
 
     fn put(&mut self, path: &str, data: Vec<u8>, mode: u32) {
@@ -816,5 +964,57 @@ mod tests {
         assert_eq!(hash("Frameworks/F.framework/F"), Sha256::digest(read("Payload/A.app/Frameworks/F.framework/F").0).to_vec());
         assert!(blob_at(&exe, 0x10000).is_some());
         assert_eq!(read("Payload/A.app/res.txt").0, b"resource".repeat(5000));
+    }
+
+    fn zipped(files: &[(&str, Vec<u8>, u32)]) -> std::path::PathBuf {
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, data, mode) in files {
+            zip.start_file(*name, zip::write::SimpleFileOptions::default().unix_permissions(*mode)).unwrap();
+            zip.write_all(data).unwrap();
+        }
+        let path = crate::state::scratch("opts.ipa");
+        std::fs::write(&path, zip.finish().unwrap().into_inner()).unwrap();
+        path
+    }
+
+    /// Install options in the IPA: extensions out, the user's icon at every
+    /// size, LiveContainer made into LiveContainer2.
+    #[test]
+    fn install_options_change_the_app() {
+        let url_types = Value::Array(vec![Value::Dictionary(Dictionary::from_iter([
+            ("CFBundleURLSchemes".to_string(), Value::Array(vec![Value::String("livecontainer".into())]))]))]);
+        let names: Vec<String> = ["Payload/L.app/Info.plist", "Payload/L.app/PlugIns/W.appex/Info.plist",
+                                  "Payload/L.app/Watch/X.app/Info.plist", "Payload/L.app/Frameworks/F.framework/Info.plist"]
+            .iter().map(|s| s.to_string()).collect();
+        assert_eq!(extension_counts(&names), (2, 1));
+        let path = zipped(&[
+            ("Payload/L.app/Info.plist", info("com.kdt.livecontainer", "LiveContainer",
+                                              &[("CFBundleURLTypes", url_types), ("CFBundleIconName", Value::String("AppIcon".into()))]), 0o644),
+            ("Payload/L.app/LiveContainer", macho(0x8000), 0o755),
+            ("Payload/L.app/PlugIns/W.appex/Info.plist", info("com.kdt.livecontainer.W", "W", &[]), 0o644),
+            ("Payload/L.app/PlugIns/W.appex/W", macho(0x8000), 0o755),
+            ("Payload/L.app/Frameworks/SideStore.framework/SideStore", macho(0x8000), 0o755),
+        ]);
+        let mut ipa = Ipa::read(&path, &|_, _| {}).unwrap();
+        assert_eq!(ipa.drop_extensions().unwrap(), 2);
+        ipa.livecontainer_copy("LiveContainer2", "TEAM").unwrap();
+        let app = ipa.main_app().unwrap();
+        assert_eq!(app.id, "com.kdt.LiveContainer2");
+        assert_eq!(app.executable, "LiveContainer2");
+        assert!(ipa.files.contains_key("Payload/L.app/LiveContainer2") && !ipa.files.contains_key("Payload/L.app/LiveContainer"));
+        assert!(!ipa.files.keys().any(|p| p.contains("SideStore.framework")));
+        assert_eq!(app.info["PrimaryLiveContainerTeamId"].as_string(), Some("TEAM"));
+        let schemes = app.info["CFBundleURLTypes"].as_array().unwrap()[0].as_dictionary().unwrap()["CFBundleURLSchemes"].clone();
+        assert_eq!(schemes, Value::Array(vec![Value::String("livecontainer2".into())]));
+        let picture = crate::png::encode(64, 40, &vec![200u8; 64 * 40 * 3]);
+        ipa.replace_icon(&app, &picture).unwrap();
+        let (w, h, _) = crate::png::decode(&ipa.files["Payload/L.app/SibootXIcon60x60@3x.png"].data).unwrap();
+        assert_eq!((w, h), (180, 180));
+        let app = ipa.main_app().unwrap();
+        assert!(app.info.get("CFBundleIconName").is_none());
+        let primary = app.info["CFBundleIcons"].as_dictionary().unwrap()["CFBundlePrimaryIcon"].as_dictionary().unwrap().clone();
+        assert_eq!(primary["CFBundleIconFiles"], Value::Array(vec![Value::String("SibootXIcon60x60".into())]));
+        assert!(ipa.replace_icon(&app, b"not a picture").is_err());
+        let _ = std::fs::remove_file(&path);
     }
 }
