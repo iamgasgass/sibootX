@@ -229,6 +229,18 @@ impl App {
             i.catalog = sources::cached_catalog();
             i.sources = sources::sources();
             i.run.steps = steps_for(Build::ILoaderX);
+            if let Some(stopped) = stopped_task() {
+                if stopped["tool"] == "install" {
+                    let build = Build::from_key(stopped["build"].as_str().unwrap_or("")).unwrap_or(Build::ILoaderX);
+                    i.run = Run { build: build.key().into(), name: stopped["title"].as_str().unwrap_or("").into(),
+                                  steps: steps_for(build), error: stopped["error"].as_str().unwrap_or("").into(),
+                                  ..Default::default() };
+                } else {
+                    i.task = Some(Task { tool: stopped["tool"].as_str().filter(|t| !t.is_empty()).unwrap_or("about").into(),
+                                         title: stopped["title"].as_str().unwrap_or("").into(),
+                                         error: stopped["error"].as_str().unwrap_or("").into(), ..Default::default() });
+                }
+            }
         }
         let _ = std::fs::remove_file(install::signed_path());
         app
@@ -280,6 +292,8 @@ impl App {
             "downloads": downloads,
             "anisette": anisette::chosen().unwrap_or_default(),
             "anisette_servers": anisette::SERVERS,
+            "anisette_added": anisette::added(),
+            "settings": state::settings(),
         })
     }
 
@@ -386,10 +400,12 @@ impl App {
         let app = self.clone();
         let (tool, title) = (tool.to_string(), title.to_string());
         lock(&self.inner).task = Some(Task { tool: tool.clone(), title: title.clone(), running: true, ..Default::default() });
+        mark_task(Some((&title, &tool, "")));
         let handle = rt::spawn(async move {
             let _guard = app.busy.lock().await;
             logf!("task: {title}");
             let result = job(app.clone()).await;
+            mark_task(None);
             let mut i = lock(&app.inner);
             let t = i.task.get_or_insert_with(Task::default);
             t.running = false;
@@ -414,6 +430,7 @@ impl App {
     pub fn cancel_task(&self) {
         if let Some(h) = lock(&self.task_handle).take() {
             h.abort();
+            mark_task(None);
         }
         let mut i = lock(&self.inner);
         if let Some(t) = i.task.as_mut().filter(|t| t.running) {
@@ -776,9 +793,14 @@ impl App {
                           ..Default::default() };
         }
         let app = self.clone();
+        {
+            let i = lock(&self.inner);
+            mark_task(Some((&i.run.name, "install", choice.build.key())));
+        }
         let handle = rt::spawn(async move {
             let _guard = app.busy.lock().await;
             let result = app.install_run(choice, custom).await;
+            mark_task(None);
             let mut i = lock(&app.inner);
             i.run.running = false;
             i.run.progress = None;
@@ -842,6 +864,7 @@ impl App {
     pub fn cancel_install(&self) {
         if let Some(h) = lock(&self.run_handle).take() {
             h.abort();
+            mark_task(None);
         }
         let mut i = lock(&self.inner);
         if i.run.running {
@@ -1529,6 +1552,127 @@ impl App {
         i.jit_apps = None;
     }
 
+    // --- Settings › Anisette server (BariStore's Options › Anisette server) ---
+
+    /// "" for Auto, else one of siboot X's servers or one the user added,
+    /// which must answer as an anisette v3 server (asked first). Used from
+    /// the next sign-in.
+    pub async fn set_anisette(&self, url: &str) -> Result<String, String> {
+        let url = url.trim().trim_end_matches('/');
+        if url.is_empty() {
+            anisette::choose("")?;
+            return Ok("Auto: siboot X tries its servers in turn.".into());
+        }
+        if !anisette::SERVERS.contains(&url) && !anisette::added().iter().any(|s| s == url) {
+            return Err("Add the server first.".into());
+        }
+        self.choose_anisette(url).await
+    }
+
+    /// A server of the user's own (http:// too, after the page's warning):
+    /// checked, kept in the list and chosen.
+    pub async fn add_anisette(&self, url: &str) -> Result<String, String> {
+        let url = url.trim().trim_end_matches('/');
+        let host = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")).unwrap_or("");
+        if host.is_empty() || host.contains(char::is_whitespace) {
+            return Err("Enter the server's address, starting with https://".into());
+        }
+        let message = self.choose_anisette(url).await?;
+        // The saved list, not added(): that one counts the chosen server
+        // already (BariStore 1.3.2 kept only the choice then, and the server
+        // was gone once Auto was picked).
+        let mut list = anisette::listed();
+        if !anisette::SERVERS.contains(&url) && !list.iter().any(|s| s == url) {
+            list.push(url.to_string());
+            state::save_settings(&json!({"anisette_servers": list}));
+        }
+        Ok(message)
+    }
+
+    /// Takes a server the user added off the list; Auto again when it was
+    /// the chosen one.
+    pub fn remove_anisette(&self, url: &str) {
+        let list: Vec<String> = anisette::added().into_iter().filter(|s| s != url).collect();
+        state::save_settings(&json!({"anisette_servers": list}));
+        if anisette::chosen().as_deref() == Some(url) {
+            let _ = anisette::choose("");
+        }
+    }
+
+    async fn choose_anisette(&self, url: &str) -> Result<String, String> {
+        let info = anisette::Anisette::advertised(&gsa::http_client(), url).await?;
+        anisette::choose(url)?;
+        logf!("anisette: chosen {url} ({})", info.client_info);
+        Ok(format!("Saved. {} answers as {}.", url.split("://").nth(1).unwrap_or(url),
+                   info.client_info.split('>').next().unwrap_or("").trim_start_matches('<')))
+    }
+
+    // --- Settings › Storage, Reset (BariStore's Options) ---
+
+    /// (cache, stored IPAs) in bytes: the IPAs installed apps are signed
+    /// from are stored; every other download and the sources' copy are
+    /// cache.
+    pub fn cache_sizes(&self) -> (u64, u64) {
+        let stored = stored_ipas();
+        let (mut cache, mut ipas) = (0, 0);
+        for p in ipa_files() {
+            let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+            if stored.contains(&p) { ipas += size } else { cache += size }
+        }
+        for name in ["catalog.json", "signed.ipa"] {
+            cache += std::fs::metadata(state::path(name)).map(|m| m.len()).unwrap_or(0);
+        }
+        (cache, ipas)
+    }
+
+    /// Settings › Clear cache: the sources' copy and every download no
+    /// installed app is signed from. The stored IPAs have a button of their
+    /// own (BariStore's).
+    pub fn clear_cache(&self) -> String {
+        let stored = stored_ipas();
+        let mut freed = remove_ipas(|p| !stored.iter().any(|s| s == p), self.busy());
+        if let Ok(meta) = std::fs::metadata(state::path("catalog.json")) {
+            if std::fs::remove_file(state::path("catalog.json")).is_ok() {
+                freed += meta.len();
+            }
+        }
+        lock(&self.inner).catalog.clear();
+        logf!("cache: cleared {} MB", freed / 1_000_000);
+        format!("Freed {} MB.", (freed + 500_000) / 1_000_000)
+    }
+
+    /// Settings › Clear stored IPAs: the IPA each installed app was signed
+    /// from. The apps stay; a refresh that has to sign one again downloads
+    /// it again, and a custom IPA must be picked again.
+    pub fn clear_ipas(&self) -> String {
+        let stored = stored_ipas();
+        let freed = remove_ipas(|p| stored.iter().any(|s| s == p), self.busy());
+        logf!("cache: stored IPAs cleared, {} MB", freed / 1_000_000);
+        format!("Freed {} MB.", (freed + 500_000) / 1_000_000)
+    }
+
+    /// Settings › Reset siboot X: forgets the Apple ID session, the
+    /// pairing, sources, settings, downloads and its app list. Apps stay on
+    /// the iPhone.
+    pub async fn reset(&self) {
+        *self.apple.lock().await = None;
+        *self.session.lock().await = None;
+        for name in RESET {
+            let _ = std::fs::remove_file(state::path(name));
+        }
+        let _ = std::fs::remove_file(flow::record_path());
+        state::remove_tree(&catalog::downloads_dir());
+        forget_extra_files();
+        {
+            let mut i = lock(&self.inner);
+            *i = Inner::default();
+            i.catalog = sources::cached_catalog();
+            i.sources = sources::sources();
+            i.run.steps = steps_for(Build::ILoaderX);
+        }
+        logf!("reset: siboot X forgot everything; apps stay on the iPhone");
+    }
+
     pub async fn developer_mode(&self, turn_on: bool) -> Result<String, String> {
         let s = self.device_for_tool().await?;
         if services::developer_mode(&s).await.ok().flatten() == Some(true) {
@@ -1543,6 +1687,83 @@ impl App {
             Err(e) => Err(e),
         }
     }
+}
+
+/// What Reset (and a switch) forgets, besides the pairing, the downloads
+/// and the anisette identities.
+const RESET: [&str; 18] = ["account.plist", "team", "installed.json", "catalog.json", "sources.json", "settings.json",
+                           "signing-key.der", "signing-key.previous.der", "anisette-server", "anisette-choice",
+                           "host-uuid", "device-port", "welcomed", "task-running", "signed.ipa", "host.plist",
+                           "pairing.plist", "enterprise.json"];
+
+/// The anisette identities, the user's icons and the enterprise
+/// certificate: gone with a reset or a switch.
+fn forget_extra_files() {
+    if let Ok(dir) = std::fs::read_dir(state::home()) {
+        for e in dir.flatten() {
+            if e.file_name().to_string_lossy().starts_with("anisette-") {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    state::remove_tree(&state::path("app-icons"));
+    state::remove_tree(&state::path("enterprise"));
+}
+
+/// The running install or task, kept in a file while it runs (BariStore's
+/// mark_task): one that stops during it (iSH was closed, iOS ended it in
+/// the background) leaves the file, and the next start says so.
+fn mark_task(running: Option<(&str, &str, &str)>) {
+    let path = state::path("task-running");
+    match running {
+        Some((title, tool, build)) => {
+            let _ = state::write_private(&path, json!({"title": title, "tool": tool, "build": build}).to_string().as_bytes());
+        }
+        None => { let _ = std::fs::remove_file(&path); }
+    }
+}
+
+/// What the last run stopped during, as a failed task (its card says why).
+fn stopped_task() -> Option<Json> {
+    let path = state::path("task-running");
+    let saved: Json = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
+    let _ = std::fs::remove_file(&path);
+    let title = saved["title"].as_str()?.to_string();
+    logf!("task: {title} did not finish: siboot X stopped during it");
+    Some(json!({"title": title, "tool": saved["tool"].as_str().unwrap_or(""), "build": saved["build"].as_str().unwrap_or(""),
+                "error": format!("siboot X stopped before this was done: {} was closed, or iOS ended it in the \
+                                  background. Keep {} in front while siboot X works, and try again.",
+                                 crate::rootshell::HOST, crate::rootshell::HOST)}))
+}
+
+/// Every IPA siboot X keeps (downloads/).
+fn ipa_files() -> Vec<std::path::PathBuf> {
+    std::fs::read_dir(catalog::downloads_dir()).into_iter().flatten().flatten().map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "ipa")).collect()
+}
+
+/// The IPAs installed apps are signed from.
+fn stored_ipas() -> Vec<std::path::PathBuf> {
+    install::installed().into_iter().filter(|e| !e.ipa.is_empty()).map(|e| e.ipa.into()).collect()
+}
+
+/// Deletes the kept IPAs `which` picks (with what's kept beside each);
+/// while a task runs, those of the last hour stay (it may be using one).
+/// The bytes freed.
+fn remove_ipas(which: impl Fn(&std::path::Path) -> bool, busy: bool) -> u64 {
+    let hour_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+    let mut freed = 0;
+    for p in ipa_files() {
+        let Ok(meta) = std::fs::metadata(&p) else { continue };
+        if !which(&p) || (busy && meta.modified().map_or(true, |m| m > hour_ago)) {
+            continue;
+        }
+        if std::fs::remove_file(&p).is_ok() {
+            freed += meta.len();
+            let _ = std::fs::remove_file(p.with_extension("json"));
+        }
+    }
+    freed
 }
 
 fn steps_for(build: Build) -> Vec<StepView> {

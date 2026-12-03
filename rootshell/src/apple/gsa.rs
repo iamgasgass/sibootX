@@ -358,8 +358,13 @@ async fn srp_login(gs: &GrandSlam, email: &str, password: &str) -> Result<Stage,
             logf!("gsa: Apple asks for a code by phone");
             return Ok(Stage::Sms(spd));
         }
-        // No second factor set up on the account: nothing more to do.
-        Some("repair") => logf!("gsa: no second factor on this Apple ID (repair)"),
+        // No second factor set up on the account: nothing more to do;
+        // `au=repair` wins over `hsc==409` (SideStore/isideload), even when
+        // Apple sends no `noTrustedDevices` and lists no trusted number.
+        Some("repair") => {
+            logf!("gsa: no second factor on this Apple ID (repair)");
+            return Ok(Stage::LoggedIn(spd));
+        }
         None => {}
         Some(other_step) => logf!("gsa: unknown extra step {other_step}; continuing"),
     }
@@ -855,6 +860,29 @@ async fn candidate_servers() -> Vec<String> {
     list
 }
 
+
+/// Whether Apple takes `claim` through `server` right now, asked with a
+/// made-up account (Settings › Log › Run checks): -20970 means Apple read
+/// the request and looked the account up; HTTP 503 or -8004x mean it
+/// refused the client or identity. No real account or password is involved.
+pub async fn probe(server: &str, claim: Claim) -> String {
+    let advertised = match Anisette::advertised(&http_client(), server).await {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
+    let gs = match GrandSlam::connect(server, &advertised, claim).await {
+        Ok(gs) => gs,
+        Err(e) => return e,
+    };
+    let email = format!("sibootx.probe{:08x}@icloud.com", rand::random::<u32>());
+    let never: &CodeAsker = &|_| Box::pin(async { None });
+    match login_on(&gs, &email, "not-a-password", never).await {
+        Err(LoginError::WrongPassword(why)) if why.starts_with("-20970") => "Apple accepts it".into(),
+        Err(LoginError::ServiceRefused(why)) => format!("Apple refuses it ({why})"),
+        Err(e) => format!("{e:?}"),
+        Ok(_) => "signed in?".into(),
+    }
+}
 
 #[cfg(test)]
 mod tests {

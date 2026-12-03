@@ -19,6 +19,7 @@ mod apple;
 mod catalog;
 mod der;
 mod device;
+mod doctor;
 mod handoff;
 mod http;
 mod install;

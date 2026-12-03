@@ -43,24 +43,56 @@ const CURRENT_MAC_USER_AGENT: &str = "AuthKit/1 (Macintosh; OS X 26.6) (com.appl
 /// that still hands them out runs Apple's Android library.
 const STOCK_CLIENTS: [&str; 2] = ["<MacBookPro13,2> <macOS;13.1;22C65>", "<MacBookPro15,1> <Mac OS X;10.15.2;19C57>"];
 
-/// The server picked under Settings › Anisette Server, if any: sign-in then
+/// A choice siboot X 1.1.2 and earlier kept in anisette-choice moves into
+/// the settings (BariStore keeps it there), added to the user's servers when
+/// it's none of siboot X's.
+fn migrate() {
+    let Ok(old) = std::fs::read_to_string(state::path("anisette-choice")) else { return };
+    let _ = std::fs::remove_file(state::path("anisette-choice"));
+    let old = old.trim().trim_end_matches('/').to_string();
+    if old.starts_with("https://") || old.starts_with("http://") {
+        let mut listed = listed();
+        if !SERVERS.contains(&old.as_str()) && !listed.contains(&old) {
+            listed.push(old.clone());
+        }
+        state::save_settings(&serde_json::json!({"anisette": old, "anisette_servers": listed}));
+    }
+}
+
+/// The user's servers as saved.
+pub fn listed() -> Vec<String> {
+    state::settings()["anisette_servers"].as_array().map(|a| a.iter().filter_map(|u| u.as_str().map(str::to_string))
+        .collect()).unwrap_or_default()
+}
+
+/// The server picked under Settings › Anisette server, if any: sign-in then
 /// uses only it ("Auto" tries them all).
 pub fn chosen() -> Option<String> {
-    let url = std::fs::read_to_string(state::path("anisette-choice")).ok()?.trim().trim_end_matches('/').to_string();
+    migrate();
+    let url = state::setting_text("anisette").trim().trim_end_matches('/').to_string();
     (url.starts_with("https://") || url.starts_with("http://")).then_some(url)
 }
 
-/// Picks `url`, or Auto for "".
+/// The servers the user added (with one chosen before that list existed).
+pub fn added() -> Vec<String> {
+    migrate();
+    let mut out = listed();
+    if let Some(c) = chosen() {
+        if !SERVERS.contains(&c.as_str()) && !out.contains(&c) {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Picks `url` (one of siboot X's servers or the user's), or Auto for "".
 pub fn choose(url: &str) -> Result<(), String> {
     let url = url.trim().trim_end_matches('/');
-    if url.is_empty() {
-        let _ = std::fs::remove_file(state::path("anisette-choice"));
-        return Ok(());
-    }
-    if !url.starts_with("https://") && !url.starts_with("http://") {
+    if !url.is_empty() && !url.starts_with("https://") && !url.starts_with("http://") {
         return Err("An anisette server's address starts with https://".into());
     }
-    state::write_private(&state::path("anisette-choice"), url.as_bytes()).map_err(|e| e.to_string())
+    state::save_settings(&serde_json::json!({"anisette": url}));
+    Ok(())
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -367,6 +399,23 @@ impl Headers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_old_choice_moves_into_the_settings_and_the_users_list() {
+        let _home = crate::state::test_home();
+        let _ = std::fs::remove_file(state::path("settings.json"));
+        std::fs::write(state::path("anisette-choice"), "https://own.example/\n").unwrap();
+        assert_eq!(chosen().as_deref(), Some("https://own.example"));
+        assert!(!state::path("anisette-choice").exists());
+        assert_eq!(added(), vec!["https://own.example".to_string()]);
+        choose("").unwrap();
+        assert_eq!(chosen(), None);
+        assert_eq!(added(), vec!["https://own.example".to_string()]);
+        choose(SERVERS[0]).unwrap();
+        assert_eq!(added(), vec!["https://own.example".to_string()]);
+        assert!(choose("ftp://x").is_err());
+        let _ = std::fs::remove_file(state::path("settings.json"));
+    }
 
     fn info(c: &str, ua: &str) -> ClientInfo {
         ClientInfo { client_info: c.into(), user_agent: ua.into() }

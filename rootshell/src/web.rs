@@ -275,6 +275,14 @@ fn certificate_link(query: &str) -> Option<(Vec<u8>, String)> {
     (p12.len() > 64 && p12.len() < 64 * 1024).then_some((p12, password))
 }
 
+/// Copies `text` through iSH's /dev/clipboard (the iPhone's pasteboard);
+/// false where there's none, and the page copies itself.
+fn copy(text: &str) -> bool {
+    use std::io::Write;
+    cfg!(feature = "ish") && std::fs::OpenOptions::new().write(true).open("/dev/clipboard")
+        .and_then(|mut f| f.write_all(text.as_bytes())).is_ok()
+}
+
 fn s(r: &Value, k: &str) -> String {
     r.get(k).and_then(Value::as_str).unwrap_or("").to_string()
 }
@@ -400,7 +408,42 @@ async fn action(app: &App, r: &Value) -> Value {
             app.forget_pairing().await;
             json!({"ok": true})
         }
-        "anisette" => reply(crate::apple::anisette::choose(&s(r, "url"))),
+        // Checked against the server first (a few seconds), as BariStore does.
+        "anisette" | "anisette_add" => {
+            let url = s(r, "url");
+            let result = if a == "anisette_add" { app.add_anisette(&url).await } else { app.set_anisette(&url).await };
+            match result {
+                Ok(m) => json!({"ok": true, "message": m}),
+                Err(e) => json!({"ok": false, "message": e}),
+            }
+        }
+        "anisette_remove" => {
+            app.remove_anisette(&s(r, "url"));
+            json!({"ok": true})
+        }
+        // Settings: the theme, the black background and the install defaults (BariStore's Options).
+        "settings" => {
+            crate::state::save_settings(r.get("settings").unwrap_or(&Value::Null));
+            json!({"ok": true})
+        }
+        "cache_size" => {
+            let (cache, ipas) = app.cache_sizes();
+            json!({"ok": true, "cache": cache, "ipas": ipas})
+        }
+        "clear_cache" => json!({"ok": true, "message": app.clear_cache()}),
+        "clear_ipas" => json!({"ok": true, "message": app.clear_ipas()}),
+        "reset" => {
+            if app.busy() {
+                return json!({"ok": false, "message": "siboot X is busy. Try again when it’s done."});
+            }
+            app.reset().await;
+            json!({"ok": true})
+        }
+        // The report to share (BariStore's Options › Log); Run checks also tries the network, the tunnel and a
+        // sign-in through the anisette server, which takes a moment.
+        "log" | "checks" => json!({"ok": true, "message": crate::doctor::report(a == "checks").await}),
+        // iSH's /dev/clipboard is the iPhone's pasteboard.
+        "copy" => json!({"ok": copy(&s(r, "text"))}),
         "delete_download" => reply(crate::catalog::delete_kept(&s(r, "file"))),
         "devmode_show" | "devmode_on" => {
             let on = a == "devmode_on";
