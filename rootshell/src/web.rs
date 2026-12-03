@@ -329,6 +329,23 @@ async fn handle(mut stream: TcpStream, app: App) -> std::io::Result<()> {
                 None => respond(&mut stream, "404 Not Found", "text/plain", b"", "no-store").await,
             }
         }
+        ("POST", "/api/switch") if kind == "application/json" => {
+            // Settings › Switching from another version?: the switch file's
+            // text (or a file siboot X found) and its password.
+            let r: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            used();
+            let reply = match app.switch_in(&s(&r, "text"), &s(&r, "password"), &s(&r, "path")).await {
+                Ok(mut done) => {
+                    done["ok"] = json!(true);
+                    done
+                }
+                Err(e) => {
+                    logf!("switch: {e}");
+                    json!({"ok": false, "message": e})
+                }
+            };
+            json_reply(&mut stream, &reply).await
+        }
         ("GET", "/api/ping") => json_reply(&mut stream, &json!({"siboot X": true, "boot": crate::app::boot_id(), "busy": app.busy()})).await,
         ("GET", "/api/log") => {
             let text = std::fs::read_to_string(crate::state::path("sibootx.log")).unwrap_or_default();
@@ -564,6 +581,7 @@ async fn action(app: &App, r: &Value) -> Value {
                 Err(e) => json!({"ok": false, "message": e}),
             }
         }
+        "switch_files" => json!({"ok": true, "files": crate::switch::found()}),
         "enterprise_stop" => {
             app.stop_enterprise();
             json!({"ok": true})

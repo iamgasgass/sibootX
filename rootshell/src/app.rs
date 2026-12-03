@@ -228,24 +228,7 @@ impl App {
         };
         {
             let mut i = lock(&app.inner);
-            if let Some(r) = flow::load_record() {
-                i.device.paired = true;
-                i.device.udid = r.peer.udid.clone();
-                i.device.name = r.peer.name.clone();
-                i.device.model = r.peer.model.clone();
-            }
-            if let Some(a) = gsa::Account::load() {
-                i.account.email = a.email;
-            }
-            if let Some((id, name, free)) = saved_team() {
-                i.account.team = id;
-                i.account.team_name = name;
-                i.account.free = free;
-            }
-            i.catalog = sources::cached_catalog();
-            i.sources = sources::sources();
-            i.enterprise = crate::enterprise::load().map(|e| e.json());
-            i.run.steps = steps_for(Build::ILoaderX);
+            *i = fresh_inner();
             if let Some(stopped) = stopped_task() {
                 if stopped["tool"] == "install" {
                     let build = Build::from_key(stopped["build"].as_str().unwrap_or("")).unwrap_or(Build::ILoaderX);
@@ -1921,6 +1904,35 @@ impl App {
         logf!("reset: siboot X forgot everything; apps stay on the iPhone");
     }
 
+    /// Settings › Switching from another version? (BariStore's): the file
+    /// another siboot X or BariStore made (switch.rs), opened with its
+    /// password and put in place of what siboot X keeps: no pairing, no
+    /// sign-in. A file taken from where siboot X looks is deleted once it
+    /// worked.
+    pub async fn switch_in(&self, text: &str, password: &str, path: &str) -> Result<Json, String> {
+        let text = if path.is_empty() { text.to_string() } else { crate::switch::read_found(path)? };
+        let (payload, kind) = crate::switch::open_file(&text, password)?;
+        let files = crate::switch::checked(&payload, kind)?;
+        let Ok(_guard) = self.busy.try_lock() else {
+            return Err("siboot X is busy. Try again when it’s done.".into());
+        };
+        if lock(&self.inner).run.running {
+            return Err("siboot X is busy. Try again when it’s done.".into());
+        }
+        *self.apple.lock().await = None;
+        *self.session.lock().await = None;
+        crate::switch::forget_current();
+        crate::switch::put_in_place(&files)?;
+        {
+            let mut i = lock(&self.inner);
+            *i = fresh_inner();
+        }
+        let (origin, what, when) = crate::switch::summary(&payload, kind, &files);
+        logf!("switch: took over {} files from {origin} {}{when}: {what}", files.len(), payload["version"].as_str().unwrap_or(""));
+        let deleted = !path.is_empty() && std::fs::remove_file(path).is_ok();
+        Ok(json!({"origin": origin, "what": what, "deleted": deleted}))
+    }
+
     pub async fn developer_mode(&self, turn_on: bool) -> Result<String, String> {
         let s = self.device_for_tool().await?;
         if services::developer_mode(&s).await.ok().flatten() == Some(true) {
@@ -2100,7 +2112,7 @@ fn sign_failure(e: &str) -> (String, Option<Guide>) {
     (e.to_string(), guide)
 }
 
-fn day(unix: u64) -> String {
+pub fn day(unix: u64) -> String {
     let (y, m, d) = crate::der::civil_from_days((unix / 86400) as i64);
     format!("{y}-{m:02}-{d:02}")
 }
@@ -2496,6 +2508,30 @@ impl App {
         logf!("livecontainer: {name} sent ({} MB)", share.size / 1_000_000);
         Ok(format!("LiveContainer received {name} and installs it now."))
     }
+}
+
+/// What the page shows at the start (and after a switch), from what's kept.
+fn fresh_inner() -> Inner {
+    let mut i = Inner::default();
+    if let Some(r) = flow::load_record() {
+        i.device.paired = true;
+        i.device.udid = r.peer.udid.clone();
+        i.device.name = r.peer.name.clone();
+        i.device.model = r.peer.model.clone();
+    }
+    if let Some(a) = gsa::Account::load() {
+        i.account.email = a.email;
+    }
+    if let Some((id, name, free)) = saved_team() {
+        i.account.team = id;
+        i.account.team_name = name;
+        i.account.free = free;
+    }
+    i.catalog = sources::cached_catalog();
+    i.sources = sources::sources();
+    i.enterprise = crate::enterprise::load().map(|e| e.json());
+    i.run.steps = steps_for(Build::ILoaderX);
+    i
 }
 
 /// The team saved for the signed-in Apple ID: id, name, free.

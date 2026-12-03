@@ -36,6 +36,7 @@ mod siphash;
 mod sources;
 mod srp;
 mod state;
+mod switch;
 mod update;
 mod web;
 
