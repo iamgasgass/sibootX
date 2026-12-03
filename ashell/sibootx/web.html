@@ -1748,7 +1748,7 @@ function enterpriseCard() {
   if (e) return card(sectionTitle('seal', 'Enterprise certificate'),
     h('div', {class: 'rows'}, kv('Certificate', e.name), kv('Team', e.team_name + ' (' + e.team + ')'),
       kv('App ID', e.app_id), kv('Signs until', e.expires ? fmtDate(e.expires) : 'Unknown')),
-    meta(e.one_app ? 'The profile is for one App ID: each app you install replaces the last one.'
+    meta(e.one_app ? 'The profile is for one App ID: every app is signed with it, each under its own identifier, side by side.'
                    : 'Installs, refreshes and updates sign with it, without your Apple ID: nothing needs refreshing until it ends.'),
     h('div', {class: 'btns'}, secondary('Stop using it', () => localPopup({title: 'Stop using it?', ok: 'Stop', danger: true,
       message: 'siboot X signs with your Apple ID again. Apps signed with this certificate keep working until it ends.',
@@ -1853,10 +1853,11 @@ function pairingBody() {
   ];
 }
 
-const JIT_NAMES = {universal: 'Universal', legacy: 'Legacy', detach: 'Attach only'};
-/** The app's JIT script, as StikDebug's (BariStore's): Universal and Legacy answer the app's JIT requests while it
- *  runs (an emulator, LiveContainer's apps), Attach only marks it debugged and lets go. Automatic: StikDebug's
- *  lists. Kept for the app, `sibootx openjit` too. */
+const JIT_NAMES = {universal: 'Universal', legacy: 'Legacy', geode: 'Geode', macios: 'maciOS', detach: 'Attach only'};
+/** The app's JIT script, as StikDebug's (BariStore 1.3.3's): Universal, Legacy, Geode and maciOS answer the app's
+ *  JIT requests while it runs (an emulator, LiveContainer's apps), Attach only marks it debugged and lets go. Auto:
+ *  as StikDebug chooses (no TXM: attach only; its lists; else what siboot X found in the app's code). Kept for the
+ *  app, `sibootx openjit` too. */
 function jitScriptPick(a) {
   const saved = ((S.settings || {}).jit_scripts || {})[a.bundle_id] || '';
   const opt = (v, label) => h('option', {value: v, selected: saved === v}, label);
@@ -1865,7 +1866,7 @@ function jitScriptPick(a) {
     if (e.target.value) m[a.bundle_id] = e.target.value; else delete m[a.bundle_id];
     saveSetting({jit_scripts: m});
   }}, opt('', 'Auto (' + (JIT_NAMES[a.jit_auto] || 'Attach only') + ')'), opt('universal', 'Universal'),
-     opt('legacy', 'Legacy'), opt('detach', 'Attach only'));
+     opt('legacy', 'Legacy'), opt('geode', 'Geode'), opt('macios', 'maciOS'), opt('detach', 'Attach only'));
 }
 function jitBody() {
   const list = S.jit_apps;

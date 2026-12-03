@@ -7,6 +7,7 @@ into the signed IPA (`Packing`)."""
 import hashlib
 import os
 import plistlib
+import struct
 import zipfile
 import zlib
 
@@ -146,6 +147,54 @@ def peek(path):
     return Peek(shown, text("CFBundleIdentifier"), text("CFBundleShortVersionString"), extensions, removable)
 
 
+def jit_requests(path):
+    """The kinds of JIT request in the code of the app an IPA holds
+    (codesign.jit_requests over its executable's __TEXT, read a piece at a
+    time), for an app signed before siboot X looked (1.3.2 and older); a fat
+    executable's first slice."""
+    found = set()
+    with archive(path) as z:
+        info_name = _main_info_name(z.namelist())
+        if info_name is None:
+            raise BundleError("This IPA has no app in Payload/.")
+        info = _plist(z.read(info_name)) or {}
+        exe = info.get("CFBundleExecutable")
+        try:
+            member = z.getinfo(info_name[:-len("Info.plist")] + exe)
+        except (KeyError, TypeError):
+            raise BundleError("The app's executable is missing.")
+        with z.open(member) as f:
+            first, length = codesign.read_exact(f, 4), member.file_size
+            if first in (b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf"):
+                fat = first + codesign.read_exact(f, 4 + 20)
+                if len(fat) < 28:
+                    raise BundleError("The app's executable is cut short.")
+                at, length = struct.unpack_from(">II", fat, 16)
+                codesign.read_exact(f, at - 28)
+                first = codesign.read_exact(f, 4)
+            head = codesign.read_head(f, length, first)
+            try:
+                text = codesign.Thin(head, length).text
+            except codesign.SignError as e:
+                raise BundleError(str(e)) from e
+            start, limit = text.fileoff, text.fileoff + text.filesize
+
+            def scan(piece, at):
+                lo, hi = max(start - at, 0), min(limit - at, len(piece))
+                if lo < hi:
+                    codesign.jit_requests(piece[lo:hi], found)
+
+            scan(head, 0)
+            at = len(head)
+            while at < limit and len(found) < len(codesign.JIT_REQUESTS):
+                piece = codesign.read_exact(f, min(1 << 20, limit - at))
+                if not piece:
+                    break
+                scan(piece, at)
+                at += len(piece)
+    return found
+
+
 def icon(path):
     """The app's icon from an IPA file, as it is stored (often an Apple
     "CgBI" PNG, see icons.uncrush): the biggest PNG directly in the app that
@@ -216,12 +265,14 @@ class _Sealing:
 
 class Packing:
     """A signed IPA being written: its binaries as they are signed (`sign`),
-    then the rest (`Ipa.write`)."""
+    then the rest (`Ipa.write`); `requests`: the kinds of JIT request found
+    in its code (codesign.jit_requests)."""
 
     def __init__(self, out_path, source_path):
         self.reader = zipfile.ZipFile(source_path)
         self.source = open(source_path, "rb")
         self.zip = ZipWriter(out_path)
+        self.requests = set()
 
     def close(self):
         self.zip.abort()
@@ -587,7 +638,7 @@ def _sign(ipa, plan, packing, progress):
         for path in loose:
             name = path.rsplit("/", 1)[-1]
             uuid = codesign.macho_uuid(ipa.files[path].data)
-            target = codesign.Target("%s-%s" % (name, uuid) if uuid else name)
+            target = codesign.Target("%s-%s" % (name, uuid) if uuid else name, requests=packing.requests)
             try:
                 ipa._sign_entry(packing, path, target, plan.identity, True)
             except (codesign.SignError, BundleError) as e:
@@ -598,7 +649,8 @@ def _sign(ipa, plan, packing, progress):
             resources = ipa.code_resources(b.dir, b.executable)
             info = ipa.files.get(b.dir + "/Info.plist")
             s = plan.bundles.get(b.dir)
-            target = codesign.Target(b.id, s.entitlements if s else None, info.data if info else None, resources)
+            target = codesign.Target(b.id, s.entitlements if s else None, info.data if info else None, resources,
+                                     packing.requests)
             main = b.dir + "/" + b.executable
             try:
                 ipa._sign_entry(packing, main, target, plan.identity, depth > 1)

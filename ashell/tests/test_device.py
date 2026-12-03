@@ -23,7 +23,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import helpers  # noqa: E402,F401  (a scratch SIBOOTX_HOME)
 import mock_pairing_device  # noqa: E402
-from sibootx import crypto  # noqa: E402
+from sibootx import awake, crypto  # noqa: E402
 from sibootx.device import jit, rppairing, session, tls_psk, xpc  # noqa: E402
 from sibootx.pairing import identity, tlv8  # noqa: E402
 
@@ -60,14 +60,42 @@ class Jit(unittest.TestCase):
         self.assertEqual(jit.thread_of(stop), "1a2b")
         self.assertEqual(jit.le_hex(0x1234), "3412000000000000")
 
-    def test_scripts_follow_stikdebug_assignments(self):
-        self.assertEqual(jit.script_for("MeloNX"), jit.UNIVERSAL_JS)
-        self.assertEqual(jit.script_for("UTM"), jit.LEGACY_JS)
-        self.assertEqual(jit.script_for("Delta"), jit.DETACH)
+    def test_txm_as_stikdebug_reads_it(self):
+        txm = lambda product, os_version: jit.has_txm({"ProductType": product, "OSVersion": os_version})
+        self.assertTrue(txm("iPhone16,2", "27.1"))
+        self.assertTrue(txm("iPhone11,2", "27.0"))
+        self.assertFalse(txm("iPad8,11", "27.0"))
+        self.assertTrue(txm("iPhone14,2", "26.0"))
+        self.assertFalse(txm("iPhone13,4", "26.2"))
+        self.assertFalse(txm("iPhone14,10", "26.0"), "14,10 reads as 14.1")
+        self.assertTrue(txm("iPad14,5", "26.1"))
+        self.assertFalse(txm("iPad14,4", "26.1"))
+        self.assertFalse(txm("iPhone17,1", "18.6"))
+        self.assertFalse(txm("iPhone17,1", ""))
+
+    def test_scripts_follow_stikdebug_and_the_app(self):
+        txm = {"ProductType": "iPhone16,2", "OSVersion": "27.0"}
+        self.assertEqual(jit.choose("MeloNX", "x.melonx", [], txm), jit.UNIVERSAL_JS)
+        self.assertEqual(jit.choose("UTM", "x.utm", [], txm), jit.LEGACY_JS)
+        self.assertEqual(jit.choose("ARMSX2 iOS", "x.armsx2", [], txm), jit.LEGACY_JS)
+        self.assertEqual(jit.choose("Geode", "x.geode", [], txm), jit.GEODE_JS)
+        self.assertEqual(jit.choose("maciOS", "x.macios", [], txm), jit.MACIOS_JS)
+        self.assertEqual(jit.choose("Delta", "x.delta", [], txm), jit.DETACH)
         # Names without case and accents; LiveContainer serves the apps inside it.
-        self.assertEqual(jit.script_for("MeloCafé"), jit.UNIVERSAL_JS)
-        self.assertEqual(jit.script_for("henge"), jit.UNIVERSAL_JS)
-        self.assertEqual(jit.script_for("LiveContainer", "com.kdt.livecontainer.ABCDE12345"), jit.UNIVERSAL_JS)
+        self.assertEqual(jit.choose("MeloCafé", "x", [], txm), jit.UNIVERSAL_JS)
+        self.assertEqual(jit.choose("henge", "x", [], txm), jit.UNIVERSAL_JS)
+        self.assertEqual(jit.choose("LiveContainer", "com.kdt.livecontainer.ABCDE12345", [], txm), jit.UNIVERSAL_JS)
+        self.assertEqual(jit.choose("LiveContainer2", "com.kdt.LiveContainer2.ABCDE12345", [], txm), jit.UNIVERSAL_JS)
+        # An app StikDebug does not list is served as its code asks.
+        self.assertEqual(jit.choose("Provenance", "x.p", ["legacy"], txm), jit.LEGACY_JS)
+        self.assertEqual(jit.choose("Other", "x.o", ["legacy", "universal"], txm), jit.UNIVERSAL_JS)
+        # Without TXM attach and detach is all; the user's choice wins; not connected yet: as with TXM.
+        old = {"ProductType": "iPhone12,1", "OSVersion": "18.5"}
+        self.assertEqual(jit.choose("MeloNX", "x.melonx", ["universal"], old), jit.DETACH)
+        self.assertEqual(jit.choose("Delta", "x.delta", [], txm, "legacy"), jit.LEGACY_JS)
+        self.assertEqual(jit.choose("Delta", "x.delta", [], old, "universal"), jit.UNIVERSAL_JS)
+        self.assertEqual(jit.choose("MeloNX", "x.melonx", [], None), jit.UNIVERSAL_JS)
+        self.assertEqual(jit.choose("MeloNX", "x.melonx", [], txm, "nonsense"), jit.UNIVERSAL_JS)
 
 
 class FakeGdb:
@@ -79,10 +107,11 @@ class FakeGdb:
 
     def command(self, packet, timeout=20):
         self.sent.append(packet)
-        if packet == "c":
+        if packet == "c" or packet.startswith("vCont"):
             return self.stops.pop(0)
         if packet.startswith("m"):
-            return self.code[int(packet[1:].split(",")[0], 16)].to_bytes(4, "little").hex()
+            at, n = (int(x, 16) for x in packet[1:].split(","))
+            return self.code[at].to_bytes(4, "little").hex() if at in self.code else "00" * n
         if packet.startswith("_M"):
             return "7000000000"
         return "OK"
@@ -94,9 +123,9 @@ class FakeGdb:
         return "OK"
 
 
-def stop(pc, x0=0, x1=0, x16=0, sig="05"):
+def stop(pc, x0=0, x1=0, x16=0, sig="05", x2=0):
     r = lambda n, v: "%s:%s;" % (n, jit.le_hex(v))
-    return "T%sthread:1a;%s%s%s%s" % (sig, r("00", x0), r("01", x1), r("10", x16), r("20", pc))
+    return "T%sthread:1a;%s%s%s%s%s" % (sig, r("00", x0), r("01", x1), r("02", x2), r("10", x16), r("20", pc))
 
 
 BRK = lambda imm: 0xD4200000 | (imm << 5)
@@ -123,29 +152,104 @@ class Serve(unittest.TestCase):
         self.assertIn("P20=%s;thread:1a;" % jit.le_hex(0x504), sent)
 
     def test_served_on_its_own_thread(self):
-        # JIT's task ends once the app runs: its requests are answered on a thread that ends with the app's detach.
+        # JIT's task ends once the app runs: its requests are answered on a thread of its own, on a tunnel of its
+        # own, that ends with the app's detach (the heartbeat and the silent audio with it).
         closed = []
-        conn = type("C", (), {"close": lambda self: closed.append(1)})()
+        conn = type("C", (), {"close": lambda self: closed.append("conn")})()
+        own = type("Own", (), {"close": lambda self: closed.append("own"),
+                               "connect": lambda self, names: (_ for _ in ()).throw(OSError("no heartbeat here"))})()
         gdb = FakeGdb([stop(0x100, 0, 0x4000, 1), stop(0x200, x16=0)], {0x100: BRK(0xF00D), 0x200: BRK(0xF00D)})
-        t = threading.Thread(target=jit._serve_on, args=(gdb, conn, jit.UNIVERSAL_JS, "App"))
+        t = threading.Thread(target=jit._serve_on, args=(own, gdb, conn, jit.UNIVERSAL_JS, "App"))
         with jit._serving_lock:
             jit._serving.append(t)
         t.start()
         t.join(5)
         self.assertEqual(jit.serving(), [])
-        self.assertEqual((gdb.sent[-1], closed), ("D", [1]))
-        # A tunnel that goes ends the serving quietly, its connection closed.
+        self.assertEqual((gdb.sent[-1], closed), ("D", ["conn", "own"]))
+        self.assertEqual(awake._holders, 0, "the silent audio is let go")
+        # A tunnel that goes ends the serving quietly, its connections closed.
         broken = FakeGdb([], {})
-        jit._serve_on(broken, conn, jit.UNIVERSAL_JS, "App")
-        self.assertEqual(closed, [1, 1])
+        jit._serve_on(own, broken, conn, jit.UNIVERSAL_JS, "App")
+        self.assertEqual(closed, ["conn", "own", "conn", "own"])
 
     def test_the_app_quits(self):
         self.assertEqual(jit.serve(FakeGdb(["W00"], {}), jit.UNIVERSAL_JS), "ended")
+        # A signal passed back whose reply is the app's end.
+        self.assertEqual(jit.serve(FakeGdb([stop(0x300, sig="0b"), "X09"], {0x300: 0xD503201F}),
+                                   jit.UNIVERSAL_JS), "ended")
 
     def test_legacy_one_region(self):
         gdb = FakeGdb([stop(0x100, 0x5000000, 0x4000)], {0x100: BRK(0x69)})
         self.assertEqual(jit.serve(gdb, jit.LEGACY_JS), "detached")
         self.assertIn("M5000000,1:69", gdb.sent)
+
+    def test_a_legacy_app_under_universal(self):
+        # LiveContainer is served with universal.js; a legacy app inside asks with brk #0x69 (as legacy.js
+        # answers it, then lets go). 1.3.2 sent its SIGTRAP back: the app crashed.
+        gdb = FakeGdb([stop(0x100, 0x5000000, 0x8000)], {0x100: BRK(0x69)})
+        self.assertEqual(jit.serve(gdb, jit.UNIVERSAL_JS), "detached")
+        self.assertIn("M5004000,1:69", gdb.sent)
+        self.assertNotIn("vCont;S05:1a", gdb.sent)
+        # After a universal request, a legacy one is answered and the app goes on.
+        gdb = FakeGdb([stop(0x100, 0, 0x4000, 1), stop(0x200, 0x6000000, 0x4000), stop(0x300, x16=0)],
+                      {0x100: BRK(0xF00D), 0x200: BRK(0x69), 0x300: BRK(0xF00D)})
+        self.assertEqual(jit.serve(gdb, jit.UNIVERSAL_JS), "detached")
+        self.assertIn("M6000000,1:69", gdb.sent)
+        self.assertEqual(gdb.stops, [])
+
+    def test_a_universal_app_under_legacy(self):
+        # ARMSX2 is legacy.js's in StikDebug's list but asks with brk #0xf00d: answered, not sent back.
+        gdb = FakeGdb([stop(0x100, 0, 0x4000, 1), stop(0x200, 0x5000000, 0x4000)],
+                      {0x100: BRK(0xF00D), 0x200: BRK(0x69)})
+        self.assertEqual(jit.serve(gdb, jit.LEGACY_JS), "detached")
+        self.assertIn("_M4000,rx", gdb.sent)
+        self.assertNotIn("vCont;S05:1a", gdb.sent)
+
+    def test_macios_three_regions(self):
+        code = {0x100: BRK(0x69), 0x200: BRK(0x69), 0x300: BRK(0x69)}
+        gdb = FakeGdb([stop(a, 0x5000000 + a * 0x10000, 0x4000) for a in (0x100, 0x200, 0x300)], code)
+        self.assertEqual(jit.serve(gdb, jit.MACIOS_JS), "detached")
+        self.assertEqual(gdb.stops, [])
+
+    def test_geode_copies_and_lets_go(self):
+        code = {0x100: BRK(0x69), 0x200: BRK(0x70), 0x300: BRK(0x68), 0x400: BRK(0x71)}
+        gdb = FakeGdb([stop(0x100, 0x5000000, 0), stop(0x200, 0x7000, 0x9000, x2=8), stop(0x300),
+                       stop(0x400)], code)
+        self.assertEqual(jit.serve(gdb, jit.GEODE_JS), "detached")
+        self.assertIn("M500c000,1:69", gdb.sent)                  # 64 KB when Geode gives no size
+        self.assertIn("m9000,8", gdb.sent)
+        self.assertEqual(gdb.stops, [])
+        # Geode's own requests are only Geode's: elsewhere their SIGTRAP goes back.
+        gdb = FakeGdb([stop(0x200, 0x7000, 0x9000, x2=8), stop(0x100, 0x5000000, 0x4000)], code)
+        self.assertEqual(jit.serve(gdb, jit.LEGACY_JS), "detached")
+        self.assertIn("vCont;S05:1a", gdb.sent)
+        self.assertNotIn("m9000,8", gdb.sent)
+
+
+class Requests(unittest.TestCase):
+    def test_found_in_code_at_instruction_boundaries(self):
+        from sibootx.sign import codesign
+        found = set()
+        codesign.jit_requests(b"\0\xa0\x01\x3e\xd4\0\0\0" + b"\x1f\x20\x03\xd5", found)
+        self.assertEqual(found, set(), "not on a 4-byte boundary")
+        codesign.jit_requests(b"\x1f\x20\x03\xd5" * 3 + b"\x20\x0d\x20\xd4", found)
+        self.assertEqual(found, {"legacy"})
+        codesign.jit_requests(b"\0\0\xa0\x01\x3e\xd4\0\0\xa0\x01\x3e\xd4", found)
+        self.assertEqual(found, {"legacy", "universal"})
+        self.assertEqual(int.from_bytes(codesign.JIT_REQUESTS[0][0], "little"), BRK(0xF00D))
+        self.assertEqual(int.from_bytes(codesign.JIT_REQUESTS[1][0], "little"), BRK(0x69))
+
+
+class Awake(unittest.TestCase):
+    def test_holds_overlap(self):
+        # No Objective-C runtime here: nothing plays, but the holds are counted all the same.
+        first, second = awake.hold(), awake.hold()
+        self.assertEqual(awake._holders, 2)
+        first()
+        first()
+        self.assertEqual(awake._holders, 1)
+        second()
+        self.assertEqual(awake._holders, 0)
 
 
 def psk_server_context():
@@ -293,6 +397,125 @@ class MockDevice(threading.Thread):
         conn.close()
 
 
+def handshake_server(reply):
+    """A listener that answers one handshake per connection with `reply`
+    (the message it got, for an echo): its port."""
+    listener = socket.create_server(("127.0.0.1", 0))
+
+    def run():
+        while True:
+            try:
+                conn, _ = listener.accept()
+            except OSError:
+                return
+            try:
+                head = rppairing.read_exact(conn, 11)
+                body = rppairing.read_exact(conn, int.from_bytes(head[9:], "big"))
+                conn.sendall(head + body if reply is None else rppairing.frame(reply))
+            except (OSError, rppairing.VerifyError):
+                pass                 # a connection only opened (the sweep's)
+            finally:
+                conn.close()
+
+    threading.Thread(target=run, daemon=True).start()
+    return listener
+
+
+DEVICE_REPLY = {"message": {"plain": {"_0": {"response": {"_1": {"handshake": {"_0": {
+    "peerDeviceInfo": {"name": "Mock device"}}}}}}}}, "originatedBy": "device", "sequenceNumber": 0}
+
+
+class Finding(unittest.TestCase):
+    """Where the RemotePairing service answers (1.3.2: a socket that read its
+    own handshake, come back through LocalDevVPN, was taken for it; a sweep
+    that gave up after 90 s and missed it)."""
+
+    def setUp(self):
+        real = session.LOOPBACK
+        session.LOOPBACK = "127.0.0.1"
+        self.addCleanup(lambda: setattr(session, "LOOPBACK", real))
+
+    def test_knock_wants_the_device_answer(self):
+        device, echo = handshake_server(DEVICE_REPLY), handshake_server(None)
+        self.addCleanup(device.close)
+        self.addCleanup(echo.close)
+        self.assertEqual(session.knock("127.0.0.1", device.getsockname()[1], 3), session.ANSWERED)
+        self.assertEqual(session.knock("127.0.0.1", echo.getsockname()[1], 3), session.CLOSED)
+        closed = socket.create_server(("127.0.0.1", 0))
+        port = closed.getsockname()[1]
+        closed.close()
+        self.assertEqual(session.knock("127.0.0.1", port, 3), session.CLOSED)
+        self.assertTrue(rppairing.answers_handshake(DEVICE_REPLY))
+        self.assertFalse(rppairing.answers_handshake({"message": {"plain": {"_0": rppairing.handshake()}}}))
+
+    def test_sweep_finds_the_service_among_closed_ports(self):
+        device, echo = handshake_server(DEVICE_REPLY), handshake_server(None)
+        self.addCleanup(device.close)
+        self.addCleanup(echo.close)
+        closed = []
+        for _ in range(40):
+            c = socket.create_server(("127.0.0.1", 0))
+            closed.append(c.getsockname()[1])
+            c.close()
+        shown = []
+        ports = closed[:20] + [echo.getsockname()[1]] + closed[20:] + [device.getsockname()[1]]
+        self.assertEqual(session._sweep(ports, lambda pct: None, wait=1.0), device.getsockname()[1])
+        self.assertIsNone(session._sweep(closed, shown.append, window=8, rate=100, wait=1.0))
+        self.assertTrue(shown and shown == sorted(shown) and shown[-1] == 99)
+
+    def test_sweep_with_nothing_answering_is_no_route(self):
+        # A listener whose queue is full drops what comes: as LocalDevVPN off, nothing answers at all.
+        full = socket.socket()
+        full.bind(("127.0.0.1", 0))
+        full.listen(0)
+        port = full.getsockname()[1]
+        queued = []
+        for _ in range(3):
+            q = socket.socket()
+            q.setblocking(False)
+            q.connect_ex(("127.0.0.1", port))
+            queued.append(q)
+        self.addCleanup(lambda: [x.close() for x in queued + [full]])
+        time.sleep(0.2)
+        with self.assertRaises(session.NoRoute):
+            session._sweep([port], lambda pct: None, wait=0.3)
+
+    def test_one_search_for_everyone(self):
+        os.environ.pop("SIBOOTX_DEVICE", None)
+        calls, release = [], threading.Event()
+
+        def find(search):
+            calls.append(1)
+            search.pct = 42
+            release.wait(5)
+            return "127.0.0.1", 50123
+
+        real = session._Search._find
+        session._Search._find = find
+        self.addCleanup(lambda: setattr(session._Search, "_find", real))
+        got = []
+        waiter = threading.Thread(target=lambda: got.append(session.endpoint()))
+        waiter.start()
+        for _ in range(100):
+            if session.searching() is not None:
+                break
+            time.sleep(0.02)
+        self.assertEqual(session.searching(), 42)
+        with self.assertRaises(session.Searching) as e:
+            session.endpoint(wait=False)
+        self.assertEqual(str(e.exception), "Looking for the device's pairing service (42%).")
+        shown = []
+        second = threading.Thread(target=lambda: got.append(session.endpoint(shown.append)))
+        second.start()
+        time.sleep(0.4)
+        release.set()
+        waiter.join(5)
+        second.join(5)
+        self.assertEqual(got, [("127.0.0.1", 50123)] * 2)
+        self.assertEqual((calls, shown), ([1], [42]))
+        self.assertIsNone(session.searching())
+
+
 class Tunnel(unittest.TestCase):
     def setUp(self):
         self.record = identity.PairingRecord(identity.HostIdentity.generate(), identity.Peer(
@@ -310,7 +533,7 @@ class Tunnel(unittest.TestCase):
 
     def test_pair_verify_tunnel_and_the_first_packet(self):
         d = self.device(self.record.host.public_key())
-        t = session.Tunnel(self.record)
+        t = session.Tunnel(self.record, session.endpoint())
         try:
             self.assertEqual(t.rsd_port, RSD_PORT)
             threading.Thread(target=lambda: self.try_connect(t), daemon=True).start()
@@ -339,7 +562,7 @@ class Tunnel(unittest.TestCase):
     def test_a_host_the_device_does_not_know(self):
         d = self.device(crypto.ed25519_public(os.urandom(32)))
         with self.assertRaises(session.NotPaired):
-            session.Tunnel(self.record)
+            session.Tunnel(self.record, session.endpoint())
         d.join(5)
         self.assertFalse(d.verified)
         self.assertIsNone(d.error)

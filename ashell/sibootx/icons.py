@@ -16,6 +16,7 @@ import os
 import struct
 import threading
 import time
+import urllib.parse
 import zlib
 from concurrent.futures import ThreadPoolExecutor
 
@@ -45,6 +46,19 @@ _SHOT_TURN = threading.Semaphore(2)
 # making it again (the page and the prefetch ask for the same icons).
 _making = {}
 _making_lock = threading.Lock()
+
+# Pictures that could not be had are not asked for again until a while
+# later, and a host that answered 429 (too many requests) is left alone
+# until it said, as long as nothing else is asked of it meanwhile: 1.3.2
+# asked again each time the page drew an icon or the prefetch came to it
+# (a user's log: one icon twenty times in a second, a source's CDN then
+# answering 429 to every icon of the source).
+AGAIN_MISSING = 3600        # not there, or not a picture
+AGAIN_LOST = 120            # no answer, or a server error
+AGAIN_BUSY = 600            # 429 without a Retry-After
+BUSY = "is busy (HTTP 429)"
+_failed = {}                # path -> (monotonic time to try again, why)
+_busy_hosts = {}            # host -> monotonic time to ask it again
 
 
 def _path(url, size):
@@ -263,7 +277,7 @@ def save_custom_icon(data):
 def _original(client, url):
     """The picture's bytes as they are: from the web, or the app icon inside
     an IPA siboot X keeps ("ipa:<file name in ipas/>")."""
-    from . import http, store
+    from . import http, sources as store
     from .sign import bundle
     if url.startswith("ipa:"):
         name = url[4:]
@@ -280,20 +294,44 @@ def _original(client, url):
         return data
     if not url.startswith(("https://", "http://")):
         raise ValueError("not a web address")
+    host = urllib.parse.urlsplit(url).hostname or ""
+    if _busy_hosts.get(host, 0) > time.monotonic():
+        raise _unavailable("%s %s" % (host, BUSY), _busy_hosts[host] - time.monotonic())
     try:
         r = store.get(client, url, "image/*")
         if not r.ok:
             r.read()
-            raise ValueError("HTTP %d" % r.status)
+            if r.status == 429:
+                again = _seconds(r.headers.get("Retry-After"))
+                _busy_hosts[host] = time.monotonic() + again
+                raise _unavailable("HTTP 429", again)
+            raise _unavailable("HTTP %d" % r.status, AGAIN_LOST if r.status >= 500 else AGAIN_MISSING)
         return r.read()
     except (http.HttpError, RuntimeError) as e:
-        raise ValueError(str(e)) from e
+        raise _unavailable(str(e), AGAIN_LOST) from e
+
+
+def _unavailable(why, again):
+    """A ValueError saying `why`, the picture asked for again in `again` s."""
+    e = ValueError(why)
+    e.again = again
+    return e
+
+
+def _seconds(retry_after):
+    """Retry-After in seconds (only its number of seconds is read), between
+    a minute and an hour."""
+    try:
+        return min(max(int(retry_after), 60), 3600)
+    except (TypeError, ValueError):
+        return AGAIN_BUSY
 
 
 def get(client, url, size):
     """The image at `url` fitted into `size` (one of SIZES), from the cache
     or made (and cached) now. An icon that cannot be decoded is kept as it is
-    (SVG, WebP); a screenshot is not, it would be too big. Raises ValueError."""
+    (SVG, WebP); a screenshot is not, it would be too big. Raises ValueError,
+    the same one again while the picture is not to be asked for again."""
     if size not in SIZES:
         raise ValueError("no such size")
     data = cached(url, size)
@@ -304,7 +342,18 @@ def get(client, url, size):
         lock = _making.setdefault(path, threading.Lock())
     try:
         with lock:
-            return cached(url, size) or _make(client, url, size, path)
+            data = cached(url, size)
+            if data:
+                return data
+            failed = _failed.get(path)
+            if failed and failed[0] > time.monotonic():
+                raise ValueError(failed[1])
+            try:
+                return _make(client, url, size, path)
+            except ValueError as e:
+                if url.startswith(("https://", "http://")):
+                    _failed[path] = (time.monotonic() + getattr(e, "again", AGAIN_MISSING), str(e))
+                raise
     finally:
         with _making_lock:
             _making.pop(path, None)
@@ -331,22 +380,28 @@ def _make(client, url, size, path):
 def prefetch(urls, size):
     """Makes the images not cached yet at `size`, two at a time, so opening
     the store later shows them at once."""
-    from . import store
+    from . import sources as store
     client = store.client()
     missing = [u for u in urls if u and not cached(u, size)]
     if not missing:
         return
     started = time.monotonic()
 
+    busy = []
+
     def one(url):
         try:
             get(client, url, size)
         except ValueError as e:
-            log("icons: %s: %s" % (url, e))
+            if str(e).endswith(BUSY):
+                busy.append(url)
+            else:
+                log("icons: %s: %s" % (url, e))
 
     with ThreadPoolExecutor(2) as pool:
         list(pool.map(one, missing))
-    log("icons: %d at %d px made in %.1f s" % (len(missing), size, time.monotonic() - started))
+    log("icons: %d at %d px made in %.1f s%s" % (len(missing), size, time.monotonic() - started,
+                                               "; %d left for later: their host is busy" % len(busy) if busy else ""))
 
 
 def prune(keep):

@@ -37,6 +37,12 @@ SLOT_SIGNATURE = 0x10000
 
 MOST_COMMANDS = 4 << 20     # the most of a Mach-O's load commands siboot X reads
 
+# The JIT requests an app makes of a debugger, as the little-endian words of
+# their instructions: `brk #0xf00d` (StikDebug's universal.js) and `brk
+# #0x69` (legacy.js). Found in an app's code when it is signed, they say how
+# to answer its JIT when StikDebug's lists do not name it (device/jit.py).
+JIT_REQUESTS = ((b"\xa0\x01\x3e\xd4", "universal"), (b"\x20\x0d\x20\xd4", "legacy"))
+
 THIN = b"\xcf\xfa\xed\xfe"
 MACHO_MAGICS = (THIN, b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xce", b"\xca\xfe\xba\xbe",
                 b"\xca\xfe\xba\xbf")
@@ -55,11 +61,24 @@ class Identity:
 
 class Target:
     """Per-binary inputs: identifier, entitlements (dict or None), the
-    Info.plist and CodeResources bytes it seals (or None)."""
+    Info.plist and CodeResources bytes it seals (or None); `requests`, a set
+    the kinds of JIT request found in its code are added to (or None)."""
 
-    def __init__(self, identifier, entitlements=None, info_plist=None, code_resources=None):
+    def __init__(self, identifier, entitlements=None, info_plist=None, code_resources=None, requests=None):
         self.identifier, self.entitlements = identifier, entitlements
-        self.info_plist, self.code_resources = info_plist, code_resources
+        self.info_plist, self.code_resources, self.requests = info_plist, code_resources, requests
+
+
+def jit_requests(page, found):
+    """Adds to `found` the kinds of JIT request (JIT_REQUESTS) whose
+    instruction is in `page`, a piece of code that starts at a 4-byte
+    boundary."""
+    for word, kind in JIT_REQUESTS:
+        at = -1 if kind in found else page.find(word)
+        while at >= 0 and at & 3:
+            at = page.find(word, at + 1)
+        if at >= 0:
+            found.add(kind)
 
 
 def is_thin(data):
@@ -384,6 +403,8 @@ def sign_thin(f, length, target, identity, out, first=b""):
             body -= more
         if len(page) < want:
             page += b"\0" * (want - len(page))
+        if target.requests is not None and exec_base < (i + 1) * PAGE and i * PAGE < exec_limit:
+            jit_requests(page, target.requests)
         hashes.append(sha(page))
         out.write(page)
     cd = directory(hashes)

@@ -894,7 +894,7 @@ class Run(unittest.TestCase):
         self.assertEqual(self.handed, [])
 
     def test_an_install_with_an_enterprise_certificate(self):
-        # No Apple ID; a profile for one App ID asks before it replaces the app there.
+        # No Apple ID; a profile for one App ID no longer replaces the app there (BariStore 1.3.3).
         from sibootx import enterprise
         ident, _, _ = identity()
         enterprise.save(p12.pkcs12(ident.leaf, ident.key, "", "T"), "", enterprise_profile(ident.leaf, Entitlements={
@@ -910,24 +910,24 @@ class Run(unittest.TestCase):
                                                            "CFBundleDisplayName": "Old app"}])
         used = []
         self.patch(enterprise, "sign", lambda e, ipa, build, opts, status, progress: used.append(e.serial) or
-                   install.Prepared(ipa=ipa, source=ipa, bundle_id="com.corp.one", original_id="com.SideStore.SideStore",
+                   install.Prepared(ipa=ipa, source=ipa, bundle_id="com.SideStore.SideStore.ENTTEAM123",
+                                    original_id="com.SideStore.SideStore",
                                     name="SideStore", version="0.6.2", build=catalog.SIDESTORE, expires=e.until(),
                                     cert_serial=e.serial, info={}, executable="Payload/A.app/A",
                                     sidestore_executable=None))
         siboot = app_mod.App()
         siboot.choose_build(catalog.SIDESTORE, catalog.STABLE)
         siboot.start_install()
-        self.wait(siboot, lambda s: s["question"], "the replace question")
-        q = siboot.snapshot()["question"]
-        self.assertEqual((q["kind"], q["title"], q["button"]), ("confirm", "Replace Old app?", "Replace"))
-        siboot.answer(q["id"], True)
         self.wait(siboot, lambda s: not s["run"]["running"], "the run's end")
+        self.assertIsNone(siboot.snapshot()["question"], "nothing asked")
         run = siboot.snapshot()["run"]
         self.assertEqual((run["error"], run["done"]["title"]), ("", "SideStore is installed"))
         self.assertEqual((used, self.signed), ([ent.serial], []))
-        self.assertEqual(self.handed, [(catalog.SIDESTORE, "com.corp.one")], "the pairing still handed over")
+        self.assertEqual(self.handed, [(catalog.SIDESTORE, "com.SideStore.SideStore.ENTTEAM123")],
+                         "the pairing still handed over")
         kept = install.installed()
-        self.assertEqual([(e.bundle_id, e.team, e.cert_serial) for e in kept], [("com.corp.one", "ENTTEAM123", ent.serial)])
+        self.assertEqual([(e.bundle_id, e.team, e.cert_serial) for e in kept],
+                         [("com.SideStore.SideStore.ENTTEAM123", "ENTTEAM123", ent.serial)])
 
     def test_cancel_while_a_popup_waits(self):
         self.patch(app_mod.App, "apple", lambda a: a.ask("signin", "Sign in") or (_ for _ in ()).throw(
@@ -1579,15 +1579,15 @@ class Enterprise(unittest.TestCase):
             "application-identifier": "ENTTEAM123.com.corp.one"}), self.UDID)
         self.assertTrue(ent.one_app())
         prepared, out = self.sign(ent, Install.APP_WITH_WIDGET)
-        self.assertEqual(prepared.bundle_id, "com.corp.one")
-        self.assertFalse(any("PlugIns/" in n for n in out), "the profile can't sign the widget")
-        # Which app an install would replace.
-        on_phone = lambda: [{"CFBundleIdentifier": "com.corp.one", "CFBundleDisplayName": "Old"}]
-        self.assertEqual(enterprise.replaced(ent, "com.example.emu", [], on_phone), "Old")
-        self.assertIsNone(enterprise.replaced(ent, "com.example.emu", [], lambda: []))
-        mine = install.Installed(bundle_id="com.corp.one", original_id="com.example.emu", name="Emu")
-        self.assertIsNone(enterprise.replaced(ent, "com.example.emu", [mine], on_phone), "the same app, updated")
-        self.assertEqual(enterprise.replaced(ent, "com.other", [mine], on_phone), "Emu")
+        # BariStore 1.3.3: each app under an identifier of its own (side by side), every bundle, the widget
+        # included, with the App ID's application-identifier, as Feather and zsign sign.
+        self.assertEqual(prepared.bundle_id, "com.example.emu.ENTTEAM123")
+        self.assertEqual(plistlib.loads(out["Payload/Emu.app/PlugIns/W.appex/Info.plist"])["CFBundleIdentifier"],
+                         "com.example.emu.ENTTEAM123.Widget")
+        for exe in ("Payload/Emu.app/Emu", "Payload/Emu.app/PlugIns/W.appex/W"):
+            self.assertIn(b"<string>ENTTEAM123.com.corp.one</string>", out[exe], exe)
+        prepared, _ = self.sign(ent, Install.APP_WITH_WIDGET, install.Options(app_id="com.example.emu.ENTTEAM123"))
+        self.assertEqual(prepared.bundle_id, "com.example.emu.ENTTEAM123", "signed again over itself")
 
 
 class EnterpriseTools(unittest.TestCase):
@@ -1620,23 +1620,29 @@ class EnterpriseTools(unittest.TestCase):
         self.patch(app_mod.App, "apple", no_apple)
         signed = []
         self.patch(enterprise, "sign", lambda e, ipa, build, opts, status, progress: signed.append(opts.app_id) or
-                   install.Prepared(ipa=ipa, source=ipa, bundle_id=opts.app_id, original_id="com.example.slow",
+                   install.Prepared(ipa=ipa, source=ipa, bundle_id=opts.app_id or "com.example.slow.ENTTEAM123",
+                                    original_id="com.example.slow",
                                     name="Slow", version="1", build=None, expires=ent.until(), cert_serial=ent.serial,
                                     info={}, executable="", sidestore_executable=None))
         entries = install.installed()
         entries[0].cert_serial = ent.serial         # Quick: signed with it already
         install.save(entries)
+        self.on_device.append("com.example.slow.ENTTEAM123")     # where the new copy will be
         t = self.task(siboot, "apps", lambda a: a.refresh())
-        self.assertEqual((t["error"], t["result"]), ("", "Refreshed Slow."))
-        self.assertEqual(signed, ["com.example.slow.TEAM123456"], "over itself")
+        # Signed by the Apple ID's team: iOS can't take it over itself with another application-identifier, so
+        # it's installed anew beside that copy (BariStore 1.3.3), and its record follows the new one.
+        self.assertEqual((t["error"], t["result"]), ("", "Refreshed Slow. Delete the old copy of Slow."))
+        self.assertEqual(signed, [""], "a new identifier")
         kept = {e.bundle_id: e for e in install.installed()}
-        self.assertEqual((kept["com.example.slow.TEAM123456"].team, kept["com.example.slow.TEAM123456"].cert_serial),
+        self.assertNotIn("com.example.slow.TEAM123456", kept)
+        self.assertEqual((kept["com.example.slow.ENTTEAM123"].team, kept["com.example.slow.ENTTEAM123"].cert_serial),
                          ("ENTTEAM123", ent.serial))
         t = self.task(siboot, "apps", lambda a: a.refresh())
         self.assertTrue(t["result"].startswith("Every app is signed with the enterprise certificate, until "), t)
-        # Sign again goes through it too.
-        t = self.task(siboot, "apps", lambda a: a.sign_again("com.example.slow.TEAM123456"))
+        # Sign again goes through it too, over itself now.
+        t = self.task(siboot, "apps", lambda a: a.sign_again("com.example.slow.ENTTEAM123"))
         self.assertEqual((t["error"], t["result"]), ("", "Slow is signed again."))
+        self.assertEqual(signed[-1], "com.example.slow.ENTTEAM123")
         siboot.stop_enterprise()
         self.assertIsNone(enterprise.load())
         self.assertIsNone(siboot.snapshot()["enterprise"])
@@ -1677,6 +1683,20 @@ class MoreOfBariStore(unittest.TestCase):
         self.patch(sources, "refresh", lambda: ([], []))
         t = self.task(siboot, "apps", lambda a: a.check_updates())
         self.assertEqual((t["error"], t["result"]), ("", "Everything is up to date."))
+
+    def test_jit_as_stikdebug_from_the_apps_code(self):
+        # BariStore 1.3.3: the kinds of JIT request found in an app's code when it's signed are kept, and Auto
+        # serves an app StikDebug doesn't list by them; without TXM (iOS before 26 on most), attach only.
+        from sibootx.device import jit
+        e = install.Installed(bundle_id="com.x.emu.T", name="Emu", jit_requests=["legacy", 3], jit_read=True)
+        again = install.Installed(**json.loads(json.dumps(e.json())))
+        self.assertEqual((again.jit_requests, again.jit_read), (["legacy"], True))
+        install.save([again])
+        self.assertEqual(app_mod.jit_requests_of("com.x.emu.T"), ["legacy"])
+        self.assertEqual(jit.choose("Emu", "com.x.emu.T", app_mod.jit_requests_of("com.x.emu.T"), None), "legacy")
+        self.assertEqual(jit.choose("Emu", "com.x.emu.T", [], None), "detach")
+        self.assertEqual(jit.choose("Emu", "com.x.emu.T", ["legacy"], None, "macios"), "macios")
+        self.assertEqual(install.Prepared(requests={"universal", "legacy"}).requests, ["legacy", "universal"])
 
     def test_livecontainer_is_given_the_certificate(self):
         opened = []

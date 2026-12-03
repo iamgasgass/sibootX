@@ -29,7 +29,7 @@ UPDATED = 75        # main()'s answer when siboot X is to start again into a new
 
 USAGE = """sibootx          open siboot X
 sibootx refresh  refresh apps
-sibootx openjit APP
+sibootx openjit APP [script]
                  open APP with JIT
                  (its bundle id)
 sibootx update   update siboot X

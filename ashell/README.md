@@ -119,7 +119,7 @@ hands it ([`sibootx/install.py`](sibootx/install.py),
 IPA, once installed, is kept under its own name, so a later refresh that signs
 it again still has it.
 
-### What comes from BariStore (2.1.0, 2.2.0)
+### What comes from BariStore (2.1.0 to 2.3.0)
 
 Everything BariStore 1.3.2 has for a store that fits siboot X's tabs:
 
@@ -134,8 +134,15 @@ Everything BariStore 1.3.2 has for a store that fits siboot X's tabs:
 - **Enterprise certificate** (Settings): a `.p12` and the provisioning
   profile made for it sign every app instead of the Apple ID, checked first
   (password, made for that certificate, not expired, this iPhone). Nothing
-  needs refreshing until the profile ends. A profile for one App ID signs one
-  app, and siboot X asks before an install replaces the app there.
+  needs refreshing until the profile ends. With a profile for one App ID,
+  every app (its extensions too) is signed with that App ID, each under an
+  identifier of its own, so apps stay side by side, as Feather and zsign
+  sign. An app the Apple ID signed is installed anew beside its old copy
+  (iOS won't take it over itself): delete the old one.
+- **Connecting** (BariStore 1.3.3): when the iPhone's pairing service isn't on
+  its usual port, siboot X asks mDNSResponder, then tries every dynamic port,
+  showing how far; the port found is kept. If nothing answers, restart the
+  iPhone.
 - **Switching from another version?** (Settings): the switch file BariStore
   makes (Options › Switch to a-Shell, on Open Minis or rootshell) or another
   siboot X, opened with its password: siboot X takes over its pairing, Apple ID
@@ -159,7 +166,13 @@ Everything BariStore 1.3.2 has for a store that fits siboot X's tabs:
 - **Tools › Certificates › Import a certificate**: a `.p12` exported where it
   signs (siboot X or BariStore on another device, iLoader X, SideStore), checked
   with Apple, then signed with, so neither revokes the other's.
-- **Tools › JIT**: a script per app, or Auto.
+- **Tools › JIT**, as StikDebug serves it (BariStore 1.3.3): without TXM the
+  app is attached and let go; with TXM it's served until it lets go
+  (Universal, Legacy, Geode, maciOS), on its own tunnel, the iPhone's
+  heartbeat answered, and a-Shell kept running with silent audio only while
+  an app is served. Auto picks as StikDebug does: its lists, LiveContainer,
+  else what siboot X found in the app's code when it signed it. A script per
+  app, or `sibootx openjit APP [script]`.
 - **Sources**: an app's page has **To LiveContainer** (through LiveContainer's
   own Sources when the app comes from one).
 
@@ -306,6 +319,14 @@ cd ashell && python3 -c "import sys; sys.path.insert(0, '.'); from sibootx impor
 ```
 
 ## What's been tested
+
+- **siboot X 2.3.0** (3 December 2026), BariStore 1.3.3 (`c0b19f9`) merged:
+  the pairing service looked for (saved port, 49152, mDNS, every dynamic
+  port), JIT served as StikDebug serves it, one-App-ID enterprise apps side
+  by side. Off an iPhone, with Python 3.13 and `cryptography` 50: 169
+  tests, all passing (5 skipped without the Rust peers), among them
+  BariStore's device tests (the search, the heartbeat, the scripts) and its
+  icon and PNG tests. Not yet run on an iPhone.
 
 - **siboot X 2.2.0** (3 December 2026): the rest of BariStore 1.3.2 (switching
   from another version, LiveContainer's certificate whenever, deleted apps

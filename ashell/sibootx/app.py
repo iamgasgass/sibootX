@@ -216,6 +216,7 @@ class App:
         self.session_lock = threading.Lock()
         self.apple_lock = threading.Lock()
         self.session = None
+        self.facts = None           # the iPhone's model and iOS (RSD's ProductType, OSVersion), once connected
         self.apple_pair = None      # (GrandSlam, Account)
         self.answers = {}           # question id -> [Event, answer]
         self.job = 0                # which install or task runs: a cancelled one ends without a word
@@ -501,9 +502,15 @@ class App:
         if why:
             raise session_mod.NoRoute(why)
 
-    def device(self):
-        """A live session (reused while it answers), or why there's none."""
-        with self.session_lock:
+    def device(self, wait=True):
+        """A live session (reused while it answers), or why there's none.
+        `wait` False: while the iPhone's pairing service is being looked for,
+        says how far rather than waiting (BariStore 1.3.3's)."""
+        while not self.session_lock.acquire(timeout=0.5):
+            pct = session_mod.searching()
+            if not wait and pct is not None:
+                raise session_mod.Searching(session_mod.SEARCHING % pct)
+        try:
             s = self.session
             if s is not None:
                 try:
@@ -519,7 +526,7 @@ class App:
             record = flow.load_record()
             if record is None:
                 raise NotPairedYet(NO_DEVICE)
-            s = _bounded(lambda: session_mod.Session(record), 45, session_mod.NO_ROUTE)
+            s = self._open_session(record, wait)
             try:
                 values = services.device_values(s)
             except Exception:
@@ -541,8 +548,22 @@ class App:
                          name=field("DeviceName", "DeviceName") or record.peer.name,
                          model=field("ProductType", "ProductType") or record.peer.model,
                          ios=field("ProductVersion", "OSVersion"))
+            # What JIT's choice needs (TXM or not): the model and iOS, as RSD says them.
+            self.facts = {k: s.properties.get(k) for k in ("ProductType", "OSVersion")}
             self.session = s
             return s
+        finally:
+            self.session_lock.release()
+
+    def _open_session(self, record, wait=True):
+        """A new tunnel to the iPhone. Looking for its pairing service can take
+        a minute or more (session.endpoint: the saved port, 49152, mDNS, then
+        every dynamic port): the install or task shows how far, and it isn't
+        bounded; the tunnel then has 45 s."""
+        def searching(pct):
+            self.progress(session_mod.SEARCHING % pct, pct)
+        where = session_mod.endpoint(searching, wait)
+        return _bounded(lambda: session_mod.Session(record, where), 45, session_mod.NO_ANSWER)
 
     def drop_session(self):
         with self.session_lock:
@@ -702,7 +723,7 @@ class App:
                     return enterprise.sign(ent, ipa, build, opts, self.status, self.progress)
                 except (install.InstallError, portal_mod.PortalError, bundle.BundleError, p12.P12Error) as e:
                     raise sign_failure(e)
-            sign.team = ent.team
+            sign.team, sign.enterprise = ent.team, ent
             return sign, ent.team, ent
         apple = self.apple()
         team = self.team(apple)
@@ -718,7 +739,7 @@ class App:
                 return install.sign(ctx, sh, ipa, build, record, opts)
             except (install.InstallError, portal_mod.PortalError, bundle.BundleError, p12.P12Error) as e:
                 raise sign_failure(e)
-        sign.ctx, sign.sh, sign.team = ctx, sh, team.id
+        sign.ctx, sign.sh, sign.team, sign.enterprise = ctx, sh, team.id, None
         return sign, team.id, None
 
     def context(self, apple, team):
@@ -1056,21 +1077,6 @@ class App:
                 sh = install.shared(ctx)
             except (install.InstallError, portal_mod.PortalError) as e:
                 raise sign_failure(e)
-        else:
-            self.status("Reading the iPhone's apps")
-            original = custom["bundle_id"] if build == catalog.CUSTOM else catalog.BUNDLE_IDS.get(build, "")
-            try:
-                gone = enterprise.replaced(ent, original, install.installed(),
-                                           lambda: services.installed_apps(session))
-            except services.ServiceError as e:
-                log("install: the iPhone's apps can't be read (%s)" % e)
-                gone = None
-            if gone:
-                self.set_step("sign", WAITING)
-                if not self.confirm("Replace %s?" % gone, "The enterprise profile is for one App ID, %s, which %s "
-                                    "has now. Installing replaces it and its data." % (ent.app_id, gone), "Replace"):
-                    raise Cancelled("Install cancelled.")
-                self.set_step("sign", ACTIVE)
         if build == catalog.CUSTOM and ent is None:
             cost = install.app_id_cost(sh, custom["bundle_id"], team)
             if cost:
@@ -1130,7 +1136,7 @@ class App:
             ipa=ipa, team=team.id,
             cert_serial=prepared.cert_serial, expires=prepared.expires, installed_at=install.now(),
             source_url=source.get("url", ""), origin=source.get("origin", ""), store_key=source.get("key", ""),
-            options=opts))
+            options=opts, jit_requests=prepared.requests, jit_read=True))
         if opts.increased_memory and not prepared.increased_memory and prepared.build != catalog.MADEIRA and \
                 prepared.special not in install.STORES:
             notes.append("Apple didn't add Increased Memory Limit to its profile.")
@@ -1207,7 +1213,7 @@ class App:
             on_device = [_text(a, "CFBundleIdentifier") for a in services.installed_apps(session)]
         except Exception:
             on_device = []
-        done, failed = [], []
+        done, failed, moved = [], [], []
         for entry in entries:
             if on_device and entry.bundle_id not in on_device:
                 log("refresh: %s is gone from the iPhone; forgetting it" % entry.bundle_id)
@@ -1226,8 +1232,12 @@ class App:
                     if not os.path.isfile(entry.ipa):
                         raise Failure("%s: its IPA is gone; install it again from the Install tab" % entry.name)
                     opts = install.Options.of(entry.options.json())
-                    if ent is not None:
+                    if ent is not None and entry.team == ent.team:
                         opts.app_id = entry.bundle_id
+                    elif ent is not None:
+                        # Signed by another team (an Apple ID's): iOS refuses it under the same identifier with
+                        # another application-identifier, so it's installed anew beside that copy (BariStore 1.3.3).
+                        moved.append(entry.name)
                     prepared = sign(entry.ipa, catalog.from_key(entry.build), opts)
                     install.install(session, prepared, lambda stage, pct: self.progress("%s %d%%" % (stage, pct), pct))
                     resigned(entry, prepared, team)
@@ -1246,10 +1256,12 @@ class App:
             with self.lock:
                 self.i["apps"] = None
         if not failed:
+            old = " Delete the old %s of %s." % ("copy" if len(moved) == 1 else "copies", ", ".join(moved)) \
+                if moved else ""
             if ent is not None and not done:
                 return "Every app is signed with the enterprise certificate, until %s." % day(ent.until()) \
                     if ent.until() else "Every app is signed with the enterprise certificate."
-            return "Refreshed %s." % (", ".join(done) if done else "nothing")
+            return "Refreshed %s.%s" % (", ".join(done) if done else "nothing", old)
         raise Failure("Refreshed %d of %d. %s" % (len(done), len(done) + len(failed), " ".join(failed)))
 
     # --- Install to LiveContainer (BariStore's) ------------------------------------------------------
@@ -1440,7 +1452,9 @@ class App:
                                  "key": "", "size": os.path.getsize(dest), "sha256": sha, "name": e.name})
         old = e.ipa
         opts = install.Options.of(e.options.json())
-        opts.app_id = e.bundle_id       # over itself: its App ID and data stay
+        # Over itself: its App ID and data stay (with an enterprise certificate, beside the copy another team signed).
+        moved = getattr(sign, "enterprise", None) is not None and e.team != sign.team
+        opts.app_id = "" if moved else e.bundle_id
         prepared = sign(dest, catalog.from_key(e.build), opts)
         install.install(session, prepared, lambda stage, pct: self.progress("%s %d%%" % (stage, pct), pct))
         e.ipa, e.version, e.source_url = dest, prepared.version or v["version"], v["url"]
@@ -1456,7 +1470,7 @@ class App:
                     pass
         with self.lock:
             self.i["apps"] = None
-        return "%s is updated to %s." % (e.name, v["version"])
+        return "%s is updated to %s.%s" % (e.name, v["version"], " Delete its old copy." if moved else "")
 
     def set_channel(self, bundle_id, channel):
         """My Apps › an app › Updates: which of its source's tracks it follows
@@ -1537,10 +1551,12 @@ class App:
         if not os.path.isfile(e.ipa):
             raise Failure("siboot X no longer has this app's IPA. The change is kept for its next update.")
         session = self.device_for_tool()
-        sign = self.signer()[0]
+        sign, team, ent = self.signer()
         opts = install.Options.of(e.options.json())
-        # Over itself: under the App ID it has, whatever it was installed under.
-        opts.app_id = e.bundle_id
+        # Over itself: under the App ID it has, whatever it was installed under; with an enterprise
+        # certificate, an app another team signed is installed anew beside it (BariStore 1.3.3).
+        moved = ent is not None and e.team != ent.team
+        opts.app_id = "" if moved else e.bundle_id
         prepared = sign(e.ipa, catalog.from_key(e.build), opts)
         install.install(session, prepared, lambda stage, pct: self.progress("%s %d%%" % (stage, pct), pct))
         resigned(e, prepared, sign.team)
@@ -1552,7 +1568,8 @@ class App:
         memory = " Apple didn't add Increased Memory Limit to its profile." \
             if e.options.increased_memory and not prepared.increased_memory and prepared.special not in install.STORES \
             and prepared.build != catalog.MADEIRA else ""
-        return "%s is signed again.%s" % (e.name, memory)
+        old = " Delete its old copy." if moved else ""
+        return "%s is signed again.%s%s" % (e.name, old, memory)
 
     def save_icon(self, data_base64):
         """A picture the page sent as an app's icon (square PNG, 512 px): its
@@ -1667,8 +1684,6 @@ class App:
         with self.lock:
             self.i["enterprise"] = ent.json()
         until = day(ent.until()) if ent.until() else "its profile ends"
-        if ent.one_app():
-            return "%s signs one app until %s: each app you install replaces the last one." % (ent.team_name, until)
         return "%s signs your apps until %s." % (ent.team_name, until)
 
     def stop_enterprise(self):
@@ -1779,7 +1794,8 @@ class App:
         s = self.device_for_tool()
         self.status("Reading the apps")
         listed = sorted(({"bundle_id": _text(a, "CFBundleIdentifier"), "name": display_name(a),
-                          "jit_auto": jit.script_for(display_name(a), _text(a, "CFBundleIdentifier"))}
+                          "jit_auto": jit.choose(display_name(a), _text(a, "CFBundleIdentifier"),
+                                                 jit_requests_of(_text(a, "CFBundleIdentifier")), self.facts)}
                          for a in services.installed_apps(s)
                          if isinstance(a.get("Entitlements"), dict) and a["Entitlements"].get("get-task-allow") is True),
                         key=lambda a: a["name"])
@@ -1792,7 +1808,7 @@ class App:
         under the debugger. `script`: the user's choice (`sibootx openjit APP
         script`), else the one saved for the app (Tools › JIT), else from
         StikDebug's lists (BariStore's)."""
-        script = script or state.settings()["jit_scripts"].get(bundle_id) or None
+        chosen = script or state.settings()["jit_scripts"].get(bundle_id) or None
         s = self.device_for_tool()
         if not jit.ddi_installed(s) and not os.path.isfile(os.path.join(state.path("ddi"), "BuildManifest.plist")):
             try:
@@ -1807,7 +1823,24 @@ class App:
             # debugserver appears with the image: RSD is asked again.
             self.drop_session()
             s = self.device_for_tool()
-        return jit.enable(s, bundle_id, name, self.status, script)
+        e = next((x for x in install.installed() if x.bundle_id == bundle_id), None)
+        if e is not None and not e.jit_read and not chosen and os.path.isfile(e.ipa):
+            # Signed before siboot X looked (2.2.0 and older): its code is read once now.
+            self.status("Reading %s" % name)
+            try:
+                found = sorted(bundle.jit_requests(e.ipa))
+            except bundle.BundleError as err:
+                log("jit: %s's code not read: %s" % (name, err))
+            else:
+                log("jit: %s asks for JIT as %s" % (name, " and ".join(found) or "no script"))
+                saved = install.installed()
+                for x in saved:
+                    if x.bundle_id == bundle_id:
+                        x.jit_requests, x.jit_read = found, True
+                install.save(saved)
+        script = jit.choose(name, bundle_id, jit_requests_of(bundle_id), self.facts, chosen)
+        record = flow.load_record()
+        return jit.enable(s, lambda: self._open_session(record), bundle_id, name, self.status, script)
 
     def refresh_catalog(self):
         with self.lock:
@@ -2140,6 +2173,13 @@ def certificate_only(team, cert):
     return handoff.SignIn("", "", team, "", 0, data, cert.machine_id, bytes(16), b"", [])
 
 
+def jit_requests_of(bundle_id):
+    """The kinds of JIT request found in the code of an app siboot X signed
+    (codesign.jit_requests), else none known."""
+    e = next((x for x in install.installed() if x.bundle_id == bundle_id), None)
+    return e.jit_requests if e is not None else []
+
+
 def forget_missing(entries, on_device):
     """Apps deleted on the Home Screen are forgotten when the iPhone's list
     is read (BariStore's, as AltStore does): no refresh installs them again.
@@ -2162,6 +2202,7 @@ def resigned(entry, prepared, team):
     old = entry.bundle_id
     entry.cert_serial, entry.expires = prepared.cert_serial, prepared.expires
     entry.bundle_id, entry.team = prepared.bundle_id, team
+    entry.jit_requests, entry.jit_read = prepared.requests, True
     install.save([e for e in install.installed() if e.bundle_id not in (old, entry.bundle_id)] + [entry])
 
 

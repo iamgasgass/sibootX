@@ -53,6 +53,7 @@ def report(app, checks):
     add("LocalDevVPN", "%s" % (info.get("vpn") or {}).get("addr", "no tunnel seen"))
     why = session.route()
     add("connection", "Wi-Fi and LocalDevVPN" if why is None else why)
+    add("device port", "%s" % (session._saved_port() or "%d (none saved)" % session.PAIRING_PORT))
     if checks and why is None:
         try:
             add("pairing svc", "%s:%d" % session.endpoint())

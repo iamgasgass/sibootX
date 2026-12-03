@@ -196,11 +196,13 @@ class Prepared:
     app's Info.plist, `executable` / `sidestore_executable` the zip entries
     of the main executable and SideStore's inside LiveContainer, for the
     hand-off; `increased_memory` whether its profile has Increased Memory
-    Limit, `special` which AltServer-like setup it got."""
+    Limit, `special` which AltServer-like setup it got, `requests` the kinds
+    of JIT request found in its code (codesign.jit_requests)."""
 
     def __init__(self, **kw):
-        self.increased_memory, self.special = True, None
+        self.increased_memory, self.special, self.requests = True, None, []
         self.__dict__.update(kw)
+        self.requests = sorted(self.requests)
 
 
 def new_identifier(original, team):
@@ -427,7 +429,8 @@ def sign(ctx, sh, ipa_path, build, record, opts=None):
                     version=main.version, build=build, expires=expires, cert_serial=cert.serial,
                     increased_memory=increased_memory, special=special,
                     info=dict(main.info), executable="%s/%s" % (main.dir, main.executable),
-                    sidestore_executable="%s/%s" % (framework.dir, framework.executable) if framework else None)
+                    sidestore_executable="%s/%s" % (framework.dir, framework.executable) if framework else None,
+                    requests=packing.requests)
 
 
 def signed_path():
@@ -468,6 +471,11 @@ class Installed:
             v = kw.get(k)
             ok = isinstance(v, int) and not isinstance(v, bool) if isinstance(default, int) else isinstance(v, str)
             setattr(self, k, v if ok else default)
+        # The kinds of JIT request found in its code when it was signed (BariStore 1.3.3's), or
+        # since: `jit_read` whether its code was read (apps 2.2.0 and older signed were not).
+        r = kw.get("jit_requests")
+        self.jit_requests = sorted(x for x in r if isinstance(x, str)) if isinstance(r, list) else []
+        self.jit_read = kw.get("jit_read") is True
         # The install options it was signed with (Options), applied again at every signing.
         o = kw.get("options")
         self.options = o if isinstance(o, Options) else Options.of(o)
@@ -475,6 +483,7 @@ class Installed:
     def json(self):
         d = {k: getattr(self, k) for k in FIELDS}
         d["options"] = self.options.json()
+        d["jit_requests"], d["jit_read"] = self.jit_requests, self.jit_read
         return d
 
 

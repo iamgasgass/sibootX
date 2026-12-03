@@ -8,21 +8,24 @@ the way StikDebug does it over the same pairing and LocalDevVPN:
 2. The app is launched (stopped, when it asks for JIT itself) through
    CoreDevice's app service.
 3. debugserver (`com.apple.internal.dt.remote.debugproxy`, there once the
-   image is installed) attaches. Apps that ask for JIT pages the iOS 26 way
-   (`brk #0xf00d`, StikDebug's universal.js, or the older `brk #0x69`,
-   legacy.js) are served until they detach; any other app is detached at
-   once, which is all JIT needed before iOS 26.
+   image is installed) attaches. On a device with TXM, apps that ask for
+   their JIT memory (`brk #0xf00d`, StikDebug's universal.js; `brk #0x69`,
+   legacy.js and maciOS.js; Geode's) are served as StikDebug's scripts serve
+   them, until they let go; any other app, and every app without TXM, is
+   detached at once, which is all JIT needs there.
 
 Protocols read from jkcoxson/idevice (MIT): cryptexd, tss, core_device
-app_service, debug_proxy. Script behaviour from StikDebug (AGPL), not code."""
+app_service, debug_proxy, heartbeat. Script behaviour from StikDebug (AGPL), not code."""
 
 import os
 import plistlib
+import re
 import threading
 import uuid
 
-from .. import http, state
+from .. import ashell, awake, http, state
 from ..log import line as log
+from . import services
 from .xpc import I64, FileTransfer, RemoteXpc
 
 DDI_BASE = ("https://raw.githubusercontent.com/doronz88/DeveloperDiskImage/main/PersonalizedImages/"
@@ -35,18 +38,6 @@ DDI_IDENTIFIER = "com.apple.MobileAsset.DDI"
 # The four payloads a cryptex install pushes besides the ticket.
 PAYLOADS = ("Cryptex1,GenericDmg", "Cryptex1,GenericTrustCache", "Cryptex1,CryptexInfoPlist",
             "Cryptex1,GenericVolume")
-# Apps StikDebug serves with universal.js (they ask for JIT through brk;
-# StikDebug/SUPPORTED_APPS.md, read 2026-12-01, and main's list).
-UNIVERSAL = ("Amethyst", "Andarium", "MeloNX", "XeniOS", "MeloCafe", "Manic EMU", "DukeX", "TachyonU", "touchHLE",
-             "HyperHLE", "Applesauce", "RPCS3", "AetherPS4", "Husk", "Utsuro", "Henge")
-# Apps StikDebug serves with legacy.js (one `brk #0x69` region request).
-LEGACY = ("UTM", "DolphiniOS", "Flycast", "ARMSX2 iOS")
-# LiveContainer runs its apps in its own process: an emulator inside it asks
-# for JIT through LiveContainer's, which StikDebug then serves with
-# universal.js (SUPPORTED_APPS.md: "assign the script indicated below").
-# Attaching and detaching only, as BariStore did, left them without JIT
-# (BariStore 1.2.4-alpha.1: Henge and AetherPS4 in LiveContainer).
-SERVED_HOSTS = ("com.kdt.livecontainer",)
 
 
 class JitError(Exception):
@@ -403,10 +394,44 @@ def prepare_region(gdb, start, size):
             gdb.response()
 
 
-DETACH, UNIVERSAL_JS, LEGACY_JS = "detach", "universal", "legacy"
+def copy_memory(gdb, dest, src, size):
+    """Geode's `brk #0x70`: `size` bytes copied from `src` to `dest` in the
+    app's memory, 16 KiB at a time (Geode.js)."""
+    if size > 0x400000:
+        log("jit: a copy of %d bytes asked for: too big, skipped" % size)
+        return
+    for at in range(0, size, 0x4000):
+        n = min(0x4000, size - at)
+        data = gdb.command("m%x,%x" % (src + at, n))
+        if not data or data.startswith("E") or gdb.command("M%x,%x:%s" % (dest + at, n, data)) != "OK":
+            log("jit: the copy stopped at %#x" % at)
+            return
 
 
-SCRIPTS = (DETACH, UNIVERSAL_JS, LEGACY_JS)
+# StikDebug's scripts (StikDebug/Scripts, read 2026-12-03) and "attach only".
+DETACH, UNIVERSAL_JS, LEGACY_JS, GEODE_JS, MACIOS_JS = "detach", "universal", "legacy", "geode", "macios"
+SCRIPTS = (DETACH, UNIVERSAL_JS, LEGACY_JS, GEODE_JS, MACIOS_JS)
+# The apps StikDebug gives each script (AutoScriptAssignments.swift, the
+# same day), by their name on the device.
+ASSIGNED = (
+    (UNIVERSAL_JS, ("Amethyst", "Andarium", "MeloNX", "XeniOS", "MeloCafe", "Manic EMU", "DukeX", "TachyonU",
+                    "touchHLE", "HyperHLE", "Applesauce", "RPCS3", "AetherPS4", "Husk", "Utsuro", "Henge")),
+    (GEODE_JS, ("Geode",)),
+    (LEGACY_JS, ("UTM", "DolphiniOS", "Flycast", "ARMSX2 iOS")),
+    (MACIOS_JS, ("maciOS",)))
+# LiveContainer runs its apps in its own process: they ask through it, legacy
+# ones and universal ones alike (StikDebug serves it with the script the user
+# gave the app inside LiveContainer, which siboot X cannot see). Its copies
+# too: com.kdt.LiveContainer2, 3 (compared without case).
+SERVED_HOSTS = ("com.kdt.livecontainer",)
+# The requests: `brk #0xf00d` with a command in x16 (universal.js), `brk
+# #0x69` for one region (legacy.js, maciOS.js, Geode.js), `brk #0x68` with a
+# script for StikDebug's JavaScript engine, Geode's `brk #0x70` (copy) and
+# `brk #0x71` (let go).
+UNIVERSAL_BRK, LEGACY_BRK, SCRIPT_BRK, COPY_BRK, LET_GO_BRK = 0xF00D, 0x69, 0x68, 0x70, 0x71
+# Legacy requests a script answers before it lets go (legacy.js one, maciOS.js three).
+LEGACY_REQUESTS = {LEGACY_JS: 1, MACIOS_JS: 3}
+FOREVER = 24 * 3600
 
 
 def _plain(name):
@@ -415,26 +440,68 @@ def _plain(name):
     return "".join(c for c in unicodedata.normalize("NFKD", name) if not unicodedata.combining(c)).casefold().strip()
 
 
-def script_for(name, bundle_id=""):
-    if bundle_id.startswith(SERVED_HOSTS):
+def has_txm(facts):
+    """Whether the device has TXM, which makes executable memory only through
+    a debugger that answers the app's requests (plain attach and detach is
+    enough without it): StikDebug's rule (ProcessInfo+TXM.swift), from the
+    device's model and iOS (`facts`: RSD's ProductType and OSVersion). From
+    iOS 27 every device but iPad8,11 and iPad8,12; on iOS 26 an iPhone from
+    14,2 and an iPad from 14,5 (its numbers read as StikDebug does: 14,10 is
+    14.1); before iOS 26 none."""
+    product = str(facts.get("ProductType") or "")
+    try:
+        major = int(str(facts.get("OSVersion") or "").split(".")[0])
+    except ValueError:
+        return False
+    if major >= 27:
+        return product not in ("iPad8,11", "iPad8,12")
+    m = re.match(r"(iPhone|iPad)(\d+),(\d+)$", product)
+    if major < 26 or not m:
+        return False
+    version = int(m.group(2)) + int(m.group(3)) / 10 ** len(str(int(m.group(3))))
+    return version >= (14.5 if m.group(1) == "iPad" else 14.2)
+
+
+def choose(name, bundle_id, requests, facts, chosen=None):
+    """The script for an app: the user's (`chosen`), else StikDebug's choice:
+    none without TXM, its lists by name, LiveContainer served; for apps it
+    does not list, what siboot X found in the app's code when it signed it
+    (`requests`, codesign.jit_requests), so that any app made to ask is
+    answered; else attach only. `facts` None (no connection yet): as with TXM."""
+    if chosen in SCRIPTS:
+        return chosen
+    if facts is not None and not has_txm(facts):
+        return DETACH
+    if bundle_id.lower().startswith(SERVED_HOSTS):
         return UNIVERSAL_JS
-    if _plain(name) in {_plain(n) for n in UNIVERSAL}:
-        return UNIVERSAL_JS
-    if _plain(name) in {_plain(n) for n in LEGACY}:
-        return LEGACY_JS
+    for script, names in ASSIGNED:
+        if _plain(name) in {_plain(n) for n in names}:
+            return script
+    for script in (UNIVERSAL_JS, LEGACY_JS):
+        if script in requests:
+            return script
     return DETACH
 
 
 def serve(gdb, script):
-    """Serves the app's JIT requests until it detaches (or the one legacy one):
-    "detached", or "ended" when the app quit meanwhile."""
-    served = 0
+    """Answers the app's JIT requests until `script` lets go: "detached", or
+    "ended" when the app quit meanwhile. Every script answers a universal and
+    a legacy request alike (an app's universal request under legacy.js, a
+    legacy app inside LiveContainer); what differs is when it lets go, as
+    StikDebug's scripts do: universal.js when the app says so (and, as
+    legacy.js, after a legacy request that came first), legacy.js after one
+    legacy request, maciOS.js after three, Geode.js when Geode says so.
+    Anything else that stops the app goes back to it, as without a debugger
+    (a brk of its own included: kept, it would trap again at once, forever)."""
+    left = LEGACY_REQUESTS.get(script)
+    universal = False
+    stop = gdb.command("c", timeout=FOREVER)
     while True:
-        stop = gdb.command("c", timeout=24 * 3600)
         tid, pc = thread_of(stop), register(stop, "20")
         if tid is None or pc is None:
             if stop.startswith(("W", "X")):
                 return "ended"
+            stop = gdb.command("c", timeout=FOREVER)
             continue
         word = gdb.command("m%x,4" % pc)
         try:
@@ -442,23 +509,17 @@ def serve(gdb, script):
         except ValueError:
             insn = 0
         immediate = (insn >> 5) & 0xFFFF
-        ours = insn & 0xFFE0001F == 0xD4200000 and (
-            (script == LEGACY_JS and immediate == 0x69) or (script == UNIVERSAL_JS and immediate in (0xF00D, 0x69, 0x68)))
-        if not ours:
-            # Not a request: the signal goes back to the app, as without a
-            # debugger (a brk of its own included: kept, it would trap again
-            # at once, forever).
-            if len(stop) >= 3:
-                gdb.command("vCont;S%s:%s" % (stop[1:3], tid))
+        if insn & 0xFFE0001F != 0xD4200000 or not (
+                immediate in (UNIVERSAL_BRK, LEGACY_BRK, SCRIPT_BRK)
+                or (script == GEODE_JS and immediate in (COPY_BRK, LET_GO_BRK))):
+            # The stop's own reply is the next stop: none is lost (a signal
+            # sent to a thread included).
+            stop = gdb.command("vCont;S%s:%s" % (stop[1:3], tid), timeout=FOREVER)
             continue
-        x0, x1, x16 = (register(stop, r) or 0 for r in ("00", "01", "10"))
-        skip = "P20=%s;thread:%s;" % (le_hex(pc + 4), tid)     # moves the thread past the brk
-        if script == LEGACY_JS and immediate == 0x69:
-            prepare_region(gdb, x0, x1)
-            gdb.command(skip)
-            return "detached"
-        if script == UNIVERSAL_JS and immediate == 0xF00D:
-            gdb.command(skip)
+        x0, x1, x2, x16 = (register(stop, r) or 0 for r in ("00", "01", "02", "10"))
+        gdb.command("P20=%s;thread:%s;" % (le_hex(pc + 4), tid))     # past the brk
+        if immediate == UNIVERSAL_BRK:
+            universal = True
             if x16 == 0:
                 return "detached"
             if x16 == 1 and (x0 or x1):
@@ -471,20 +532,28 @@ def serve(gdb, script):
                         raise JitError("no RX memory: %s" % r)
                 prepare_region(gdb, page, x1)
                 gdb.command("P0=%s;thread:%s;" % (le_hex(page), tid))
-                served += 1
-                log("jit: region %d ready at %#x (%d bytes)" % (served, page, x1))
+                log("jit: region ready at %#x (%d bytes)" % (page, x1))
             elif x16 == 2:
-                log("jit: the app sent a script of its own (StikDebug's script engine): not run")
+                log("jit: the app sent a script for StikDebug's script engine: not run")
             elif x16 != 1:
                 log("jit: command %d is unknown" % x16)
-        elif script == UNIVERSAL_JS and immediate == 0x69:
-            gdb.command(skip)
-            gdb.command("P0=%s;thread:%s;" % (le_hex(0xE0000069), tid))
-        elif script == UNIVERSAL_JS and immediate == 0x68:
-            # A script of the app's own for StikDebug's JavaScript engine (brk
-            # #0x68, or command 2): siboot X runs none; the app goes on.
-            gdb.command(skip)
-            log("jit: the app sent a script of its own (StikDebug's script engine): not run")
+        elif immediate == LEGACY_BRK:
+            size = x1 or (0x10000 if script == GEODE_JS else 0)
+            prepare_region(gdb, x0, size)
+            log("jit: legacy region ready at %#x (%d bytes)" % (x0, size))
+            if left is not None:
+                left -= 1
+                if left == 0:
+                    return "detached"
+            elif script == UNIVERSAL_JS and not universal:
+                return "detached"
+        elif immediate == SCRIPT_BRK:
+            log("jit: the app sent a script for StikDebug's script engine: not run")
+        elif immediate == COPY_BRK:
+            copy_memory(gdb, x0, x1, x2)
+        else:
+            return "detached"
+        stop = gdb.command("c", timeout=FOREVER)
 
 
 _serving = []
@@ -492,44 +561,68 @@ _serving_lock = threading.Lock()
 
 
 def serving():
-    """The apps siboot X serves now: threads that end when theirs detaches or
-    quits (`sibootx` waits for them before it exits)."""
+    """The apps siboot X serves now: threads that end when theirs lets go or
+    quits (`sibootx openjit` waits for them before it exits)."""
     with _serving_lock:
         _serving[:] = [t for t in _serving if t.is_alive()]
         return list(_serving)
 
 
-def _serve_on(gdb, conn, script, name):
+def _serve_on(own, gdb, conn, script, name):
+    """Serves on the app's own tunnel (`own`), with what StikDebug keeps for a
+    debug session: the device's heartbeat answered, and a-Shell kept running
+    behind the app (silent audio): a request that comes while a-Shell is
+    stopped is never answered."""
+    beating = threading.Event()
+    threading.Thread(target=_heartbeat, args=(own, beating), daemon=True, name="heartbeat").start()
+    release = awake.hold()
     try:
         how = serve(gdb, script)
         if how != "ended":
             gdb.command("D")
         log("jit: %s %s" % (name, how))
     except Exception as e:
-        # The tunnel went (a-Shell stopped in the background, another
-        # pairing): the app runs on with what it was given.
+        # The tunnel went (a-Shell stopped, the device locked and slept): the
+        # app runs on with what it was given.
         log("jit: serving %s ended: %s" % (name, e))
     finally:
+        beating.set()
+        release()
         conn.close()
+        own.close()
 
 
-def enable(session, bundle_id, name, progress, script=None):
-    """Enables JIT for `bundle_id` (`name`: its display name) and starts it;
-    `script` (DETACH, UNIVERSAL_JS, LEGACY_JS) chosen by the user, else from
-    StikDebug's lists. A served app is served on a thread of its own: the
-    task ends once the app runs, as StikDebug does (BariStore 1.2.4-alpha.2: "JIT
-    aktifleştirilsin yeter", no Picture in Picture for it). Apps ask for their
-    JIT memory as they start, then detach; while a-Shell is stopped in the
-    background, a request waits until it runs again."""
-    script = script if script in SCRIPTS else script_for(name, bundle_id)
+def _heartbeat(own, done):
+    try:
+        services.heartbeat(own, done)
+    except Exception as e:
+        log("jit: heartbeat: %s" % e)
+
+
+def enable(session, open_own, bundle_id, name, progress, script):
+    """Enables JIT for `bundle_id` (`name`: its display name) with `script`
+    (`choose`) and starts it. A served app is served on a thread of its own
+    and its own tunnel (`open_own()`, as StikDebug's debug sessions have):
+    the store's tasks may close theirs meanwhile. The task ends once the app
+    runs (owner, 1.2.4-alpha.2: "JIT aktifleştirilsin yeter")."""
     log("jit: %s with %s" % (bundle_id, script))
-    progress("Starting %s" % name)
-    # An app that is only attached and detached starts running: one started
-    # stopped stayed frozen after the detach (BariStore's tests: JITProbe hung).
-    pid = launch(session, bundle_id, script != DETACH)
-    log("jit: %s launched as pid %d" % (bundle_id, pid))
-    progress("Attaching the debugger")
-    conn = session.connect((DEBUG_PROXY,))
+    served = script != DETACH
+    own = None
+    if served:
+        progress("Connecting for %s" % name)
+        own = open_own()
+    try:
+        progress("Starting %s" % name)
+        # An app that is only attached and detached starts running: one started
+        # stopped stayed frozen after the detach (owner: JITProbe hung).
+        pid = launch(own or session, bundle_id, served)
+        log("jit: %s launched as pid %d" % (bundle_id, pid))
+        progress("Attaching the debugger")
+        conn = (own or session).connect((DEBUG_PROXY,))
+    except BaseException:
+        if own is not None:
+            own.close()
+        raise
     handed = False
     try:
         gdb = Gdb(conn)
@@ -542,22 +635,23 @@ def enable(session, bundle_id, name, progress, script=None):
             raise JitError("debugserver did not answer")
         if attach.startswith("E"):
             raise JitError("debugserver could not attach (%s)." % attach)
-        if script == DETACH:
-            # Attach and detach is all JIT took before iOS 26. On iPhones with
-            # TXM it only marks the app as debugged: memory becomes executable
-            # only through the brk requests apps made for iOS 26 send.
+        if not served:
+            # All JIT takes without TXM (StikDebug runs no script there): the
+            # app is marked as debugged and makes its pages itself.
             try:
                 gdb.command("D")
             except (TimeoutError, OSError):
                 pass
-        else:
-            t = threading.Thread(target=_serve_on, args=(gdb, conn, script, name), daemon=True,
-                                 name="jit-%s" % bundle_id)
-            with _serving_lock:
-                _serving.append(t)
-            t.start()
-            handed = True
+            return "%s started with JIT." % name
+        t = threading.Thread(target=_serve_on, args=(own, gdb, conn, script, name), daemon=True,
+                             name="jit-%s" % bundle_id)
+        with _serving_lock:
+            _serving.append(t)
+        t.start()
+        handed = True
     finally:
         if not handed:
             conn.close()
-    return "%s started with JIT." % name
+            if own is not None:
+                own.close()
+    return "%s started with JIT. Keep %s open in the background." % (name, ashell.app_name())

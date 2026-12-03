@@ -33,7 +33,12 @@ certificate import, an app's options and Sign again, updates from sources and
 their tracks, Install to LiveContainer (its `Share`), `sibootx refresh` and
 `sibootx openjit`, and JIT scripts per app. siboot X 2.2.0 adds `switch.py` (taking BariStore's
 switch files too) and, following its `app.py`, LiveContainer given the
-certificate, deleted apps forgotten and the newer build listed in Updates. BariStore's own notices
+certificate, deleted apps forgotten and the newer build listed in Updates. siboot X 2.3.0 takes
+BariStore 1.3.3 (`c0b19f9`): `sibootx/awake.py`, and its changes to
+`device/` (the pairing service looked for, the heartbeat, JIT served as
+StikDebug serves it), `pairing/mdns.py`, `sign/` (the JIT requests in an
+app's code), `icons.py`, `doctor.py` and `enterprise.py`, with the tests
+`tests/test_device.py`, `test_icons.py` and `test_png.py`. BariStore's own notices
 (`THIRD_PARTY_NOTICES.md` on its `ashell` branch) say which projects its code
 reads protocols and behaviour from, a-Shell's source among them; siboot X adds
 none.

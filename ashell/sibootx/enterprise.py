@@ -39,8 +39,11 @@ class Enterprise:
         self.serial = self.info.serial.hex()
 
     def one_app(self):
-        """A profile for one App ID (not `TEAM.*` or `TEAM.prefix.*`) signs
-        one app: iOS keeps one app per identifier."""
+        """A profile for one App ID (not `TEAM.*` or `TEAM.prefix.*`): every
+        app is signed with that App ID's application-identifier, as Feather
+        and zsign sign, each under an identifier of its own (iOS tells apps
+        apart by CFBundleIdentifier, so they stay side by side; BariStore
+        1.3.3)."""
         return not self.app_id.endswith("*")
 
     def until(self):
@@ -113,31 +116,15 @@ def forget():
     state.remove_tree(state.path(DIR))
 
 
-def replaced(ent, original_id, entries, list_apps):
-    """The app an install of `original_id` would replace on the iPhone (its
-    place and its data), by name, or None: with a profile for one App ID,
-    the one under it unless siboot X installed it from the same app.
-    `list_apps` lists the iPhone's apps (services.installed_apps)."""
-    if not ent.one_app():
-        return None
-    there = next((a for a in list_apps() if a.get("CFBundleIdentifier") == ent.app_id), None)
-    if there is None:
-        return None
-    known = next((e for e in entries if e.bundle_id == ent.app_id), None)
-    if known is not None:
-        return None if known.original_id == original_id else known.name
-    name = there.get("CFBundleDisplayName") or there.get("CFBundleName")
-    return name if isinstance(name, str) and name else ent.app_id
-
-
 def sign(ent, ipa_path, build, opts, status, progress):
     """install.sign for the enterprise certificate: the same reading and
     signing, every bundle with the one profile and its entitlements. A
     profile for `TEAM.*` takes siboot X's usual identifiers (the original with
     the team appended), one for `TEAM.prefix.*` the same under its prefix; one
-    for a single App ID gives the app that identifier (`replaced` says which
-    app goes), and its extensions, which that profile can't sign, are left
-    out. `opts.app_id` (typed, or an app's own when it's signed again over
+    for a single App ID gives every bundle, extensions included, that App
+    ID's application-identifier, each app under an identifier of its own, as
+    Feather and zsign sign (BariStore 1.3.3: 1.3.2 gave every app the App
+    ID, so each install replaced the last). `opts.app_id` (typed, or an app's own when it's signed again over
     itself, its data kept) is used as it is when the profile covers it."""
     from . import catalog, icons, install
     status("Reading the app")
@@ -154,7 +141,7 @@ def sign(ent, ipa_path, build, opts, status, progress):
         if not ipa.main_app().id.startswith("com.kdt.livecontainer"):
             raise install.InstallError("Only LiveContainer can be made into %s." % opts.copy)
         bundle.livecontainer_copy(ipa, opts.copy, ent.team)
-    if opts.remove_extensions or ent.one_app():
+    if opts.remove_extensions:
         log("install: %d extension files left out" % ipa.drop_extensions())
     main = ipa.main_app()
     if opts.icon:
@@ -168,10 +155,8 @@ def sign(ent, ipa_path, build, opts, status, progress):
     bundles = ipa.bundles()
     special = install.special_of(main, bundles)
     build = build or catalog.recognize(main.id, special == install.SIDESTORE_LC)
-    prefix = ent.app_id[:-1]        # "" for TEAM.*, "prefix." for TEAM.prefix.*
-    if ent.one_app():
-        main_new = ent.app_id
-    elif opts.app_id:
+    prefix = "" if ent.one_app() else ent.app_id[:-1]       # "prefix." for TEAM.prefix.*
+    if opts.app_id:
         install.custom_identifier(opts.app_id, ent.team)        # reads as an identifier
         wanted = opts.app_id.strip()
         main_new = wanted if wanted.startswith(prefix) else prefix + install.new_identifier(wanted, ent.team)
@@ -183,7 +168,7 @@ def sign(ent, ipa_path, build, opts, status, progress):
             continue
         new_id = main_new if b.dir == main.dir else install.extension_identifier(b.id, main.id, main_new)
         entitlements = dict(ent.entitlements)
-        entitlements["application-identifier"] = "%s.%s" % (ent.team, new_id)
+        entitlements["application-identifier"] = "%s.%s" % (ent.team, ent.app_id if ent.one_app() else new_id)
         entitlements["com.apple.developer.team-identifier"] = ent.team
         planned[b.dir] = bundle.Signing(new_id, ent.profile, entitlements)
     try:
@@ -205,4 +190,5 @@ def sign(ent, ipa_path, build, opts, status, progress):
                             version=main.version, build=build, expires=ent.until(), cert_serial=ent.serial,
                             increased_memory=ent.entitlements.get(install.INCREASED_MEMORY_ENTITLEMENT) is True,
                             special=special, info=dict(main.info), executable="%s/%s" % (main.dir, main.executable),
-                            sidestore_executable="%s/%s" % (framework.dir, framework.executable) if framework else None)
+                            sidestore_executable="%s/%s" % (framework.dir, framework.executable) if framework else None,
+                            requests=packing.requests)
