@@ -23,7 +23,9 @@
 //!   asked for it and no further: it's never part of the state sent back.
 
 use serde_json::{json, Value};
-use std::sync::{Mutex, OnceLock};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -66,6 +68,97 @@ struct Served {
 
 static SERVED: OnceLock<Served> = OnceLock::new();
 static LAST_USE: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// What a share has sent, and whether all of it went.
+struct Shared {
+    path: std::path::PathBuf,
+    sent: Arc<AtomicU64>,
+    whole: Arc<AtomicBool>,
+}
+
+static SHARES: Mutex<Option<HashMap<String, Shared>>> = Mutex::new(None);
+
+/// A file handed to another app on this iPhone by address (Install to
+/// LiveContainer: LiveContainer downloads it like any other IPA), as
+/// BariStore's. Served at /share/<128-bit random>/<file name> to whoever
+/// asks 127.0.0.1 for it, without the page's key, until dropped.
+pub struct Share {
+    id: String,
+    name: String,
+    pub size: u64,
+    sent: Arc<AtomicU64>,
+    whole: Arc<AtomicBool>,
+}
+
+impl Share {
+    pub fn new(path: &std::path::Path) -> Result<Share, String> {
+        let size = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
+        let id = hex::encode(rand::random::<[u8; 16]>());
+        let name = path.file_name().map(|n| n.to_string_lossy().replace(' ', "-")).unwrap_or_else(|| "app.ipa".into());
+        let (sent, whole) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
+        SHARES.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new)
+            .insert(id.clone(), Shared { path: path.to_path_buf(), sent: sent.clone(), whole: whole.clone() });
+        Ok(Share { id, name, size, sent, whole })
+    }
+
+    pub fn url(&self) -> String {
+        let port = SERVED.get().map_or(0, |s| s.port);
+        format!("http://127.0.0.1:{port}/share/{}/{}", self.id, crate::app::percent_encode(&self.name))
+    }
+
+    pub fn sent(&self) -> u64 {
+        self.sent.load(Ordering::Relaxed)
+    }
+
+    pub fn done(&self) -> bool {
+        self.whole.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        if let Some(m) = SHARES.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            m.remove(&self.id);
+        }
+    }
+}
+
+/// GET /share/<id>/<name>: the shared file, counted as it goes.
+async fn send_share(stream: &mut TcpStream, method: &str, id: &str) -> std::io::Result<()> {
+    let found = SHARES.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+        .and_then(|m| m.get(id).map(|s| (s.path.clone(), s.sent.clone(), s.whole.clone())));
+    let Some((path, sent, whole)) = found else {
+        return respond(stream, "404 Not Found", "text/plain", b"", "no-store").await;
+    };
+    let Ok(mut file) = std::fs::File::open(&path) else {
+        return respond(stream, "404 Not Found", "text/plain", b"", "no-store").await;
+    };
+    let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let head = format!("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {size}\r\n\
+                        Cache-Control: no-store\r\nConnection: close\r\n\r\n");
+    stream.write_all(head.as_bytes()).await?;
+    if method == "HEAD" {
+        return Ok(());
+    }
+    sent.store(0, Ordering::Relaxed);
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = std::io::Read::read(&mut file, &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        stream.write_all(&buf[..n]).await?;
+        total += n as u64;
+        sent.store(total, Ordering::Relaxed);
+        used();
+    }
+    stream.flush().await?;
+    if total == size {
+        whole.store(true, Ordering::Relaxed);
+    }
+    Ok(())
+}
 
 fn used() {
     *LAST_USE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
@@ -161,6 +254,12 @@ async fn handle(mut stream: TcpStream, app: App) -> std::io::Result<()> {
         return respond(&mut stream, "403 Forbidden", "text/plain", b"", "no-store").await;
     }
     let rest = path.strip_prefix('/').unwrap_or(&path);
+    if let Some(share) = rest.strip_prefix("share/") {
+        if method == "GET" || method == "HEAD" {
+            let id = share.split('/').next().unwrap_or("");
+            return send_share(&mut stream, &method, id).await;
+        }
+    }
     let (key, route) = rest.find('/').map_or((rest, ""), |i| (&rest[..i], &rest[i..]));
     if key != served.key {
         return respond(&mut stream, "404 Not Found", "text/plain", b"", "no-store").await;
@@ -455,6 +554,31 @@ async fn action(app: &App, r: &Value) -> Value {
                 Ok(false) => json!({"ok": true, "message": format!("Saved: {name} gets it when it's next signed.")}),
                 Err(e) => json!({"ok": false, "message": e}),
             }
+        }
+        "check_self_update" => {
+            let app = app.clone();
+            rt::spawn(async move { let _ = app.check_self_update().await; });
+            json!({"ok": true})
+        }
+        "check_updates" => reply(app.spawn_task("apps", "Checking for updates", |app| async move { app.check_updates().await })),
+        "update_app" => {
+            let (id, name) = (s(r, "bundle_id"), s(r, "name"));
+            reply(app.spawn_task("apps", &format!("Updating {name}"), move |app| async move { app.update_app(&id).await }))
+        }
+        "update_all" => reply(app.spawn_task("apps", "Updating", |app| async move { app.update_all().await })),
+        "set_channel" => reply(app.set_channel(&s(r, "bundle_id"), &s(r, "channel"))),
+        "lc_certificate" => reply(app.spawn_task("apps", "Giving LiveContainer the certificate",
+                                                 |app| async move { app.lc_certificate().await })),
+        "lc_install" => {
+            let (key, index, name) = (s(r, "key"), r.get("index").and_then(Value::as_u64).unwrap_or(0) as usize, s(r, "name"));
+            reply(app.spawn_task("lc", &format!("Installing {name} to LiveContainer"), move |app| async move {
+                app.lc_install(&key, index).await
+            }))
+        }
+        "lc_install_local" => {
+            let name = s(r, "name");
+            reply(app.spawn_task("lc", &format!("Installing {name} to LiveContainer"),
+                                 |app| async move { app.lc_install_local().await }))
         }
         "sign_again" => {
             let (id, name) = (s(r, "bundle_id"), s(r, "name"));

@@ -86,6 +86,9 @@ pub struct Task {
     pub running: bool,
     pub error: String,
     pub result: String,
+    /// An app's link for the page to open (iSH can't open apps; Safari can):
+    /// LiveContainer's, while the task waits for it.
+    pub open: String,
 }
 
 /// A popup waiting for an answer.
@@ -178,6 +181,8 @@ struct Inner {
     options: Json,
     /// Where Custom's IPA came from (a source's version): its updates follow it.
     custom_source: Option<Json>,
+    /// A newer siboot X published on the branch, once checked.
+    self_update: Option<String>,
 }
 
 type Apple = (gsa::GrandSlam, gsa::Account);
@@ -270,6 +275,8 @@ impl App {
         })).collect();
         let installed = install::installed();
         let updates = sources_updates(&i.catalog, &installed);
+        let tracks: serde_json::Map<String, Json> = installed.iter()
+            .map(|e| (e.bundle_id.clone(), json!(tracks(&i.catalog, e)))).collect();
         json!({
             "version": env!("CARGO_PKG_VERSION"),
             "boot": boot_id(),
@@ -297,6 +304,8 @@ impl App {
             "catalog": i.catalog,
             "refreshing": i.refreshing,
             "updates": updates,
+            "tracks": tracks,
+            "self_update": i.self_update,
             "installed": installed,
             "downloads": downloads,
             "anisette": anisette::chosen().unwrap_or_default(),
@@ -1143,7 +1152,8 @@ impl App {
         let apps = services::installed_apps(&s).await?;
         let profiles: Vec<Dictionary> = services::profiles(&s).await.unwrap_or_default().iter()
             .filter_map(|p| crate::sign::bundle::profile_plist(p).ok()).collect();
-        let kept = install::installed();
+        let on_device: Vec<String> = apps.iter().map(|a| text(a, "CFBundleIdentifier")).collect();
+        let kept = forget_missing(install::installed(), &on_device);
         let mut list: Vec<Json> = apps.iter().filter(|a| a.get("ProfileValidated").and_then(Value::as_boolean) == Some(true))
             .filter(|a| text(a, "SignerIdentity") != "Apple iPhone OS Application Signing").map(|a| {
                 let id = text(a, "CFBundleIdentifier");
@@ -1623,6 +1633,8 @@ impl App {
         }
         crate::rootshell::files::replace(&part, &dest).map_err(|e| e.to_string())?;
         self.set_custom(&dest)?;
+        // Where it came from: its updates follow this source and track (My Apps › Updates).
+        lock(&self.inner).custom_source = Some(json!({"key": key, "url": v.url, "origin": v.source_url, "channel": v.channel}));
         Ok(format!("{} {} is ready to install.", app.name, v.version))
     }
 
@@ -2068,6 +2080,300 @@ fn day(unix: u64) -> String {
     format!("{y}-{m:02}-{d:02}")
 }
 
+// --- Updates (BariStore's My Apps › Updates) and LiveContainer ------------------------------------------
+
+impl App {
+    /// Installs the version its source offers over the app, keeping its App
+    /// ID, its data and its options.
+    pub async fn update_app(&self, bundle_id: &str) -> Result<String, String> {
+        self.update_many(vec![bundle_id.to_string()]).await
+    }
+
+    /// Every update in one task: the iPhone, the Apple ID and what Apple
+    /// says for all of them are asked for once.
+    pub async fn update_all(&self) -> Result<String, String> {
+        let listed: Vec<String> = {
+            let i = lock(&self.inner);
+            sources_updates(&i.catalog, &install::installed()).iter()
+                .filter_map(|u| u["bundle_id"].as_str().map(str::to_string)).collect()
+        };
+        if listed.is_empty() {
+            return Ok("No updates.".into());
+        }
+        self.update_many(listed).await
+    }
+
+    async fn update_many(&self, ids: Vec<String>) -> Result<String, String> {
+        // Checked before the iPhone and Apple are asked.
+        if ids.len() == 1 {
+            let e = install::installed().into_iter().find(|x| x.bundle_id == ids[0])
+                .ok_or("siboot X didn't install this app.")?;
+            if offer(&lock(&self.inner).catalog, &e).is_none() {
+                return Err(format!("Its source no longer offers {}.", e.name));
+            }
+        }
+        let session = self.device_for_tool().await?;
+        let apple = self.apple().await?;
+        let team = self.team(&apple).await?;
+        let (udid, device_name) = {
+            let i = lock(&self.inner);
+            (i.device.udid.clone(), i.device.name.clone())
+        };
+        let ask = self.asker();
+        let (app1, app2) = (self.clone(), self.clone());
+        let status = move |t: String| app1.status(t);
+        let progress = move |t: String, p: u32| app2.progress(t, p);
+        let ctx = install::Context { portal: portal::Portal { gs: &apple.0, account: &apple.1 }, team: &team, udid: &udid,
+                                     device_name: &device_name, ask: ask.as_ref(), status: &status, progress: &progress };
+        let mut shared = install::shared(&ctx).await.map_err(|e| sign_failure(&e).0)?;
+        let (total, mut done, mut failed, mut last) = (ids.len(), 0, Vec::new(), String::new());
+        for (n, id) in ids.iter().enumerate() {
+            if total > 1 {
+                if let Some(t) = lock(&self.inner).task.as_mut() {
+                    t.title = format!("Updating {} of {total}", n + 1);
+                }
+            }
+            match self.update_one(&ctx, &mut shared, &session, id).await {
+                Ok(msg) => {
+                    done += 1;
+                    last = msg;
+                }
+                Err(e) if total == 1 => return Err(e),
+                Err(e) => {
+                    logf!("update: {id}: {e}");
+                    let name = install::installed().into_iter().find(|x| x.bundle_id == *id).map(|x| x.name).unwrap_or(id.clone());
+                    failed.push(format!("{name}: {e}"));
+                }
+            }
+        }
+        lock(&self.inner).apps = None;
+        if !failed.is_empty() {
+            return Err(format!("Updated {done} of {total}. {}", failed.join(" ")));
+        }
+        Ok(if total == 1 { last } else { format!("{total} apps updated.") })
+    }
+
+    async fn update_one(&self, ctx: &install::Context<'_>, shared: &mut install::Shared, session: &Session, bundle_id: &str)
+                        -> Result<String, String> {
+        let mut e = install::installed().into_iter().find(|x| x.bundle_id == bundle_id)
+            .ok_or("siboot X didn't install this app.")?;
+        let (a, v) = {
+            let i = lock(&self.inner);
+            let (a, at) = offer(&i.catalog, &e).ok_or_else(|| format!("Its source no longer offers {}.", e.name))?;
+            (a.clone(), a.versions[at].clone())
+        };
+        let dir = catalog::downloads_dir();
+        crate::rootshell::files::make_dirs(&dir).map_err(|err| err.to_string())?;
+        let part = dir.join("Update.part");
+        self.status(format!("Downloading {} {}", e.name, v.version));
+        let me = self.clone();
+        let (_, sha) = catalog::fetch(&v.url, &part, &move |done, total| {
+            me.progress(format!("Downloading {} of {} MB", done / 1_000_000, total.max(done) / 1_000_000),
+                        (done * 100).checked_div(total).unwrap_or(0) as u32);
+        }).await?;
+        if !v.sha256.is_empty() && v.sha256.to_lowercase() != sha {
+            let _ = std::fs::remove_file(&part);
+            return Err(format!("The download of {} doesn't match its source's checksum.", e.name));
+        }
+        if !catalog::is_zip(&part) {
+            let _ = std::fs::remove_file(&part);
+            return Err(format!("What {}'s source sent isn't an IPA.", e.name));
+        }
+        let old = e.ipa.clone();
+        let dest = catalog::keep_custom(&part, &e.original_id, &v.version);
+        // Over itself: its App ID and data stay.
+        let mut opts = e.options.clone();
+        opts.app_id = e.bundle_id.clone();
+        let prepared = install::sign(ctx, shared, &dest, Build::from_key(&e.build), flow::load_record().as_ref(), &opts)
+            .await.map_err(|err| sign_failure(&err).0)?;
+        let app = self.clone();
+        install::install(session, &prepared, &move |stage, pct| app.progress(format!("{stage} {pct}%"), pct)).await?;
+        e.ipa = dest.to_string_lossy().into_owned();
+        e.version = if prepared.version.is_empty() { v.version.clone() } else { prepared.version.clone() };
+        e.source_url = v.url.clone();
+        if e.origin.is_empty() {
+            e.origin = v.source_url.clone();
+        }
+        if e.store_key.is_empty() {
+            e.store_key = a.key.clone();
+        }
+        e.cert_serial = prepared.cert_serial.clone();
+        e.expires = prepared.expires;
+        e.jit_requests = prepared.requests.clone();
+        e.jit_read = true;
+        let name = e.name.clone();
+        let kept_ipa = e.ipa.clone();
+        install::remember(e);
+        if !old.is_empty() && old != kept_ipa && !install::installed().iter().any(|x| x.ipa == old) {
+            let old = std::path::PathBuf::from(old);
+            let _ = std::fs::remove_file(old.with_extension("json"));
+            let _ = std::fs::remove_file(old);
+        }
+        Ok(format!("{name} is updated to {}.", v.version))
+    }
+
+    /// My Apps › an app › Updates: which of its source's tracks it follows
+    /// ("" is the stable one).
+    pub fn set_channel(&self, bundle_id: &str, channel: &str) -> Result<(), String> {
+        let mut entries = install::installed();
+        let catalog = lock(&self.inner).catalog.clone();
+        let e = entries.iter_mut().find(|x| x.bundle_id == bundle_id).ok_or("siboot X didn't install this app.")?;
+        if !tracks(&catalog, e).iter().any(|t| t == channel) {
+            return Err("Its source doesn't offer that track.".into());
+        }
+        e.channel = channel.to_string();
+        if e.origin.is_empty() {
+            let found = catalog.iter().find(|a| a.bundle_id == e.original_id)
+                .and_then(|a| a.versions.iter().find(|v| v.channel == channel).map(|v| (v.source_url.clone(), a.key.clone())));
+            if let Some((origin, key)) = found {
+                e.origin = origin;
+                e.store_key = key;
+            }
+        }
+        install::save(&entries);
+        Ok(())
+    }
+
+    /// Whether the branch siboot X is published on holds a newer build (My
+    /// Apps › Updates lists siboot X then, BariStore's).
+    pub async fn check_self_update(&self) -> Option<String> {
+        let newer = crate::update::newer_available().await;
+        lock(&self.inner).self_update = newer.clone();
+        newer
+    }
+
+    /// My Apps › Updates › Check for updates: every source again, and
+    /// whether a newer siboot X is published.
+    pub async fn check_updates(&self) -> Result<String, String> {
+        self.status("Reading your sources");
+        let (catalog, list) = sources::refresh().await;
+        {
+            let mut i = lock(&self.inner);
+            i.catalog = catalog;
+            i.sources = list;
+        }
+        self.status("Checking for a newer siboot X");
+        let newer = self.check_self_update().await;
+        let n = sources_updates(&lock(&self.inner).catalog, &install::installed()).len() + usize::from(newer.is_some());
+        Ok(if n == 0 { "Everything is up to date.".into() } else { format!("{n} update{}.", if n == 1 { "" } else { "s" }) })
+    }
+
+    /// Hands the page an app's link to open: iSH can't open another app,
+    /// Safari can (it asks first). Kept on the running task.
+    fn open_link(&self, url: &str) {
+        logf!("open: {}", url.split('?').next().unwrap_or(""));
+        if let Some(t) = lock(&self.inner).task.as_mut() {
+            t.open = url.to_string();
+        }
+    }
+
+    /// My Apps › LiveContainer › Give it the certificate (BariStore's):
+    /// LiveContainer keeps the certificate siboot X signs with, for its
+    /// JIT-less mode, from its livecontainer://certificate link, the way
+    /// SideStore hands it over.
+    pub async fn lc_certificate(&self) -> Result<String, String> {
+        let apple = self.apple().await?;
+        let team = self.team(&apple).await?;
+        let (udid, device_name) = {
+            let i = lock(&self.inner);
+            (i.device.udid.clone(), i.device.name.clone())
+        };
+        let ask = self.asker();
+        let (app1, app2) = (self.clone(), self.clone());
+        let status = move |t: String| app1.status(t);
+        let progress = move |t: String, p: u32| app2.progress(t, p);
+        let ctx = install::Context { portal: portal::Portal { gs: &apple.0, account: &apple.1 }, team: &team, udid: &udid,
+                                     device_name: &device_name, ask: ask.as_ref(), status: &status, progress: &progress };
+        let shared = install::shared(&ctx).await.map_err(|e| sign_failure(&e).0)?;
+        let p12 = crate::sign::p12::pkcs12(&shared.cert.der, &shared.cert.key, &shared.cert.machine_id, "siboot X")?;
+        self.status("Opening LiveContainer");
+        self.open_link(&livecontainer_certificate_url(&p12, &shared.cert.machine_id));
+        logf!("livecontainer: given the certificate");
+        Ok("Sent to LiveContainer: its Settings tab shows the certificate.".into())
+    }
+
+    /// The AltSources LiveContainer lists (LCAltStoreSourceURLs in its
+    /// preferences, read through house_arrest: a development-signed app's
+    /// container).
+    async fn lc_sources(&self) -> Result<Vec<String>, String> {
+        let s = self.device_for_tool().await?;
+        let ids: Vec<String> = services::installed_apps(&s).await?.iter().map(|a| text(a, "CFBundleIdentifier")).collect();
+        let lc = ids.iter().find(|i| i.starts_with("com.kdt.livecontainer")).cloned().or_else(|| {
+            install::installed().into_iter().find(|e| e.build == Build::LiveContainer.key()
+                || e.original_id.starts_with("com.kdt.livecontainer")).map(|e| e.bundle_id)
+        }).ok_or("LiveContainer isn't on this iPhone: install it from the Install tab first.")?;
+        let mut afc = services::app_container(&s, &lc, false).await?;
+        let prefs = afc.read_file(&format!("/Library/Preferences/{lc}.plist"), 4 << 20).await.unwrap_or_default();
+        if prefs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let d: Value = plist::from_bytes(&prefs).map_err(|e| e.to_string())?;
+        Ok(d.as_dictionary().and_then(|d| d.get("LCAltStoreSourceURLs")).and_then(Value::as_array)
+            .map(|l| l.iter().filter_map(Value::as_string).map(str::to_string).collect()).unwrap_or_default())
+    }
+
+    /// Install to LiveContainer, for an app from a source (BariStore's): an
+    /// app from one of the user's sources goes through LiveContainer's own
+    /// Sources, which get that source when they don't list it yet
+    /// (livecontainer://source?url=) and show its apps, this one installed
+    /// from there with a tap. Otherwise LiveContainer downloads the IPA
+    /// itself (livecontainer://install?url=). iOS lets an app open only one
+    /// other app at a time, so both can't be sent.
+    pub async fn lc_install(&self, key: &str, index: usize) -> Result<String, String> {
+        let (app, v) = {
+            let i = lock(&self.inner);
+            let app = i.catalog.iter().find(|a| a.key == key).cloned().ok_or("That app is no longer listed.")?;
+            let v = app.versions.get(index).cloned().ok_or("That version is no longer listed.")?;
+            (app, v)
+        };
+        if let Some(source) = sources::sources().into_iter().find(|x| x.url == v.source_url) {
+            self.status("Checking LiveContainer's sources");
+            match self.lc_sources().await {
+                Ok(listed) => if !listed.iter().any(|u| u.trim_end_matches('/') == source.url.trim_end_matches('/')) {
+                    self.status("Opening LiveContainer");
+                    self.open_link(&format!("livecontainer://source?url={}", percent_encode(&source.url)));
+                    return Ok(format!("LiveContainer has {} in its Sources now and shows its apps: tap {} there to install it.",
+                                      source.name, app.name));
+                },
+                Err(e) if e.contains("isn't on this iPhone") || e == NO_DEVICE => return Err(e),
+                Err(e) => logf!("livecontainer: its sources can't be read ({e}); installing {} directly", app.name),
+            }
+        }
+        self.status("Opening LiveContainer");
+        self.open_link(&format!("livecontainer://install?url={}", percent_encode(&v.url)));
+        Ok(format!("LiveContainer downloads and installs {}.", app.name))
+    }
+
+    /// Install to LiveContainer, for the IPA picked on the Install tab
+    /// (BariStore's): siboot X hands the file to LiveContainer from its own
+    /// address (one made for this one file) and stays until it was all
+    /// sent; iSH keeps running behind LiveContainer with its location.
+    pub async fn lc_install_local(&self) -> Result<String, String> {
+        let custom = lock(&self.inner).custom.clone().filter(|c| std::path::Path::new(&c.path).is_file())
+            .ok_or("Choose an IPA first.")?;
+        let share = crate::web::Share::new(std::path::Path::new(&custom.path))?;
+        let name = if custom.name.is_empty() { "the app".to_string() } else { custom.name.clone() };
+        self.status("Opening LiveContainer");
+        self.open_link(&format!("livecontainer://install?url={}", percent_encode(&share.url())));
+        self.status(format!("Waiting for LiveContainer to ask for {name}"));
+        let (mut last_sent, mut last_at) = (0u64, std::time::Instant::now());
+        while !share.done() {
+            rt::time::sleep(std::time::Duration::from_millis(500)).await;
+            let (sent, size) = (share.sent(), share.size);
+            if sent != last_sent {
+                (last_sent, last_at) = (sent, std::time::Instant::now());
+                self.progress(format!("LiveContainer is receiving {name}: {} of {} MB", sent / 1_000_000, size / 1_000_000),
+                              (sent * 100 / size.max(1)) as u32);
+            } else if last_at.elapsed().as_secs() > if sent == 0 { 120 } else { 60 } {
+                return Err(if sent == 0 { "LiveContainer didn't ask for the app. Open LiveContainer, then try again.".into() }
+                           else { "LiveContainer stopped receiving the app. Try again.".into() });
+            }
+        }
+        logf!("livecontainer: {name} sent ({} MB)", share.size / 1_000_000);
+        Ok(format!("LiveContainer received {name} and installs it now."))
+    }
+}
+
 /// The team saved for the signed-in Apple ID: id, name, free.
 fn saved_team() -> Option<(String, String, Option<bool>)> {
     let t = std::fs::read_to_string(state::path("team")).ok()?;
@@ -2082,15 +2388,74 @@ fn saved_team() -> Option<(String, String, Option<bool>)> {
     Some((id, name, free))
 }
 
-/// Updates the sources offer for apps siboot X installed.
+/// The sources' offer for an app siboot X installed (BariStore's): the
+/// same app from the same source and track; for an app installed before
+/// siboot X kept those, or from Files, the same app's stable version from
+/// any source. (catalog app, version index).
+fn offer<'a>(catalog: &'a [sources::App], e: &Installed) -> Option<(&'a sources::App, usize)> {
+    for a in catalog {
+        if a.bundle_id != e.original_id && (e.store_key.is_empty() || a.key != e.store_key) {
+            continue;
+        }
+        let at = if e.origin.is_empty() {
+            a.versions.iter().position(|v| v.channel.is_empty())
+        } else {
+            a.versions.iter().position(|v| v.source_url == e.origin && v.channel == e.channel)
+        };
+        if let Some(at) = at {
+            return Some((a, at));
+        }
+    }
+    None
+}
+
+/// The tracks the app's source offers it on ("" is the stable one), for My
+/// Apps › an app › Updates (BariStore's beta updates).
+fn tracks(catalog: &[sources::App], e: &Installed) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for a in catalog.iter().filter(|a| a.bundle_id == e.original_id || (!e.store_key.is_empty() && a.key == e.store_key)) {
+        for v in &a.versions {
+            if (e.origin.is_empty() || v.source_url == e.origin) && !out.contains(&v.channel) {
+                out.push(v.channel.clone());
+            }
+        }
+    }
+    out
+}
+
+/// Apps siboot X installed whose source offers another version (on the
+/// app's track). iLoader X's builds update from the Install tab.
 fn sources_updates(catalog: &[sources::App], installed: &[Installed]) -> Vec<Json> {
-    installed.iter().filter_map(|e| {
-        let app = catalog.iter().find(|a| a.bundle_id == e.original_id)?;
-        let newest = app.versions.iter().find(|v| v.channel.is_empty())?;
-        let newer = catalog::version_numbers(&newest.version) > catalog::version_numbers(&e.version)
-            && !catalog::version_numbers(&newest.version).is_empty();
-        newer.then(|| json!({"bundle_id": e.bundle_id, "key": app.key, "name": app.name, "version": newest.version}))
+    installed.iter().filter(|e| e.build.is_empty() || e.build == Build::Custom.key()).filter_map(|e| {
+        let (a, index) = offer(catalog, e)?;
+        let v = &a.versions[index];
+        if v.version.is_empty() || v.version == e.version {
+            return None;
+        }
+        let (have, offered) = (catalog::version_numbers(&e.version), catalog::version_numbers(&v.version));
+        if e.origin.is_empty() && !offered.is_empty() && !have.is_empty() && offered <= have {
+            return None;        // no source kept: only a newer one counts
+        }
+        Some(json!({"bundle_id": e.bundle_id, "key": a.key, "index": index, "name": a.name, "from": e.version,
+                    "version": v.version, "channel": v.channel, "icon": a.icon}))
     }).collect()
+}
+
+/// Apps deleted on the Home Screen are forgotten when the iPhone's list is
+/// read (BariStore's, as AltStore does): no refresh installs them again. An
+/// empty list is no answer (the iPhone always lists some apps).
+fn forget_missing(entries: Vec<Installed>, on_device: &[String]) -> Vec<Installed> {
+    if on_device.is_empty() {
+        return entries;
+    }
+    let (kept, gone): (Vec<Installed>, Vec<Installed>) = entries.into_iter().partition(|e| on_device.contains(&e.bundle_id));
+    if !gone.is_empty() {
+        for e in &gone {
+            logf!("apps: {} ({}) is no longer on the iPhone; siboot X forgets it", e.name, e.bundle_id);
+        }
+        install::save(&kept);
+    }
+    kept
 }
 
 /// The terminal siboot X runs in, for the page's words: its name, and in iSH
@@ -2175,6 +2540,54 @@ pub fn boot_id() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn listed(id: &str, versions: &[(&str, &str, &str)]) -> sources::App {
+        serde_json::from_value(json!({
+            "key": id, "bundle_id": id, "name": "Delta", "developer": "", "subtitle": "", "description": "", "icon": "i.png",
+            "tint": "", "category": "", "screenshots": [],
+            "versions": versions.iter().map(|(src, channel, v)| json!({
+                "source": src, "source_url": format!("https://{src}"), "channel": channel, "version": v, "date": "",
+                "url": format!("https://{src}/{v}.ipa"), "size": 1, "sha256": "", "min_os": "", "notes": "", "warning": ""})).collect::<Vec<_>>(),
+        })).unwrap()
+    }
+
+    /// BariStore's My Apps › Updates: the same source and track the app came
+    /// from; an app from Files only when a source has a newer one.
+    #[test]
+    fn updates_follow_the_source_and_track() {
+        let catalog = vec![listed("com.delta", &[("a", "", "1.6"), ("a", "beta", "1.7b2"), ("b", "", "1.5")])];
+        let mut e = Installed { bundle_id: "com.delta.T".into(), original_id: "com.delta".into(), version: "1.5".into(),
+                                ..Default::default() };
+        // From Files: the first stable version, newer only.
+        assert_eq!(offer(&catalog, &e).map(|(_, i)| i), Some(0));
+        assert_eq!(sources_updates(&catalog, std::slice::from_ref(&e))[0]["version"], "1.6");
+        e.version = "1.9".into();
+        assert!(sources_updates(&catalog, std::slice::from_ref(&e)).is_empty());
+        // From source b: its own version, which it has.
+        (e.origin, e.version) = ("https://b".into(), "1.5".into());
+        assert!(sources_updates(&catalog, std::slice::from_ref(&e)).is_empty());
+        assert_eq!(tracks(&catalog, &e), vec![""]);
+        // From source a, on beta: a different version is an update, even an older-looking one.
+        (e.origin, e.channel, e.version) = ("https://a".into(), "beta".into(), "1.8".into());
+        let u = sources_updates(&catalog, std::slice::from_ref(&e));
+        assert_eq!((u[0]["version"].as_str(), u[0]["channel"].as_str(), u[0]["index"].as_u64()), (Some("1.7b2"), Some("beta"), Some(1)));
+        assert_eq!(tracks(&catalog, &e), vec!["", "beta"]);
+        // iLoader X's own builds update from the Install tab.
+        e.build = "sidestore".into();
+        assert!(sources_updates(&catalog, std::slice::from_ref(&e)).is_empty());
+    }
+
+    #[test]
+    fn deleted_apps_are_forgotten() {
+        let _home = crate::state::test_home();
+        let list = vec![Installed { bundle_id: "a".into(), ..Default::default() }, Installed { bundle_id: "b".into(), ..Default::default() }];
+        install::save(&list);
+        assert_eq!(forget_missing(list.clone(), &[]).len(), 2);
+        let kept = forget_missing(list, &["b".to_string(), "c".to_string()]);
+        assert_eq!(kept.iter().map(|e| e.bundle_id.as_str()).collect::<Vec<_>>(), vec!["b"]);
+        assert_eq!(install::installed().len(), 1);
+        install::save(&[]);
+    }
 
     #[test]
     fn steps_name_the_build() {

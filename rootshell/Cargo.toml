@@ -1,6 +1,6 @@
 [package]
 name = "sibootx"
-version = "1.1.2"
+version = "1.2.0"
 edition = "2021"
 description = "siboot X: installs iLoader X onto the iPhone it runs on, from rootshell or iSH (App Store): pairs, signs and installs on the iPhone itself, and hands iLoader X its pairing and certificate"
 license = "MIT"

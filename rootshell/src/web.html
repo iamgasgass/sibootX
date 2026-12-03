@@ -788,6 +788,9 @@ async function poll() {
     if (calm && since === actions) {
       track(S, next);
       S = next;
+      // An app's link the running task hands over (LiveContainer's): iSH can't open apps, Safari can.
+      const t = S.task;
+      if (t && t.running && t.open && t.open !== ui.opened) { ui.opened = t.open; location.href = t.open; }
     }
   } catch (e) {
     lost++;

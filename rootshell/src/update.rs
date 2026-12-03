@@ -46,6 +46,33 @@ fn published_sha256(install_sh: &str) -> Option<String> {
         .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+/// The version install.sh carries (its VERSION line).
+fn published_version(install_sh: &str) -> Option<String> {
+    install_sh.lines().find_map(|l| l.strip_prefix("VERSION=")).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// The version published on the branch when it's newer than this one, else
+/// None (BariStore's: My Apps › Updates lists siboot X then). Nothing
+/// answering is None too: only the check says so.
+pub async fn newer_available() -> Option<String> {
+    let http = crate::http::Client::builder().user_agent(concat!("sibootx/", env!("CARGO_PKG_VERSION")))
+        .timeout(Duration::from_secs(30)).build();
+    for base in bases() {
+        let text = match http.get(format!("{base}/{SCRIPT}")).send().await {
+            Ok(r) if r.status().is_success() => r.text().await.unwrap_or_default(),
+            Ok(_) => continue,
+            Err(e) => {
+                crate::logf!("update: {}: {e}", crate::catalog::host_of(&base));
+                continue;
+            }
+        };
+        let v = published_version(&text)?;
+        let numbers = crate::catalog::version_numbers;
+        return (numbers(&v) > numbers(env!("CARGO_PKG_VERSION"))).then_some(v);
+    }
+    None
+}
+
 /// Updates ~/bin/sibootx.wasm to the published build; what it did.
 pub async fn run(progress: &dyn Fn(String)) -> Result<String, String> {
     let http = client();
@@ -124,5 +151,19 @@ mod tests {
         let sha = "0df7d98d7c39e14053b8219eafd74b69deda737819a30aae7e6a029adca91280";
         assert_eq!(super::published_sha256(&format!("# x\nSHA256={sha}\nFILE=x")).as_deref(), Some(sha));
         assert_eq!(super::published_sha256("SHA256=nope"), None);
+        assert_eq!(super::published_version("x\nVERSION=1.2.0\nSHA256=").as_deref(), Some("1.2.0"));
+    }
+
+    /// install.sh says which version it installs: siboot X compares its own
+    /// with it to list itself in My Apps › Updates.
+    #[test]
+    fn install_sh_carries_this_version() {
+        #[cfg(not(feature = "ish"))]
+        let script = include_str!("../install.sh");
+        #[cfg(feature = "ish")]
+        let script = include_str!("../../ish/install.sh");
+        #[cfg(feature = "ish")]
+        assert_eq!(super::published_version(script).as_deref(), Some(env!("CARGO_PKG_VERSION")));
+        let _ = script;
     }
 }

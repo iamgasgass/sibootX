@@ -18,6 +18,8 @@ set -eu
 # change what runs. SIBOOTX_BASE replaces the list (one URL, or several).
 REPO=iamgasgass/sibootX
 BRANCH=main
+# The version bin/sibootx-i586 is (My Apps › Updates compares its own with it).
+VERSION=1.2.0
 SOURCES="https://raw.githubusercontent.com/$REPO/$BRANCH/ish
 https://fastly.jsdelivr.net/gh/$REPO@$BRANCH/ish
 https://gcore.jsdelivr.net/gh/$REPO@$BRANCH/ish
