@@ -992,6 +992,63 @@ class Tools(unittest.TestCase):
         self.assertEqual(apps["com.example.quick.TEAM123456"]["expires"], 1893553445)
         self.assertTrue(apps["com.example.quick.TEAM123456"]["by_siboot"])
 
+    def catalog_with(self, versions):
+        return [{"key": "com.example.slow", "bundle_id": "com.example.slow", "name": "Slow", "icon": "",
+                 "versions": [dict({"source": "S", "source_url": "https://s", "channel": "", "date": "", "size": 0,
+                                    "sha256": "", "min_os": "", "notes": "", "warning": ""}, **v) for v in versions]}]
+
+    def test_updates_follow_the_source_and_track_and_go_over_the_app(self):
+        kept = install.installed()
+        slow = next(e for e in kept if e.bundle_id == "com.example.slow.TEAM123456")
+        slow.version, slow.origin, slow.channel = "1.0", "https://s", "beta"
+        slow.options = install.Options(remove_extensions=True)
+        install.save(kept)
+        siboot = app_mod.App()
+        with siboot.lock:
+            siboot.i["catalog"] = self.catalog_with([{"version": "1.1", "url": "https://s/1.1.ipa"},
+                                                     {"version": "2.0b", "url": "https://s/2.0b.ipa", "channel": "beta"}])
+        u = siboot.snapshot()["updates"]
+        self.assertEqual([(x["bundle_id"], x["from"], x["version"], x["channel"]) for x in u],
+                         [("com.example.slow.TEAM123456", "1.0", "2.0b", "beta")], "its own track")
+        self.assertEqual(siboot.snapshot()["tracks"]["com.example.slow.TEAM123456"], ["", "beta"])
+        fetched = []
+
+        def fetch(url, dest, progress):
+            fetched.append(url)
+            make_ipa(dest, [("Payload/S.app/Info.plist", info("com.example.slow", "S"), 0o644)])
+            return 10, hashlib.sha256(open(dest, "rb").read()).hexdigest()
+
+        self.patch(catalog, "fetch", fetch)
+        t = self.task(siboot, "apps", lambda a: a.update_app("com.example.slow.TEAM123456"))
+        self.assertEqual((t["error"], t["result"]), ("", "Slow is updated to 2.0b."))
+        self.assertEqual(fetched, ["https://s/2.0b.ipa"])
+        self.assertEqual(self.options[-1]["remove_extensions"], True, "its options")
+        self.assertEqual(self.options[-1]["app_id"], "com.example.slow.TEAM123456", "over itself")
+        e = next(x for x in install.installed() if x.bundle_id == "com.example.slow.TEAM123456")
+        self.assertEqual((e.version, e.source_url), ("1", "https://s/2.0b.ipa"))
+        self.assertTrue(e.ipa.endswith("Custom (com.example.slow).ipa") and os.path.isfile(e.ipa))
+        # Back to stable: what the stable track offers is the update now.
+        siboot.set_channel("com.example.slow.TEAM123456", "")
+        self.assertEqual([x["version"] for x in siboot.snapshot()["updates"]], ["1.1"])
+        with self.assertRaises(app_mod.Failure):
+            siboot.set_channel("com.example.slow.TEAM123456", "nightly")
+        t = self.task(siboot, "apps", lambda a: a.update_all())
+        self.assertEqual(t["result"], "1 app updated.")
+        self.assertEqual(fetched[-1], "https://s/1.1.ipa")
+
+    def test_an_app_from_before_sources_were_kept_takes_only_a_newer_stable(self):
+        kept = install.installed()
+        slow = next(e for e in kept if e.bundle_id == "com.example.slow.TEAM123456")
+        slow.version = "3.0"
+        install.save(kept)
+        siboot = app_mod.App()
+        with siboot.lock:
+            siboot.i["catalog"] = self.catalog_with([{"version": "2.0", "url": "https://s/2.ipa"}])
+        self.assertEqual(siboot.snapshot()["updates"], [])
+        with siboot.lock:
+            siboot.i["catalog"] = self.catalog_with([{"version": "3.1", "url": "https://s/3.1.ipa"}])
+        self.assertEqual([x["version"] for x in siboot.snapshot()["updates"]], ["3.1"])
+
     def test_an_apps_options_and_sign_again(self):
         siboot = app_mod.App()
         # The slow one still has its IPA: changed now, signed again with its options, over itself.

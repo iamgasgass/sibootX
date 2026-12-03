@@ -142,18 +142,56 @@ def saved_team():
     return lines[0], lines[1] if len(lines) > 1 else "", True if kind == "free" else False if kind == "paid" else None
 
 
+def offer(listed, e):
+    """The sources' offer for an app siboot X installed (BariStore's): the same
+    app from the same source and track; for an app installed before siboot X
+    kept those, or from Files, the same app's stable version from any source.
+    (catalog app, version index, version) or None."""
+    for a in listed:
+        if a["bundle_id"] != e.original_id and a["key"] != (e.store_key or None):
+            continue
+        at = None
+        if e.origin:
+            at = next((n for n, v in enumerate(a["versions"])
+                       if v["source_url"] == e.origin and (v["channel"] or "") == (e.channel or "")), None)
+        if at is None and not e.origin:
+            at = next((n for n, v in enumerate(a["versions"]) if not v["channel"]), None)
+        if at is not None:
+            return a, at, a["versions"][at]
+    return None
+
+
+def tracks(listed, e):
+    """The tracks the app's source offers it on ("" is the stable one), for My
+    Apps › an app › Updates (BariStore's beta updates)."""
+    out = []
+    for a in listed:
+        if a["bundle_id"] == e.original_id or a["key"] == (e.store_key or None):
+            for v in a["versions"]:
+                if (not e.origin or v["source_url"] == e.origin) and (v["channel"] or "") not in out:
+                    out.append(v["channel"] or "")
+    return out
+
+
 def sources_updates(listed, entries):
-    """Updates the sources offer for apps siboot X installed."""
+    """Apps siboot X installed whose source offers another version (on the
+    app's track)."""
     out = []
     for e in entries:
-        app = next((a for a in listed if a["bundle_id"] == e.original_id), None)
-        newest = next((v for v in app["versions"] if not v["channel"]), None) if app else None
-        if newest is None:
+        if e.build and e.build != catalog.CUSTOM:
+            continue        # iLoader X's builds update from the Install tab
+        o = offer(listed, e)
+        if o is None:
             continue
-        have, offered = catalog.version_numbers(e.version), catalog.version_numbers(newest["version"])
-        if offered and offered > have:
-            out.append({"bundle_id": e.bundle_id, "key": app["key"], "name": app["name"],
-                        "version": newest["version"]})
+        a, index, v = o
+        if not v["version"] or v["version"] == e.version:
+            continue
+        have, offered = catalog.version_numbers(e.version), catalog.version_numbers(v["version"])
+        if not e.origin and offered and have and offered <= have:
+            continue        # no source kept: only a newer one counts
+        out.append({"bundle_id": e.bundle_id, "key": a["key"], "index": index, "name": a["name"],
+                    "from": e.version, "version": v["version"], "channel": v["channel"] or "",
+                    "icon": a.get("icon") or ""})
     return out
 
 
@@ -253,6 +291,7 @@ class App:
                 "certs": i["certs"], "targets": i["targets"], "app_ids": i["app_ids"], "jit_apps": i["jit_apps"],
                 "sources": i["sources"], "suggested": sources.suggested(i["sources"]), "catalog": i["catalog"],
                 "refreshing": i["refreshing"], "updates": sources_updates(i["catalog"], entries),
+                "tracks": {e.bundle_id: tracks(i["catalog"], e) for e in entries},
                 "installed": [e.json() for e in entries], "downloads": downloads,
                 "settings": state.settings(), "options": self.install_options().json(),
                 "anisette": anisette.chosen() or "", "anisette_servers": anisette.SERVERS,
@@ -1141,6 +1180,119 @@ class App:
         if not failed:
             return "Refreshed %s." % (", ".join(done) if done else "nothing")
         raise Failure("Refreshed %d of %d. %s" % (len(done), len(done) + len(failed), " ".join(failed)))
+
+    # --- Updates (BariStore's My Apps › Updates) ------------------------------------------------------
+
+    def updates(self):
+        with self.lock:
+            listed = list(self.i["catalog"])
+        return sources_updates(listed, install.installed())
+
+    def update_app(self, bundle_id):
+        """Installs the version its source offers over the app, keeping its App
+        ID, its data and its options."""
+        session = self.device_for_tool()
+        apple = self.apple()
+        team = self.team(apple)
+        ctx = self.context(apple, team)
+        return self._update_one(session, ctx, install.shared(ctx), bundle_id)
+
+    def update_all(self):
+        """Every update in one task: the iPhone, the Apple ID and what Apple
+        says for all of them are asked for once."""
+        listed = self.updates()
+        if not listed:
+            return "No updates."
+        session = self.device_for_tool()
+        apple = self.apple()
+        team = self.team(apple)
+        ctx = self.context(apple, team)
+        sh = install.shared(ctx)
+        failed = []
+        for n, u in enumerate(listed):
+            with self.lock:
+                if self.i["task"]:
+                    self.i["task"]["title"] = "Updating %d of %d" % (n + 1, len(listed))
+            try:
+                self._update_one(session, ctx, sh, u["bundle_id"])
+            except Cancelled:
+                raise
+            except Exception as err:
+                log("update: %s: %s" % (u["name"], err))
+                failed.append("%s: %s" % (u["name"], words(err)))
+        if failed:
+            raise Failure("Updated %d of %d. %s" % (len(listed) - len(failed), len(listed), " ".join(failed)))
+        return "%d app%s updated." % (len(listed), "" if len(listed) == 1 else "s")
+
+    def _update_one(self, session, ctx, sh, bundle_id):
+        entries = install.installed()
+        e = next((x for x in entries if x.bundle_id == bundle_id), None)
+        if e is None:
+            raise Failure("siboot X didn't install this app.")
+        with self.lock:
+            listed = list(self.i["catalog"])
+        o = offer(listed, e)
+        if o is None:
+            raise Failure("Its source no longer offers %s." % e.name)
+        a, _, v = o
+        d = catalog.downloads_dir()
+        os.makedirs(d, exist_ok=True)
+        dest = os.path.join(d, "Custom (%s).ipa" % e.original_id.replace("/", "-"))
+        part = dest[:-len(".ipa")] + ".part"
+        self.status("Downloading %s %s" % (e.name, v["version"]))
+        _, sha = catalog.fetch(v["url"], part, lambda done, total: self.progress(
+            "Downloading %d of %d MB" % (done // 1000000, max(total, done) // 1000000), done * 100 // max(total, 1)))
+        if v.get("sha256") and v["sha256"].lower() != sha:
+            os.remove(part)
+            raise Failure("The download of %s doesn't match its source's checksum." % e.name)
+        if not catalog.is_zip(part):
+            os.remove(part)
+            raise Failure("What %s's source sent isn't an IPA." % e.name)
+        os.replace(part, dest)
+        catalog.keep_info(dest, {"build": catalog.CUSTOM, "channel": catalog.STABLE, "version": v["version"],
+                                 "key": "", "size": os.path.getsize(dest), "sha256": sha, "name": e.name})
+        old = e.ipa
+        opts = install.Options.of(e.options.json())
+        opts.app_id = e.bundle_id       # over itself: its App ID and data stay
+        try:
+            prepared = install.sign(ctx, sh, dest, catalog.from_key(e.build), flow.load_record(), opts)
+        except (install.InstallError, portal_mod.PortalError, bundle.BundleError, p12.P12Error) as err:
+            raise sign_failure(err)
+        install.install(session, prepared, lambda stage, pct: self.progress("%s %d%%" % (stage, pct), pct))
+        e.ipa, e.version, e.source_url = dest, prepared.version or v["version"], v["url"]
+        e.cert_serial, e.expires = prepared.cert_serial, prepared.expires
+        e.origin = e.origin or v.get("source_url") or ""
+        e.store_key = e.store_key or a["key"]
+        install.remember(e)
+        if old and os.path.abspath(old) != os.path.abspath(dest) and \
+                not any(x.bundle_id != e.bundle_id and x.ipa == old for x in install.installed()):
+            for f in (old, old[:-len(".ipa")] + ".json" if old.endswith(".ipa") else ""):
+                try:
+                    os.remove(f)
+                except OSError:
+                    pass
+        with self.lock:
+            self.i["apps"] = None
+        return "%s is updated to %s." % (e.name, v["version"])
+
+    def set_channel(self, bundle_id, channel):
+        """My Apps › an app › Updates: which of its source's tracks it follows
+        ("" is the stable one)."""
+        entries = install.installed()
+        e = next((x for x in entries if x.bundle_id == bundle_id), None)
+        if e is None:
+            raise Failure("siboot X didn't install this app.")
+        with self.lock:
+            listed = list(self.i["catalog"])
+        if channel not in tracks(listed, e):
+            raise Failure("Its source doesn't offer that track.")
+        e.channel = channel
+        if not e.origin:
+            a = next((x for x in listed if x["bundle_id"] == e.original_id), None)
+            v = next((v for v in a["versions"] if (v["channel"] or "") == channel), None) if a else None
+            if v:
+                e.origin, e.store_key = v["source_url"], a["key"]
+        install.save(entries)
 
     # --- Install options and an app's own (BariStore's) ---------------------------------------------
 

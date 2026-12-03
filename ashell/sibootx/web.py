@@ -529,6 +529,14 @@ def action(app, r, web):
             return {"ok": ashell.copy(_s(r, "text"))}
         if a == "save_file":
             return {"ok": True, "message": save_file(_s(r, "name"), _s(r, "data"))}
+        if a == "update_app":
+            bid, title = _s(r, "bundle_id"), _s(r, "name")
+            return task("apps", "Updating %s" % title, lambda x: x.update_app(bid))
+        if a == "update_all":
+            return task("apps", "Updating", lambda x: x.update_all())
+        if a == "set_channel":
+            app.set_channel(_s(r, "bundle_id"), _s(r, "channel"))
+            return ok
         if a == "install_options":
             app.set_install_options(r.get("options"))
             return ok

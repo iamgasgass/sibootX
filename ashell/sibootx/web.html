@@ -1123,7 +1123,7 @@ function render() {
   } else if (r === 'myapps') {
     fill('top', 'top', topBar);
     fill('header', J(myApps()), myAppsHeader);
-    fill('body', J([S.task, S.run.running, S.device.paired, S.apps, S.installed, S.catalog.length, ui.appOpen, busy()]), myAppsBody);
+    fill('body', J([S.task, S.run.running, S.device.paired, S.apps, S.installed, S.catalog.length, S.updates, S.tracks, ui.appOpen, busy()]), myAppsBody);
   } else if (r === 'tools') {
     fill('top', 'top', topBar);
     fill('title', 'title', () => h('h1', {class: 'page-title'}, 'Tools'));
@@ -1556,6 +1556,27 @@ function myAppIcon(a) {
   return remoteIcon(c && c.icon);
 }
 
+/** Updates the sources offer for apps siboot X installed (BariStore's My Apps › Updates): each installed over
+ *  itself, its App ID, data and options kept. */
+function updatesCard() {
+  if (!S.updates.length) return null;
+  return card(sectionTitle('refresh', 'Updates', S.updates.length > 1 &&
+      secondary('Update all', () => act('update_all'), {small: true, disabled: busy()})),
+    h('div', {class: 'rows'}, S.updates.map(u => h('div', {class: 'row', 'data-k': u.bundle_id}, remoteIcon(u.icon),
+      h('div', {class: 'grow text'}, h('div', {class: 'strong ellipsis'}, u.name),
+        h('div', {class: 'meta'}, (u.from ? u.from + ' → ' : '') + u.version + (u.channel ? ' · ' + cap(u.channel) : ''))),
+      secondary('Update', () => act('update_app', {bundle_id: u.bundle_id, name: u.name}), {small: true, disabled: busy()})))));
+}
+/** My Apps › an app › Updates: the track it follows, when its source offers more than one (BariStore's beta). */
+function trackPick(k) {
+  const list = (S.tracks || {})[k.bundle_id] || [];
+  if (list.length < 2) return null;
+  return h('div', null, h('div', {class: 'subhead'}, 'Updates'),
+    segmented(list.map(t => [t, t ? cap(t) : 'Stable']), k.channel || '', t => {
+      k.channel = t; render(); act('set_channel', {bundle_id: k.bundle_id, channel: t});
+    }));
+}
+
 function myAppsBody() {
   const mine = myApps();
   const lasts = meta(S.account.free === false ? 'Apps on a paid team last a year.'
@@ -1598,10 +1619,12 @@ function myAppsBody() {
           {small: true, disabled: busy()}),
         o.icon && secondary('App’s own icon', () => change({icon: ''}), {small: true, disabled: busy()}),
         secondary('Sign again', () => act('sign_again', {bundle_id: a.bundle_id, name: a.name}), {small: true, icon: 'refresh', disabled: busy()})),
+      trackPick(k),
       meta([o.remove_extensions && 'Extensions removed', o.app_id && 'App ID ' + o.app_id, o.copy].filter(Boolean).join(' · ')));
   };
   return [
     taskBox('apps'),
+    updatesCard(),
     card(h('div', {class: 'btns'},
         primary(mine.length > 1 ? 'Refresh all' : 'Refresh', () => act('refresh'), {icon: 'refresh', disabled: busy()}),
         secondary('Reload', () => act('apps'), {disabled: busy()})),
@@ -1833,9 +1856,8 @@ function sourcesBody() {
     icon('chevron', 'muted'));
   return [
     taskBox('install'),
-    S.updates.length > 0 && card(sectionTitle('refresh', 'Updates'), h('div', {class: 'rows'}, S.updates.map(u => h('div', {class: 'row', 'data-k': u.bundle_id},
-      h('div', {class: 'grow text'}, h('div', {class: 'strong'}, u.name), h('div', {class: 'meta'}, 'Version ' + u.version)),
-      secondary('Get', () => act('source_get', {key: u.key, index: 0}), {small: true, disabled: busy()}))))),
+    taskBox('apps'),
+    updatesCard(),
     card(sectionTitle('list', 'Apps', S.refreshing && spinner()),
       S.catalog.length ? h('div', {class: 'rows'}, S.catalog.map(appRow))
                        : meta(S.refreshing ? 'Loading sources…' : 'No apps yet.')),
