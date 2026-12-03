@@ -1,0 +1,218 @@
+//! Signing with a certificate of the user's own instead of an Apple ID
+//! (BariStore's "Use an enterprise certificate"): a .p12 (its key) and the
+//! .mobileprovision made for it, usually an enterprise (in-house) profile for
+//! every device and every App ID of the team (`TEAM.*`). Nothing is asked of
+//! Apple: the profile gives the team, the entitlements and how long the apps
+//! last, so there's nothing to refresh until it expires. Kept in
+//! ~/.sibootx/enterprise/, readable by siboot X only (a-Shell's
+//! enterprise.py).
+
+use plist::{Dictionary, Value};
+use rsa::pkcs8::{DecodePrivateKey, DecodePublicKey, EncodePrivateKey};
+use rsa::{RsaPrivateKey, RsaPublicKey};
+use serde_json::{json, Value as Json};
+
+use crate::{der, logf, state};
+
+const DIR: &str = "enterprise";
+
+pub struct Enterprise {
+    pub cert_der: Vec<u8>,
+    pub key: RsaPrivateKey,
+    pub profile: Vec<u8>,
+    pub plist: Dictionary,
+    pub team: String,
+    pub team_name: String,
+    /// The profile's end (unix seconds; 0 unknown).
+    pub expires: u64,
+    pub entitlements: Dictionary,
+    /// What the profile is for, after the team: "*", "prefix.*" or one App ID.
+    pub app_id: String,
+    pub name: String,
+    pub serial: String,
+    not_after: u64,
+}
+
+fn unix(v: Option<&Value>) -> u64 {
+    match v {
+        Some(Value::Date(d)) => std::time::SystemTime::from(*d).duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs()).unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn path(name: &str) -> std::path::PathBuf {
+    state::path(DIR).join(name)
+}
+
+impl Enterprise {
+    fn new(cert_der: Vec<u8>, key: RsaPrivateKey, profile: Vec<u8>) -> Result<Enterprise, String> {
+        let plist = crate::sign::bundle::profile_plist(&profile)?;
+        let team = plist.get("TeamIdentifier").and_then(Value::as_array).and_then(|t| t.first())
+            .and_then(Value::as_string).unwrap_or("").to_string();
+        let team_name = plist.get("TeamName").and_then(Value::as_string).map(str::to_string).unwrap_or_else(|| team.clone());
+        let expires = unix(plist.get("ExpirationDate"));
+        let entitlements = plist.get("Entitlements").and_then(Value::as_dictionary).cloned().unwrap_or_default();
+        let prefix = format!("{team}.");
+        let app_id = entitlements.get("application-identifier").and_then(Value::as_string)
+            .and_then(|a| a.strip_prefix(prefix.as_str())).unwrap_or("*").to_string();
+        let info = der::cert_info(&cert_der)?;
+        let name = der::name_value(info.subject, "2.5.4.3").unwrap_or_else(|| "certificate".into());
+        let serial = hex::encode(info.serial);
+        let not_after = info.not_after;
+        Ok(Enterprise { cert_der, key, profile, plist, team, team_name, expires, entitlements, app_id, name, serial, not_after })
+    }
+
+    /// A profile for one App ID (not `TEAM.*` or `TEAM.prefix.*`): every app
+    /// is signed with that App ID's application-identifier, as Feather and
+    /// zsign sign, each under an identifier of its own (iOS tells apps apart
+    /// by CFBundleIdentifier, so they stay side by side; BariStore 1.3.3).
+    pub fn one_app(&self) -> bool {
+        !self.app_id.ends_with('*')
+    }
+
+    /// When the apps it signs stop opening: the profile's end, or the
+    /// certificate's when that comes first (unix seconds; 0 unknown).
+    pub fn until(&self) -> u64 {
+        if self.expires == 0 {
+            return 0;
+        }
+        [self.expires, self.not_after].into_iter().filter(|x| *x > 0).min().unwrap_or(0)
+    }
+
+    pub fn json(&self) -> Json {
+        json!({"name": self.name, "team": self.team, "team_name": self.team_name, "app_id": self.app_id,
+               "expires": self.until(), "one_app": self.one_app()})
+    }
+}
+
+/// The certificate and profile in use, or None (an Apple ID signs).
+pub fn load() -> Option<Enterprise> {
+    let cert = std::fs::read(path("cert.der")).ok()?;
+    let key = RsaPrivateKey::from_pkcs8_der(&std::fs::read(path("key.der")).ok()?).ok()?;
+    let profile = std::fs::read(path("profile.mobileprovision")).ok()?;
+    Enterprise::new(cert, key, profile).ok()
+}
+
+/// The certificate in the profile made for `key` (the profile lists the
+/// certificates it was made for, so the .p12's own certificate bag, which
+/// may be encrypted the old way, needn't be read).
+fn certificate_for(plist: &Dictionary, key: &RsaPrivateKey) -> Option<Vec<u8>> {
+    let public = key.to_public_key();
+    plist.get("DeveloperCertificates")?.as_array()?.iter().filter_map(Value::as_data).find(|c| {
+        der::cert_info(c).ok().and_then(|i| RsaPublicKey::from_public_key_der(i.spki).ok()).as_ref() == Some(&public)
+    }).map(<[u8]>::to_vec)
+}
+
+/// Checks the .p12 and the profile belong together, aren't expired and
+/// cover this iPhone, then keeps them; the Enterprise.
+pub fn save(p12: &[u8], password: &str, profile: &[u8], udid: &str) -> Result<Enterprise, String> {
+    let key = crate::sign::p12::key(p12, password)
+        .map_err(|e| format!("The .p12 doesn't open with that password ({e})."))?;
+    let plist = crate::sign::bundle::profile_plist(profile)
+        .map_err(|e| format!("That isn't a provisioning profile ({e})."))?;
+    let cert = certificate_for(&plist, &key).ok_or("The profile wasn't made for this certificate.")?;
+    let ent = Enterprise::new(cert, key, profile.to_vec()).map_err(|e| format!("That isn't a provisioning profile ({e})."))?;
+    let now = crate::install::now();
+    if ent.expires != 0 && ent.expires < now {
+        return Err("The profile has expired.".into());
+    }
+    if ent.not_after != 0 && ent.not_after < now {
+        return Err("The certificate has expired.".into());
+    }
+    let all = ent.plist.get("ProvisionsAllDevices").and_then(Value::as_boolean) == Some(true);
+    let listed = ent.plist.get("ProvisionedDevices").and_then(Value::as_array)
+        .is_some_and(|d| d.iter().any(|x| x.as_string() == Some(udid)));
+    if !all && !listed {
+        return Err("The profile doesn't include this iPhone.".into());
+    }
+    if ent.team.is_empty() {
+        return Err("The profile names no team.".into());
+    }
+    crate::rootshell::files::make_dirs(&state::path(DIR)).map_err(|e| e.to_string())?;
+    let key_der = ent.key.to_pkcs8_der().map_err(|e| e.to_string())?;
+    for (name, data) in [("cert.der", &ent.cert_der[..]), ("key.der", key_der.as_bytes()), ("profile.mobileprovision", profile)] {
+        state::write_private(&path(name), data).map_err(|e| format!("Couldn't keep the certificate ({e})."))?;
+    }
+    logf!("enterprise: {} (team {}, App ID {}) in use", ent.name, ent.team, ent.app_id);
+    Ok(ent)
+}
+
+pub fn forget() {
+    state::remove_tree(&state::path(DIR));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A profile made for the test certificate (sign/p12.rs's), for every
+    /// device of team T1, saved and read back.
+    #[test]
+    fn a_p12_and_its_profile() {
+        let _home = state::test_home();
+        let dir = state::scratch("enterprise-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (key_path, cert_path) = (dir.join("k.pem"), dir.join("c.der"));
+        let made = std::process::Command::new("openssl")
+            .args(["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=Team One Distribution", "-days", "1",
+                   "-outform", "DER", "-keyout", key_path.to_str().unwrap(), "-out", cert_path.to_str().unwrap()])
+            .output().unwrap().status.success();
+        assert!(made);
+        let key = RsaPrivateKey::from_pkcs8_pem(&std::fs::read_to_string(&key_path).unwrap()).unwrap();
+        let cert = std::fs::read(&cert_path).unwrap();
+        let p12 = crate::sign::p12::pkcs12(&cert, &key, "pw", "test").unwrap();
+        let profile = |devices: Option<&str>, app_id: &str, certs: Vec<Vec<u8>>| {
+            let mut d = Dictionary::new();
+            d.insert("TeamIdentifier".into(), Value::Array(vec![Value::String("T1".into())]));
+            d.insert("TeamName".into(), Value::String("Team One".into()));
+            let mut ents = Dictionary::new();
+            ents.insert("application-identifier".into(), Value::String(format!("T1.{app_id}")));
+            d.insert("Entitlements".into(), Value::Dictionary(ents));
+            d.insert("DeveloperCertificates".into(), Value::Array(certs.into_iter().map(Value::Data).collect()));
+            match devices {
+                Some(u) => d.insert("ProvisionedDevices".into(), Value::Array(vec![Value::String(u.into())])),
+                None => d.insert("ProvisionsAllDevices".into(), Value::Boolean(true)),
+            };
+            let mut xml = b"\x30\x80junk".to_vec();       // a profile is a CMS message around its plist
+            plist::to_writer_xml(&mut xml, &Value::Dictionary(d)).unwrap();
+            xml.extend_from_slice(b"\x00\x00");
+            xml
+        };
+        assert_eq!(save(&p12, "nope", &profile(None, "*", vec![cert.clone()]), "U").err().unwrap_or_default()
+                       .starts_with("The .p12 doesn't open"), true);
+        assert_eq!(save(&p12, "pw", &profile(None, "*", vec![]), "U").err().as_deref(),
+                   Some("The profile wasn't made for this certificate."));
+        assert_eq!(save(&p12, "pw", &profile(Some("OTHER"), "*", vec![cert.clone()]), "U").err().as_deref(),
+                   Some("The profile doesn't include this iPhone."));
+        let ent = save(&p12, "pw", &profile(Some("U"), "com.one.app", vec![cert.clone()]), "U").unwrap();
+        assert!(ent.one_app() && ent.team == "T1" && ent.team_name == "Team One");
+        let back = load().unwrap();
+        assert_eq!((back.app_id.as_str(), back.serial.as_str()), ("com.one.app", ent.serial.as_str()));
+        // Signing: a profile for one App ID keeps each app's own identifier; one for `TEAM.prefix.*` puts
+        // them under the prefix.
+        use crate::sign::bundle::tests::{info, zipped_as};
+        use crate::sign::codesign::tests::macho;
+        let ipa = zipped_as("enterprise.ipa", &[
+            ("Payload/D.app/Info.plist", info("com.demo", "D", &[]), 0o644),
+            ("Payload/D.app/D", macho(0x8000), 0o755),
+            ("Payload/D.app/PlugIns/W.appex/Info.plist", info("com.demo.widget", "W", &[]), 0o644),
+            ("Payload/D.app/PlugIns/W.appex/W", macho(0x8000), 0o755),
+        ]);
+        let opts = crate::install::Options { increased_memory: true, ..Default::default() };
+        let quiet = |_: String| {};
+        let quiet2 = |_: String, _: u32| {};
+        let p = crate::install::sign_enterprise(&back, &ipa, None, &opts, &quiet, &quiet2).unwrap();
+        assert_eq!((p.bundle_id.as_str(), p.original_id.as_str(), p.cert_serial.as_str()), ("com.demo.T1", "com.demo", ent.serial.as_str()));
+        let prefixed = save(&p12, "pw", &profile(None, "com.one.*", vec![cert.clone()]), "U").unwrap();
+        let p = crate::install::sign_enterprise(&prefixed, &ipa, None, &opts, &quiet, &quiet2).unwrap();
+        assert_eq!(p.bundle_id, "com.one.com.demo.T1");
+        let typed = crate::install::Options { app_id: "com.one.mine".into(), ..opts.clone() };
+        assert_eq!(crate::install::sign_enterprise(&prefixed, &ipa, None, &typed, &quiet, &quiet2).unwrap().bundle_id, "com.one.mine");
+        let _ = std::fs::remove_file(ipa);
+        forget();
+        assert!(load().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+}

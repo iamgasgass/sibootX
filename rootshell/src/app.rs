@@ -183,6 +183,8 @@ struct Inner {
     custom_source: Option<Json>,
     /// A newer siboot X published on the branch, once checked.
     self_update: Option<String>,
+    /// The enterprise certificate in use (Settings › Signing), as the page shows it.
+    enterprise: Option<Json>,
 }
 
 type Apple = (gsa::GrandSlam, gsa::Account);
@@ -242,6 +244,7 @@ impl App {
             }
             i.catalog = sources::cached_catalog();
             i.sources = sources::sources();
+            i.enterprise = crate::enterprise::load().map(|e| e.json());
             i.run.steps = steps_for(Build::ILoaderX);
             if let Some(stopped) = stopped_task() {
                 if stopped["tool"] == "install" {
@@ -306,6 +309,7 @@ impl App {
             "updates": updates,
             "tracks": tracks,
             "self_update": i.self_update,
+            "enterprise": i.enterprise,
             "installed": installed,
             "downloads": downloads,
             "anisette": anisette::chosen().unwrap_or_default(),
@@ -1008,10 +1012,21 @@ impl App {
         }
         self.set_step("connect", StepState::Done);
 
-        // 4 · Sign in to Apple ID.
+        // 4 · Sign in to Apple ID (not with an enterprise certificate: it
+        // and its profile sign without Apple).
         self.set_step("signin", StepState::Active);
-        let apple = self.apple().await.map_err(fail)?;
-        let team = self.team(&apple).await.map_err(fail)?;
+        let ent = crate::enterprise::load();
+        let signed_in = match &ent {
+            Some(e) => {
+                logf!("install: signing with the enterprise certificate {}", e.name);
+                None
+            }
+            None => {
+                let apple = self.apple().await.map_err(fail)?;
+                let team = self.team(&apple).await.map_err(fail)?;
+                Some((apple, team))
+            }
+        };
         self.set_step("signin", StepState::Done);
 
         // 5 · Download (done already when it came before LocalDevVPN).
@@ -1026,24 +1041,20 @@ impl App {
         // 6 · Sign the app.
         self.set_step("sign", StepState::Active);
         let record = flow::load_record();
-        let (udid, device_name) = {
-            let i = lock(&self.inner);
-            (i.device.udid.clone(), if i.device.name.is_empty() { "iPhone".to_string() } else { i.device.name.clone() })
+        let mut signer = match (ent, signed_in) {
+            (Some(e), _) => Signer::Enterprise(e),
+            (None, Some((apple, team))) => self.apple_signer(apple, team).await.map_err(|e| sign_failure(&e))?,
+            (None, None) => unreachable!(),
         };
-        let ask = self.asker();
-        let (app1, app2) = (self.clone(), self.clone());
-        let status = move |t: String| app1.status(t);
-        let progress = move |t: String, p: u32| app2.progress(t, p);
-        let ctx = install::Context {
-            portal: portal::Portal { gs: &apple.0, account: &apple.1 }, team: &team, udid: &udid,
-            device_name: &device_name, ask: ask.as_ref(), status: &status, progress: &progress,
-        };
-        let mut shared = install::shared(&ctx).await.map_err(|e| sign_failure(&e))?;
         let known = custom.as_ref().and_then(|c| c.recognized).or((build != Build::Custom).then_some(build));
         let opts = install_options(&lock(&self.inner).options);
         if let (Build::Custom, Some(c)) = (build, &custom) {
             let wanted = if opts.app_id.is_empty() { c.bundle_id.clone() } else { opts.app_id.clone() };
-            if let Some((new, left, next)) = install::app_id_cost(&shared, &wanted, &team) {
+            let cost = match &signer {
+                Signer::Apple { shared, team, .. } => install::app_id_cost(shared, &wanted, team),
+                Signer::Enterprise(_) => None,
+            };
+            if let Some((new, left, next)) = cost {
                 self.set_step("sign", StepState::Waiting);
                 let when = next.map(|e| format!(" Another frees up on {}.", day(e))).unwrap_or_default();
                 let message = format!("{} uses {new} of your {left} App IDs left this week.{when}", c.name);
@@ -1053,8 +1064,7 @@ impl App {
                 self.set_step("sign", StepState::Active);
             }
         }
-        let prepared = install::sign(&ctx, &mut shared, &ipa, known, record.as_ref(), &opts).await
-            .map_err(|e| sign_failure(&e))?;
+        let prepared = self.sign_with(&mut signer, &ipa, known, &opts).await.map_err(|e| sign_failure(&e))?;
         self.set_step("sign", StepState::Done);
 
         // 7 · Install.
@@ -1071,15 +1081,17 @@ impl App {
         self.status("Handing over the pairing");
         let mut notes = Vec::new();
         if let (Some(b), Some(record)) = (prepared.build, &record) {
-            let sign_in = if matches!(b, Build::ILoaderX | Build::SideStore | Build::LiveContainer | Build::Madeira) {
-                match self.sign_in_handoff(&apple, &team, &shared.cert).await {
-                    // iLoader X takes only the certificate, which needs no
-                    // anisette identity.
-                    None if b == Build::ILoaderX => certificate_only(&team.id, &shared.cert),
-                    other => other,
+            let sign_in = match &signer {
+                Signer::Apple { apple, team, shared, .. }
+                        if matches!(b, Build::ILoaderX | Build::SideStore | Build::LiveContainer | Build::Madeira) => {
+                    match self.sign_in_handoff(apple, team, &shared.cert).await {
+                        // iLoader X takes only the certificate, which needs no
+                        // anisette identity.
+                        None if b == Build::ILoaderX => certificate_only(&team.id, &shared.cert),
+                        other => other,
+                    }
                 }
-            } else {
-                None
+                _ => None,
             };
             let signed = handoff::Signed { main_executable: &prepared.executable,
                                            sidestore_executable: prepared.sidestore_executable.as_deref(),
@@ -1102,7 +1114,7 @@ impl App {
         } else {
             ipa
         };
-        let first = install::installed().iter().all(|e| e.team != team.id);
+        let first = install::installed().iter().all(|e| e.team != signer.team());
         let source = if build == Build::Custom { lock(&self.inner).custom_source.clone().unwrap_or_default() } else { Json::Null };
         let field = |k: &str| source[k].as_str().unwrap_or("").to_string();
         let channel = serde_json::to_value(choice.channel).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
@@ -1113,7 +1125,7 @@ impl App {
             bundle_id: prepared.bundle_id.clone(), original_id: prepared.original_id.clone(), name: prepared.name.clone(),
             version: prepared.version.clone(), build: prepared.build.map(|b| b.key().to_string()).unwrap_or_default(),
             channel: if field("channel").is_empty() { channel } else { field("channel") },
-            ipa: ipa.to_string_lossy().into_owned(), team: team.id.clone(), cert_serial: prepared.cert_serial.clone(),
+            ipa: ipa.to_string_lossy().into_owned(), team: signer.team().to_string(), cert_serial: prepared.cert_serial.clone(),
             expires: prepared.expires, installed_at: install::now(),
             jit_requests: prepared.requests.clone(), jit_read: true,
             source_url: field("url"), origin: field("origin"), store_key: field("key"), options: opts.clone(),
@@ -1129,8 +1141,8 @@ impl App {
             logf!("install: {} {} installed as {}", build.name(), r.version, prepared.bundle_id);
         }
         let lc_certificate = (prepared.build == Some(Build::LiveContainer) || prepared.original_id == "com.kdt.livecontainer")
-            .then(|| crate::sign::p12::pkcs12(&shared.cert.der, &shared.cert.key, &shared.cert.machine_id, "siboot X").ok())
-            .flatten().map(|p12| livecontainer_certificate_url(&p12, &shared.cert.machine_id));
+            .then(|| signer.p12().map_err(|e| logf!("install: no certificate link for LiveContainer: {e}")).ok()).flatten()
+            .map(|(p12, password)| livecontainer_certificate_url(&p12, &password));
         Ok(Done {
             title: format!("{} is installed", prepared.name),
             notes,
@@ -1197,23 +1209,10 @@ impl App {
             return Err("siboot X didn't install this app, so it has no IPA to sign it again from.".into());
         }
         let session = self.device_for_tool().await?;
-        let apple = self.apple().await?;
-        let team = self.team(&apple).await?;
-        let (udid, device_name) = {
-            let i = lock(&self.inner);
-            (i.device.udid.clone(), i.device.name.clone())
-        };
-        let ask = self.asker();
-        let (app1, app2) = (self.clone(), self.clone());
-        let status = move |t: String| app1.status(t);
-        let progress = move |t: String, p: u32| app2.progress(t, p);
-        let ctx = install::Context { portal: portal::Portal { gs: &apple.0, account: &apple.1 }, team: &team, udid: &udid,
-                                     device_name: &device_name, ask: ask.as_ref(), status: &status, progress: &progress };
-        let mut shared = install::shared(&ctx).await?;
+        let mut signer = self.signer().await?;
         let on_device: Vec<String> = services::installed_apps(&session).await.unwrap_or_default().iter()
             .map(|a| text(a, "CFBundleIdentifier")).collect();
-        let (mut done, mut failed) = (Vec::new(), Vec::new());
-        let record = flow::load_record();
+        let (mut done, mut failed, mut moved) = (Vec::new(), Vec::new(), Vec::new());
         for mut entry in list {
             if !on_device.is_empty() && !on_device.contains(&entry.bundle_id) {
                 logf!("refresh: {} is gone from the iPhone; forgetting it", entry.bundle_id);
@@ -1222,52 +1221,92 @@ impl App {
                 install::save(&kept);
                 continue;
             }
+            if let Signer::Enterprise(ent) = &signer {
+                if entry.cert_serial == ent.serial {
+                    continue;       // signed with it already: nothing to renew before the profile ends
+                }
+            }
             self.status(format!("Refreshing {}", entry.name));
-            let quick = install::refresh_profile(&ctx, &session, &shared, &entry).await;
+            let quick = match &signer {
+                Signer::Apple { .. } => self.refresh_quick(&signer, &session, &entry).await,
+                Signer::Enterprise(_) => Err("signed before the enterprise certificate".into()),
+            };
             let result = match quick {
-                Ok(expires) => Ok(expires),
+                Ok(expires) => {
+                    entry.expires = expires;
+                    let name = entry.name.clone();
+                    install::remember(entry);
+                    Ok(name)
+                }
                 Err(why) => {
                     logf!("refresh: {} needs signing again: {why}", entry.name);
                     let path = std::path::PathBuf::from(&entry.ipa);
                     if !path.is_file() {
                         Err(format!("{}: its IPA is gone; install it again from the Install tab", entry.name))
                     } else {
-                        let build = Build::from_key(&entry.build);
-                        match install::sign(&ctx, &mut shared, &path, build, record.as_ref(), &entry.options).await {
+                        let mut opts = entry.options.clone();
+                        if let Signer::Enterprise(ent) = &signer {
+                            if entry.team == ent.team {
+                                opts.app_id = entry.bundle_id.clone();
+                            } else {
+                                // Signed by another team (an Apple ID's): iOS refuses it under the same
+                                // identifier with another application-identifier, so it's installed anew beside
+                                // that copy (BariStore 1.3.3).
+                                moved.push(entry.name.clone());
+                            }
+                        }
+                        match self.sign_with(&mut signer, &path, Build::from_key(&entry.build), &opts).await {
                             Ok(prepared) => {
                                 let app = self.clone();
                                 install::install(&session, &prepared, &move |stage, pct| {
                                     app.progress(format!("{stage} {pct}%"), pct);
                                 }).await.map(|()| {
-                                    entry.cert_serial = prepared.cert_serial.clone();
-                                    entry.jit_requests = prepared.requests.clone();
-                                    entry.jit_read = true;
-                                    prepared.expires
+                                    let name = entry.name.clone();
+                                    resigned(entry, &prepared, signer.team());
+                                    name
                                 })
                             }
-                            Err(e) => Err(e),
+                            Err(e) => Err(format!("{}: {}", entry.name, sign_failure(&e).0)),
                         }
                     }
                 }
             };
             match result {
-                Ok(expires) => {
-                    entry.expires = expires;
-                    done.push(entry.name.clone());
-                    install::remember(entry);
-                }
-                Err(e) => failed.push(format!("{}: {e}", entry.name)),
+                Ok(name) => done.push(name),
+                Err(e) => failed.push(e),
             }
         }
         // Read again, so the list shows the new days.
         if self.load_apps().await.is_err() {
             lock(&self.inner).apps = None;
         }
-        if failed.is_empty() {
-            Ok(format!("Refreshed {}.", if done.is_empty() { "nothing".into() } else { done.join(", ") }))
-        } else {
-            Err(format!("Refreshed {} of {}. {}", done.len(), done.len() + failed.len(), failed.join(" ")))
+        if !failed.is_empty() {
+            return Err(format!("Refreshed {} of {}. {}", done.len(), done.len() + failed.len(), failed.join(" ")));
         }
+        let old = match moved.len() {
+            0 => String::new(),
+            1 => format!(" Delete the old copy of {}.", moved[0]),
+            _ => format!(" Delete the old copies of {}.", moved.join(", ")),
+        };
+        if let (Signer::Enterprise(ent), true) = (&signer, done.is_empty()) {
+            return Ok(if ent.until() > 0 { format!("Every app is signed with the enterprise certificate, until {}.", day(ent.until())) }
+                      else { "Every app is signed with the enterprise certificate.".into() });
+        }
+        Ok(format!("Refreshed {}.{old}", if done.is_empty() { "nothing".into() } else { done.join(", ") }))
+    }
+
+    /// A new profile for an app signed with the certificate the Apple ID
+    /// signs with: no IPA needed.
+    async fn refresh_quick(&self, signer: &Signer, session: &Session, entry: &Installed) -> Result<u64, String> {
+        let Signer::Apple { apple, team, udid, device_name, ask, shared } = signer else {
+            return Err("not an Apple ID's".into());
+        };
+        let (app1, app2) = (self.clone(), self.clone());
+        let status = move |t: String| app1.status(t);
+        let progress = move |t: String, p: u32| app2.progress(t, p);
+        let ctx = install::Context { portal: portal::Portal { gs: &apple.0, account: &apple.1 }, team, udid, device_name,
+                                     ask: ask.as_ref(), status: &status, progress: &progress };
+        install::refresh_profile(&ctx, session, shared, entry).await
     }
 
     pub async fn delete_app(&self, bundle_id: &str) -> Result<String, String> {
@@ -1722,39 +1761,25 @@ impl App {
     /// has, with its options, and installed over itself: its data and App
     /// ID stay.
     pub async fn sign_again(&self, bundle_id: &str) -> Result<String, String> {
-        let mut e = install::installed().into_iter().find(|x| x.bundle_id == bundle_id)
+        let e = install::installed().into_iter().find(|x| x.bundle_id == bundle_id)
             .ok_or("siboot X didn't install this app.")?;
         let path = std::path::PathBuf::from(&e.ipa);
         if !path.is_file() {
             return Err("siboot X no longer has this app's IPA. The change is kept for its next update.".into());
         }
         let session = self.device_for_tool().await?;
-        let apple = self.apple().await?;
-        let team = self.team(&apple).await?;
-        let (udid, device_name) = {
-            let i = lock(&self.inner);
-            (i.device.udid.clone(), i.device.name.clone())
-        };
-        let ask = self.asker();
-        let (app1, app2) = (self.clone(), self.clone());
-        let status = move |t: String| app1.status(t);
-        let progress = move |t: String, p: u32| app2.progress(t, p);
-        let ctx = install::Context { portal: portal::Portal { gs: &apple.0, account: &apple.1 }, team: &team, udid: &udid,
-                                     device_name: &device_name, ask: ask.as_ref(), status: &status, progress: &progress };
-        let mut shared = install::shared(&ctx).await?;
-        // Over itself: under the App ID it has, whatever it was installed under.
+        let mut signer = self.signer().await?;
+        // Over itself: under the App ID it has, whatever it was installed under; with an enterprise
+        // certificate, an app another team signed is installed anew beside it (BariStore 1.3.3).
+        let moved = matches!(&signer, Signer::Enterprise(ent) if e.team != ent.team);
         let mut opts = e.options.clone();
-        opts.app_id = e.bundle_id.clone();
-        let prepared = install::sign(&ctx, &mut shared, &path, Build::from_key(&e.build), flow::load_record().as_ref(), &opts)
-            .await.map_err(|err| sign_failure(&err).0)?;
+        opts.app_id = if moved { String::new() } else { e.bundle_id.clone() };
+        let prepared = self.sign_with(&mut signer, &path, Build::from_key(&e.build), &opts).await
+            .map_err(|err| sign_failure(&err).0)?;
         let app = self.clone();
         install::install(&session, &prepared, &move |stage, pct| app.progress(format!("{stage} {pct}%"), pct)).await?;
-        e.cert_serial = prepared.cert_serial.clone();
-        e.expires = prepared.expires;
-        e.jit_requests = prepared.requests.clone();
-        e.jit_read = true;
         let (name, memory_wanted) = (e.name.clone(), e.options.increased_memory);
-        install::remember(e);
+        resigned(e, &prepared, signer.team());
         if self.load_apps().await.is_err() {
             lock(&self.inner).apps = None;
         }
@@ -1763,7 +1788,7 @@ impl App {
         } else {
             ""
         };
-        Ok(format!("{name} is signed again.{memory}"))
+        Ok(format!("{name} is signed again.{}{memory}", if moved { " Delete its old copy." } else { "" }))
     }
 
     /// A picture the page sent as an app's icon (square PNG, 512 px): its
@@ -2080,6 +2105,134 @@ fn day(unix: u64) -> String {
     format!("{y}-{m:02}-{d:02}")
 }
 
+/// How apps are signed now: the Apple ID, with what Apple has for it read
+/// once for every app a task signs, or the enterprise certificate, which
+/// asks Apple nothing (BariStore's).
+enum Signer {
+    Apple { apple: Arc<Apple>, team: portal::Team, udid: String, device_name: String, ask: Box<install::Asker>,
+            shared: install::Shared },
+    Enterprise(crate::enterprise::Enterprise),
+}
+
+impl Signer {
+    fn team(&self) -> &str {
+        match self {
+            Signer::Apple { team, .. } => &team.id,
+            Signer::Enterprise(e) => &e.team,
+        }
+    }
+
+    /// The certificate it signs with, as a .p12, and its password (for
+    /// LiveContainer).
+    fn p12(&self) -> Result<(Vec<u8>, String), String> {
+        match self {
+            Signer::Apple { shared, .. } => {
+                let c = &shared.cert;
+                Ok((crate::sign::p12::pkcs12(&c.der, &c.key, &c.machine_id, "siboot X")?, c.machine_id.clone()))
+            }
+            Signer::Enterprise(e) => {
+                let password = hex::encode(rand::random::<[u8; 8]>());
+                Ok((crate::sign::p12::pkcs12(&e.cert_der, &e.key, &password, "siboot X")?, password))
+            }
+        }
+    }
+}
+
+/// Keeps what signing `entry` again gave: its certificate, its end, and
+/// (with an enterprise certificate, whose profile can give it another) its
+/// identifier and team, in place of the record it had.
+fn resigned(mut entry: Installed, prepared: &install::Prepared, team: &str) {
+    let old = entry.bundle_id.clone();
+    entry.cert_serial = prepared.cert_serial.clone();
+    entry.expires = prepared.expires;
+    entry.bundle_id = prepared.bundle_id.clone();
+    entry.team = team.to_string();
+    entry.jit_requests = prepared.requests.clone();
+    entry.jit_read = true;
+    let mut list = install::installed();
+    list.retain(|e| e.bundle_id != old && e.bundle_id != entry.bundle_id);
+    list.push(entry);
+    install::save(&list);
+}
+
+impl App {
+    /// The Apple ID's signer: the certificate, this iPhone registered and
+    /// the team's App IDs, asked once.
+    async fn apple_signer(&self, apple: Arc<Apple>, team: portal::Team) -> Result<Signer, String> {
+        let (udid, device_name) = {
+            let i = lock(&self.inner);
+            (i.device.udid.clone(), if i.device.name.is_empty() { "iPhone".to_string() } else { i.device.name.clone() })
+        };
+        let ask = self.asker();
+        let (app1, app2) = (self.clone(), self.clone());
+        let status = move |t: String| app1.status(t);
+        let progress = move |t: String, p: u32| app2.progress(t, p);
+        let shared = {
+            let ctx = install::Context { portal: portal::Portal { gs: &apple.0, account: &apple.1 }, team: &team, udid: &udid,
+                                         device_name: &device_name, ask: ask.as_ref(), status: &status, progress: &progress };
+            install::shared(&ctx).await?
+        };
+        Ok(Signer::Apple { apple, team, udid, device_name, ask, shared })
+    }
+
+    /// How apps are signed now: with the enterprise certificate when one is
+    /// in use, else the Apple ID signs in.
+    async fn signer(&self) -> Result<Signer, String> {
+        if let Some(ent) = crate::enterprise::load() {
+            return Ok(Signer::Enterprise(ent));
+        }
+        let apple = self.apple().await?;
+        let team = self.team(&apple).await?;
+        self.apple_signer(apple, team).await.map_err(|e| sign_failure(&e).0)
+    }
+
+    /// Signs an IPA for this iPhone with `signer`.
+    async fn sign_with(&self, signer: &mut Signer, path: &std::path::Path, build: Option<Build>, opts: &install::Options)
+                       -> Result<install::Prepared, String> {
+        let (app1, app2) = (self.clone(), self.clone());
+        let status = move |t: String| app1.status(t);
+        let progress = move |t: String, p: u32| app2.progress(t, p);
+        match signer {
+            Signer::Enterprise(ent) => {
+                rt::block_in_place(|| install::sign_enterprise(ent, path, build, opts, &status, &progress))
+            }
+            Signer::Apple { apple, team, udid, device_name, ask, shared } => {
+                let ctx = install::Context { portal: portal::Portal { gs: &apple.0, account: &apple.1 }, team, udid,
+                                             device_name, ask: ask.as_ref(), status: &status, progress: &progress };
+                install::sign(&ctx, shared, path, build, flow::load_record().as_ref(), opts).await
+            }
+        }
+    }
+
+    /// Settings › Signing › Use an enterprise certificate (BariStore's): a
+    /// .p12 and the profile made for it, checked and kept; installs,
+    /// refreshes and updates sign with them from now on, without the Apple ID.
+    pub fn use_enterprise(&self, p12_b64: &str, password: &str, profile_b64: &str) -> Result<String, String> {
+        use base64::Engine;
+        let udid = lock(&self.inner).device.udid.clone();
+        if udid.is_empty() {
+            return Err("Pair this iPhone first: the profile has to include it.".into());
+        }
+        let decode = |t: &str| base64::engine::general_purpose::STANDARD.decode(t.trim());
+        let (Ok(p12), Ok(profile)) = (decode(p12_b64), decode(profile_b64)) else {
+            return Err("The files weren't received whole.".into());
+        };
+        let ent = crate::enterprise::save(&p12, password, &profile, &udid)?;
+        lock(&self.inner).enterprise = Some(ent.json());
+        let until = if ent.until() > 0 { day(ent.until()) } else { "its profile ends".into() };
+        Ok(format!("{} signs your apps until {until}.", ent.team_name))
+    }
+
+    /// Back to the Apple ID: apps signed with the enterprise certificate keep
+    /// working until it ends, and are signed with the Apple ID at their next
+    /// refresh.
+    pub fn stop_enterprise(&self) {
+        crate::enterprise::forget();
+        lock(&self.inner).enterprise = None;
+        logf!("enterprise: no longer in use");
+    }
+}
+
 // --- Updates (BariStore's My Apps › Updates) and LiveContainer ------------------------------------------
 
 impl App {
@@ -2113,19 +2266,7 @@ impl App {
             }
         }
         let session = self.device_for_tool().await?;
-        let apple = self.apple().await?;
-        let team = self.team(&apple).await?;
-        let (udid, device_name) = {
-            let i = lock(&self.inner);
-            (i.device.udid.clone(), i.device.name.clone())
-        };
-        let ask = self.asker();
-        let (app1, app2) = (self.clone(), self.clone());
-        let status = move |t: String| app1.status(t);
-        let progress = move |t: String, p: u32| app2.progress(t, p);
-        let ctx = install::Context { portal: portal::Portal { gs: &apple.0, account: &apple.1 }, team: &team, udid: &udid,
-                                     device_name: &device_name, ask: ask.as_ref(), status: &status, progress: &progress };
-        let mut shared = install::shared(&ctx).await.map_err(|e| sign_failure(&e).0)?;
+        let mut signer = self.signer().await?;
         let (total, mut done, mut failed, mut last) = (ids.len(), 0, Vec::new(), String::new());
         for (n, id) in ids.iter().enumerate() {
             if total > 1 {
@@ -2133,7 +2274,7 @@ impl App {
                     t.title = format!("Updating {} of {total}", n + 1);
                 }
             }
-            match self.update_one(&ctx, &mut shared, &session, id).await {
+            match self.update_one(&mut signer, &session, id).await {
                 Ok(msg) => {
                     done += 1;
                     last = msg;
@@ -2153,8 +2294,7 @@ impl App {
         Ok(if total == 1 { last } else { format!("{total} apps updated.") })
     }
 
-    async fn update_one(&self, ctx: &install::Context<'_>, shared: &mut install::Shared, session: &Session, bundle_id: &str)
-                        -> Result<String, String> {
+    async fn update_one(&self, signer: &mut Signer, session: &Session, bundle_id: &str) -> Result<String, String> {
         let mut e = install::installed().into_iter().find(|x| x.bundle_id == bundle_id)
             .ok_or("siboot X didn't install this app.")?;
         let (a, v) = {
@@ -2181,11 +2321,12 @@ impl App {
         }
         let old = e.ipa.clone();
         let dest = catalog::keep_custom(&part, &e.original_id, &v.version);
-        // Over itself: its App ID and data stay.
+        // Over itself: its App ID and data stay (with an enterprise certificate, beside the copy another team signed).
+        let moved = matches!(&*signer, Signer::Enterprise(ent) if e.team != ent.team);
         let mut opts = e.options.clone();
-        opts.app_id = e.bundle_id.clone();
-        let prepared = install::sign(ctx, shared, &dest, Build::from_key(&e.build), flow::load_record().as_ref(), &opts)
-            .await.map_err(|err| sign_failure(&err).0)?;
+        opts.app_id = if moved { String::new() } else { e.bundle_id.clone() };
+        let prepared = self.sign_with(signer, &dest, Build::from_key(&e.build), &opts).await
+            .map_err(|err| sign_failure(&err).0)?;
         let app = self.clone();
         install::install(session, &prepared, &move |stage, pct| app.progress(format!("{stage} {pct}%"), pct)).await?;
         e.ipa = dest.to_string_lossy().into_owned();
@@ -2197,19 +2338,15 @@ impl App {
         if e.store_key.is_empty() {
             e.store_key = a.key.clone();
         }
-        e.cert_serial = prepared.cert_serial.clone();
-        e.expires = prepared.expires;
-        e.jit_requests = prepared.requests.clone();
-        e.jit_read = true;
         let name = e.name.clone();
         let kept_ipa = e.ipa.clone();
-        install::remember(e);
+        resigned(e, &prepared, signer.team());
         if !old.is_empty() && old != kept_ipa && !install::installed().iter().any(|x| x.ipa == old) {
             let old = std::path::PathBuf::from(old);
             let _ = std::fs::remove_file(old.with_extension("json"));
             let _ = std::fs::remove_file(old);
         }
-        Ok(format!("{name} is updated to {}.", v.version))
+        Ok(format!("{name} is updated to {}.{}", v.version, if moved { " Delete its old copy." } else { "" }))
     }
 
     /// My Apps › an app › Updates: which of its source's tracks it follows
@@ -2272,22 +2409,9 @@ impl App {
     /// JIT-less mode, from its livecontainer://certificate link, the way
     /// SideStore hands it over.
     pub async fn lc_certificate(&self) -> Result<String, String> {
-        let apple = self.apple().await?;
-        let team = self.team(&apple).await?;
-        let (udid, device_name) = {
-            let i = lock(&self.inner);
-            (i.device.udid.clone(), i.device.name.clone())
-        };
-        let ask = self.asker();
-        let (app1, app2) = (self.clone(), self.clone());
-        let status = move |t: String| app1.status(t);
-        let progress = move |t: String, p: u32| app2.progress(t, p);
-        let ctx = install::Context { portal: portal::Portal { gs: &apple.0, account: &apple.1 }, team: &team, udid: &udid,
-                                     device_name: &device_name, ask: ask.as_ref(), status: &status, progress: &progress };
-        let shared = install::shared(&ctx).await.map_err(|e| sign_failure(&e).0)?;
-        let p12 = crate::sign::p12::pkcs12(&shared.cert.der, &shared.cert.key, &shared.cert.machine_id, "siboot X")?;
+        let (p12, password) = self.signer().await?.p12()?;
         self.status("Opening LiveContainer");
-        self.open_link(&livecontainer_certificate_url(&p12, &shared.cert.machine_id));
+        self.open_link(&livecontainer_certificate_url(&p12, &password));
         logf!("livecontainer: given the certificate");
         Ok("Sent to LiveContainer: its Settings tab shows the certificate.".into())
     }

@@ -496,6 +496,100 @@ pub async fn sign(ctx: &Context<'_>, shared: &mut Shared, ipa_path: &Path, build
     })
 }
 
+/// `sign` for the enterprise certificate: the same reading and signing,
+/// every bundle with the one profile and its entitlements, nothing asked of
+/// Apple. A profile for `TEAM.*` takes siboot X's usual identifiers (the
+/// original with the team appended), one for `TEAM.prefix.*` the same under
+/// its prefix; one for a single App ID gives every bundle, extensions
+/// included, that App ID's application-identifier, each app under an
+/// identifier of its own, as Feather and zsign sign (BariStore 1.3.3).
+/// `opts.app_id` (typed, or an app's own when it's signed again over itself,
+/// its data kept) is used as it is when the profile covers it.
+pub fn sign_enterprise(ent: &crate::enterprise::Enterprise, ipa_path: &Path, build: Option<Build>, opts: &Options,
+                       status: &dyn Fn(String), progress: &dyn Fn(String, u32)) -> Result<Prepared, String> {
+    let team = ent.team.as_str();
+    status("Reading the app".into());
+    let shown = std::cell::Cell::new(u32::MAX);
+    let mut ipa = Ipa::read(ipa_path, &|done, total| {
+        let pct = (done * 100 / total.max(1)) as u32;
+        if shown.replace(pct) != pct {
+            progress("Reading the app".into(), pct);
+        }
+    })?;
+    if !opts.copy.is_empty() {
+        if !ipa.main_app()?.id.to_lowercase().starts_with("com.kdt.livecontainer") {
+            return Err(format!("Only LiveContainer can be made into {}.", opts.copy));
+        }
+        status(format!("Making {}", opts.copy));
+        ipa.livecontainer_copy(&opts.copy, team)?;
+    }
+    if opts.remove_extensions {
+        logf!("install: {} extension files left out", ipa.drop_extensions()?);
+    }
+    let main = ipa.main_app()?;
+    if !opts.icon.is_empty() {
+        let picture = custom_icon(&opts.icon)
+            .ok_or_else(|| format!("The icon chosen for {} is gone: choose it again.", main.name))?;
+        status("Putting in its new icon".into());
+        ipa.replace_icon(&main, &picture).map_err(|e| format!("That picture can't be an icon ({e}): choose a PNG or JPEG."))?;
+    }
+    let main = ipa.main_app()?;
+    let bundles = ipa.bundles()?;
+    let special = special_of(&main, &bundles);
+    let build = build.or_else(|| Build::recognize(&main.id, special == Some(Special::SideStoreLc)));
+    // "prefix." for TEAM.prefix.*
+    let prefix = if ent.one_app() { "" } else { &ent.app_id[..ent.app_id.len() - 1] };
+    let main_new = if opts.app_id.is_empty() {
+        format!("{prefix}{}", new_identifier(&main.id, team))
+    } else {
+        custom_identifier(&opts.app_id, team)?;        // reads as an identifier
+        let wanted = opts.app_id.trim();
+        if !prefix.is_empty() && wanted.starts_with(prefix) || prefix.is_empty() && wanted.ends_with(&format!(".{team}")) {
+            wanted.to_string()
+        } else {
+            format!("{prefix}{}", new_identifier(wanted, team))
+        }
+    };
+    let mut planned = HashMap::new();
+    for b in bundles.iter().filter(|b| b.kind != Kind::Framework) {
+        let new_id = if b.dir == main.dir { main_new.clone() } else { extension_identifier(&b.id, &main.id, &main_new) };
+        let mut entitlements = ent.entitlements.clone();
+        let app_identifier = if ent.one_app() { ent.app_id.clone() } else { new_id.clone() };
+        entitlements.insert("application-identifier".into(), Value::String(format!("{team}.{app_identifier}")));
+        entitlements.insert("com.apple.developer.team-identifier".into(), Value::String(team.into()));
+        planned.insert(b.dir.clone(), Signing { new_id, profile: ent.profile.clone(), entitlements });
+    }
+    let chain = chain(&ent.cert_der).unwrap_or_else(|_| {
+        logf!("enterprise: the certificate's issuer is no Apple CA siboot X knows; signing without a chain");
+        Vec::new()
+    });
+    let plan = Plan {
+        identity: Identity { leaf: ent.cert_der.clone(), chain, key: ent.key.clone(), team: team.into(), common_name: ent.name.clone() },
+        bundles: planned, info_edits: HashMap::new(), add_files: Vec::new(),
+    };
+    status("Signing".into());
+    let started = std::time::Instant::now();
+    let out = signed_path();
+    bundle::sign(&mut ipa, &plan, &mut |n, t| progress(format!("Signing {n} of {t}"), (n * 100 / t.max(1)) as u32))?;
+    status("Packing the app".into());
+    let size = ipa.write(&out)?;
+    logf!("install: signed with the enterprise certificate and packed in {:.1} s ({:.1} MB)",
+          started.elapsed().as_secs_f64(), size as f64 / 1e6);
+    let read = |path: &str| ipa.files.get(path).map(|e| e.data.clone()).unwrap_or_default();
+    let info: Dictionary = plist::from_bytes(&read(&format!("{}/Info.plist", main.dir))).unwrap_or_default();
+    let sidestore_executable = bundles.iter().find(|b| b.kind == Kind::Framework && b.id == "com.SideStore.SideStore")
+        .map(|b| read(&format!("{}/{}", b.dir, b.executable)));
+    let executable = read(&format!("{}/{}", main.dir, main.executable));
+    let requests = crate::sign::codesign::jit_requests(&executable);
+    Ok(Prepared {
+        ipa: out, bundle_id: main_new, original_id: main.id.clone(), name: main.name.clone(),
+        version: main.version.clone(), build, expires: ent.until(), cert_serial: ent.serial.clone(), info,
+        executable, sidestore_executable, requests,
+        increased_memory: ent.entitlements.get(INCREASED_MEMORY_ENTITLEMENT).and_then(Value::as_boolean) == Some(true),
+        store: matches!(special, Some(Special::SideStore | Special::SideStoreLc | Special::AltStore | Special::StikStore)),
+    })
+}
+
 /// Where a task's signed IPA is written (one task at a time), removed once
 /// it's installed.
 pub fn signed_path() -> PathBuf {

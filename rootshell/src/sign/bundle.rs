@@ -856,11 +856,11 @@ fn code_directory_of(m: &[u8]) -> Option<&[u8]> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::sign::codesign::tests::{blob_at, identity, macho};
 
-    fn info(id: &str, exe: &str, extra: &[(&str, Value)]) -> Vec<u8> {
+    pub fn info(id: &str, exe: &str, extra: &[(&str, Value)]) -> Vec<u8> {
         let mut d = Dictionary::new();
         d.insert("CFBundleIdentifier".into(), Value::String(id.into()));
         d.insert("CFBundleExecutable".into(), Value::String(exe.into()));
@@ -967,12 +967,16 @@ mod tests {
     }
 
     fn zipped(files: &[(&str, Vec<u8>, u32)]) -> std::path::PathBuf {
+        zipped_as("opts.ipa", files)
+    }
+
+    pub fn zipped_as(name: &str, files: &[(&str, Vec<u8>, u32)]) -> std::path::PathBuf {
         let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
         for (name, data, mode) in files {
             zip.start_file(*name, zip::write::SimpleFileOptions::default().unix_permissions(*mode)).unwrap();
             zip.write_all(data).unwrap();
         }
-        let path = crate::state::scratch("opts.ipa");
+        let path = crate::state::scratch(name);
         std::fs::write(&path, zip.finish().unwrap().into_inner()).unwrap();
         path
     }

@@ -20,6 +20,7 @@ mod catalog;
 mod der;
 mod device;
 mod doctor;
+mod enterprise;
 mod handoff;
 mod http;
 mod install;

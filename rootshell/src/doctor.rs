@@ -69,6 +69,10 @@ pub async fn report(checks: bool) -> String {
     let team = std::fs::read_to_string(state::path("team")).unwrap_or_default();
     let mut lines = team.lines();
     add!("team", format!("{}{}", lines.next().unwrap_or("-"), lines.nth(1).map(|k| format!(" ({k})")).unwrap_or_default()));
+    if let Some(e) = crate::enterprise::load() {
+        add!("signing", format!("enterprise certificate {} (team {}, App ID {}, {} h left)", e.name, e.team, e.app_id,
+                                e.until().saturating_sub(install::now()) / 3600));
+    }
     let chosen = apple::anisette::chosen();
     add!("anisette", chosen.clone().unwrap_or_else(|| "Auto".into()));
     if checks {

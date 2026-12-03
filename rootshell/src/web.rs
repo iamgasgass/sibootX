@@ -555,6 +555,19 @@ async fn action(app: &App, r: &Value) -> Value {
                 Err(e) => json!({"ok": false, "message": e}),
             }
         }
+        "enterprise" => {
+            if app.busy() {
+                return json!({"ok": false, "message": "siboot X is busy. Try again when it’s done."});
+            }
+            match app.use_enterprise(&s(r, "p12"), &s(r, "password"), &s(r, "profile")) {
+                Ok(message) => json!({"ok": true, "message": message}),
+                Err(e) => json!({"ok": false, "message": e}),
+            }
+        }
+        "enterprise_stop" => {
+            app.stop_enterprise();
+            json!({"ok": true})
+        }
         "check_self_update" => {
             let app = app.clone();
             rt::spawn(async move { let _ = app.check_self_update().await; });
