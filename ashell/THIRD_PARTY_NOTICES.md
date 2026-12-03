@@ -21,8 +21,17 @@ the certificate's machine name ("sibootx"), the anisette server chosen in a
 file of its own, HTTP requests that can leave a redirect unfollowed,
 lockdownd's values, the iPhone's profiles and AMFI's Developer Mode switch,
 capabilities other than Increased Memory Limit, the certificate looked up by
-its key, and without BariStore's icons, LiveContainer copies, enterprise
-certificate and pairing-tool import. BariStore's own notices
+its key, and without BariStore's pairing-tool import and its store.
+
+siboot X 2.1.0 ports what BariStore 1.3.2 (`24d6ae6`) has beyond that, under
+the same licence: `sibootx/icons.py`, `png.py` and `doctor.py`; `sign/bundle.py`
+whole (an app's icon, extensions left out, LiveContainer copies, a picture of
+the user's as an app's icon); `enterprise.py`; and, following its `app.py`,
+`web.py` and `page.html`, Settings (appearance, anisette servers of the user's,
+install options, storage, the log and its checks, Shortcuts, Reset), the
+certificate import, an app's options and Sign again, updates from sources and
+their tracks, Install to LiveContainer (its `Share`), `sibootx refresh` and
+`sibootx openjit`, and JIT scripts per app. BariStore's own notices
 (`THIRD_PARTY_NOTICES.md` on its `ashell` branch) say which projects its code
 reads protocols and behaviour from, a-Shell's source among them; siboot X adds
 none.

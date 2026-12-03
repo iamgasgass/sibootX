@@ -79,6 +79,8 @@ Ctrl-C.
 |---|---|
 | `sibootx` | Opens siboot X. Typed in another a-Shell window while siboot X runs, it opens that one's page. |
 | `sibootx update` | Puts the published build in place of this one (also: About › Check for updates, which starts siboot X again into it; or the install line again). |
+| `sibootx refresh` | Refreshes the apps siboot X installed (through the siboot X already running, if one is). For a Shortcuts automation: Settings › Shortcuts. |
+| `sibootx openjit APP` | Enables JIT for an app (its name or bundle id) and opens it. |
 | `sibootx log` | Prints siboot X's log, to share when something goes wrong. |
 | `sibootx --version` | Its version. |
 
@@ -105,6 +107,9 @@ tab), with what a-Shell needs:
 - SideStore answers its certificate request by opening siboot X's address in
   Safari: the page there says to go back to a-Shell, where siboot X asks before
   it signs with that certificate.
+- **Install to LiveContainer** hands a picked IPA to LiveContainer from an
+  address of siboot X's own (one for that file), with a Picture in Picture
+  keeping a-Shell running behind LiveContainer meanwhile.
 - Back from the background, the page says **Reconnecting…** while siboot X makes
   its listener again; after an update it reloads by itself.
 
@@ -113,6 +118,41 @@ hands it ([`sibootx/install.py`](sibootx/install.py),
 [`sibootx/handoff.py`](sibootx/handoff.py)), as in the rootshell build. A custom
 IPA, once installed, is kept under its own name, so a later refresh that signs
 it again still has it.
+
+### What comes from BariStore (2.1.0)
+
+Everything BariStore 1.3.2 has for a store that fits siboot X's tabs:
+
+- **Settings**: Appearance (System, Light, Dark, OLED black); anisette
+  servers of your own (added, checked, removed; an HTTP one only after a
+  warning); **Install options**, the defaults for each install (remove app
+  extensions, Increased Memory Limit); **Storage** (the cache and the stored
+  IPAs, each cleared apart); **Log** (shown, copied, and **Run checks**, a
+  report of what siboot X sees); **Shortcuts** (the commands to paste into a
+  Shortcuts automation); **Reset siboot X**; a task iOS stopped half-way is
+  told on the next start.
+- **Enterprise certificate** (Settings): a `.p12` and the provisioning
+  profile made for it sign every app instead of the Apple ID, checked first
+  (password, made for that certificate, not expired, this iPhone). Nothing
+  needs refreshing until the profile ends. A profile for one App ID signs one
+  app, and siboot X asks before an install replaces the app there.
+- **Install options** on the Install tab, for the next install: extensions,
+  Increased Memory Limit, a picture of yours as the app's icon, an App ID typed
+  or reused, a LiveContainer copy (LiveContainer2, LiveContainer3…) to keep
+  next to the first.
+- **My Apps**: per app, Increased Memory Limit and its icon, kept for every
+  later signing, and **Sign again** over itself (its data stays); **Updates**
+  from your sources (one app or all), each app following the source's track
+  you pick (stable or beta).
+- **Tools › Certificates › Import a certificate**: a `.p12` exported where it
+  signs (siboot X or BariStore on another device, iLoader X, SideStore), checked
+  with Apple, then signed with, so neither revokes the other's.
+- **Tools › JIT**: a script per app, or Auto.
+- **Sources**: an app's page has **To LiveContainer** (through LiveContainer's
+  own Sources when the app comes from one).
+
+Not ported: BariStore's Featured store (siboot X's Sources tool lists apps
+from your sources) and its import from the Minis or rootshell builds' files.
 
 ### How the page is kept to this iPhone, and to itself
 
@@ -252,6 +292,15 @@ cd ashell && python3 -c "import sys; sys.path.insert(0, '.'); from sibootx impor
 ```
 
 ## What's been tested
+
+- **siboot X 2.1.0** (3 December 2026), BariStore 1.3.2's features (above).
+  Off an iPhone, with Python 3.13 and `cryptography` 50: 139 tests, all passing
+  (5 skipped without the Rust peers), among them the settings, the anisette
+  servers, the storage and Reset, `sibootx refresh` through a running siboot X,
+  the certificate import, install options and an app's own, updates following
+  their track, Install to LiveContainer and the enterprise certificate (an
+  install through all eight steps without the Apple ID, refreshes and Sign
+  again). The page checked in a headless browser. Not yet run on an iPhone.
 
 - **siboot X 2.0.1** (2 December 2026), siboot 2.0.1 merged (`057802a`):
   a code Apple sends by text message or call signs in again (2.0.0's HTTP
