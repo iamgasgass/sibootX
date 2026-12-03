@@ -221,6 +221,7 @@ a { color: var(--accent); text-decoration: none; }
           color: var(--secondary); display: flex; flex-direction: column; gap: 10px; }
 .banner[data-tone=warn] { background: color-mix(in srgb, var(--warning) 9%, transparent);
                           box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warning) 35%, transparent); color: var(--text); }
+code.cmd { display: block; font: 13px/1.35 var(--mono); color: var(--text); word-break: break-all; margin-bottom: 2px; }
 .subhead { font-size: 13px; font-weight: 600; color: var(--secondary); margin-top: 4px; }
 .or { display: flex; align-items: center; gap: 12px; color: var(--muted); font-size: 13px; }
 .or::before, .or::after { content: ""; flex: 1; height: 1px; background: var(--hairline); }
@@ -1746,7 +1747,7 @@ function aboutBody() {
 
 // ----------------------------------------------------------------- Settings
 
-function openSettings() { ui.settings = true; render(); }
+function openSettings() { ui.settings = true; render(); loadSizes(); }
 function closeSettings() { ui.settings = false; render(); }
 
 let sheetOpen = false;
@@ -1778,7 +1779,7 @@ function drawSheet() {
     el.classList.add('show');
   }
   const sig = JSON.stringify([S.account, S.anisette, S.anisette_servers, S.anisette_added, ui.anisette && [ui.anisette.http, ui.anisette.busy, ui.anisette.error], ui.sheetRedraw,
-                             S.device, S.downloads, ui.log, S.settings,
+                             S.device, S.downloads, ui.log, ui.sizes, ui.checking, S.settings,
                              taskFor('settings'), taskFor('about'), S.version, busy()]);
   if (el._body._sig !== sig) {
     const at = el._body._sig === undefined ? null : measure(el._body);
@@ -1870,29 +1871,67 @@ function settingsBody() {
         t => saveSetting({theme: t})),
       h('div', {class: 'rows'}, toggleRow('oled', 'Black background', 'Dark mode on pure black, for OLED screens.',
         (S.settings || {}).oled, v => saveSetting({oled: v})))),
+    card(sectionTitle('file', 'Storage'),
+      meta('The IPAs installed apps are signed from are stored: a refresh that signs an app again needs its IPA. ' +
+           'The rest is cache.'),
+      h('div', {class: 'btns'},
+        secondary('Clear cache' + mbText(ui.sizes && ui.sizes.cache), () => localPopup({title: 'Clear the cache?',
+          ok: 'Clear', message: 'Downloads no installed app is signed from, and the sources’ saved copy, are deleted.',
+          onok: async () => { const j = await act('clear_cache'); if (j.ok) toast(j.message); loadSizes(); }}),
+          {disabled: busy()}),
+        secondary('Clear stored IPAs' + mbText(ui.sizes && ui.sizes.ipas), () => localPopup({title: 'Clear stored IPAs?',
+          ok: 'Clear', danger: true, message: 'The apps stay. A refresh that has to sign one again downloads it again; ' +
+          'a custom IPA has to be picked again.',
+          onok: async () => { const j = await act('clear_ipas'); if (j.ok) toast(j.message); loadSizes(); }}),
+          {danger: true, disabled: busy()}))),
     card(sectionTitle('list', 'Log'),
-      meta('Never includes passwords or codes.'),
-      h('div', {class: 'btns'}, secondary(ui.log == null ? 'Show log' : 'Reload', loadLog),
+      meta('One block of text to share when something fails. Never includes passwords, codes, tokens or keys; the ' +
+           'email and UDID are shortened.'),
+      h('div', {class: 'btns'}, secondary(ui.log == null ? 'Show log' : 'Reload', () => loadLog(false), {disabled: ui.checking}),
+        secondary(ui.checking ? 'Checking…' : 'Run checks', () => loadLog(true), {disabled: ui.checking}),
         ui.log && secondary('Copy', () => copyText(ui.log))),
       ui.log != null && h('pre', {class: 'log'}, ui.log || 'Empty.')),
+    card(sectionTitle('bolt', 'Shortcuts'),
+      meta('Shortcuts make siboot X one tap: add a “Run Command” action of ' + APP() + ' with one of these commands.'),
+      h('div', {class: 'rows'},
+        cmdRow('sibootx', 'Opens siboot X.'),
+        cmdRow('sibootx refresh', 'Refreshes every app, without opening the page.'),
+        cmdRow('sibootx openjit APP', 'Opens an app with JIT (APP: its bundle id, as My Apps shows it).')),
+      h('div', {class: 'btns'}, secondary('Open Shortcuts', () => act('open_shortcuts')))),
     card(sectionTitle('power', 'siboot X ' + S.version), taskBox('about'),
       h('div', {class: 'btns'},
         secondary('Check for updates', () => act('update'), {disabled: busy()}),
+        secondary('Reset siboot X', () => localPopup({title: 'Reset siboot X?', ok: 'Reset', danger: true,
+          message: 'siboot X forgets the Apple ID session, the pairing, sources, settings, downloads and its app list. ' +
+                   'Apps stay on the iPhone.', onok: async () => { const j = await act('reset'); if (j.ok) toast('siboot X is reset.'); }}),
+          {danger: true, disabled: busy()}),
         secondary('Quit siboot X', () => localPopup({title: 'Quit siboot X?', ok: 'Quit', danger: true,
           message: 'Type sibootx in ' + APP() + ' to open it again.',
           onok: async () => { quit = true; await act('quit'); }}), {danger: true}))),
   ];
 }
 
-async function loadLog() {
-  try {
-    const r = await fetch('api/log', {cache: 'no-store'});
-    ui.log = await r.text();
-  } catch (e) {
-    toast('Couldn’t read the log.', true);
-  }
+/** Settings › Log: the report to share (BariStore's doctor); with checks, the network, tunnel and sign-in tried. */
+async function loadLog(checks) {
+  if (checks) { ui.checking = true; ui.sheetRedraw = (ui.sheetRedraw || 0) + 1; render(); }
+  const j = await act(checks ? 'checks' : 'log');
+  ui.checking = false;
+  if (j.ok) ui.log = j.message || ''; else toast('Couldn’t read the log.', true);
+  ui.sheetRedraw = (ui.sheetRedraw || 0) + 1;
   render();
 }
+/** Settings › Storage's sizes, asked for when Settings opens. */
+async function loadSizes() {
+  const j = await act('cache_size', null, true);
+  if (j.ok) ui.sizes = {cache: j.cache, ipas: j.ipas};
+  ui.sheetRedraw = (ui.sheetRedraw || 0) + 1;
+  render();
+}
+const mbText = bytes => bytes == null ? '' : ' (' + Math.round(bytes / 1e6) + ' MB)';
+/** A command to type, with Copy (Settings › Shortcuts, as BariStore's .cmd). */
+const cmdRow = (cmd, note) => h('div', {class: 'row', 'data-k': cmd},
+  h('div', {class: 'grow text'}, h('code', {class: 'cmd'}, cmd), h('div', {class: 'meta'}, note)),
+  secondary('Copy', () => copyText(cmd), {small: true}));
 
 // ------------------------------------------------------------------ popups
 

@@ -521,6 +521,24 @@ def action(app, r, web):
             return {"ok": ashell.copy(_s(r, "text"))}
         if a == "save_file":
             return {"ok": True, "message": save_file(_s(r, "name"), _s(r, "data"))}
+        if a == "cache_size":
+            cache, ipas = app.cache_sizes()
+            return {"ok": True, "cache": cache, "ipas": ipas}
+        if a == "clear_cache":
+            return {"ok": True, "message": app.clear_cache()}
+        if a == "clear_ipas":
+            return {"ok": True, "message": app.clear_ipas()}
+        if a == "reset":
+            if app.busy():
+                return {"ok": False, "message": app_mod.BUSY}
+            app.reset()
+            return ok
+        if a in ("log", "checks"):
+            # The report to share (BariStore's Options › Log); Run checks also tries the network, the tunnel and
+            # a sign-in through the anisette server, which takes a moment.
+            return {"ok": True, "message": app.report(a == "checks")}
+        if a == "open_shortcuts":
+            return {"ok": app.open_app("shortcuts://")}
         if a == "quit":
             log("quit from the page")
             threading.Thread(target=lambda: (time.sleep(0.3), web.quit()), daemon=True).start()

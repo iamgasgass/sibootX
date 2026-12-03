@@ -8,6 +8,7 @@ thread from outside, so Cancel ends the run on the page at once and the
 thread stops at its next step, question or download piece."""
 
 import base64
+import json
 import os
 import threading
 import time
@@ -182,7 +183,23 @@ class App:
         self.local = threading.local()
         self.hidden_at = 0.0        # when the page last went hidden (wall time): another app came in front
         self.on_updated = None      # set by main: siboot X starts again into a new build
-        self.i = {
+        self.i = self._fresh_inner()
+        try:
+            os.remove(install.signed_path())
+        except OSError:
+            pass
+        stopped = stopped_task()
+        if stopped is not None:
+            if stopped.get("tool") == "install":
+                self.i["run"] = dict(self._run(catalog.from_key(stopped.get("build", "")) or catalog.ILOADERX),
+                                     build=stopped.get("build", ""), name=stopped["title"], error=stopped["error"])
+            else:
+                self.i["task"] = {"tool": stopped.get("tool") or "about", "title": stopped["title"], "status": "",
+                                  "progress": None, "running": False, "error": stopped["error"], "result": ""}
+
+    def _fresh_inner(self):
+        """What the page shows at the start (and after a reset), from what's kept."""
+        i = {
             "device": {"paired": False, "name": "", "udid": "", "model": "", "ios": "", "devmode": None,
                        "vpn": None},
             "account": {"email": "", "team": "", "team_name": "", "free": None},
@@ -193,18 +210,15 @@ class App:
         }
         record = flow.load_record()
         if record is not None:
-            self.i["device"].update(paired=True, udid=record.peer.udid, name=record.peer.name,
+            i["device"].update(paired=True, udid=record.peer.udid, name=record.peer.name,
                                     model=record.peer.model)
         account = gsa.Account.load()
         if account is not None:
-            self.i["account"]["email"] = account.email
+            i["account"]["email"] = account.email
         team = saved_team()
         if team:
-            self.i["account"].update(team=team[0], team_name=team[1], free=team[2])
-        try:
-            os.remove(install.signed_path())
-        except OSError:
-            pass
+            i["account"].update(team=team[0], team_name=team[1], free=team[2])
+        return i
 
     @staticmethod
     def _run(build):
@@ -362,6 +376,7 @@ class App:
         def run():
             started = time.time()
             self.local.cancel = cancel
+            mark_task(title, tool)
             try:
                 log("task: %s" % title)
                 result, error = self._call(job)
@@ -382,6 +397,7 @@ class App:
                         t["error"] = error
                     self.i["task"] = t
             finally:
+                mark_task(None, None)
                 self.busy_lock.release()
 
         threading.Thread(target=run, daemon=True, name="task").start()
@@ -763,6 +779,7 @@ class App:
 
         def run():
             self.local.cancel = cancel
+            mark_task(name, "install", c["build"])
             try:
                 try:
                     done, error, guide = self.install_run(c, custom), None, None
@@ -790,6 +807,7 @@ class App:
                         r["error"], r["guide"] = error, guide
                     self.i["question"], self.i["pairing"] = None, None
             finally:
+                mark_task(None, None)
                 self.busy_lock.release()
 
         threading.Thread(target=run, daemon=True, name="install").start()
@@ -1341,6 +1359,93 @@ class App:
             self.i["account"] = {"email": "", "team": "", "team_name": "", "free": None}
             self.i["certs"] = self.i["app_ids"] = None
 
+    # --- Settings: storage, reset (BariStore's Options) ---------------------------------------------
+
+    def cache_sizes(self):
+        """(cache, stored IPAs) in bytes: the IPAs installed apps are signed
+        from are stored; every other download, the sources' copy and what a
+        stopped task left are cache."""
+        stored = stored_ipas()
+        cache, ipas = 0, 0
+        for p in ipa_files():
+            try:
+                size = os.path.getsize(p)
+            except OSError:
+                continue
+            if os.path.abspath(p) in stored:
+                ipas += size
+            else:
+                cache += size
+        for name in ("catalog.json", "signed.ipa"):
+            try:
+                cache += os.path.getsize(state.path(name))
+            except OSError:
+                pass
+        return cache, ipas
+
+    def clear_cache(self):
+        """Settings › Clear cache: the sources' copy and every download no
+        installed app is signed from. The stored IPAs have a button of their
+        own (BariStore's)."""
+        stored = stored_ipas()
+        freed = remove_ipas(lambda p: p not in stored, self.busy())
+        for name in ("catalog.json",):
+            try:
+                freed += os.path.getsize(state.path(name))
+                os.remove(state.path(name))
+            except OSError:
+                pass
+        with self.lock:
+            self.i["catalog"] = []
+        log("cache: cleared %d MB" % (freed // 1000000))
+        return "Freed %d MB." % ((freed + 500000) // 1000000)
+
+    def clear_ipas(self):
+        """Settings › Clear stored IPAs: the IPA each installed app was signed
+        from. The apps stay; a refresh that has to sign one again downloads
+        it again, and a custom IPA must be picked again."""
+        stored = stored_ipas()
+        freed = remove_ipas(lambda p: p in stored, self.busy())
+        log("cache: stored IPAs cleared, %d MB" % (freed // 1000000))
+        return "Freed %d MB." % ((freed + 500000) // 1000000)
+
+    def reset(self):
+        """Settings › Reset siboot X: forgets the Apple ID session, the
+        pairing, sources, settings, downloads and its app list. Apps stay on
+        the iPhone."""
+        with self.apple_lock:
+            self.apple_pair = None
+        self.drop_session()
+        for name in ("account.plist", "team", "pairing.plist", "installed.json", "catalog.json", "sources.json",
+                     "settings.json", "signing-key.der", "signing-key.previous.der", "anisette-server",
+                     "anisette-choice", "host-uuid", "device-port", "welcomed", "live.json", "task-running",
+                     "signed.ipa", "host.plist"):
+            try:
+                os.remove(state.path(name))
+            except OSError:
+                pass
+        try:
+            os.remove(flow.record_path())
+        except OSError:
+            pass
+        state.remove_tree(catalog.downloads_dir())
+        try:
+            for name in os.listdir(state.home()):
+                if name.startswith("anisette-"):
+                    os.remove(state.path(name))
+        except OSError:
+            pass
+        with self.lock:
+            self.i = self._fresh_inner()
+        log("reset: siboot X forgot everything; apps stay on the iPhone")
+
+    def report(self, checks):
+        """Settings › Log (BariStore's doctor): the recent log as one block of
+        text to share, and with `checks` the network, tunnel and sign-in
+        tried too."""
+        from . import doctor
+        return doctor.report(self, checks)
+
     # --- Settings › Anisette server (BariStore's Options › Anisette server) --------------------
 
     def set_anisette(self, url):
@@ -1453,3 +1558,71 @@ def certificate_only(team, cert):
         log("handoff: no .p12 for iLoader X: %s" % e)
         return None
     return handoff.SignIn("", "", team, "", 0, data, cert.machine_id, bytes(16), b"", [])
+
+
+def mark_task(title, tool, build=""):
+    """The running install or task, kept in a file while it runs (BariStore's
+    mark_task): one that stops during it (iOS ended a-Shell, its window was
+    closed) leaves the file, and the next start says so."""
+    path = state.path("task-running")
+    try:
+        if title is None:
+            os.remove(path)
+        else:
+            state.write_private(path, json.dumps({"title": title, "tool": tool, "build": build}))
+    except OSError:
+        pass
+
+
+def stopped_task():
+    """What the last run stopped during, as a failed task (its card says why),
+    or None."""
+    path = state.path("task-running")
+    try:
+        with open(path, "rb") as f:
+            saved = json.load(f)
+        os.remove(path)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(saved, dict) or not isinstance(saved.get("title"), str):
+        return None
+    log("task: %s did not finish: siboot X stopped during it" % saved["title"])
+    return {"title": saved["title"], "tool": saved.get("tool") if isinstance(saved.get("tool"), str) else "",
+            "build": saved.get("build") if isinstance(saved.get("build"), str) else "",
+            "error": "siboot X stopped before this was done. %s" % held.WHY}
+
+
+def ipa_files():
+    """Every IPA siboot X keeps (downloads/)."""
+    d = catalog.downloads_dir()
+    try:
+        return [os.path.join(d, n) for n in os.listdir(d) if n.endswith(".ipa")]
+    except OSError:
+        return []
+
+
+def stored_ipas():
+    """The IPAs installed apps are signed from."""
+    return {os.path.abspath(e.ipa) for e in install.installed() if e.ipa}
+
+
+def remove_ipas(which, busy):
+    """Deletes the kept IPAs `which` picks (with what's kept beside each);
+    while a task runs, those of the last hour stay (it may be using one). The
+    bytes freed."""
+    hour_ago = time.time() - 3600
+    freed = 0
+    for p in ipa_files():
+        try:
+            st = os.stat(p)
+            if not which(os.path.abspath(p)) or (busy and st.st_mtime > hour_ago):
+                continue
+            os.remove(p)
+            freed += st.st_size
+        except OSError:
+            continue
+        try:
+            os.remove(p[:-len(".ipa")] + ".json")
+        except OSError:
+            pass
+    return freed

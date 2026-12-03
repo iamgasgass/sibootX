@@ -1058,5 +1058,71 @@ class Settings(unittest.TestCase):
         self.assertEqual((anisette.chosen(), anisette.added()), (None, ["https://old.example"]))
 
 
+
+class Housekeeping(unittest.TestCase):
+    """Settings › Storage, Reset, the report and a stopped task (BariStore's Options)."""
+
+    def setUp(self):
+        state.remove_tree(catalog.downloads_dir())
+        os.makedirs(catalog.downloads_dir(), exist_ok=True)
+        for name in ("installed.json", "catalog.json", "task-running"):
+            try:
+                os.remove(state.path(name))
+            except OSError:
+                pass
+
+    def put(self, name, size):
+        p = os.path.join(catalog.downloads_dir(), name)
+        with open(p, "wb") as f:
+            f.write(b"x" * size)
+        return p
+
+    def test_stored_ipas_and_cache_are_counted_and_cleared_apart(self):
+        stored = self.put("SideStore.ipa", 3000000)
+        self.put("Madeira.ipa", 2000000)
+        with open(state.path("catalog.json"), "w") as f:
+            f.write("[]")
+        install.save([install.Installed(bundle_id="com.SideStore.SideStore.T", name="SideStore", ipa=stored)])
+        a = app_mod.App()
+        cache, ipas = a.cache_sizes()
+        self.assertEqual((cache, ipas), (2000002, 3000000))
+        self.assertEqual(a.clear_cache(), "Freed 2 MB.")
+        self.assertTrue(os.path.exists(stored))
+        self.assertFalse(os.path.exists(state.path("catalog.json")))
+        self.assertEqual(a.clear_ipas(), "Freed 3 MB.")
+        self.assertEqual(a.cache_sizes(), (0, 0))
+        self.assertEqual(len(install.installed()), 1, "the apps stay")
+
+    def test_reset_forgets_everything_but_the_apps(self):
+        self.put("SideStore.ipa", 10)
+        install.save([install.Installed(bundle_id="a.b.T", name="A")])
+        state.save_settings({"theme": "light"})
+        a = app_mod.App()
+        a.reset()
+        self.assertEqual(install.installed(), [])
+        self.assertEqual(state.settings()["theme"], "system")
+        self.assertEqual(os.listdir(catalog.downloads_dir()) if os.path.isdir(catalog.downloads_dir()) else [], [])
+        self.assertFalse(a.snapshot()["device"]["paired"])
+
+    def test_a_task_siboot_x_stopped_during_is_said_at_the_next_start(self):
+        app_mod.mark_task("Refreshing apps", "apps")
+        a = app_mod.App()
+        t = a.snapshot()["task"]
+        self.assertEqual((t["tool"], t["title"], t["running"]), ("apps", "Refreshing apps", False))
+        self.assertTrue(t["error"].startswith("siboot X stopped before this was done."))
+        self.assertIsNone(app_mod.App().snapshot()["task"], "said once")
+        app_mod.mark_task("SideStore", "install", catalog.SIDESTORE)
+        r = app_mod.App().snapshot()["run"]
+        self.assertEqual((r["build"], r["name"]), (catalog.SIDESTORE, "SideStore"))
+        self.assertTrue(r["error"].startswith("siboot X stopped"))
+
+    def test_the_report_has_no_secrets(self):
+        text = app_mod.App().report(False)
+        self.assertTrue(text.startswith("siboot X %s log" % app_mod.VERSION))
+        self.assertIn("--- last log lines ---", text)
+        for word in ("password", "token=", "BEGIN"):
+            self.assertNotIn(word, text)
+
+
 if __name__ == "__main__":
     unittest.main()
