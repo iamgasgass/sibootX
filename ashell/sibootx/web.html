@@ -35,6 +35,8 @@
   --muted: #b08c94; --navy: #700e22; --blue: #ac1a32; --accent: #ff7082;
   --positive: #4cc38a; --warning: #e5a140; --negative: #ff8a4c;
   --text: #fbf3f5; --secondary: rgb(245 226 231 / .64);
+  --wash: rgb(112 14 34 / .4); --seg: rgb(118 118 128 / .24); --seg-thumb: rgb(99 99 102 / .85);
+  --row-tint: rgb(250 204 212 / .025); --bar: rgb(20 6 10 / .9); --code: rgb(0 0 0 / .3); --switch-off: rgb(120 120 128 / .32);
   --r-control: 12px; --r-card: 20px; --r-popup: 24px;
   --tabbar: 74px;
   /* Liquid Glass, as BariStore's tab bar has it, in the dark. */
@@ -45,11 +47,44 @@
   --mono: ui-monospace, "SF Mono", Menlo, monospace;
   color-scheme: dark;
 }
+/* Settings › Appearance (BariStore's Options › Appearance): Light, as the system has it, or Dark; dark on pure black
+   for OLED screens. The light look is iLoader X's garnet on a pale rose page. */
+@media (prefers-color-scheme: light) { :root:not([data-theme="dark"]) {
+  --page: #f8f1f3; --card: #ffffff; --raised: #ffffff;
+  --control: rgb(112 14 34 / .06); --hairline: rgb(112 14 34 / .1); --hairline2: rgb(112 14 34 / .16);
+  --muted: #7b5a62; --accent: #ac1a32; --positive: #1f9d55; --warning: #b26a00; --negative: #d0342c;
+  --text: #1e0a0f; --secondary: rgb(30 10 15 / .62); --wash: rgb(172 26 50 / .1); --seg: rgb(118 118 128 / .12);
+  --seg-thumb: #ffffff; --row-tint: rgb(112 14 34 / .02); --bar: rgb(248 241 243 / .9); --code: rgb(112 14 34 / .05);
+  --switch-off: rgb(120 120 128 / .16);
+  --glass: color-mix(in srgb, var(--card) 72%, transparent); --glass-edge: rgba(255,255,255,.6);
+  --glass-shade: 0 10px 32px rgba(77,10,27,.16), 0 1px 3px rgba(77,10,27,.08); color-scheme: light; } }
+:root[data-theme="light"] {
+  --page: #f8f1f3; --card: #ffffff; --raised: #ffffff;
+  --control: rgb(112 14 34 / .06); --hairline: rgb(112 14 34 / .1); --hairline2: rgb(112 14 34 / .16);
+  --muted: #7b5a62; --accent: #ac1a32; --positive: #1f9d55; --warning: #b26a00; --negative: #d0342c;
+  --text: #1e0a0f; --secondary: rgb(30 10 15 / .62); --wash: rgb(172 26 50 / .1); --seg: rgb(118 118 128 / .12);
+  --seg-thumb: #ffffff; --row-tint: rgb(112 14 34 / .02); --bar: rgb(248 241 243 / .9); --code: rgb(112 14 34 / .05);
+  --switch-off: rgb(120 120 128 / .16);
+  --glass: color-mix(in srgb, var(--card) 72%, transparent); --glass-edge: rgba(255,255,255,.6);
+  --glass-shade: 0 10px 32px rgba(77,10,27,.16), 0 1px 3px rgba(77,10,27,.08); color-scheme: light; }
+@media (prefers-color-scheme: dark) { :root[data-oled]:not([data-theme="light"]) {
+  --page: #000; --card: #0e0709; --raised: #150a0d; --wash: rgb(112 14 34 / .22); --bar: rgb(0 0 0 / .9); } }
+:root[data-theme="dark"][data-oled] { --page: #000; --card: #0e0709; --raised: #150a0d; --wash: rgb(112 14 34 / .22);
+  --bar: rgb(0 0 0 / .9); }
+/* An on/off switch, as iOS draws it (BariStore's .switch). */
+.switch { position: relative; width: 51px; height: 31px; flex: none; }
+.switch input { opacity: 0; width: 0; height: 0; position: absolute; }
+.switch span { position: absolute; inset: 0; background: var(--switch-off); border-radius: 31px; transition: .2s; }
+.switch span::after { content: ""; position: absolute; width: 27px; height: 27px; left: 2px; top: 2px; background: #fff;
+  border-radius: 50%; transition: .2s; box-shadow: 0 1px 3px rgba(0,0,0,.2); }
+.switch input:checked + span { background: var(--positive); }
+.switch input:checked + span::after { transform: translateX(20px); }
+.switch input:disabled + span { opacity: .45; }
 * { box-sizing: border-box; }
 html { -webkit-text-size-adjust: 100%; background: var(--page); }
 body {
   margin: 0; min-height: 100vh; color: var(--text); font: 17px/1.35 var(--sans);
-  background: var(--page) radial-gradient(130% 480px at 50% 0, rgb(112 14 34 / .4), rgb(112 14 34 / 0)) no-repeat;
+  background: var(--page) radial-gradient(130% 480px at 50% 0, var(--wash), transparent) no-repeat;
   -webkit-font-smoothing: antialiased; -webkit-tap-highlight-color: transparent;
 }
 body.locked { overflow: hidden; }
@@ -124,7 +159,7 @@ a { color: var(--accent); text-decoration: none; }
 .field:disabled { opacity: .5; }
 .input { font-size: 17px; outline: none; -webkit-appearance: none; appearance: none; }
 .input::placeholder { color: var(--muted); }
-.input:focus { border-color: rgb(255 112 130 / .55); background: rgb(250 204 212 / .1); }
+.input:focus { border-color: color-mix(in srgb, var(--accent) 55%, transparent); background: var(--hairline); }
 .appicon { width: 28px; height: 28px; border-radius: 7px; border: 1px solid var(--hairline); flex: none;
            object-fit: cover; background: var(--raised); }
 .appicon.big { width: 60px; height: 60px; border-radius: 15px; }
@@ -141,9 +176,9 @@ a { color: var(--accent); text-decoration: none; }
 .menu .tick { margin-left: auto; color: var(--accent); }
 
 /* The selection slides between the segments. */
-.seg { position: relative; display: flex; padding: 2px; border-radius: 9px; background: rgb(118 118 128 / .24); }
+.seg { position: relative; display: flex; padding: 2px; border-radius: 9px; background: var(--seg); }
 .seg .thumb { position: absolute; top: 2px; bottom: 2px; left: 2px; width: calc((100% - 4px) / var(--n));
-              border-radius: 7px; background: rgb(99 99 102 / .85); box-shadow: 0 3px 8px rgb(0 0 0 / .15);
+              border-radius: 7px; background: var(--seg-thumb); box-shadow: 0 3px 8px rgb(0 0 0 / .15);
               transform: translateX(calc(var(--i) * 100%)); transition: transform .38s var(--ease); }
 .seg button { position: relative; flex: 1; border: 0; background: none; padding: 7px 8px; border-radius: 7px;
               font-size: 13px; font-weight: 600; transition: opacity .2s; }
@@ -170,18 +205,18 @@ a { color: var(--accent); text-decoration: none; }
 .linkish:active { opacity: .6; }
 
 .rows { display: flex; flex-direction: column; border-radius: var(--r-control); border: 1px solid var(--hairline);
-        background: rgb(250 204 212 / .025); overflow: hidden; }
+        background: var(--row-tint); overflow: hidden; }
 .row { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 48px; padding: 10px 14px;
        text-align: left; background: none; border: 0; border-bottom: 1px solid var(--hairline); }
 .row:last-child { border-bottom: 0; }
-.row.choice.on { background: rgb(255 112 130 / .08); }
+.row.choice.on { background: color-mix(in srgb, var(--accent) 8%, transparent); }
 .row .k { color: var(--secondary); flex: none; }
 .row .v { margin-left: auto; text-align: right; overflow-wrap: anywhere; min-width: 0; }
 .row input[type=checkbox] { width: 22px; height: 22px; accent-color: var(--blue); flex: none; margin: 0; }
 .row .text { display: flex; flex-direction: column; gap: 2px; }
 
 .badge { display: inline-block; margin-left: 8px; padding: 2px 7px; border-radius: 6px; font-size: 12px;
-         font-weight: 600; color: var(--accent); background: rgb(255 112 130 / .12); vertical-align: 1px; }
+         font-weight: 600; color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); vertical-align: 1px; }
 .subhead { font-size: 13px; font-weight: 600; color: var(--secondary); margin-top: 4px; }
 .or { display: flex; align-items: center; gap: 12px; color: var(--muted); font-size: 13px; }
 .or::before, .or::after { content: ""; flex: 1; height: 1px; background: var(--hairline); }
@@ -217,7 +252,7 @@ a { color: var(--accent); text-decoration: none; }
 .progress-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .status { display: flex; flex-direction: column; gap: 8px; }
 
-.spinner { width: 18px; height: 18px; border-radius: 50%; border: 2px solid rgb(255 112 130 / .22);
+.spinner { width: 18px; height: 18px; border-radius: 50%; border: 2px solid color-mix(in srgb, var(--accent) 22%, transparent);
            border-top-color: var(--accent); animation: spin .8s linear infinite; flex: none; }
 @keyframes spin { to { transform: rotate(360deg); } }
 .bar { height: 4px; border-radius: 2px; background: var(--control); overflow: hidden; }
@@ -305,7 +340,7 @@ ul.notes { margin: 0; padding-left: 18px; color: var(--secondary); font-size: 13
 .box { height: 52px; border-radius: 10px; background: var(--control); border: 1px solid var(--hairline);
        display: grid; place-items: center; font: 600 24px var(--mono);
        transition: border-color .2s, transform .25s var(--ease), background-color .2s; }
-.box.on { border-color: var(--accent); transform: translateY(-2px); background: rgb(255 112 130 / .08); }
+.box.on { border-color: var(--accent); transform: translateY(-2px); background: color-mix(in srgb, var(--accent) 8%, transparent); }
 
 /* Settings slides up over the dimmed app, and back down. */
 #sheet { position: fixed; inset: 0; z-index: 30; visibility: hidden; background: rgb(0 0 0 / 0);
@@ -316,7 +351,7 @@ ul.notes { margin: 0; padding-left: 18px; color: var(--secondary); font-size: 13
          overscroll-behavior: contain; transform: translateY(100%); transition: transform .45s var(--ease); }
 #sheet.show .sheet { transform: none; }
 .sheet-bar { position: sticky; top: 0; z-index: 1; display: grid; grid-template-columns: 1fr auto 1fr; align-items: center;
-             padding: 14px 20px; background: rgb(20 6 10 / .9); border-bottom: 1px solid var(--hairline);
+             padding: 14px 20px; background: var(--bar); border-bottom: 1px solid var(--hairline);
              -webkit-backdrop-filter: blur(16px); backdrop-filter: blur(16px); }
 .sheet-bar h2 { margin: 0; font-size: 17px; font-weight: 600; }
 .sheet-bar .linkish { justify-self: end; font-size: 17px; font-weight: 600; }
@@ -324,7 +359,7 @@ ul.notes { margin: 0; padding-left: 18px; color: var(--secondary); font-size: 13
               padding: 20px 20px calc(env(safe-area-inset-bottom) + 28px); }
 
 pre.log { margin: 0; max-height: 50vh; overflow: auto; font: 11px/1.45 var(--mono); white-space: pre-wrap;
-          word-break: break-word; padding: 12px; border-radius: var(--r-control); background: rgb(0 0 0 / .3);
+          word-break: break-word; padding: 12px; border-radius: var(--r-control); background: var(--code);
           border: 1px solid var(--hairline); color: var(--secondary); }
 .desc { white-space: pre-wrap; font-size: 15px; color: var(--secondary); overflow-wrap: anywhere; }
 .shots { display: flex; gap: 10px; overflow-x: auto; padding-bottom: 4px; scroll-snap-type: x mandatory; }
@@ -431,6 +466,7 @@ const ICONS = {
   person: 'M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM4.5 20.5a7.5 7.5 0 0 1 15 0',
   list: 'M9 6.5h11M9 12h11M9 17.5h11M4.5 6.5h.01M4.5 12h.01M4.5 17.5h.01',
   sliders: 'M4 7h9M17 7h3M15 5v4M4 17h3M11 17h9M9 15v4M4 12h3M11 12h9M9 10v4',
+  sun: 'M12 16.5a4.5 4.5 0 1 0 0-9 4.5 4.5 0 0 0 0 9zM12 2.5v2M12 19.5v2M4.6 4.6l1.4 1.4M18 18l1.4 1.4M2.5 12h2M19.5 12h2M4.6 19.4 6 18M18 6l1.4-1.4',
   heart: 'M12 20s-7.5-4.6-7.5-10A4.3 4.3 0 0 1 12 7.4 4.3 4.3 0 0 1 19.5 10c0 5.4-7.5 10-7.5 10z',
 };
 
@@ -466,6 +502,34 @@ const card = (...kids) => h('section', {class: 'card'}, kids);
 const sectionTitle = (ic, text, extra) => h('div', {class: 'section-title'}, icon(ic), h('span', {class: 'grow'}, text), extra);
 const spinner = () => h('span', {class: 'spinner', 'aria-hidden': 'true'});
 const meta = (...kids) => h('p', {class: 'meta'}, kids);
+/** An on/off row (BariStore's toggleRow): a label, a note, and iOS's switch. */
+const toggleRow = (id, label, note, on, onchange, disabled) => h('div', {class: 'row', 'data-k': id},
+  h('div', {class: 'grow text'}, h('div', {class: 'strong'}, label), note && h('div', {class: 'meta'}, note)),
+  h('label', {class: 'switch'}, h('input', {type: 'checkbox', checked: !!on, disabled: !!disabled, 'aria-label': label,
+    onchange: e => onchange(e.target.checked)}), h('span')));
+/** A choice of a few (the theme), as the install tab's channel picker draws it. */
+const segmented = (options, value, pick) => {
+  const at = Math.max(0, options.findIndex(o => o[0] === value));
+  return h('div', {class: 'seg', role: 'radiogroup', style: `--n:${options.length};--i:${at}`},
+    h('span', {class: 'thumb', 'aria-hidden': 'true'}),
+    options.map(([v, label], i) => h('button', {type: 'button', role: 'radio', 'aria-checked': i === at ? 'true' : 'false',
+      onclick: () => { if (i !== at) pick(v); }}, label)));
+};
+/** Settings › Appearance, as BariStore applies it: the theme on the page's root, the black background beside it. */
+function applyTheme() {
+  const set = (S && S.settings) || {}, r = document.documentElement;
+  if (!set.theme || set.theme === 'system') r.removeAttribute('data-theme'); else r.setAttribute('data-theme', set.theme);
+  if (set.oled) r.setAttribute('data-oled', ''); else r.removeAttribute('data-oled');
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute('content', getComputedStyle(r).getPropertyValue('--page').trim() || '#14060a');
+}
+/** A setting changed on the page: shown at once, kept by siboot X. */
+function saveSetting(patch) {
+  if (S && S.settings) Object.assign(S.settings, patch);
+  applyTheme();
+  render();
+  act('settings', {settings: patch});
+}
 const kv = (k, v) => v == null || v === '' ? null : h('div', {class: 'row', 'data-k': k}, h('span', {class: 'k'}, k), h('span', {class: 'v'}, v));
 
 function button(label, onclick, o = {}) {
@@ -854,7 +918,7 @@ function pipDraw() {
   bg.addColorStop(0, '#4a0d1a'); bg.addColorStop(1, '#14060a');
   c.fillStyle = bg; c.fillRect(0, 0, W, H);
   const glow = c.createRadialGradient(W * .2, 0, 0, W * .2, 0, W * .9);
-  glow.addColorStop(0, 'rgba(96,167,253,.18)'); glow.addColorStop(1, 'rgba(96,167,253,0)');
+  glow.addColorStop(0, 'rgba(255,112,130,.18)'); glow.addColorStop(1, 'rgba(255,112,130,0)');
   c.fillStyle = glow; c.fillRect(0, 0, W, H);
   if (pipLogo.complete && pipLogo.naturalWidth) c.drawImage(pipLogo, 24, 20, 44, 44);
   c.fillStyle = '#fbf3f5'; c.textAlign = 'left'; c.textBaseline = 'middle';
@@ -1008,6 +1072,7 @@ function skeleton(names, dir) {
 }
 
 function render() {
+  applyTheme();
   drawTabbar();
   drawOverlay();
   if (!S) {
@@ -1708,7 +1773,7 @@ function drawSheet() {
     el.getBoundingClientRect();
     el.classList.add('show');
   }
-  const sig = JSON.stringify([S.account, S.anisette, S.anisette_servers, S.device, S.downloads, ui.log,
+  const sig = JSON.stringify([S.account, S.anisette, S.anisette_servers, S.device, S.downloads, ui.log, S.settings,
                              taskFor('settings'), taskFor('about'), S.version, busy()]);
   if (el._body._sig !== sig) {
     const at = el._body._sig === undefined ? null : measure(el._body);
@@ -1763,6 +1828,11 @@ function settingsBody() {
           h('div', {class: 'meta'}, [cap(f.channel), fmtSize(f.size)].filter(Boolean).join(' · '))),
         secondary('Delete', () => act('delete_download', {file: f.file}), {small: true, danger: true, disabled: busy()}))))
       : meta('No downloads yet.')),
+    card(sectionTitle('sun', 'Appearance'),
+      segmented([['system', 'System'], ['light', 'Light'], ['dark', 'Dark']], (S.settings || {}).theme || 'system',
+        t => saveSetting({theme: t})),
+      h('div', {class: 'rows'}, toggleRow('oled', 'Black background', 'Dark mode on pure black, for OLED screens.',
+        (S.settings || {}).oled, v => saveSetting({oled: v})))),
     card(sectionTitle('list', 'Log'),
       meta('Never includes passwords or codes.'),
       h('div', {class: 'btns'}, secondary(ui.log == null ? 'Show log' : 'Reload', loadLog),

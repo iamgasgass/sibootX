@@ -238,6 +238,7 @@ class App:
                 "sources": i["sources"], "suggested": sources.suggested(i["sources"]), "catalog": i["catalog"],
                 "refreshing": i["refreshing"], "updates": sources_updates(i["catalog"], entries),
                 "installed": [e.json() for e in entries], "downloads": downloads,
+                "settings": state.settings(),
                 "anisette": anisette.chosen() or "", "anisette_servers": anisette.SERVERS,
             }
 

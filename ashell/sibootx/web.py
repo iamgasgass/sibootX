@@ -398,6 +398,10 @@ def action(app, r, web):
     ok = {"ok": True}
     task = lambda tool, title, job: reply(app.spawn_task(tool, title, job))
     try:
+        if a == "settings":
+            # Options: the theme, the black background and the install defaults (BariStore's).
+            state.save_settings(r.get("settings") if isinstance(r.get("settings"), dict) else {})
+            return ok
         if a == "choose":
             app.choose_build(catalog.from_key(_s(r, "build")) or catalog.ILOADERX,
                              catalog.NIGHTLY if _s(r, "channel") == catalog.NIGHTLY else catalog.STABLE)
