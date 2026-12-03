@@ -45,7 +45,7 @@ from .apple import anisette
 from .log import line as log
 
 CSP = ("default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; "
-       "img-src 'self' data: https:; media-src 'self' blob: mediastream:; base-uri 'none'; form-action 'none'; "
+       "img-src 'self' data: blob: https:; media-src 'self' blob: mediastream:; base-uri 'none'; form-action 'none'; "
        "frame-ancestors 'none'")
 # iLoader X's art.
 ART = ("SibootLogo", "AppLogo", "SideStoreLogo", "LiveContainerLogo", "MadeiraLogo", "AltStoreLogo", "AppsLogo",
@@ -223,6 +223,14 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(app.snapshot())
         if route == "/api/ping":
             return self._json({"sibootx": True, "boot": app_mod.boot_id(), "busy": app.busy()})
+        if route == "/api/icon":
+            # A picture the user chose as an app's icon (app-icons/), by its name.
+            from . import icons
+            name = (urllib.parse.parse_qs(query).get("name") or [""])[0]
+            data = icons.custom_icon(name)
+            if data is None:
+                return self._send(404)
+            return self._send(200, data, icons.kind(data) or "image/png")
         if route == "/api/log":
             text = state.read_text("sibootx.log")
             return self._send(200, "".join(l + "\n" for l in text.splitlines()[-400:]), "text/plain; charset=utf-8")
@@ -521,6 +529,25 @@ def action(app, r, web):
             return {"ok": ashell.copy(_s(r, "text"))}
         if a == "save_file":
             return {"ok": True, "message": save_file(_s(r, "name"), _s(r, "data"))}
+        if a == "install_options":
+            app.set_install_options(r.get("options"))
+            return ok
+        if a == "icon_upload":
+            return {"ok": True, "name": app.save_icon(_s(r, "data"))}
+        if a == "app_options":
+            # My Apps › an app: Increased Memory Limit or its icon. With its IPA still here it's signed again at
+            # once (its data stays); without, the change waits for its next signing.
+            bid, title = _s(r, "bundle_id"), _s(r, "name")
+            memory = r.get("increased_memory") if isinstance(r.get("increased_memory"), bool) else None
+            icon = r.get("icon") if isinstance(r.get("icon"), str) else None
+            if app.busy():
+                return {"ok": False, "message": app_mod.BUSY}
+            if app.set_app_options(bid, memory, icon):
+                return task("apps", "Signing %s again" % title, lambda x: x.sign_again(bid))
+            return {"ok": True, "message": "Saved: %s gets it when it's next signed." % title}
+        if a == "sign_again":
+            bid, title = _s(r, "bundle_id"), _s(r, "name")
+            return task("apps", "Signing %s again" % title, lambda x: x.sign_again(bid))
         if a == "import_certificate":
             data, password = _s(r, "p12"), _s(r, "password")
             return task("certs", "Importing the certificate", lambda x: x.import_certificate(data, password))

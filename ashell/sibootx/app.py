@@ -204,7 +204,8 @@ class App:
             "device": {"paired": False, "name": "", "udid": "", "model": "", "ios": "", "devmode": None,
                        "vpn": None},
             "account": {"email": "", "team": "", "team_name": "", "free": None},
-            "choice": None, "custom": None, "run": self._run(catalog.ILOADERX), "task": None,
+            "choice": None, "custom": None, "custom_source": None, "options": {},
+            "run": self._run(catalog.ILOADERX), "task": None,
             "question": None, "next_id": 0, "pairing": None, "versions": None, "madeira_stable": None,
             "apps": None, "certs": None, "targets": None, "app_ids": None, "jit_apps": None,
             "catalog": sources.cached_catalog(), "sources": sources.sources(), "refreshing": False,
@@ -253,7 +254,7 @@ class App:
                 "sources": i["sources"], "suggested": sources.suggested(i["sources"]), "catalog": i["catalog"],
                 "refreshing": i["refreshing"], "updates": sources_updates(i["catalog"], entries),
                 "installed": [e.json() for e in entries], "downloads": downloads,
-                "settings": state.settings(),
+                "settings": state.settings(), "options": self.install_options().json(),
                 "anisette": anisette.chosen() or "", "anisette_servers": anisette.SERVERS,
                 "anisette_added": anisette.added(),
             }
@@ -704,10 +705,13 @@ class App:
         names = bundle.names(path)
         sidestore_inside = any("/Frameworks/SideStoreApp.framework/" in n or "/Frameworks/SideStore.framework/" in n
                                for n in names)
+        extensions, removable = bundle.extension_counts(names)
         custom = {"path": path, "name": peek.name, "bundle_id": peek.id, "version": peek.version,
-                  "size": os.path.getsize(path), "recognized": catalog.recognize(peek.id, sidestore_inside)}
+                  "size": os.path.getsize(path), "recognized": catalog.recognize(peek.id, sidestore_inside),
+                  "extensions": extensions, "removable": removable}
         with self.lock:
             self.i["custom"] = custom
+            self.i["custom_source"] = None
             self.i["choice"] = {"build": catalog.CUSTOM, "channel": catalog.STABLE, "version": None}
         return custom
 
@@ -979,8 +983,9 @@ class App:
                         custom["name"], new, left, when), "Install"):
                     raise Cancelled("Install cancelled.")
                 self.set_step("sign", ACTIVE)
+        opts = self.install_options()
         try:
-            prepared = install.sign(ctx, sh, ipa, known, record)
+            prepared = install.sign(ctx, sh, ipa, known, record, opts)
         except (install.InstallError, portal_mod.PortalError, bundle.BundleError, p12.P12Error) as e:
             raise sign_failure(e)
         self.set_step("sign", DONE)
@@ -1019,10 +1024,17 @@ class App:
         if build == catalog.CUSTOM:
             ipa = self.keep_custom(prepared)
         first = all(e.team != team.id for e in install.installed())
+        source = (self.i.get("custom_source") or {}) if build == catalog.CUSTOM else {}
         install.remember(install.Installed(
             bundle_id=prepared.bundle_id, original_id=prepared.original_id, name=prepared.name,
-            version=prepared.version, build=prepared.build or "", channel=c["channel"], ipa=ipa, team=team.id,
-            cert_serial=prepared.cert_serial, expires=prepared.expires, installed_at=install.now()))
+            version=prepared.version, build=prepared.build or "", channel=source.get("channel", c["channel"]),
+            ipa=ipa, team=team.id,
+            cert_serial=prepared.cert_serial, expires=prepared.expires, installed_at=install.now(),
+            source_url=source.get("url", ""), origin=source.get("origin", ""), store_key=source.get("key", ""),
+            options=opts))
+        if opts.increased_memory and not prepared.increased_memory and prepared.build != catalog.MADEIRA and \
+                prepared.special not in install.STORES:
+            notes.append("Apple didn't add Increased Memory Limit to its profile.")
         with self.lock:
             self.i["apps"] = self.i["targets"] = self.i["jit_apps"] = None
         self.set_step("finish", DONE)
@@ -1109,7 +1121,7 @@ class App:
                     log("refresh: %s needs signing again: %s" % (entry.name, why))
                     if not os.path.isfile(entry.ipa):
                         raise Failure("%s: its IPA is gone; install it again from the Install tab" % entry.name)
-                    prepared = install.sign(ctx, sh, entry.ipa, catalog.from_key(entry.build), record)
+                    prepared = install.sign(ctx, sh, entry.ipa, catalog.from_key(entry.build), record, entry.options)
                     install.install(session, prepared, lambda stage, pct: self.progress("%s %d%%" % (stage, pct), pct))
                     entry.cert_serial = prepared.cert_serial
                     expires = prepared.expires
@@ -1129,6 +1141,103 @@ class App:
         if not failed:
             return "Refreshed %s." % (", ".join(done) if done else "nothing")
         raise Failure("Refreshed %d of %d. %s" % (len(done), len(done) + len(failed), " ".join(failed)))
+
+    # --- Install options and an app's own (BariStore's) ---------------------------------------------
+
+    def install_options(self):
+        """What the Install tab's Install options say for the next install,
+        over Settings › Install options (the defaults)."""
+        with self.lock:
+            chosen = dict(self.i.get("options") or {})
+        return install.Options.of(chosen, state.settings())
+
+    def set_install_options(self, patch):
+        """The Install tab's Install options for the next install: remove
+        extensions, Increased Memory Limit, an icon of the user's, an App ID
+        typed or reused, a LiveContainer copy."""
+        if not isinstance(patch, dict):
+            return
+        with self.lock:
+            o = dict(self.i.get("options") or {})
+            for k in ("remove_extensions", "increased_memory"):
+                if isinstance(patch.get(k), bool):
+                    o[k] = patch[k]
+            for k in ("icon", "app_id", "copy"):
+                if isinstance(patch.get(k), str):
+                    o[k] = patch[k]
+            if o.get("app_id"):
+                team = self.i["account"]["team"]
+                if team:
+                    try:
+                        install.custom_identifier(o["app_id"], team)
+                    except install.InstallError as e:
+                        raise Failure(str(e))
+            self.i["options"] = o
+
+    def set_app_options(self, bundle_id, memory, icon):
+        """My Apps › an app › Increased Memory Limit or Change icon, kept in its
+        options (every later signing applies them). Whether siboot X still has
+        its IPA to sign it again now; nothing is downloaded for this."""
+        from . import icons
+        entries = install.installed()
+        e = next((x for x in entries if x.bundle_id == bundle_id), None)
+        if e is None:
+            raise Failure("siboot X didn't install this app.")
+        if icon is not None:
+            if icon and icons.custom_icon(icon) is None:
+                raise Failure("The icon you chose is gone: choose it again.")
+            e.options.icon = icon
+        if memory is not None:
+            e.options.increased_memory = memory
+        install.save(entries)
+        return os.path.isfile(e.ipa)
+
+    def sign_again(self, bundle_id):
+        """My Apps › an app › Sign again: signed from the IPA siboot X still has,
+        with its options, and installed over itself: its data and App ID
+        stay."""
+        e = next((x for x in install.installed() if x.bundle_id == bundle_id), None)
+        if e is None:
+            raise Failure("siboot X didn't install this app.")
+        if not os.path.isfile(e.ipa):
+            raise Failure("siboot X no longer has this app's IPA. The change is kept for its next update.")
+        session = self.device_for_tool()
+        apple = self.apple()
+        team = self.team(apple)
+        ctx = self.context(apple, team)
+        sh = install.shared(ctx)
+        opts = install.Options.of(e.options.json())
+        # Over itself: under the App ID it has, whatever it was installed under.
+        opts.app_id = e.bundle_id
+        try:
+            prepared = install.sign(ctx, sh, e.ipa, catalog.from_key(e.build), flow.load_record(), opts)
+        except (install.InstallError, portal_mod.PortalError, bundle.BundleError, p12.P12Error) as err:
+            raise sign_failure(err)
+        install.install(session, prepared, lambda stage, pct: self.progress("%s %d%%" % (stage, pct), pct))
+        e.cert_serial, e.expires = prepared.cert_serial, prepared.expires
+        install.remember(e)
+        try:
+            self.load_apps()
+        except Exception:
+            with self.lock:
+                self.i["apps"] = None
+        memory = " Apple didn't add Increased Memory Limit to its profile." \
+            if e.options.increased_memory and not prepared.increased_memory and prepared.special not in install.STORES \
+            and prepared.build != catalog.MADEIRA else ""
+        return "%s is signed again.%s" % (e.name, memory)
+
+    def save_icon(self, data_base64):
+        """A picture the page sent as an app's icon (square PNG, 512 px): its
+        name in app-icons/."""
+        from . import icons
+        try:
+            data = base64.b64decode(data_base64, validate=True)
+        except (ValueError, binascii.Error):
+            raise Failure("The picture wasn't received whole.")
+        try:
+            return icons.save_custom_icon(data)
+        except ValueError as e:
+            raise Failure(str(e))
 
     def delete_app(self, bundle_id):
         s = self.device_for_tool()
@@ -1385,6 +1494,10 @@ class App:
                 raise Failure("That version is no longer listed.")
             v = dict(app["versions"][index])
         self._downloaded_custom(v["url"], v.get("sha256") or "")
+        # Where it came from: its updates follow this source and track (My Apps › Updates).
+        with self.lock:
+            self.i["custom_source"] = {"key": key, "url": v["url"], "origin": v.get("source_url") or "",
+                                       "channel": v.get("channel") or ""}
         return "%s %s is ready to install." % (app["name"], v["version"])
 
     # ------------------------------------------------------------ Settings
@@ -1470,6 +1583,8 @@ class App:
         except OSError:
             pass
         state.remove_tree(catalog.downloads_dir())
+        from . import icons
+        state.remove_tree(icons.custom_dir())
         try:
             for name in os.listdir(state.home()):
                 if name.startswith("anisette-"):

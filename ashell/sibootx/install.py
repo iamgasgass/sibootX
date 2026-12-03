@@ -47,12 +47,72 @@ OFF, REQUIRED, PREFERRED = "off", "required", "preferred"
 SIDESTORE, SIDESTORE_LC, LIVECONTAINER, ALTSTORE, STIKSTORE = (
     "sidestore", "sidestore-lc", "livecontainer", "altstore", "stikstore")
 
+# The stores siboot X never asks Increased Memory Limit for.
+STORES = (SIDESTORE, SIDESTORE_LC, ALTSTORE, STIKSTORE)
+
 # What the user answers to stop rather than revoke a certificate.
 KEEP_IT = "Don't revoke anything"
 
 
 class InstallError(Exception):
     pass
+
+
+# LiveContainer's own copies, which run more apps at once (BariStore's).
+LIVECONTAINER_COPIES = ("LiveContainer2", "LiveContainer3")
+
+
+class Options:
+    """What the user chose for an install (BariStore's install options), kept
+    with the app so every later signing applies them: remove_extensions,
+    leave app extensions out (no widgets; fewer bundles to sign);
+    increased_memory, ask Apple for Increased Memory Limit (siboot X turns it
+    on where it's safe unless this is off; Madeira always needs it); icon, a
+    picture of the user's as the app's icon (a file in app-icons/), "" keeps
+    the app's own; app_id, an App ID the user typed or picked to reuse (with
+    the team), "" for siboot X's own; copy, "LiveContainer2" or
+    "LiveContainer3" made from LiveContainer as LiveContainer makes them, ""
+    for the app as it is."""
+
+    def __init__(self, remove_extensions=False, increased_memory=True, icon="", app_id="", copy=""):
+        self.remove_extensions, self.increased_memory, self.icon = remove_extensions, increased_memory, icon
+        self.app_id = app_id
+        self.copy = copy if copy in LIVECONTAINER_COPIES else ""
+
+    def json(self):
+        return {"remove_extensions": self.remove_extensions, "increased_memory": self.increased_memory,
+                "icon": self.icon, "app_id": self.app_id, "copy": self.copy}
+
+    @classmethod
+    def of(cls, d, defaults=None):
+        """From what the page or installed.json has; what's missing from
+        `defaults` (Settings › Install options), else siboot X's."""
+        d = d if isinstance(d, dict) else {}
+        base = defaults if isinstance(defaults, dict) else {}
+        flag = lambda k, default: d[k] if isinstance(d.get(k), bool) else \
+            base[k] if isinstance(base.get(k), bool) else default
+        text = lambda k: d.get(k) if isinstance(d.get(k), str) else ""
+        return cls(flag("remove_extensions", False), flag("increased_memory", True), text("icon"), text("app_id"),
+                   text("copy"))
+
+    @classmethod
+    def defaults(cls):
+        return cls.of({}, state.settings())
+
+
+def custom_identifier(typed, team):
+    """An identifier typed for a custom App ID (BariStore's): letters, digits,
+    '-' and '.', with the team appended as siboot X's own are (an App ID
+    belongs to one team everywhere)."""
+    i = typed.strip()
+    ok = "." in i and not i.startswith(".") and not i.endswith(".") and ".." not in i and \
+        all(c.isascii() and (c.isalnum() or c in ".-") for c in i)
+    if not ok:
+        raise InstallError("A custom App ID looks like com.example.app: letters, digits, '-' and dots.")
+    full = i if i.endswith("." + team) else new_identifier(i, team)
+    if len(full) > 155:
+        raise InstallError("That App ID is too long.")
+    return full
 
 
 def special_of(main, bundles):
@@ -135,9 +195,11 @@ class Prepared:
     is, `expires` its profile's end (unix seconds; 0 unknown), `info` the
     app's Info.plist, `executable` / `sidestore_executable` the zip entries
     of the main executable and SideStore's inside LiveContainer, for the
-    hand-off."""
+    hand-off; `increased_memory` whether its profile has Increased Memory
+    Limit, `special` which AltServer-like setup it got."""
 
     def __init__(self, **kw):
+        self.increased_memory, self.special = True, None
         self.__dict__.update(kw)
 
 
@@ -208,9 +270,11 @@ def _unix(v):
     return 0
 
 
-def sign(ctx, sh, ipa_path, build, record):
-    """Signs the IPA at `ipa_path` for this iPhone. `record` is the pairing,
-    which AltStore 2.3 takes sealed in its bundle."""
+def sign(ctx, sh, ipa_path, build, record, opts=None):
+    """Signs the IPA at `ipa_path` for this iPhone, with the user's `opts`
+    (Options). `record` is the pairing, which AltStore 2.3 takes sealed in its
+    bundle."""
+    opts = opts or Options()
     team = ctx.team.id
     ctx.status("Reading the app")
     shown = [-1]
@@ -222,6 +286,13 @@ def sign(ctx, sh, ipa_path, build, record):
             ctx.progress("Reading the app", pct)
 
     ipa = bundle.Ipa(ipa_path, reading)
+    if opts.copy:
+        if not ipa.main_app().id.startswith("com.kdt.livecontainer"):
+            raise InstallError("Only LiveContainer can be made into %s." % opts.copy)
+        ctx.status("Making %s" % opts.copy)
+        bundle.livecontainer_copy(ipa, opts.copy, team)
+    if opts.remove_extensions:
+        log("install: %d extension files left out" % ipa.drop_extensions())
     main = ipa.main_app()
     bundles = ipa.bundles()
     special = special_of(main, bundles)
@@ -229,11 +300,13 @@ def sign(ctx, sh, ipa_path, build, record):
     madeira = build == catalog.MADEIRA
     if madeira:
         memory = REQUIRED
+    elif not opts.increased_memory:
+        memory = OFF        # the user turned it off
     elif special in (SIDESTORE, SIDESTORE_LC, ALTSTORE, STIKSTORE):
         memory = OFF        # stores that register their App ID again each week without it
     else:
         memory = PREFERRED
-    main_new = new_identifier(main.id, team)
+    main_new = custom_identifier(opts.app_id, team) if opts.app_id else new_identifier(main.id, team)
 
     # The App ID: the team's, or a new one.
     app_id = next((a for a in sh.app_ids if a.identifier == main_new), None)
@@ -325,6 +398,17 @@ def sign(ctx, sh, ipa_path, build, record):
             add_files.append(("%s/ALTPairingFile.dat" % main.dir, seal_pairing(record.remote_only_xml(),
                                                                                 cert.machine_id)))
 
+    if opts.icon:
+        from . import icons
+        picture = icons.custom_icon(opts.icon)
+        if picture is None:
+            raise InstallError("The icon chosen for %s is gone: choose it again." % main.name)
+        ctx.status("Putting in its new icon")
+        try:
+            bundle.replace_icon(ipa, main, picture)
+        except ValueError as e:
+            raise InstallError("That picture can't be an icon (%s): choose a PNG or JPEG." % e)
+
     leaf_info = der.cert_info(cert.der)
     common_name = der.name_value(leaf_info.subject, "2.5.4.3") or ""
     plan = bundle.Plan(codesign.Identity(cert.der, chain(cert.der), cert.key, team, common_name),
@@ -341,6 +425,7 @@ def sign(ctx, sh, ipa_path, build, record):
     framework = next((b for b in bundles if b.kind == bundle.FRAMEWORK and b.id == "com.SideStore.SideStore"), None)
     return Prepared(ipa=out, source=ipa_path, bundle_id=main_new, original_id=main.id, name=main.name,
                     version=main.version, build=build, expires=expires, cert_serial=cert.serial,
+                    increased_memory=increased_memory, special=special,
                     info=dict(main.info), executable="%s/%s" % (main.dir, main.executable),
                     sidestore_executable="%s/%s" % (framework.dir, framework.executable) if framework else None)
 
@@ -373,7 +458,8 @@ def install(session, prepared, status):
 # (installed.json): `build` which of iLoader X's builds it is ("" for
 # another app), `ipa` the IPA it was signed from, kept for signing it again.
 FIELDS = {"bundle_id": "", "original_id": "", "name": "", "version": "", "build": "", "channel": "", "ipa": "",
-          "team": "", "cert_serial": "", "expires": 0, "installed_at": 0}
+          "team": "", "cert_serial": "", "expires": 0, "installed_at": 0, "source_url": "", "origin": "",
+          "store_key": ""}
 
 
 class Installed:
@@ -382,9 +468,14 @@ class Installed:
             v = kw.get(k)
             ok = isinstance(v, int) and not isinstance(v, bool) if isinstance(default, int) else isinstance(v, str)
             setattr(self, k, v if ok else default)
+        # The install options it was signed with (Options), applied again at every signing.
+        o = kw.get("options")
+        self.options = o if isinstance(o, Options) else Options.of(o)
 
     def json(self):
-        return {k: getattr(self, k) for k in FIELDS}
+        d = {k: getattr(self, k) for k in FIELDS}
+        d["options"] = self.options.json()
+        return d
 
 
 def _registry():

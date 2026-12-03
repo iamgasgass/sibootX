@@ -224,6 +224,12 @@ a { color: var(--accent); text-decoration: none; }
 select.pick { appearance: none; -webkit-appearance: none; font: inherit; font-size: 13px; font-weight: 600;
               color: var(--accent); background: var(--control); border: 0; border-radius: 999px; padding: 5px 11px;
               margin-top: 4px; max-width: 100%; }
+.appbox { display: flex; flex-direction: column; gap: 10px; padding-bottom: 12px; }
+.round.small { width: 32px; height: 32px; }
+.round.small .icon { width: 18px; height: 18px; }
+.iconrow { display: flex; align-items: center; gap: 14px; }
+.appicon.big { width: 56px; height: 56px; border-radius: 13px; }
+select.pick.wide { width: 100%; margin-top: 6px; padding: 9px 12px; border-radius: var(--r-control); }
 code.cmd { display: block; font: 13px/1.35 var(--mono); color: var(--text); word-break: break-all; margin-bottom: 2px; }
 .subhead { font-size: 13px; font-weight: 600; color: var(--secondary); margin-top: 4px; }
 .or { display: flex; align-items: center; gap: 12px; color: var(--muted); font-size: 13px; }
@@ -1096,7 +1102,7 @@ function render() {
   if (entering) {
     const dir = built === 'waiting' || built === null ? 'fade' : direction(built, r);
     built = r;
-    if (r === 'install') skeleton(['top', 'header', 'app', 'req', 'surface', 'advanced', 'footer'], dir);
+    if (r === 'install') skeleton(['top', 'header', 'app', 'req', 'surface', 'options', 'advanced', 'footer'], dir);
     else if (r === 'tools') skeleton(['top', 'title', 'grid'], dir);
     else if (r === 'about') skeleton(['top', 'header', 'body', 'footer'], dir);
     else skeleton(['top', 'header', 'body'], dir);
@@ -1111,12 +1117,13 @@ function render() {
     fill('app', J([S.choice, S.builds, S.custom, S.run.running, taskFor('install'), ui.picker, ui.upload, busy()]), appCard);
     fill('req', J([S.device.vpn, S.run.running]), requirement);
     fill('surface', J([S.run, S.choice, S.custom, busy(), !!ui.upload, S.builds, ui.runPopup]), surface);
+    fill('options', J([ui.options, ui.appIdMode, S.options, S.choice, S.custom, S.app_ids, S.account.team, S.run.running, busy()]), installOptions);
     fill('advanced', J([ui.advanced, S.choice, S.versions, S.builds, S.run.running]), advanced);
     fill('footer', 'footer', () => h('p', {class: 'footer'}, 'by iamgasgass'));
   } else if (r === 'myapps') {
     fill('top', 'top', topBar);
     fill('header', J(myApps()), myAppsHeader);
-    fill('body', J([S.task, S.run.running, S.device.paired, S.apps, S.installed.length, S.catalog.length]), myAppsBody);
+    fill('body', J([S.task, S.run.running, S.device.paired, S.apps, S.installed, S.catalog.length, ui.appOpen, busy()]), myAppsBody);
   } else if (r === 'tools') {
     fill('top', 'top', topBar);
     fill('title', 'title', () => h('h1', {class: 'page-title'}, 'Tools'));
@@ -1419,6 +1426,99 @@ function advanced() {
   return card(head, body);
 }
 
+/** The install options (BariStore's install sheet), for the next install, over Settings › Install options:
+ *  remove extensions, Increased Memory Limit, an icon of the user's, an App ID typed or reused, a LiveContainer
+ *  copy. Kept with the app: every later signing applies them. */
+function installOptions() {
+  const o = S.options || {}, b = buildOf(S.choice.build), running = S.run.running;
+  const open = ui.options;
+  const changed = [o.remove_extensions && 'no extensions', o.increased_memory === false && 'no Increased Memory',
+                   o.icon && 'own icon', o.app_id && 'App ID ' + o.app_id, o.copy].filter(Boolean);
+  const head = h('button', {class: 'section-toggle', type: 'button', 'aria-expanded': open ? 'true' : 'false',
+    onclick: () => { ui.options = !open; render(); }}, sectionTitle('sliders', 'Install options',
+      !open && changed.length ? h('span', {class: 'meta'}, changed.join(' · ')) : null), icon('chevron', 'chev muted'));
+  if (!open) return card(head);
+  const set = patch => { Object.assign(S.options, patch); render(); act('install_options', {options: patch}); };
+  const c = b.key === 'custom' ? S.custom : null;
+  const ext = c ? (c.removable ? ' (' + c.removable + ' in this app)' : ' (this app has none)') : '';
+  const kids = [head, h('div', {class: 'rows'},
+    toggleRow('remove_extensions', 'Remove extensions', 'Widgets and other extensions are left out.' + ext,
+      o.remove_extensions, v => set({remove_extensions: v}), running),
+    toggleRow('increased_memory', 'Increased Memory Limit', 'Asked of Apple for the app (stores that renew their own ' +
+      'App ID never get it; Madeira always does).', o.increased_memory !== false, v => set({increased_memory: v}), running))];
+  // The icon: a picture of the user's, or the app's own.
+  kids.push(h('div', {class: 'subhead'}, 'Icon'), h('div', {class: 'iconrow'},
+    o.icon ? h('img', {class: 'appicon big', src: 'api/icon?name=' + encodeURIComponent(o.icon), alt: ''})
+           : h('img', {class: 'appicon big', src: appArt(b.key), alt: ''}),
+    h('div', {class: 'btns'}, secondary(o.icon ? 'Change' : 'Choose a picture', async () => {
+        const name = await pickIcon(); if (name) set({icon: name}); }, {small: true, disabled: running}),
+      o.icon && secondary('App’s own', () => set({icon: ''}), {small: true, disabled: running}))));
+  // The App ID: siboot X's (the app's own id with the team), one typed, or one of the team's to reuse.
+  const mode = ui.appIdMode || (o.app_id ? ((S.app_ids || []).some(a => a.identifier === o.app_id) ? 'reuse' : 'type') : 'own');
+  kids.push(h('div', {class: 'subhead'}, 'App ID'),
+    segmented([['own', 'Its own'], ['type', 'Type one'], ['reuse', 'Reuse']], mode, m => {
+      ui.appIdMode = m;
+      if (m === 'own') set({app_id: ''}); else render();
+      if (m === 'reuse' && S.app_ids == null && S.account.team) act('app_ids', null, true);
+    }));
+  if (mode === 'type') kids.push(h('div', {class: 'linkrow'}, textInput('app_id', {placeholder: 'com.example.app',
+      value: ui.typedAppId != null ? ui.typedAppId : (o.app_id || '').replace(/\.[A-Z0-9]{10}$/, ''),
+      oninput: e => { ui.typedAppId = e.target.value; }, disabled: running}),
+    secondary('Use', async () => {
+      const typed = (ui.typedAppId || '').trim();
+      const j = await act('install_options', {options: {app_id: typed}});
+      if (j.ok) { S.options.app_id = typed; toast(typed ? 'The next install uses ' + typed + (S.account.team ? '.' + S.account.team : '') + '.' : 'Its own App ID.'); render(); }
+    }, {small: true, disabled: running})),
+    meta('The team is added after it, as siboot X adds it to its own. A new App ID costs one of the week’s 10 on a free team.'));
+  else if (mode === 'reuse') {
+    const ids = S.app_ids;
+    kids.push(!S.account.team ? meta('Sign in first: the App IDs are your team’s.')
+      : ids == null ? h('div', {class: 'dotline'}, spinner(), 'Loading the App IDs')
+      : ids.length ? h('select', {class: 'pick wide', 'aria-label': 'App ID to reuse', disabled: running,
+          onchange: e => set({app_id: e.target.value})},
+          h('option', {value: '', selected: !o.app_id}, 'Choose an App ID'),
+          ids.map(a => h('option', {value: a.identifier, selected: o.app_id === a.identifier}, a.name + ' · ' + a.identifier)))
+      : meta('Your team has no App IDs yet.'),
+      meta('The app goes under an App ID your team has: no new one is used. An app already under it is replaced.'));
+  }
+  // LiveContainer's own copies, which run more apps at once.
+  if (b.key === 'livecontainer' || (c && c.bundle_id && c.bundle_id.startsWith('com.kdt.livecontainer'))) {
+    kids.push(h('div', {class: 'subhead'}, 'Copy'),
+      segmented([['', 'LiveContainer'], ['LiveContainer2', 'LC2'], ['LiveContainer3', 'LC3']], o.copy || '',
+        v => set({copy: v})),
+      meta('LiveContainer2 and LiveContainer3 are copies LiveContainer makes of itself, to run more apps at once.'));
+  }
+  return card(kids);
+}
+
+/** A picture from Photos or Files as an app's icon: its middle square, 512 px, drawn on white (an icon has no
+ *  transparency), sent as a PNG (BariStore's). Its name, or null. */
+function pickIcon() {
+  return new Promise(done => {
+    const input = h('input', {type: 'file', accept: 'image/png,image/jpeg', style: 'display:none'});
+    input.onchange = () => {
+      const f = input.files && input.files[0];
+      input.remove();
+      if (!f) return done(null);
+      const url = URL.createObjectURL(f), img = new Image();
+      img.onload = async () => {
+        const side = Math.min(img.naturalWidth, img.naturalHeight), c = document.createElement('canvas');
+        c.width = c.height = 512;
+        const g = c.getContext('2d');
+        g.fillStyle = '#fff'; g.fillRect(0, 0, 512, 512);
+        g.drawImage(img, (img.naturalWidth - side) / 2, (img.naturalHeight - side) / 2, side, side, 0, 0, 512, 512);
+        URL.revokeObjectURL(url);
+        const j = await act('icon_upload', {data: c.toDataURL('image/png').split(',')[1]});
+        done(j.ok ? j.name : null);
+      };
+      img.onerror = () => { URL.revokeObjectURL(url); toast('That picture can’t be read: choose a PNG or JPEG.', true); done(null); };
+      img.src = url;
+    };
+    document.body.append(input);
+    input.click();
+  });
+}
+
 /** Asks for the releases of what's picked, once each time the pick changes. */
 function loadVersions() {
   if (!S) return;
@@ -1446,7 +1546,11 @@ function myAppsHeader() {
 }
 
 /** An app's own art when it's one of siboot X's, its source's icon when it came from one. */
+/** What siboot X keeps of an app it installed (its install options), by its bundle id. */
+const kept = bundleId => (S.installed || []).find(e => e.bundle_id === bundleId);
 function myAppIcon(a) {
+  const k = kept(a.bundle_id);
+  if (k && k.options && k.options.icon) return h('img', {class: 'appicon', src: 'api/icon?name=' + encodeURIComponent(k.options.icon), alt: ''});
   if (ART[a.build]) return h('img', {class: 'appicon', src: appArt(a.build), alt: ''});
   const c = a.original_id && S.catalog.find(x => x.bundle_id === a.original_id);
   return remoteIcon(c && c.icon);
@@ -1472,11 +1576,29 @@ function myAppsBody() {
         secondary('Reload', () => act('apps'), {disabled: busy()})))];
   }
   const row = a => {
-    const e = expiry(a.expires);
-    return h('div', {class: 'row', 'data-k': a.bundle_id}, myAppIcon(a),
+    const e = expiry(a.expires), k = kept(a.bundle_id), open = ui.appOpen === a.bundle_id;
+    const line = h('div', {class: 'row', 'data-k': a.bundle_id}, myAppIcon(a),
       h('div', {class: 'grow text'}, h('div', {class: 'strong ellipsis'}, a.name),
         h('div', {class: 'meta'}, a.version && a.version + ' · ', h('span', {class: e.tone}, e.text))),
+      k && h('button', {class: 'round small', type: 'button', 'aria-label': 'Options of ' + a.name,
+        'aria-expanded': open ? 'true' : 'false', onclick: () => { ui.appOpen = open ? null : a.bundle_id; render(); }},
+        icon('sliders')),
       secondary('Refresh', () => act('refresh', {bundle_id: a.bundle_id}), {small: true, disabled: busy()}));
+    if (!open || !k) return line;
+    // An app's own options (BariStore's My Apps › an app): both are in its signature, so with its IPA still here
+    // it's signed again at once (its data stays); without, the change waits for its next signing.
+    const o = k.options || {};
+    const change = patch => act('app_options', Object.assign({bundle_id: a.bundle_id, name: a.name}, patch));
+    return h('div', {class: 'appbox', 'data-k': a.bundle_id}, line,
+      h('div', {class: 'rows'}, toggleRow('mem-' + a.bundle_id, 'Increased Memory Limit',
+        'Signed again with it, or without it.', o.increased_memory !== false,
+        v => change({increased_memory: v}), busy())),
+      h('div', {class: 'btns'},
+        secondary(o.icon ? 'Change icon' : 'Choose an icon', async () => { const n = await pickIcon(); if (n) change({icon: n}); },
+          {small: true, disabled: busy()}),
+        o.icon && secondary('App’s own icon', () => change({icon: ''}), {small: true, disabled: busy()}),
+        secondary('Sign again', () => act('sign_again', {bundle_id: a.bundle_id, name: a.name}), {small: true, icon: 'refresh', disabled: busy()})),
+      meta([o.remove_extensions && 'Extensions removed', o.app_id && 'App ID ' + o.app_id, o.copy].filter(Boolean).join(' · ')));
   };
   return [
     taskBox('apps'),
@@ -1917,6 +2039,13 @@ function settingsBody() {
           h('div', {class: 'meta'}, [cap(f.channel), fmtSize(f.size)].filter(Boolean).join(' · '))),
         secondary('Delete', () => act('delete_download', {file: f.file}), {small: true, danger: true, disabled: busy()}))))
       : meta('No downloads yet.')),
+    card(sectionTitle('sliders', 'Install options'),
+      meta('The defaults for new installs; the Install tab changes them for one.'),
+      h('div', {class: 'rows'},
+        toggleRow('remove_extensions', 'Remove extensions', 'Widgets and other extensions are left out.',
+          (S.settings || {}).remove_extensions, v => { saveSetting({remove_extensions: v}); }),
+        toggleRow('increased_memory', 'Increased Memory Limit', 'Asked of Apple for each app where it’s safe.',
+          (S.settings || {}).increased_memory !== false, v => { saveSetting({increased_memory: v}); }))),
     card(sectionTitle('sun', 'Appearance'),
       segmented([['system', 'System'], ['light', 'Light'], ['dark', 'Dark']], (S.settings || {}).theme || 'system',
         t => saveSetting({theme: t})),

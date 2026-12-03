@@ -5,6 +5,7 @@ binaries not even that: each one is read from the archive as it is signed,
 into the signed IPA (`Packing`)."""
 
 import hashlib
+import os
 import plistlib
 import zipfile
 import zlib
@@ -145,6 +146,47 @@ def peek(path):
     return Peek(shown, text("CFBundleIdentifier"), text("CFBundleShortVersionString"), extensions, removable)
 
 
+def icon(path):
+    """The app's icon from an IPA file, as it is stored (often an Apple
+    "CgBI" PNG, see icons.uncrush): the biggest PNG directly in the app that
+    Info.plist names as an icon (CFBundleIcons, also ~ipad,
+    CFBundleIconFiles, CFBundleIconFile), else one called AppIcon… or
+    Icon…. Apps whose icon is only in Assets.car have none here."""
+    with archive(path) as z:
+        infos = z.infolist()
+        info_name = _main_info_name([i.filename for i in infos])
+        if info_name is None:
+            raise BundleError("This IPA has no app in Payload/.")
+        d = info_name[:-len("Info.plist")]
+        with z.open(info_name) as f:
+            info = _plist(f.read(1 << 20)) or {}
+        wanted = []
+
+        def add(v):
+            if isinstance(v, str):
+                wanted.append(v.removesuffix(".png"))
+            elif isinstance(v, list):
+                wanted.extend(s.removesuffix(".png") for s in v if isinstance(s, str))
+
+        for key in ("CFBundleIcons", "CFBundleIcons~ipad"):
+            icons = info.get(key) if isinstance(info.get(key), dict) else {}
+            primary = icons.get("CFBundlePrimaryIcon") if isinstance(icons.get("CFBundlePrimaryIcon"), dict) else {}
+            add(primary.get("CFBundleIconFiles"))
+            add(primary.get("CFBundleIconName"))
+        add(info.get("CFBundleIconFiles"))
+        add(info.get("CFBundleIconFile"))
+        wanted = [w for w in wanted if w]
+        pngs = [i for i in infos if i.filename.startswith(d) and "/" not in i.filename[len(d):]
+                and i.filename.lower().endswith(".png") and i.file_size <= 2 << 20]
+        leaf = lambda i: i.filename.rsplit("/", 1)[-1]
+        named = [i for i in pngs if any(leaf(i).startswith(w) for w in wanted)]
+        guessed = [i for i in pngs if leaf(i).startswith(("AppIcon", "Icon"))]
+        pick = max(named or guessed, key=lambda i: i.file_size, default=None)
+        if pick is None:
+            raise BundleError("no icon file in the app")
+        return z.read(pick)
+
+
 def profile_plist(profile):
     """The plist inside a .mobileprovision (CMS-wrapped)."""
     start = profile.find(b"<?xml")
@@ -185,6 +227,12 @@ class Packing:
         self.zip.abort()
         self.reader.close()
         self.source.close()
+
+
+# The icon files a picture of the user's becomes, at the sizes iOS shows an
+# app's icon on an iPhone (60 pt @2x, @3x) and an iPad (76 pt, 83.5 pt).
+ICON_FILES = [("SibootXIcon60x60@2x.png", 120), ("SibootXIcon60x60@3x.png", 180),
+              ("SibootXIcon76x76@2x~ipad.png", 152), ("SibootXIcon83.5x83.5@2x~ipad.png", 167)]
 
 
 class Ipa:
@@ -272,6 +320,15 @@ class Ipa:
 
     def main_app(self):
         return next(b for b in self.bundles() if b.kind == APP and b.depth() == 1)
+
+    def drop_extensions(self):
+        """Removes app extensions (PlugIns/ and Extensions/) of the main app."""
+        app = self.main_app()
+        prefixes = (app.dir + "/PlugIns/", app.dir + "/Extensions/")
+        before = len(self.files)
+        self.files = {p: e for p, e in self.files.items() if not p.startswith(prefixes)}
+        self.order = [p for p in self.order if not p.startswith(prefixes)]
+        return before - len(self.files)
 
     def put(self, path, data, mode=0o644, hashed=False):
         if path not in self.files:
@@ -366,6 +423,104 @@ class Ipa:
         finally:
             packing.reader.close()
             packing.source.close()
+
+
+# What LiveContainer leaves out of its own copies (LCUtils.m, archiveIPAWithBundleName, read 2026-12-01).
+COPY_LEAVES_OUT = ("PlugIns/", "Frameworks/SideStoreSupport.framework/", "Frameworks/SideStore.framework/",
+                   "Frameworks/SideStoreApp.framework/", "Intents.intentdefinition", "ViewApp.intentdefinition",
+                   "Metadata.appintents/", "Metadata.appintents")
+
+
+def new_uuid(macho):
+    """The Mach-O with a new LC_UUID in each architecture (as LiveContainer's
+    LCChangeMachOUUID: two copies of one app must not share it)."""
+    data = bytearray(macho)
+
+    def thin(at):
+        if data[at:at + 4] != b"\xcf\xfa\xed\xfe":
+            return
+        ncmds = int.from_bytes(data[at + 16:at + 20], "little")
+        off = at + 32
+        for _ in range(ncmds):
+            cmd, size = int.from_bytes(data[off:off + 4], "little"), int.from_bytes(data[off + 4:off + 8], "little")
+            if cmd == 0x1B and size >= 24:
+                data[off + 8:off + 24] = os.urandom(16)
+            if size < 8:
+                return
+            off += size
+
+    if data[:4] == b"\xca\xfe\xba\xbe":
+        for i in range(int.from_bytes(data[4:8], "big")):
+            thin(int.from_bytes(data[8 + i * 20 + 8:8 + i * 20 + 12], "big"))
+    else:
+        thin(0)
+    return bytes(data)
+
+
+def livecontainer_copy(ipa, name, team):
+    """LiveContainer2 or LiveContainer3 made from LiveContainer as LiveContainer
+    makes them (LCUtils.m, archiveIPAWithBundleName), for a store it does not
+    know: it offers its own copies only when SideStore or AltStore installed
+    it, and hands them to their URL schemes, which a-Shell cannot answer. The
+    copies find each other by their URL schemes (livecontainer2, …) and share
+    LiveContainer's app group (the same team)."""
+    app = ipa.main_app()
+    info = dict(app.info)
+    info["CFBundleDisplayName"] = info["CFBundleName"] = name
+    info["CFBundleIdentifier"] = "com.kdt.%s" % name
+    types = info.get("CFBundleURLTypes")
+    first = dict(types[0]) if isinstance(types, list) and types and isinstance(types[0], dict) else {}
+    first["CFBundleURLSchemes"] = [name.lower()]
+    info["CFBundleURLTypes"] = [first]
+    for key in ("UTExportedTypeDeclarations", "INIntentsSupported", "NSUserActivityTypes"):
+        info.pop(key, None)
+    info["CFBundleIconName"] = "AppIconGrey"
+    for key, files in (("CFBundleIcons", ["AppIconGrey60x60"]), ("CFBundleIcons~ipad", ["AppIconGrey60x60",
+                                                                                       "AppIconGrey76x76"])):
+        icons_d = dict(info.get(key)) if isinstance(info.get(key), dict) else {}
+        icons_d["CFBundlePrimaryIcon"] = {"CFBundleIconFiles": files, "CFBundleIconName": "AppIconGrey"}
+        info[key] = icons_d
+    info["PrimaryLiveContainerTeamId"] = team
+    gone = tuple(app.dir + "/" + p for p in COPY_LEAVES_OUT)
+    ipa.files = {p: e for p, e in ipa.files.items() if not p.startswith(gone)}
+    ipa.order = [p for p in ipa.order if not p.startswith(gone)]
+    # The executable takes the copy's name and a new UUID (read whole: it is small, and changed).
+    old, new = app.dir + "/" + app.executable, app.dir + "/" + name
+    entry = ipa.files.pop(old)
+    if entry.raw is not None:
+        z = archive(ipa.path)
+        try:
+            data = z.read(entry.raw)
+        finally:
+            z.close()
+    else:
+        data = entry.data
+    ipa.order = [new if p == old else p for p in ipa.order]
+    ipa.files[new] = Entry(new_uuid(data), entry.mode)
+    info["CFBundleExecutable"] = name
+    ipa.write_info(app.dir, info)
+
+
+def replace_icon(ipa, app, picture):
+    """Replaces the app's icon with `picture` (a square PNG or JPEG): icon
+    files at each size in the app, named in Info.plist (CFBundleIcons and
+    ~ipad). The asset catalog's icon (CFBundleIconName) is no longer named, so
+    iOS takes these files; alternate icons stay."""
+    from .. import icons
+    for (name, _), data in zip(ICON_FILES, icons.icon_files(picture, [px for _, px in ICON_FILES])):
+        ipa.put("%s/%s" % (app.dir, name), data)
+    entry = ipa.files.get(app.dir + "/Info.plist")
+    info = _plist(entry.data) if entry else None
+    if info is None:
+        raise BundleError("the app's Info.plist cannot be read")
+    for key, files in (("CFBundleIcons", ["SibootXIcon60x60"]),
+                       ("CFBundleIcons~ipad", ["SibootXIcon60x60", "SibootXIcon76x76", "SibootXIcon83.5x83.5"])):
+        icons_d = dict(info.get(key)) if isinstance(info.get(key), dict) else {}
+        icons_d["CFBundlePrimaryIcon"] = {"CFBundleIconFiles": files}
+        info[key] = icons_d
+    for key in ("CFBundleIconFiles", "CFBundleIconFile", "CFBundleIconName"):
+        info.pop(key, None)
+    ipa.write_info(app.dir, info)
 
 
 def sign(ipa, plan, out_path, progress=lambda done, total: None):

@@ -82,9 +82,10 @@ def read_text(name, default=""):
 
 # What settings.json may hold, with the defaults (BariStore's state.settings):
 # the page's theme ("system", "light", "dark") and its black background
-# (OLED), the install defaults, the anisette server chosen ("" = Auto) and
+# (OLED), the install defaults (Increased Memory Limit on where it's safe, as
+# siboot X always did), the anisette server chosen ("" = Auto) and
 # the ones the user added, and the JIT script chosen for each app.
-DEFAULTS = {"theme": "system", "oled": False, "increased_memory": False, "remove_extensions": False,
+DEFAULTS = {"theme": "system", "oled": False, "increased_memory": True, "remove_extensions": False,
             "anisette": "", "anisette_servers": [], "jit_scripts": {}}
 
 _settings_lock = threading.Lock()

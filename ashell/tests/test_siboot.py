@@ -248,7 +248,7 @@ class Install(unittest.TestCase):
             self.assertTrue(any(der.cert_info(install._cert(r)).subject == i.issuer for r in install.ROOTS), name)
         self.assertEqual(install.date(0), "1970-01-01")
 
-    def sign(self, files, build=None, refuse_memory=False, team_free=True, app_ids=()):
+    def sign(self, files, build=None, refuse_memory=False, team_free=True, app_ids=(), opts=None):
         src = os.path.join(scratch("in"), "in.ipa")
         make_ipa(src, files)
         fake = FakePortal(self.cert, refuse_memory)
@@ -257,10 +257,60 @@ class Install(unittest.TestCase):
                               lambda t, p: None)
         sh = install.Shared(self.cert, list(app_ids))
         self.record = record()
-        prepared = install.sign(ctx, sh, src, build, self.record)
+        prepared = install.sign(ctx, sh, src, build, self.record, opts)
         with zipfile.ZipFile(prepared.ipa) as z:
             out = {n: z.read(n) for n in z.namelist()}
         return prepared, fake, out
+
+    APP_WITH_WIDGET = [
+        ("Payload/Emu.app/Info.plist", info("com.example.emu", "Emu"), 0o644),
+        ("Payload/Emu.app/Emu", macho(0x8000), 0o755),
+        ("Payload/Emu.app/PlugIns/W.appex/Info.plist", info("com.example.emu.Widget", "W"), 0o644),
+        ("Payload/Emu.app/PlugIns/W.appex/W", macho(0x8000), 0o755)]
+
+    def test_install_options_as_baristores(self):
+        # Remove extensions, no Increased Memory Limit, an App ID typed.
+        opts = install.Options(remove_extensions=True, increased_memory=False, app_id="com.me.emulator")
+        prepared, fake, out = self.sign(self.APP_WITH_WIDGET, opts=opts)
+        self.assertEqual(prepared.bundle_id, "com.me.emulator.TEAM123456")
+        self.assertFalse(any("PlugIns/" in n for n in out), "the widget is left out")
+        self.assertFalse(any(c[0] == "add_capability" for c in fake.calls), "no Increased Memory Limit asked")
+        self.assertEqual(plistlib.loads(out["Payload/Emu.app/Info.plist"])["CFBundleIdentifier"],
+                         "com.me.emulator.TEAM123456")
+        # The defaults: the widget stays, Increased Memory Limit is asked for.
+        prepared, fake, out = self.sign(self.APP_WITH_WIDGET)
+        self.assertEqual(prepared.bundle_id, "com.example.emu.TEAM123456")
+        self.assertTrue(any("PlugIns/W.appex/W" in n for n in out))
+        self.assertIn(("add_capability", "com.example.emu.TEAM123456", "INCREASED_MEMORY_LIMIT"), fake.calls)
+
+    def test_an_icon_of_the_users(self):
+        from sibootx import icons, png
+        picture = png.encode(64, 64, bytes([200, 30, 60]) * 64 * 64)
+        name = icons.save_custom_icon(picture)
+        prepared, fake, out = self.sign(self.APP_WITH_WIDGET, opts=install.Options(icon=name))
+        i = plistlib.loads(out["Payload/Emu.app/Info.plist"])
+        self.assertEqual(i["CFBundleIcons"]["CFBundlePrimaryIcon"]["CFBundleIconFiles"], ["SibootXIcon60x60"])
+        for f, px in bundle.ICON_FILES:
+            self.assertEqual(png.size_of(out["Payload/Emu.app/" + f]), (px, px), f)
+        with self.assertRaises(install.InstallError):
+            self.sign(self.APP_WITH_WIDGET, opts=install.Options(icon="0" * 24 + ".png"))
+
+    def test_options_are_kept_with_the_app(self):
+        self.assertEqual(install.custom_identifier("com.me.app", "TEAM123456"), "com.me.app.TEAM123456")
+        self.assertEqual(install.custom_identifier("com.me.app.TEAM123456", "TEAM123456"), "com.me.app.TEAM123456")
+        for bad in ("app", ".com.me", "com..me", "com.me app", "com.mè.app"):
+            with self.assertRaises(install.InstallError):
+                install.custom_identifier(bad, "TEAM123456")
+        e = install.Installed(bundle_id="a.b.T", options={"remove_extensions": True, "icon": "x.png"})
+        back = install.Installed(**json.loads(json.dumps(e.json())))
+        self.assertEqual(back.options.json(), {"remove_extensions": True, "increased_memory": True, "icon": "x.png",
+                                               "app_id": "", "copy": ""})
+        old = install.Installed(bundle_id="a.b.T")     # a record from before options: siboot X's defaults
+        self.assertEqual((old.options.remove_extensions, old.options.increased_memory), (False, True))
+        state.save_settings({"increased_memory": False})
+        self.assertFalse(install.Options.defaults().increased_memory)
+        self.assertTrue(install.Options.of({"increased_memory": True}, state.settings()).increased_memory)
+        state.save_settings({"increased_memory": True})
 
     def test_sidestore_is_set_up_as_altserver_does(self):
         prepared, fake, out = self.sign([
@@ -711,7 +761,7 @@ class Run(unittest.TestCase):
         cert = portal.DevCert(b"der", None, "SERIAL", "MID")
         patch(install, "shared", lambda ctx: install.Shared(cert, []))
         self.signed = []
-        patch(install, "sign", lambda ctx, sh, ipa, build, rec: self.signed.append((ipa, build)) or install.Prepared(
+        patch(install, "sign", lambda ctx, sh, ipa, build, rec, opts=None: self.signed.append((ipa, build)) or install.Prepared(
             ipa=ipa, source=ipa, bundle_id="com.SideStore.SideStore.TEAM123456", original_id="com.SideStore.SideStore",
             name="SideStore", version="0.6.2", build=catalog.SIDESTORE, expires=1900000000, cert_serial="SERIAL",
             info={}, executable="Payload/A.app/A", sidestore_executable=None))
@@ -793,7 +843,7 @@ class Run(unittest.TestCase):
         with open(custom, "wb") as f:
             f.write(ipa_bytes("com.example.mine"))
         siboot.set_custom(custom)
-        self.patch(install, "sign", lambda ctx, sh, ipa, build, rec: install.Prepared(
+        self.patch(install, "sign", lambda ctx, sh, ipa, build, rec, opts=None: install.Prepared(
             ipa=ipa, source=ipa, bundle_id="com.example.mine.TEAM123456", original_id="com.example.mine", name="A",
             version="1.0", build=None, expires=0, cert_serial="SERIAL", info={}, executable="", sidestore_executable=None))
         siboot.start_install()
@@ -898,7 +948,9 @@ class Tools(unittest.TestCase):
         patch(services, "profiles", lambda s: [self.fake.profile("TEAM123456", portal.AppId(
             "A1", "com.example.quick.TEAM123456", "Q", {}, 0))])
         self.signed = []
-        patch(install, "sign", lambda ctx, sh, ipa, build, rec: self.signed.append(ipa) or install.Prepared(
+        self.options = []
+        patch(install, "sign", lambda ctx, sh, ipa, build, rec, opts=None: self.options.append(
+            opts.json() if opts else None) or self.signed.append(ipa) or install.Prepared(
             ipa=ipa, source=ipa, bundle_id="com.example.slow.TEAM123456", original_id="com.example.slow", name="Slow",
             version="1", build=None, expires=1900000000, cert_serial="SERIAL", info={}, executable="",
             sidestore_executable=None))
@@ -939,6 +991,29 @@ class Tools(unittest.TestCase):
         self.assertEqual(sorted(apps), ["com.example.quick.TEAM123456", "com.example.slow.TEAM123456"])
         self.assertEqual(apps["com.example.quick.TEAM123456"]["expires"], 1893553445)
         self.assertTrue(apps["com.example.quick.TEAM123456"]["by_siboot"])
+
+    def test_an_apps_options_and_sign_again(self):
+        siboot = app_mod.App()
+        # The slow one still has its IPA: changed now, signed again with its options, over itself.
+        self.assertTrue(siboot.set_app_options("com.example.slow.TEAM123456", False, None))
+        t = self.task(siboot, "apps", lambda a: a.sign_again("com.example.slow.TEAM123456"))
+        self.assertEqual((t["error"], t["result"]), ("", "Slow is signed again."))
+        self.assertEqual(self.options[-1]["increased_memory"], False)
+        self.assertEqual(self.options[-1]["app_id"], "com.example.slow.TEAM123456", "over itself")
+        kept = {e.bundle_id: e for e in install.installed()}
+        self.assertFalse(kept["com.example.slow.TEAM123456"].options.increased_memory)
+        self.assertEqual(kept["com.example.slow.TEAM123456"].expires, 1900000000)
+        # The quick one has none: the change waits for its next signing.
+        self.assertFalse(siboot.set_app_options("com.example.quick.TEAM123456", None, ""))
+        t = self.task(siboot, "apps", lambda a: a.sign_again("com.example.quick.TEAM123456"))
+        self.assertIn("no longer has this app's IPA", t["error"])
+        with self.assertRaises(app_mod.Failure):
+            siboot.set_app_options("com.example.quick.TEAM123456", None, "0" * 24 + ".png")
+        with self.assertRaises(app_mod.Failure):
+            siboot.set_app_options("com.not.mine", True, None)
+        # A refresh that signs again applies them too.
+        t = self.task(siboot, "apps", lambda a: a.refresh("com.example.slow.TEAM123456"))
+        self.assertEqual(self.options[-1]["increased_memory"], False)
 
     def test_one_app_without_its_ipa(self):
         os.remove(install.installed()[1].ipa)
@@ -1048,7 +1123,8 @@ class Settings(unittest.TestCase):
         self.assertEqual(state.settings()["theme"], "system")
         state.save_settings({"theme": "light", "oled": True, "nonsense": 1, "increased_memory": "yes"})
         s = state.settings()
-        self.assertEqual((s["theme"], s["oled"], s["increased_memory"]), ("light", True, False))
+        # Increased Memory Limit is on by default (siboot X turns it on where it's safe); a string doesn't change it.
+        self.assertEqual((s["theme"], s["oled"], s["increased_memory"]), ("light", True, True))
         self.assertNotIn("nonsense", s)
         state.save_settings({"theme": "purple"})
         self.assertEqual(state.settings()["theme"], "system")
@@ -1201,6 +1277,27 @@ class Commands(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertTrue([l for l in out.splitlines() if l.strip()][-1].startswith("Can't open Emu with JIT: "), out)
         install.save([])
+
+
+
+class InstallOptionsOnThePage(unittest.TestCase):
+    def test_icon_upload_and_the_options_for_the_next_install(self):
+        from sibootx import png
+        a = app_mod.App()
+        picture = base64.b64encode(png.encode(16, 16, bytes([1, 2, 3]) * 256)).decode()
+        name = a.save_icon(picture)
+        self.assertTrue(name.endswith(".png") and len(name) == 28)
+        with self.assertRaises(app_mod.Failure):
+            a.save_icon(base64.b64encode(b"not a picture").decode())
+        a.set_install_options({"remove_extensions": True, "icon": name, "nonsense": 1})
+        o = a.snapshot()["options"]
+        self.assertEqual((o["remove_extensions"], o["icon"], o["increased_memory"]), (True, name, True))
+        with a.lock:
+            a.i["account"]["team"] = "ABCDE12345"
+        with self.assertRaises(app_mod.Failure):
+            a.set_install_options({"app_id": "not an id"})
+        a.set_install_options({"app_id": "com.me.app"})
+        self.assertEqual(a.install_options().app_id, "com.me.app")
 
 
 if __name__ == "__main__":
