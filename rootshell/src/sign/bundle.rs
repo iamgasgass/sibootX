@@ -52,6 +52,11 @@ impl Entry {
 pub struct Ipa {
     pub files: BTreeMap<String, Entry>,
     order: Vec<String>,
+    /// The Apple Watch apps left out (siboot 2.1.0: `watch_app`).
+    pub watch_apps: Vec<String>,
+    /// How many files macOS added to the archive were left out
+    /// (`macos_leftover`).
+    pub leftovers: usize,
     /// The archive as read, for copying unchanged entries.
     source: zip::ZipArchive<Source>,
 }
@@ -218,11 +223,32 @@ pub fn names(path: &std::path::Path) -> Result<Vec<String>, String> {
     Ok(zip.file_names().map(str::to_string).collect())
 }
 
+/// An AppleDouble file's first bytes.
+const APPLE_DOUBLE: [u8; 4] = [0x00, 0x05, 0x16, 0x07];
+
+/// The Apple Watch app a path in an IPA is in
+/// (`Payload/<App>.app/Watch/<Watch>.app/…`), else None.
+pub fn watch_app(name: &str) -> Option<&str> {
+    let parts: Vec<&str> = name.split('/').collect();
+    (parts.len() > 3 && parts[0] == "Payload" && parts[1].ends_with(".app") && parts[2] == "Watch").then(|| parts[3])
+}
+
+/// Whether an archive entry is something macOS put beside the app's own
+/// files: anything under __MACOSX/, or an AppleDouble file (`._<name>`, a
+/// file's extended attributes, written beside it on a volume that has none)
+/// that starts as one. Nightflix's newest IPA has a Payload/._Nightflix.app
+/// file beside its app, and failed to install (siboot 2.1.0).
+pub fn macos_leftover(name: &str, head: impl FnOnce() -> Option<[u8; 4]>) -> bool {
+    name.starts_with("__MACOSX/") || (name.rsplit('/').next().unwrap_or("").starts_with("._") && head() == Some(APPLE_DOUBLE))
+}
+
 /// From an IPA's file names: how many bundles besides the app need an App
-/// ID of their own (extensions, a watch app), and how many of them Remove
-/// extensions takes out (the app's PlugIns/ and Extensions/).
+/// ID of their own (its extensions; a Watch app is left out when it's
+/// signed), and how many of them Remove extensions takes out (the app's
+/// PlugIns/ and Extensions/).
 pub fn extension_counts(names: &[String]) -> (usize, usize) {
     let mut dirs: Vec<&str> = names.iter().filter(|n| n.starts_with("Payload/") && n.ends_with("/Info.plist"))
+        .filter(|n| watch_app(n).is_none())
         .map(|n| &n[..n.len() - "/Info.plist".len()])
         .filter(|d| matches!(is_bundle_dir(d.rsplit('/').next().unwrap_or("")), Some(Kind::App | Kind::Extension)))
         .collect();
@@ -327,9 +353,18 @@ impl Ipa {
     /// big app needs neither its size nor its unpacked size in memory.
     /// `progress` gets the compressed bytes done and their total. The file
     /// must stay as it is until the IPA is written.
+    ///
+    /// Left out, so neither signed nor written: what macOS added to the
+    /// archive (`macos_leftover`; counted in `leftovers`), and the app's
+    /// Apple Watch app (named in `watch_apps`). A sideloaded app can't put
+    /// its Watch app on the Watch (the profile lists only this iPhone), and
+    /// the Watch app still names the app's old identifier
+    /// (WKCompanionAppBundleIdentifier), which installd checks: IPAs with
+    /// one failed until it was deleted by hand (siboot 2.1.0).
     pub fn read(path: &Path, progress: &dyn Fn(u64, u64)) -> Result<Ipa, String> {
         let mut files = BTreeMap::new();
         let mut order = Vec::new();
+        let (mut watch_apps, mut leftovers) = (Vec::<String>::new(), 0);
         let source = zip::ZipArchive::new(Source::open(path)?).map_err(|e| format!("not an IPA (zip): {e}"))?;
         {
             let mut zip = source.clone();
@@ -340,10 +375,27 @@ impl Ipa {
                     continue;
                 }
                 let name = f.name().to_string();
+                let size = f.compressed_size();
+                drop(f);
                 if name.split('/').any(|p| p == "..") || name.starts_with('/') {
                     return Err(format!("unsafe path in IPA: {name}"));
                 }
-                entries.push((i, f.compressed_size()));
+                let head = || {
+                    let mut b = [0u8; 4];
+                    zip.by_index(i).ok()?.read_exact(&mut b).ok()?;
+                    Some(b)
+                };
+                if macos_leftover(&name, head) {
+                    leftovers += 1;
+                    continue;
+                }
+                if let Some(w) = watch_app(&name) {
+                    if !watch_apps.iter().any(|x| x == w) {
+                        watch_apps.push(w.to_string());
+                    }
+                    continue;
+                }
+                entries.push((i, size));
                 order.push(name);
             }
             let total: u64 = entries.iter().map(|(_, size)| size).sum();
@@ -356,7 +408,7 @@ impl Ipa {
                 progress(done, total);
             }
         }
-        Ok(Ipa { files, order, source })
+        Ok(Ipa { files, order, watch_apps, leftovers, source })
     }
 
     pub fn bundles(&self) -> Result<Vec<Bundle>, String> {
@@ -981,6 +1033,34 @@ pub mod tests {
         path
     }
 
+    /// An IPA's Apple Watch app and what macOS added to it (__MACOSX/, an
+    /// AppleDouble `._` file) are left out of signing; a `._` file that isn't
+    /// AppleDouble stays (siboot 2.1.0).
+    #[test]
+    fn the_watch_app_and_macos_leftovers_are_left_out() {
+        let mut double = APPLE_DOUBLE.to_vec();
+        double.extend_from_slice(b"Mac OS X        ");
+        let path = zipped_as("watch.ipa", &[
+            ("Payload/N.app/Info.plist", info("com.n", "N", &[]), 0o644),
+            ("Payload/N.app/N", b"exe".to_vec(), 0o755),
+            ("Payload/N.app/Watch/NW.app/Info.plist", info("com.n.watchkitapp", "NW", &[]), 0o644),
+            ("Payload/N.app/Watch/NW.app/NW", b"exe".to_vec(), 0o755),
+            ("Payload/._N.app", double.clone(), 0o644),
+            ("__MACOSX/Payload/N.app/._N", double, 0o644),
+            ("Payload/N.app/._keep", b"not one".to_vec(), 0o644),
+        ]);
+        let ipa = Ipa::read(&path, &|_, _| {}).unwrap();
+        assert_eq!(ipa.watch_apps, vec!["NW.app".to_string()]);
+        assert_eq!(ipa.leftovers, 2);
+        let mut kept: Vec<&str> = ipa.files.keys().map(String::as_str).collect();
+        kept.sort();
+        assert_eq!(kept, ["Payload/N.app/._keep", "Payload/N.app/Info.plist", "Payload/N.app/N"]);
+        assert!(ipa.bundles().unwrap().iter().all(|b| b.id != "com.n.watchkitapp"));
+        assert_eq!(watch_app("Payload/N.app/Watch/NW.app/NW"), Some("NW.app"));
+        assert_eq!(watch_app("Payload/N.app/Watchful/x"), None);
+        let _ = std::fs::remove_file(path);
+    }
+
     /// Install options in the IPA: extensions out, the user's icon at every
     /// size, LiveContainer made into LiveContainer2.
     #[test]
@@ -990,7 +1070,7 @@ pub mod tests {
         let names: Vec<String> = ["Payload/L.app/Info.plist", "Payload/L.app/PlugIns/W.appex/Info.plist",
                                   "Payload/L.app/Watch/X.app/Info.plist", "Payload/L.app/Frameworks/F.framework/Info.plist"]
             .iter().map(|s| s.to_string()).collect();
-        assert_eq!(extension_counts(&names), (2, 1));
+        assert_eq!(extension_counts(&names), (1, 1), "the Watch app is left out, so it needs no App ID");
         let path = zipped(&[
             ("Payload/L.app/Info.plist", info("com.kdt.livecontainer", "LiveContainer",
                                               &[("CFBundleURLTypes", url_types), ("CFBundleIconName", Value::String("AppIcon".into()))]), 0o644),

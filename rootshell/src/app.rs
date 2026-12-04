@@ -166,6 +166,8 @@ struct Inner {
     next_id: u64,
     /// While pairing waits for Settings, and the code once it asks.
     pairing: Option<Option<String>>,
+    /// How long iOS stopped siboot X while pairing waited (s; 0 none).
+    pairing_stopped: u64,
     versions: Option<(String, Result<Vec<Release>, String>)>,
     madeira_stable: Option<bool>,
     apps: Option<Vec<Json>>,
@@ -275,7 +277,11 @@ impl App {
             "run": i.run,
             "task": i.task,
             "question": i.question,
-            "pairing": i.pairing.as_ref().map(|code| json!({"code": code})),
+            "pairing": i.pairing.as_ref().map(|code| if i.pairing_stopped > 0 {
+                json!({"code": code, "stopped": i.pairing_stopped})
+            } else {
+                json!({"code": code})
+            }),
             "versions": i.versions.as_ref().map(|(k, r)| match r {
                 Ok(list) => json!({"key": k, "list": list}),
                 Err(e) => json!({"key": k, "error": e}),
@@ -561,11 +567,17 @@ impl App {
             while let Some(ev) = rx.recv().await {
                 match ev {
                     flow::Event::Waiting => {
-                        lock(&app.inner).pairing = Some(None);
+                        let mut i = lock(&app.inner);
+                        i.pairing = Some(None);
+                        i.pairing_stopped = 0;
+                        drop(i);
                         app.status("Waiting for Settings");
                     }
                     flow::Event::Code { code, attempt } => {
-                        lock(&app.inner).pairing = Some(Some(code));
+                        let mut i = lock(&app.inner);
+                        i.pairing = Some(Some(code));
+                        i.pairing_stopped = 0;
+                        drop(i);
                         app.status(if attempt > 1 { "Enter the new code in Settings" } else { "Enter the code in Settings" });
                     }
                     flow::Event::WrongCode { attempts_left } => {
@@ -573,6 +585,13 @@ impl App {
                         app.status(format!("Wrong code. Tap Pair with siboot X again for a new one ({attempts_left} tries left)."));
                     }
                     flow::Event::Paired { name } => app.status(format!("Paired with {name}")),
+                    // The page says why Settings showed nothing meanwhile.
+                    flow::Event::Suspended { seconds } => {
+                        let mut i = lock(&app.inner);
+                        if i.pairing.is_some() {
+                            i.pairing_stopped = seconds;
+                        }
+                    }
                 }
             }
         });
@@ -1094,6 +1113,9 @@ impl App {
                 }
                 Err(e) => notes.push(format!("Couldn't give {} the pairing file ({e}).", prepared.name)),
             }
+        }
+        if !prepared.watch_apps.is_empty() {
+            notes.push("Its Apple Watch app was left out: a sideloaded app can't put one on the Watch.".into());
         }
         let ipa = if build == Build::Custom {
             let kept = catalog::keep_custom(&ipa, &prepared.original_id, &prepared.version);

@@ -56,7 +56,9 @@ static ALLOCATOR: rootshell::Nudging = rootshell::Nudging;
 pub const COLUMNS: usize = 34;
 
 const USAGE: &str = "sibootx          open siboot X
-sibootx refresh  refresh apps
+sibootx refresh  refresh your apps
+sibootx refresh BUNDLE-ID
+                 refresh one app
 sibootx openjit APP
                  open APP with JIT
                  (its bundle id)
@@ -69,8 +71,9 @@ enum Command {
     Open,
     Update,
     Log,
-    /// `sibootx refresh`: every app refreshed, without the page.
-    Refresh,
+    /// `sibootx refresh [BUNDLE-ID]`: every app (or that one) refreshed,
+    /// through the running siboot X or without the page (siboot 2.1.0).
+    Refresh { only: Option<String> },
     /// `sibootx openjit APP [script]`: an app opened with JIT.
     OpenJit { app: String, script: Option<String> },
     Version,
@@ -88,7 +91,8 @@ fn parse(args: &[String]) -> Result<Command, String> {
         [] => Ok(Command::Open),
         ["update"] => Ok(Command::Update),
         ["log"] => Ok(Command::Log),
-        ["refresh"] => Ok(Command::Refresh),
+        ["refresh"] => Ok(Command::Refresh { only: None }),
+        ["refresh", id] => Ok(Command::Refresh { only: Some(id.to_string()) }),
         ["openjit", app] => Ok(Command::OpenJit { app: app.to_string(), script: None }),
         ["openjit", app, script] if device::jit::SCRIPTS.contains(script) =>
             Ok(Command::OpenJit { app: app.to_string(), script: Some(script.to_string()) }),
@@ -150,15 +154,20 @@ fn main() -> ExitCode {
             set_up_command();
             ExitCode::SUCCESS
         }
-        Ok(Command::Refresh) => rt::block_on(async {
+        Ok(Command::Refresh { only }) => rt::block_on(async move {
+            let request = match &only {
+                Some(id) => json!({"action": "refresh", "bundle_id": id}),
+                None => json!({"action": "refresh"}),
+            };
             match Running::load() {
-                Some(r) if answers(&r).await => follow_there(&r, json!({"action": "refresh"}), "Can't refresh").await,
+                Some(r) if answers(&r).await => follow_there(&r, request, "Can't refresh").await,
                 _ => {
-                    logf!("siboot X {} refreshing all apps, without the page", env!("CARGO_PKG_VERSION"));
+                    logf!("siboot X {} refreshing {}, without the page", env!("CARGO_PKG_VERSION"),
+                          only.as_deref().unwrap_or("every app"));
                     #[cfg(feature = "ish")]
                     rootshell::keepalive::start();
                     let app = app::App::new();
-                    if app.spawn_task("apps", "Refreshing", |a| async move { a.refresh(None).await }).is_err() {
+                    if app.spawn_task("apps", "Refreshing", move |a| async move { a.refresh(only).await }).is_err() {
                         say("Can't refresh: siboot X is busy.");
                         return ExitCode::from(1);
                     }
@@ -654,11 +663,13 @@ mod tests {
         assert_eq!(parse(&line("log")).unwrap(), Command::Log);
         assert_eq!(parse(&line("verify bin/x.wasm ABC")).unwrap(),
                    Command::Verify { file: "bin/x.wasm".into(), sha256: "abc".into() });
-        assert_eq!(parse(&line("refresh")).unwrap(), Command::Refresh);
+        assert_eq!(parse(&line("refresh")).unwrap(), Command::Refresh { only: None });
+        assert_eq!(parse(&line("refresh com.a.b")).unwrap(), Command::Refresh { only: Some("com.a.b".into()) });
+        assert!(parse(&line("refresh a b")).is_err());
         assert_eq!(parse(&line("openjit com.a.b")).unwrap(), Command::OpenJit { app: "com.a.b".into(), script: None });
         assert_eq!(parse(&line("openjit com.a.b geode")).unwrap(),
                    Command::OpenJit { app: "com.a.b".into(), script: Some("geode".into()) });
-        for bad in ["check", "log now", "pair", "verify x", "openjit", "openjit a nonsense", "refresh all"] {
+        for bad in ["check", "log now", "pair", "verify x", "openjit", "openjit a nonsense"] {
             assert!(parse(&line(bad)).is_err(), "{bad}");
         }
     }

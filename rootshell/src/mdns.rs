@@ -123,6 +123,16 @@ impl Advert {
 
     /// Sends the announcement (three times: one may be lost). Repeated
     /// while pairing waits, in case the cache was emptied meanwhile.
+    /// The addresses announced.
+    pub fn addresses(&self) -> &[[u8; 4]] {
+        &self.announcement.addresses
+    }
+
+    /// Announced from now on with these addresses (the same name and port).
+    pub fn readdress(&mut self, addresses: Vec<[u8; 4]>) {
+        self.announcement.addresses = addresses;
+    }
+
     pub fn announce(&self) -> std::io::Result<()> {
         let packet = self.announcement.packet(TTL);
         for _ in 0..3 {

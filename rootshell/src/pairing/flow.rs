@@ -56,6 +56,10 @@ pub enum Event {
     /// A wrong code: the next try gets a new one.
     WrongCode { attempts_left: u32 },
     Paired { name: String },
+    /// iOS stopped siboot X this many seconds (in iSH, without Location for
+    /// iSH: Always): Settings found nothing meanwhile. Announced again since
+    /// (siboot 2.1.0).
+    Suspended { seconds: u64 },
 }
 
 /// The pairing: idevice's RemotePairing file (what iLoader X reads),
@@ -95,7 +99,7 @@ pub async fn run(events: mpsc::UnboundedSender<Event>) -> Result<PairingRecord, 
     };
     let listener = TcpListener::bind_network(port).map_err(|e| format!("cannot listen for the device: {e}"))?;
     let label = format!("sibootx-{}", &identity.identifier.to_lowercase().replace('-', "")[..8]);
-    let advert = mdns::Advert::start(mdns::Announcement {
+    let mut advert = mdns::Advert::start(mdns::Announcement {
         service: format!("{}.local", host::SERVICE_TYPE), instance: identity.identifier.clone(),
         host: format!("{label}.local"), addresses, port, txt: host::txt_records(&identity, DISPLAY_NAME),
     }).map_err(|e| if cfg!(feature = "ish") {
@@ -111,18 +115,34 @@ pub async fn run(events: mpsc::UnboundedSender<Event>) -> Result<PairingRecord, 
     let mut attempt = 0;
     let mut announced = Instant::now();
     let mut woke = Instant::now();
+    // Every second again for 30 s from here: the start, or a suspension.
+    let mut fast_since = Instant::now();
     loop {
         let left = WAIT_FOR_DEVICE.checked_sub(started.elapsed())
             .ok_or("Settings did not connect within 10 minutes")?;
-        let accepted = rt::time::timeout(announce_every(started.elapsed()).min(left), listener.accept()).await;
+        let accepted = rt::time::timeout(announce_every(fast_since.elapsed()).min(left), listener.accept()).await;
         // Nothing goes out while iOS holds the program: in iSH, without
         // Location for iSH: Always, that is the whole time Settings is in
         // front.
-        if woke.elapsed() > announce_every(started.elapsed()) + Duration::from_millis(2500) {
-            logf!("pair: suspended for {} s: nothing was announced meanwhile", woke.elapsed().as_secs());
+        if woke.elapsed() > announce_every(fast_since.elapsed()) + Duration::from_millis(2500) {
+            let gone = woke.elapsed().as_secs();
+            logf!("pair: suspended for {gone} s: nothing was announced meanwhile; announcing again");
+            let _ = events.send(Event::Suspended { seconds: gone });
+            // As siboot 2.1.0 does: the address read again (Wi-Fi may have
+            // changed meanwhile), announced at once and every second again.
+            // The listener makes itself again when iOS took it (rt::io's
+            // knock), and every announcement goes out from a new socket.
+            let (now_addresses, _) = mdns::own_addresses();
+            if !now_addresses.is_empty() && now_addresses != advert.addresses() {
+                logf!("pair: this device's address is {} now", now_addresses.iter()
+                    .map(|a| std::net::Ipv4Addr::from(*a).to_string()).collect::<Vec<_>>().join(", "));
+                advert.readdress(now_addresses);
+            }
+            fast_since = Instant::now();
+            announced = Instant::now() - Duration::from_secs(60);
         }
         woke = Instant::now();
-        if announced.elapsed() >= announce_every(started.elapsed()) {
+        if announced.elapsed() >= announce_every(fast_since.elapsed()) {
             if let Err(e) = advert.announce() {
                 logf!("pair: announcing again failed: {e}");
             }

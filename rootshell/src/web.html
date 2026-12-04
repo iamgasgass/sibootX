@@ -2267,14 +2267,23 @@ function questionPopup(q) {
 }
 
 function pairingPopup() {
-  const code = S.pairing.code;
+  const code = S.pairing.code, stopped = S.pairing.stopped;
   const status = S.run.running ? S.run.status : S.task && S.task.status;
+  const away = stopped < 90 ? stopped + ' s' : Math.round(stopped / 60) + ' min';
+  const host = IN_ISH() ? 'iSH' : 'rootshell';
+  const keep = IN_ISH() ? 'Keep Location for iSH on Always' : 'Keep rootshell’s Location Diary Mode on';
   return popup({art: 'PairingLogo', title: code ? 'Enter this code in Settings' : 'Waiting for Settings',
     body: code ? [h('div', {class: 'bigcode', 'aria-label': 'Code ' + code.split('').join(' ')}, code.slice(0, 3) + ' ' + code.slice(3)),
                   h('p', {class: 'msg'}, 'It was also sent as a notification.')]
                : [steps(['Open Settings › Privacy & Security › Developer Mode.', 'Tap Pair with siboot X at the bottom.',
                          'Enter your passcode, then the code shown here.']),
-                  h('div', {class: 'dotline'}, spinner(), status || 'Waiting')],
+                  h('div', {class: 'dotline'}, spinner(), status || 'Waiting'),
+                  // iOS stops the shell when nothing keeps it running: Settings then has nothing to show (siboot 2.1.0).
+                  stopped && h('p', {class: 'error'}, 'iOS stopped ' + host + ' for ' + away + ' while you were away, so ' +
+                                'Settings couldn’t find siboot X. ' + keep + ', then open Developer Mode again.'),
+                  notes(['No Pair with siboot X? Go back from Developer Mode and open it again.',
+                         'Wi-Fi on, and ' + host + ' on in Settings › Privacy & Security › Local Network.',
+                         'Still nothing: restart the iPhone, then pair again.'])],
     actions: secondary('Cancel', () => act(S.run.running ? 'cancel' : 'cancel_task'))});
 }
 

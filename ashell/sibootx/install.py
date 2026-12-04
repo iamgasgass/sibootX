@@ -197,10 +197,12 @@ class Prepared:
     of the main executable and SideStore's inside LiveContainer, for the
     hand-off; `increased_memory` whether its profile has Increased Memory
     Limit, `special` which AltServer-like setup it got, `requests` the kinds
-    of JIT request found in its code (codesign.jit_requests)."""
+    of JIT request found in its code (codesign.jit_requests), `watch_apps`
+    the Apple Watch apps signing left out."""
 
     def __init__(self, **kw):
         self.increased_memory, self.special, self.requests = True, None, []
+        self.watch_apps = []
         self.__dict__.update(kw)
         self.requests = sorted(self.requests)
 
@@ -297,6 +299,10 @@ def sign(ctx, sh, ipa_path, build, record, opts=None):
         log("install: %d extension files left out" % ipa.drop_extensions())
     main = ipa.main_app()
     bundles = ipa.bundles()
+    if ipa.watch_apps:
+        log("install: %s's Apple Watch app left out (%s)" % (main.name, ", ".join(ipa.watch_apps)))
+    if ipa.leftovers:
+        log("install: %d file(s) macOS added to the IPA left out (__MACOSX, ._ files)" % ipa.leftovers)
     special = special_of(main, bundles)
     build = build or catalog.recognize(main.id, special == SIDESTORE_LC)
     madeira = build == catalog.MADEIRA
@@ -430,7 +436,7 @@ def sign(ctx, sh, ipa_path, build, record, opts=None):
                     increased_memory=increased_memory, special=special,
                     info=dict(main.info), executable="%s/%s" % (main.dir, main.executable),
                     sidestore_executable="%s/%s" % (framework.dir, framework.executable) if framework else None,
-                    requests=packing.requests)
+                    requests=packing.requests, watch_apps=list(ipa.watch_apps))
 
 
 def signed_path():

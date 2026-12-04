@@ -144,6 +144,10 @@ def sign(ent, ipa_path, build, opts, status, progress):
     if opts.remove_extensions:
         log("install: %d extension files left out" % ipa.drop_extensions())
     main = ipa.main_app()
+    if ipa.watch_apps:
+        log("install: %s's Apple Watch app left out (%s)" % (main.name, ", ".join(ipa.watch_apps)))
+    if ipa.leftovers:
+        log("install: %d file(s) macOS added to the IPA left out (__MACOSX, ._ files)" % ipa.leftovers)
     if opts.icon:
         picture = icons.custom_icon(opts.icon)
         if picture is None:
@@ -191,4 +195,4 @@ def sign(ent, ipa_path, build, opts, status, progress):
                             increased_memory=ent.entitlements.get(install.INCREASED_MEMORY_ENTITLEMENT) is True,
                             special=special, info=dict(main.info), executable="%s/%s" % (main.dir, main.executable),
                             sidestore_executable="%s/%s" % (framework.dir, framework.executable) if framework else None,
-                            requests=packing.requests)
+                            requests=packing.requests, watch_apps=list(ipa.watch_apps))

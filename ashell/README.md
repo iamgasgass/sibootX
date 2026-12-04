@@ -79,13 +79,40 @@ Ctrl-C.
 |---|---|
 | `sibootx` | Opens siboot X. Typed in another a-Shell window while siboot X runs, it opens that one's page. |
 | `sibootx update` | Puts the published build in place of this one (also: About › Check for updates, which starts siboot X again into it; or the install line again). |
-| `sibootx refresh` | Refreshes the apps siboot X installed (through the siboot X already running, if one is). For a Shortcuts automation: Settings › Shortcuts. |
+| `sibootx refresh` | Refreshes every app siboot X installed (`sibootx refresh <bundle ID>`: one of them) and answers in one line. With siboot X running, that one refreshes; otherwise it refreshes in this window, without the page. For a Shortcut: [below](#refreshing-from-shortcuts), or Settings › Shortcuts. |
 | `sibootx openjit APP` | Enables JIT for an app (its name or bundle id) and opens it. |
 | `sibootx log` | Prints siboot X's log, to share when something goes wrong. |
 | `sibootx --version` | Its version. |
 
 siboot X runs in its a-Shell window until it's quit: Settings › **Quit siboot X**,
-`quit` typed in that window, or Ctrl-C.
+`quit` typed in that window, or Ctrl-C. `refresh` typed there refreshes your
+apps, as **My apps** does.
+
+### Refreshing from Shortcuts
+
+A free Apple Account's apps last 7 days. `sibootx refresh` renews every app
+siboot X installed, keeping its data, so a Shortcut can do it. In the Shortcuts
+app:
+
+1. **Connect LocalDevVPN** (LocalDevVPN).
+2. **Wait**: 3 seconds.
+3. **Execute Command** (a-Shell): `sibootx refresh`; under Show More, **Open the
+   app to execute the commands?**: **Yes** (in the background, a-Shell's
+   commands get no network).
+
+a-Shell comes to the front and siboot X answers in one line, "Refreshed
+SideStore, LiveContainer.", or why not: keep a-Shell in front until then. A
+refresh needs what an install needs (Wi-Fi, LocalDevVPN, the pairing). Most
+apps get a new profile in seconds; one signed with another certificate is
+signed and installed again. What only you can answer (a sign-in Apple asks for
+again, which team signs) stops it, and it says so: open siboot X and refresh
+from **My apps**. With siboot X running already, that one refreshes, and its page
+shows it.
+
+To have it run by itself, make that Shortcut, then Shortcuts › Automation ›
+New Automation: **Time of Day**, Daily (or **When Charger Is Connected**),
+**Run Immediately**, then **Run Shortcut** with it. Once a day keeps 7-day apps
+going.
 
 ## The app
 
@@ -117,7 +144,11 @@ Each app is signed as iLoader X signs it, and handed what iLoader X
 hands it ([`sibootx/install.py`](sibootx/install.py),
 [`sibootx/handoff.py`](sibootx/handoff.py)), as in the rootshell build. A custom
 IPA, once installed, is kept under its own name, so a later refresh that signs
-it again still has it.
+it again still has it. Signing leaves out an IPA's Apple Watch app, which
+still names the app's old identifier, as installd checks (IPAs with one
+installed only once it was deleted by hand), and what macOS added to it,
+`__MACOSX/` and `._` (AppleDouble) files: Nightflix's newest IPA has one beside
+its app, and the install failed on it.
 
 ### What comes from BariStore (2.1.0 to 2.3.0)
 
@@ -235,7 +266,8 @@ and on its owner's iPhone):
   Picture of a canvas, requested on the paused video before it plays, inside
   the tap (a-Shell's browser would play it full screen otherwise).
 - iOS takes a suspended app's sockets: siboot X asks its own address every 3 s
-  and makes the listener again when it stops answering.
+  and makes the listener again when it stops answering. Pairing makes its
+  sockets again after a suspension, and when they stop working.
 - a-Shell mini is built from the same Swift: `TERM_PROGRAM=a-Shell`, the
   same commands and browser, and Python with `cryptography` (it lacks only
   Pillow, which siboot X doesn't use). siboot X names the app as the iPhone does
@@ -260,6 +292,14 @@ with a new host identity for each pairing, and withdraws them afterwards. The
 code is made when Settings asks for it and shown on the page and in the
 Picture in Picture (a-Shell can't post a notification); a mistyped code means
 a new one at the next try, three tries in all.
+
+Closing the Picture in Picture lets iOS stop a-Shell, and Settings then has
+nothing to show: "Pair with siboot X" doesn't appear, or a tap on it goes
+nowhere. Back in a-Shell, siboot X announces itself again from new sockets (iOS
+takes a stopped app's), and the pairing popup says how long a-Shell was
+stopped, with the Picture in Picture's button. It also lists what to check when
+the entry doesn't show: Developer Mode's page opened again, Wi-Fi, a-Shell's
+Local Network access, and a restart.
 
 ### Where GitHub is blocked
 
@@ -320,6 +360,18 @@ cd ashell && python3 -c "import sys; sys.path.insert(0, '.'); from sibootx impor
 
 ## What's been tested
 
+- **siboot X 2.4.0** (4 December 2026), siboot 2.1.0 merged (`8ef2e21`):
+  `sibootx refresh <bundle ID>` and `refresh` typed in siboot X's window;
+  pairing that makes its sockets again after iOS stopped a-Shell (the Picture
+  in Picture closed), says so in its popup, and lists what to check when
+  "Pair with siboot X" doesn't show; an IPA's Apple Watch app and what macOS
+  added to it (`__MACOSX/`, `._` files: Nightflix's newest IPA) left out of
+  signing, with the enterprise certificate too. Off an iPhone, with Python
+  3.13 and `cryptography` 50: 177 tests, all passing (5 skipped without the Rust
+  peers), among them `sibootx refresh` with and without a siboot X running
+  and typed in its window, pairing announced again after a suspension, and
+  IPAs with a Watch app and AppleDouble files. Not yet run on an iPhone.
+
 - **siboot X 2.3.0** (3 December 2026), BariStore 1.3.3 (`c0b19f9`) merged:
   the pairing service looked for (saved port, 49152, mDNS, every dynamic
   port), JIT served as StikDebug serves it, one-App-ID enterprise apps side
@@ -366,6 +418,17 @@ cd ashell && python3 -c "import sys; sys.path.insert(0, '.'); from sibootx impor
 
 The entries below are siboot's, which siboot X is built from:
 
+- **2.1.0** (December 2026), from what people reported on Discord:
+  `siboot refresh` (and `refresh` typed in siboot's window) for a Shortcut, as
+  BariStore's `baristore refresh` does it; pairing that makes its sockets again
+  after iOS stopped a-Shell (the Picture in Picture closed), says so in its
+  popup, and lists what to check when "Pair with siboot" doesn't show; an
+  IPA's Apple Watch app and what macOS added to it (`__MACOSX/`, `._` files:
+  Nightflix's newest IPA) left out of signing. On a Mac with Python 3.15 and
+  `cryptography` 3.4.8 and 51: 121 tests pass, 5 skipped (the Rust oracles
+  and smolpeer, not built here). `Page.test_actions` failed in the whole run
+  on 2.0.1, its first install ending before the second asked; that install
+  now waits. Not yet run on an iPhone.
 - **2.0.1** (December 2026), BariStore 1.3.0 and 1.3.1's fixes for what siboot
   shares: a code Apple sends by text message or call signs in (2.0.0's HTTP
   client failed every such request with "'Headers' object is not iterable";

@@ -2,8 +2,9 @@
 
 > [!TIP]
 > **The recommended siboot X.** Pairing with Settings ("Pair with siboot X") and installing iLoader X
-> are confirmed on an iPhone in iSH (siboot X 1.1.1, December 2026). siboot X 1.2.0 for iSH has
-> everything siboot X for a-Shell 2.3.0 has, BariStore 1.3.3's engine included ([below](#whats-new-in-120)).
+> are confirmed on an iPhone in iSH (siboot X 1.1.1, December 2026). siboot X 1.3.0 for iSH has
+> everything siboot X for a-Shell 2.4.0 has, BariStore 1.3.3's engine and siboot 2.1.0's fixes included
+> ([below](#whats-new-in-130)).
 
 siboot X, the same app as [in rootshell](../rootshell#readme), running in
 [iSH](https://apps.apple.com/app/id1436902243) (free, App Store). It installs
@@ -61,6 +62,16 @@ while Settings is in front (Location for iSH: Always; the log says
 identity**: the iPhone doesn't list again a host it already knows (an earlier
 try, or an imported pairing file).
 
+When iOS stopped siboot X anyway (Location for iSH not on Always), Settings
+found nothing meanwhile: "Pair with siboot X" didn't appear, or a tap on it
+went nowhere. Since 1.3.0, as siboot 2.1.0 does in a-Shell, siboot X then
+reads its Wi-Fi address again and announces itself at once, every second
+for 30 seconds again (the listener makes itself again when iOS took it, and
+every announcement goes out from a new socket), and the pairing popup says
+how long iSH was stopped. It also lists what to check when the entry doesn't
+show: Developer Mode's page opened again, Wi-Fi, iSH's Local Network access,
+and a restart.
+
 So the first time, as in a-Shell:
 
 1. Tap **Start pairing**, then open **Settings › Privacy & Security ›
@@ -97,6 +108,22 @@ that version, siboot X says so at start, answers DNS meanwhile, and resolves
 its own lookups through the servers the iPhone had
 ([`src/pairing/dnssd.rs`](../rootshell/src/pairing/dnssd.rs)). Set it back
 anyway: Settings › Wi-Fi › ⓘ › Configure DNS › **Automatic**.
+
+## What's new in 1.3.0
+
+[siboot 2.1.0](https://github.com/FrizzleM/siboot/commit/8ef2e21)'s changes, as in siboot X 2.4.0 for
+a-Shell:
+
+- **`sibootx refresh <bundle ID>`** refreshes one app; `sibootx refresh` still refreshes every one,
+  through the siboot X already running if one is, and answers in one line
+  ([for a Shortcut](#refreshing-from-shortcuts)).
+- **Pairing after a suspension:** announced again at once from new sockets, and the popup says how
+  long iSH was stopped and what to check when "Pair with siboot X" doesn't show
+  ([above](#pairing-in-ish)).
+- **Signing leaves out an IPA's Apple Watch app** (it still names the app's old identifier, which
+  installd checks, so such IPAs installed only once it was deleted by hand) and **what macOS added**
+  (`__MACOSX/`, `._` AppleDouble files: Nightflix's newest IPA has one beside its app, and its
+  install failed). An install says when the Watch app was left out.
 
 ## What's new in 1.2.0
 
@@ -177,7 +204,7 @@ command in `/usr/local/bin`.
 | Command | |
 |---|---|
 | `sibootx` | Opens siboot X. |
-| `sibootx refresh` | Refreshes every app siboot X installed, without the page (for a Shortcut). |
+| `sibootx refresh` | Refreshes every app siboot X installed (`sibootx refresh <bundle ID>`: one of them) and answers in one line. With siboot X running, that one refreshes; otherwise it refreshes without the page. For a Shortcut: [below](#refreshing-from-shortcuts). |
 | `sibootx openjit APP` | Opens APP (its bundle ID) with JIT; a script name after it picks the script. |
 | `sibootx update` | Puts the published build in place of this one (also About › Check for updates). |
 | `sibootx log` | Prints siboot X's log. |
@@ -185,6 +212,24 @@ command in `/usr/local/bin`.
 
 siboot X runs in iSH until it's quit: Settings › **Quit siboot X**, Ctrl-C, or
 ten minutes with neither the page open nor anything running.
+
+### Refreshing from Shortcuts
+
+A free Apple Account's apps last 7 days. `sibootx refresh` renews every app
+siboot X installed, keeping its data, so a Shortcut can do it. In the
+Shortcuts app:
+
+1. **Connect LocalDevVPN** (LocalDevVPN).
+2. **Wait**: 3 seconds.
+3. **Run Command** (iSH): `sibootx refresh`.
+
+siboot X answers in one line, "Refreshed SideStore, LiveContainer.", or why
+not. A refresh needs what an install needs (Wi-Fi, LocalDevVPN, the pairing).
+What only you can answer (a sign-in Apple asks for again, which team signs)
+stops it, and it says so: open siboot X and refresh from **My apps**. With
+siboot X running already, that one refreshes, and its page shows it. To have
+it run by itself: Shortcuts › Automation › New Automation, **Time of Day**,
+Daily, **Run Immediately**, then **Run Shortcut** with it.
 
 ### Behind a network that inspects TLS
 
@@ -252,6 +297,14 @@ cd root && ../ish/build/ish -r . /bin/sh -c '/bin/siboot-tests --test-threads=1 
 ```
 
 ## What's been tested
+
+- **siboot X 1.3.0 for iSH** (4 December 2026), siboot 2.1.0 (`8ef2e21`)
+  ported: `sibootx refresh <bundle ID>`, pairing announced again after a
+  suspension with the popup saying so, an IPA's Apple Watch app and macOS's
+  files left out of signing (the enterprise certificate's too). Off an
+  iPhone: 103 tests, all passing, among them an IPA with a Watch app, a
+  `__MACOSX/` folder and AppleDouble files read without them. Not yet run on
+  an iPhone.
 
 - **siboot X 1.1.2 for iSH** (3 December 2026), after a feature-by-feature
   comparison with siboot X 2.0.1 for a-Shell (its page's actions and state,

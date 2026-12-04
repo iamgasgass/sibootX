@@ -248,6 +248,19 @@ pub struct Prepared {
     pub increased_memory: bool,
     /// A store that renews its own App ID (never asked Increased Memory Limit).
     pub store: bool,
+    /// The Apple Watch apps signing left out.
+    pub watch_apps: Vec<String>,
+}
+
+/// Says in the log what reading the IPA left out (siboot 2.1.0).
+fn log_left_out(ipa: &Ipa) -> Result<(), String> {
+    if !ipa.watch_apps.is_empty() {
+        logf!("install: {}'s Apple Watch app left out ({})", ipa.main_app()?.name, ipa.watch_apps.join(", "));
+    }
+    if ipa.leftovers > 0 {
+        logf!("install: {} file(s) macOS added to the IPA left out (__MACOSX, ._ files)", ipa.leftovers);
+    }
+    Ok(())
 }
 
 /// The identifier the app gets: its own with the team after it.
@@ -324,6 +337,7 @@ pub async fn sign(ctx: &Context<'_>, shared: &mut Shared, ipa_path: &Path, build
             (ctx.progress)("Reading the app".into(), pct);
         }
     }))?;
+    log_left_out(&ipa)?;
     if !opts.copy.is_empty() {
         if !ipa.main_app()?.id.to_lowercase().starts_with("com.kdt.livecontainer") {
             return Err(format!("Only LiveContainer can be made into {}.", opts.copy));
@@ -493,6 +507,7 @@ pub async fn sign(ctx: &Context<'_>, shared: &mut Shared, ipa_path: &Path, build
         version: main.version.clone(), build, expires, cert_serial: cert.serial.clone(), info,
         executable, sidestore_executable, requests, increased_memory,
         store: matches!(special, Some(Special::SideStore | Special::SideStoreLc | Special::AltStore | Special::StikStore)),
+        watch_apps: ipa.watch_apps.clone(),
     })
 }
 
@@ -516,6 +531,7 @@ pub fn sign_enterprise(ent: &crate::enterprise::Enterprise, ipa_path: &Path, bui
             progress("Reading the app".into(), pct);
         }
     })?;
+    log_left_out(&ipa)?;
     if !opts.copy.is_empty() {
         if !ipa.main_app()?.id.to_lowercase().starts_with("com.kdt.livecontainer") {
             return Err(format!("Only LiveContainer can be made into {}.", opts.copy));
@@ -587,6 +603,7 @@ pub fn sign_enterprise(ent: &crate::enterprise::Enterprise, ipa_path: &Path, bui
         executable, sidestore_executable, requests,
         increased_memory: ent.entitlements.get(INCREASED_MEMORY_ENTITLEMENT).and_then(Value::as_boolean) == Some(true),
         store: matches!(special, Some(Special::SideStore | Special::SideStoreLc | Special::AltStore | Special::StikStore)),
+        watch_apps: ipa.watch_apps.clone(),
     })
 }
 

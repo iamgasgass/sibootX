@@ -1,19 +1,25 @@
 """The `sibootx` command in a-Shell.
 
-    siboot X             open siboot X
-    sibootx update      update siboot X
-    sibootx log         print the log
+    sibootx                open siboot X
+    sibootx refresh        refresh the apps siboot X installed
+    sibootx refresh ID     refresh one (its bundle ID)
+    sibootx openjit APP    open APP with JIT
+    sibootx update         update siboot X
+    sibootx log            print the log
     sibootx --version
 
 siboot X runs in the a-Shell window it was started in and shows its page in
 that window's own browser (`internalbrowser`): a-Shell keeps running only
 while it's in front, or while a Picture in Picture it plays is shown
 (pairing), and Safari would leave it in the background with nothing playing.
-Typed in that window while it runs: `quit` quits, `log` prints the log; an
-empty line does nothing. `sibootx` typed in another window finds the running
-one and shows its page there. As BariStore does, siboot X makes its page's
-listener again when iOS took it (web.py), and starts again into a new build
-after an update, at the same address (the page reloads by itself)."""
+Typed in that window while it runs: `quit` quits, `log` prints the log,
+`refresh` refreshes; an empty line does nothing. `sibootx` typed in another
+window finds the running one and shows its page there, and `sibootx refresh`
+(a Shortcut's Execute Command, README) has it refresh, or refreshes without
+the page when none runs, answering in one line as BariStore's `baristore
+refresh` does. As BariStore does, siboot X makes its page's listener again
+when iOS took it (web.py), and starts again into a new build after an update,
+at the same address (the page reloads by itself)."""
 
 import os
 import queue
@@ -21,6 +27,7 @@ import socket
 import sys
 import textwrap
 import threading
+import time
 
 from . import VERSION, ashell, held, state
 from .log import line as log
@@ -28,7 +35,9 @@ from .log import line as log
 UPDATED = 75        # main()'s answer when siboot X is to start again into a new build
 
 USAGE = """sibootx          open siboot X
-sibootx refresh  refresh apps
+sibootx refresh  refresh your apps
+sibootx refresh BUNDLE-ID
+                 refresh one app
 sibootx openjit APP [script]
                  open APP with JIT
                  (its bundle id)
@@ -186,7 +195,7 @@ class Running:
             r = http.Client(timeout=4, fresh=True).get(self.url() + "api/ping")
             return r.ok and (r.json() or {}).get("sibootx") is True
         except Exception:
-            return False
+            return None
 
 
 def free_port(saved):
@@ -237,7 +246,7 @@ def main(argv, restarted=False, kept=None):
     if command in ("--version", "-V"):
         say("siboot X %s" % VERSION)
         return 0
-    known = {None: 1, "update": 1, "log": 1, "refresh": 1, "openjit": 3}
+    known = {None: 1, "update": 1, "log": 1, "refresh": 2, "openjit": 3}
     if command in ("-h", "--help", "help") or command not in known or len(argv) > known[command] or \
             (command == "openjit" and len(argv) < 2):
         say(USAGE)
@@ -249,7 +258,8 @@ def main(argv, restarted=False, kept=None):
     running = Running.load()
     there = running if running and running.answers() else None
     if command == "refresh":
-        return refresh_there(there) if there else refresh()
+        only = argv[1] if len(argv) > 1 else None
+        return refresh_there(there, only) if there else refresh(only)
     if command == "openjit":
         return open_jit(argv[1], argv[2] if len(argv) > 2 else None, there)
     if command == "update":
@@ -332,23 +342,24 @@ def follow_there(r, request, failing):
             return 0 if ended(task, failing) else 1
 
 
-def refresh():
-    """`sibootx refresh` with no siboot X running: every app refreshed, without
-    the page (the Refresh all Shortcut; in the background too, where a-Shell
-    gives the output to Shortcuts)."""
+def refresh(only=None):
+    """`sibootx refresh [bundle ID]` with no siboot X running: every app (or
+    that one) refreshed, without the page (the Refresh all Shortcut; in the
+    background too, where a-Shell gives the output to Shortcuts)."""
     from . import app as app_mod
-    log("siboot X %s refreshing all apps, without the page" % VERSION)
+    log("siboot X %s refreshing %s, without the page" % (VERSION, only or "every app"))
     held.start()
     app = app_mod.App()
-    if not app.spawn_task("apps", "Refreshing", lambda a: a.refresh(None)):
+    if not app.spawn_task("apps", "Refreshing", lambda a: a.refresh(only)):
         say("Can't refresh: siboot X is busy.")
         return 1
     return follow_here(app, "Can't refresh")
 
 
-def refresh_there(r):
-    """`sibootx refresh` while siboot X runs: that one refreshes."""
-    return follow_there(r, {"action": "refresh"}, "Can't refresh")
+def refresh_there(r, only=None):
+    """`sibootx refresh [bundle ID]` while siboot X runs: that one refreshes."""
+    return follow_there(r, {"action": "refresh", "bundle_id": only} if only else {"action": "refresh"},
+                        "Can't refresh")
 
 
 def open_jit(name, script, there):
@@ -392,6 +403,32 @@ def update():
     return 0
 
 
+def refresh_typed(app, running, parts):
+    """`refresh` (or `sibootx refresh`, with a bundle ID or not) typed in
+    siboot X's window: the page's refresh, its answer said here at its end
+    (siboot 2.1.0)."""
+    from .app import BUSY
+    args = parts[2:] if parts[0] == "sibootx" else parts[1:]
+    only = args[0] if args else None
+    if not app.spawn_task("apps", "Refreshing", lambda x: x.refresh(only)):
+        say("Can't refresh: %s" % BUSY)
+        return
+
+    def wait():
+        import time
+        while True:
+            time.sleep(0.5)
+            snap = app.snapshot()
+            if snap.get("question"):
+                show_page(running.url())
+            task = snap.get("task")
+            if task and not task.get("running"):
+                ended(task, "Can't refresh")
+                return
+
+    threading.Thread(target=wait, daemon=True, name="refresh").start()
+
+
 def read_lines(typed):
     """The window's lines into `typed`, then None at the input's end."""
     while True:
@@ -433,7 +470,8 @@ def serve(saved, restarted, kept):
         show_page(running.url())
         say(style(GREEN, "▶") + " " + style(BOLD, "siboot X runs in this window."))
         say(style(DIM, "Type quit to close it, log for"))
-        say(style(DIM, "its log."))
+        say(style(DIM, "its log, refresh to refresh your"))
+        say(style(DIM, "apps."))
     app.refresh_catalog()
 
     typed = kept.get("lines")
@@ -451,19 +489,22 @@ def serve(saved, restarted, kept):
                 line = typed.get_nowait()
             except queue.Empty:
                 continue
-            # "quit" quits, "log" prints the log, other words get a hint; an
-            # empty line and the input's end do nothing (a Shortcut's Execute
-            # Command can send one: BariStore 1.2.4-alpha.1).
+            # "quit" quits, "log" prints the log, "refresh" refreshes, other
+            # words get a hint; an empty line and the input's end do nothing
+            # (a Shortcut's Execute Command can send one: BariStore 1.2.4-alpha.1).
             if line is None or not line.strip():
                 continue
             word = line.strip()
+            parts = word.split()
             if word in ("q", "quit", "exit"):
                 event = "quit"
                 break
             if word in ("log", "sibootx log"):
                 say(state.read_text("sibootx.log").rstrip())
+            elif parts[:1] == ["refresh"] or parts[:2] == ["sibootx", "refresh"]:
+                refresh_typed(app, running, parts)
             else:
-                lines("siboot X runs here: quit closes it, log prints its log.")
+                lines("siboot X runs here: quit closes it, log prints its log, refresh refreshes your apps.")
     except KeyboardInterrupt:
         event = "quit"
     server.stop()
