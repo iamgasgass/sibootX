@@ -248,7 +248,7 @@ class App:
             "enterprise": None, "self_update": None,
             "run": self._run(catalog.ILOADERX), "task": None,
             "question": None, "next_id": 0, "pairing": None, "versions": None, "madeira_stable": None,
-            "apps": None, "certs": None, "targets": None, "app_ids": None, "jit_apps": None,
+            "apps": None, "certs": None, "targets": None, "app_ids": None, "jit_apps": None, "jit_txm": False,
             "catalog": sources.cached_catalog(), "sources": sources.sources(), "refreshing": False,
         }
         record = flow.load_record()
@@ -293,7 +293,7 @@ class App:
                 "choice": dict(choice, version=choice["version"].json() if choice["version"] else None),
                 "builds": builds, "custom": i["custom"], "run": i["run"], "task": i["task"],
                 "question": i["question"], "pairing": i["pairing"], "versions": versions, "apps": i["apps"],
-                "certs": i["certs"], "targets": i["targets"], "app_ids": i["app_ids"], "jit_apps": i["jit_apps"],
+                "certs": i["certs"], "targets": i["targets"], "app_ids": i["app_ids"], "jit_apps": i["jit_apps"], "jit_txm": i["jit_txm"],
                 "sources": i["sources"], "suggested": sources.suggested(i["sources"]), "catalog": i["catalog"],
                 "refreshing": i["refreshing"], "updates": sources_updates(i["catalog"], entries),
                 "tracks": {e.bundle_id: tracks(i["catalog"], e) for e in entries},
@@ -1809,6 +1809,7 @@ class App:
                         key=lambda a: a["name"])
         with self.lock:
             self.i["jit_apps"] = listed
+            self.i["jit_txm"] = jit.has_txm(self.facts or {})
         return ""
 
     def enable_jit(self, bundle_id, name, script=None):

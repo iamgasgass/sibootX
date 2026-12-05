@@ -614,19 +614,17 @@ pub fn signed_path() -> PathBuf {
 }
 
 /// Installs the signed IPA, and removes it.
-pub async fn install(session: &Session, prepared: &Prepared, status: &dyn Fn(&str, u32)) -> Result<(), String> {
-    let sent = services::install(session, &prepared.ipa, &mut |stage, pct| status(stage, pct)).await;
-    let _ = std::fs::remove_file(&prepared.ipa);
-    sent.map_err(|e| {
-        let m = e.to_lowercase();
-        if m.contains("maximum number of installed apps") || m.contains("maximum number of apps for free") {
-            "A free Apple ID can have 3 apps at once. Delete one, then try again.".to_string()
-        } else if m.contains("applicationverificationfailed") {
-            format!("iOS refused the app's signature ({e}). Try again.")
-        } else {
-            format!("iOS wouldn't install the app ({e}).")
-        }
-    })
+/// What an install's failure means to the user (`App::install_prepared`
+/// uploads and installs).
+pub fn explain(e: &str) -> String {
+    let m = e.to_lowercase();
+    if m.contains("maximum number of installed apps") || m.contains("maximum number of apps for free") {
+        "A free Apple ID can have 3 apps at once. Delete one, then try again.".to_string()
+    } else if m.contains("applicationverificationfailed") {
+        format!("iOS refused the app's signature ({e}). Try again.")
+    } else {
+        format!("iOS wouldn't install the app ({e}).")
+    }
 }
 
 /// What siboot X remembers about an app it installed, for a refresh.

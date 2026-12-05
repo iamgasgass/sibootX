@@ -360,6 +360,17 @@ cd ashell && python3 -c "import sys; sys.path.insert(0, '.'); from sibootx impor
 
 ## What's been tested
 
+- **siboot X 2.5.0** (5 December 2026), iLoader X 1.6's JIT: Auto picks
+  Universal for an app no list names on an iPhone with TXM (Legacy when its
+  code asks only for that), LiveContainer known by name too; "Attach only"
+  no longer a choice (without TXM every app is attached and let go, and the
+  page says so); LiveContainer's relaunches (exit status 45) followed over a
+  spare debugserver connection, and its multitask windows served; the attach
+  reads past what the app prints and tries an error again once. Off an
+  iPhone: 181 tests, all passing (5 skipped without the Rust peers), among
+  them the O packets read past, the attach retried, a relaunch followed and
+  the multitask rules. Not yet run on an iPhone.
+
 - **siboot X 2.4.0** (4 December 2026), siboot 2.1.0 merged (`8ef2e21`):
   `sibootx refresh <bundle ID>` and `refresh` typed in siboot X's window;
   pairing that makes its sockets again after iOS stopped a-Shell (the Picture

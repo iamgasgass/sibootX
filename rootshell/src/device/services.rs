@@ -133,6 +133,7 @@ const OP_STATUS: u64 = 0x01;
 const OP_DATA: u64 = 0x02;
 const OP_REMOVE: u64 = 0x08;
 const OP_MKDIR: u64 = 0x09;
+const OP_FILE_INFO: u64 = 0x0A;
 const OP_OPEN: u64 = 0x0D;
 const OP_OPEN_RESULT: u64 = 0x0E;
 const OP_READ: u64 = 0x0F;
@@ -140,6 +141,11 @@ const OP_WRITE: u64 = 0x10;
 const OP_CLOSE: u64 = 0x14;
 pub const READ: u64 = 1;
 pub const WRITE_TRUNCATE: u64 = 3;
+/// "a": writes go to the file's end (a resumed upload).
+pub const APPEND: u64 = 5;
+/// AFC writes in flight at once: the next one is sent while the iPhone
+/// writes the one before, so the link never waits for an answer.
+const WRITES_IN_FLIGHT: usize = 2;
 
 pub struct Afc {
     s: ServiceConn,
@@ -156,16 +162,27 @@ impl Afc {
     }
 
     async fn op(&mut self, op: u64, header_payload: &[u8], data: &[u8]) -> Result<Vec<u8>, String> {
+        self.send_op(op, header_payload, data).await?;
+        self.answer(op).await
+    }
+
+    /// One request out, its answer not read yet (`answer`).
+    async fn send_op(&mut self, op: u64, header_payload: &[u8], data: &[u8]) -> Result<(), String> {
         let this = 40 + header_payload.len() as u64;
         let total = this + data.len() as u64;
-        let mut out = AFC_MAGIC.to_vec();
+        let mut out = Vec::with_capacity(total as usize);
+        out.extend_from_slice(AFC_MAGIC);
         for v in [total, this, self.packet, op] {
             out.extend_from_slice(&v.to_le_bytes());
         }
         out.extend_from_slice(header_payload);
         out.extend_from_slice(data);
         self.packet += 1;
-        self.s.conn.write_all(&out).await.map_err(io)?;
+        self.s.conn.write_all(&out).await.map_err(io)
+    }
+
+    /// The answer to the oldest request sent (AFC answers in order).
+    async fn answer(&mut self, op: u64) -> Result<Vec<u8>, String> {
         let head = self.s.conn.read_exact(40).await.map_err(io)?;
         if &head[..8] != AFC_MAGIC {
             return Err("bad AFC reply".into());
@@ -218,27 +235,64 @@ impl Afc {
     /// piece at a time) to `path`.
     pub async fn write_file(&mut self, path: &str, data: &mut dyn std::io::Read, total: u64,
                             progress: &mut dyn FnMut(u64, u64)) -> Result<(), String> {
-        let handle = self.fopen(path, WRITE_TRUNCATE).await?;
-        let mut sent = 0;
-        // 1 MiB per write, as libimobiledevice's afcclient and idevice use.
-        let mut chunk = vec![0u8; 1 << 20];
-        loop {
-            let n = match data.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(e) => {
-                    let _ = self.fclose(handle).await;
-                    return Err(e.to_string());
-                }
-            };
-            if let Err(e) = self.op(OP_WRITE, &handle.to_le_bytes(), &chunk[..n]).await {
-                let _ = self.fclose(handle).await;
-                return Err(e);
+        self.write_from(path, WRITE_TRUNCATE, data, 0, total, progress).await
+    }
+
+    /// A file's size on the device, None when it isn't there.
+    pub async fn size(&mut self, path: &str) -> Option<u64> {
+        let body = self.op(OP_FILE_INFO, &Self::path(path), &[]).await.ok()?;
+        let mut fields = body.split(|b| *b == 0);
+        while let Some(key) = fields.next() {
+            let value = fields.next()?;
+            if key == b"st_size" {
+                return std::str::from_utf8(value).ok()?.parse().ok();
             }
-            sent += n as u64;
-            progress(sent, total);
         }
-        self.fclose(handle).await
+        None
+    }
+
+    /// Writes what `data` gives to `path` opened with `mode`, `done` bytes
+    /// of `total` being there already. 1 MiB per write, as libimobiledevice's
+    /// afcclient and idevice use, `WRITES_IN_FLIGHT` at once; `progress`
+    /// counts what the iPhone has written.
+    async fn write_from(&mut self, path: &str, mode: u64, data: &mut dyn std::io::Read, mut done: u64, total: u64,
+                        progress: &mut dyn FnMut(u64, u64)) -> Result<(), String> {
+        let handle = self.fopen(path, mode).await?;
+        let mut chunk = vec![0u8; 1 << 20];
+        let mut in_flight: std::collections::VecDeque<u64> = std::collections::VecDeque::new();
+        let result = async {
+            loop {
+                let n = loop {
+                    match data.read(&mut chunk) {
+                        Ok(n) => break n,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(e.to_string()),
+                    }
+                };
+                if n > 0 {
+                    self.send_op(OP_WRITE, &handle.to_le_bytes(), &chunk[..n]).await?;
+                    in_flight.push_back(n as u64);
+                }
+                while in_flight.len() >= WRITES_IN_FLIGHT || (n == 0 && !in_flight.is_empty()) {
+                    self.answer(OP_WRITE).await?;
+                    done += in_flight.pop_front().unwrap_or(0);
+                    progress(done, total);
+                }
+                if n == 0 {
+                    return Ok(());
+                }
+            }
+        }.await;
+        match result {
+            Ok(()) => self.fclose(handle).await,
+            Err(e) => {
+                // Answers still owed come first: the close's own would be taken for one.
+                if in_flight.is_empty() {
+                    let _ = self.fclose(handle).await;
+                }
+                Err(e)
+            }
+        }
     }
 
     pub async fn read_file(&mut self, path: &str, limit: usize) -> Result<Vec<u8>, String> {
@@ -260,31 +314,79 @@ impl Afc {
 
 // --- installation_proxy ----------------------------------------------------
 
-/// Uploads the IPA at `ipa` (read from the file a piece at a time) to
-/// /PublicStaging and installs it as a developer package.
-pub async fn install(session: &Session, ipa: &std::path::Path, progress: &mut dyn FnMut(&str, u32))
-    -> Result<(), String>
-{
-    let remote = format!("/PublicStaging/sibootx-{}.ipa", &uuid::Uuid::new_v4().simple().to_string()[..12]);
-    {
-        let started = std::time::Instant::now();
-        let mut file = std::fs::File::open(ipa).map_err(|e| e.to_string())?;
-        let size = file.metadata().map_err(|e| e.to_string())?.len();
-        let mut afc = Afc::open(session).await?;
-        let _ = afc.mkdir("/PublicStaging").await;
-        afc.write_file(&remote, &mut file, size, &mut |done, total| {
-            progress("Uploading", (done * 100 / total.max(1)) as u32);
-        }).await?;
-        let secs = started.elapsed().as_secs_f64();
-        crate::logf!("install: sent {} MB in {secs:.1} s ({:.1} MB/s)", size / 1_000_000,
-                     size as f64 / 1e6 / secs.max(0.001));
+/// Where an IPA is staged on the device for installation_proxy.
+pub fn staging_path() -> String {
+    format!("/PublicStaging/sibootx-{}.ipa", &uuid::Uuid::new_v4().simple().to_string()[..12])
+}
+
+/// Why an upload or install stopped: the device answered no (`Refused`), or
+/// the connection to it went (`Lost`: the tunnel, LocalDevVPN, iOS taking
+/// the program's sockets), which a new tunnel can take up again.
+#[derive(Debug)]
+pub enum Fault {
+    Refused(String),
+    Lost(String),
+}
+
+impl Fault {
+    pub fn text(self) -> String {
+        match self {
+            Fault::Refused(t) | Fault::Lost(t) => t,
+        }
     }
+}
+
+/// A failure of AFC's or installation_proxy's own, as opposed to the
+/// connection's.
+fn refused(e: &str) -> bool {
+    e.starts_with("AFC error") || e.starts_with("install failed") || e.starts_with("bad AFC")
+        || e.starts_with("unexpected AFC")
+}
+
+fn fault(e: String) -> Fault {
+    if refused(&e) { Fault::Refused(e) } else { Fault::Lost(e) }
+}
+
+/// Uploads the IPA at `ipa` (read from the file a piece at a time) to
+/// `remote`, going on from what is there already: after a lost tunnel, a
+/// new one resumes where the last write the iPhone answered ended.
+pub async fn upload(session: &Session, ipa: &std::path::Path, remote: &str, progress: &mut dyn FnMut(&str, u32))
+    -> Result<(), Fault>
+{
+    use std::io::{Seek, SeekFrom};
+    let started = std::time::Instant::now();
+    let mut file = std::fs::File::open(ipa).map_err(|e| Fault::Refused(e.to_string()))?;
+    let size = file.metadata().map_err(|e| Fault::Refused(e.to_string()))?.len();
+    let mut afc = Afc::open(session).await.map_err(fault)?;
+    let _ = afc.mkdir("/PublicStaging").await;
+    let there = afc.size(remote).await.filter(|n| *n <= size).unwrap_or(0);
+    let mode = if there > 0 {
+        crate::logf!("install: {} of {} MB on the iPhone already: going on from there", there / 1_000_000,
+                     size / 1_000_000);
+        file.seek(SeekFrom::Start(there)).map_err(|e| Fault::Refused(e.to_string()))?;
+        APPEND
+    } else {
+        WRITE_TRUNCATE
+    };
+    afc.write_from(remote, mode, &mut file, there, size, &mut |done, total| {
+        progress("Uploading", (done * 100 / total.max(1)) as u32);
+    }).await.map_err(fault)?;
+    let secs = started.elapsed().as_secs_f64();
+    crate::logf!("install: sent {} MB in {secs:.1} s ({:.1} MB/s)", (size - there) / 1_000_000,
+                 (size - there) as f64 / 1e6 / secs.max(0.001));
+    Ok(())
+}
+
+/// Installs the IPA staged at `remote` as a developer package, then removes it.
+pub async fn install_staged(session: &Session, remote: &str, progress: &mut dyn FnMut(&str, u32))
+    -> Result<(), Fault>
+{
     let result = async {
         let mut s = ServiceConn::open(session, INSTALL).await?;
         s.send(&dict(&[
             ("Command", Value::String("Install".into())),
             ("ClientOptions", Value::Dictionary(dict(&[("PackageType", Value::String("Developer".into()))]))),
-            ("PackagePath", Value::String(remote.clone())),
+            ("PackagePath", Value::String(remote.to_string())),
         ])).await?;
         loop {
             let reply = s.recv().await?;
@@ -299,9 +401,11 @@ pub async fn install(session: &Session, ipa: &std::path::Path, progress: &mut dy
             let pct = reply.get("PercentComplete").and_then(Value::as_unsigned_integer).unwrap_or(0);
             progress(status, pct as u32);
         }
-    }.await;
-    if let Ok(mut afc) = Afc::open(session).await {
-        let _ = afc.remove(&remote).await;
+    }.await.map_err(fault);
+    if !matches!(result, Err(Fault::Lost(_))) {
+        if let Ok(mut afc) = Afc::open(session).await {
+            let _ = afc.remove(remote).await;
+        }
     }
     result
 }
@@ -420,4 +524,143 @@ pub async fn app_container(session: &Session, bundle_id: &str, documents_only: b
         return Err(format!("cannot open the container of {bundle_id}: {e:?}"));
     }
     Ok(Afc::from_service(s))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::tcp::{interop, Stack};
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::rc::Rc;
+
+    /// An AFC service in memory: open (any mode; 3 empties the file),
+    /// write, file info, close. `writes` counts the writes answered, and
+    /// `most` how many came before their answer went out at most.
+    #[derive(Default)]
+    struct Fake {
+        files: HashMap<String, Vec<u8>>,
+        handles: HashMap<u64, String>,
+        writes: usize,
+        waiting: usize,
+        most: usize,
+    }
+
+    fn reply(packet: u64, op: u64, body: &[u8]) -> Vec<u8> {
+        let mut out = AFC_MAGIC.to_vec();
+        for v in [40 + body.len() as u64, 40 + body.len() as u64, packet, op] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend_from_slice(body);
+        out
+    }
+
+    impl Fake {
+        /// Whole requests out of `got`, their answers. Writes are answered
+        /// only once the next request is there or nothing else came, so a
+        /// client that sends ahead is seen doing it.
+        fn answer(&mut self, got: &mut Vec<u8>) -> Vec<u8> {
+            let mut out = Vec::new();
+            while got.len() >= 40 {
+                let total = u64::from_le_bytes(got[8..16].try_into().unwrap()) as usize;
+                let this = u64::from_le_bytes(got[16..24].try_into().unwrap()) as usize;
+                if got.len() < total {
+                    break;
+                }
+                let packet = u64::from_le_bytes(got[24..32].try_into().unwrap());
+                let op = u64::from_le_bytes(got[32..40].try_into().unwrap());
+                let header = got[40..this].to_vec();
+                let data = got[this..total].to_vec();
+                got.drain(..total);
+                let name = |h: &[u8]| String::from_utf8_lossy(h.split(|b| *b == 0).next().unwrap()).into_owned();
+                match op {
+                    OP_OPEN => {
+                        let mode = u64::from_le_bytes(header[..8].try_into().unwrap());
+                        let path = name(&header[8..]);
+                        let file = self.files.entry(path.clone()).or_default();
+                        if mode == WRITE_TRUNCATE {
+                            file.clear();
+                        }
+                        let handle = self.handles.len() as u64 + 1;
+                        self.handles.insert(handle, path);
+                        out.extend(reply(packet, OP_OPEN_RESULT, &handle.to_le_bytes()));
+                    }
+                    OP_WRITE => {
+                        let handle = u64::from_le_bytes(header[..8].try_into().unwrap());
+                        let path = self.handles[&handle].clone();
+                        self.files.get_mut(&path).unwrap().extend_from_slice(&data);
+                        self.writes += 1;
+                        self.waiting += 1;
+                        self.most = self.most.max(self.waiting);
+                        out.extend(reply(packet, OP_STATUS, &0u64.to_le_bytes()));
+                    }
+                    OP_FILE_INFO => match self.files.get(&name(&header)) {
+                        Some(f) => out.extend(reply(packet, OP_DATA,
+                            format!("st_size\0{}\0st_ifmt\0S_IFREG\0", f.len()).as_bytes())),
+                        None => out.extend(reply(packet, OP_STATUS, &8u64.to_le_bytes())),
+                    },
+                    _ => out.extend(reply(packet, OP_STATUS, &0u64.to_le_bytes())),
+                }
+            }
+            if got.is_empty() {
+                self.waiting = 0;
+            }
+            out
+        }
+    }
+
+    async fn afc(fake: Rc<RefCell<Fake>>) -> Afc {
+        let (stack, link_rx) = Stack::start("fd00::2".parse().unwrap(), "fd00::1".parse().unwrap(), 16000);
+        interop::serve(stack.clone(), link_rx, 5100, move |got| fake.borrow_mut().answer(got));
+        Afc { s: ServiceConn { conn: stack.connect(5100).await.expect("connect") }, packet: 0 }
+    }
+
+    /// A file goes over whole, with writes sent ahead of their answers, and
+    /// the progress counts only what the device answered.
+    #[test]
+    fn uploads_with_writes_in_flight() {
+        crate::rt::block_on(async {
+            let fake = Rc::new(RefCell::new(Fake::default()));
+            let mut a = afc(fake.clone()).await;
+            let data: Vec<u8> = (0..3_500_000u32).map(|i| (i * 31 % 251) as u8).collect();
+            let mut seen = Vec::new();
+            a.write_file("/PublicStaging/x.ipa", &mut &data[..], data.len() as u64, &mut |done, _| seen.push(done))
+                .await.unwrap();
+            let f = fake.borrow();
+            assert!(f.files["/PublicStaging/x.ipa"] == data, "the file arrived whole");
+            assert_eq!(f.writes, 4);
+            assert_eq!(seen, [1 << 20, 2 << 20, 3 << 20, 3_500_000]);
+            drop(f);
+            assert_eq!(a.size("/PublicStaging/x.ipa").await, Some(3_500_000));
+            assert_eq!(a.size("/PublicStaging/none.ipa").await, None);
+        });
+    }
+
+    /// After a lost tunnel, the upload goes on from what the device has.
+    #[test]
+    fn a_resumed_upload_appends_the_rest() {
+        crate::rt::block_on(async {
+            let fake = Rc::new(RefCell::new(Fake::default()));
+            let data: Vec<u8> = (0..2_300_000u32).map(|i| (i * 7 % 253) as u8).collect();
+            fake.borrow_mut().files.insert("/PublicStaging/y.ipa".into(), data[..1 << 20].to_vec());
+            let mut a = afc(fake.clone()).await;
+            let there = a.size("/PublicStaging/y.ipa").await.unwrap();
+            assert_eq!(there, 1 << 20);
+            let mut rest = &data[there as usize..];
+            let mut last = 0;
+            a.write_from("/PublicStaging/y.ipa", APPEND, &mut rest, there, data.len() as u64, &mut |done, _| last = done)
+                .await.unwrap();
+            assert_eq!(last, data.len() as u64);
+            assert!(fake.borrow().files["/PublicStaging/y.ipa"] == data, "the rest went after what was there");
+            assert_eq!(fake.borrow().writes, 2, "only the rest was sent");
+        });
+    }
+
+    #[test]
+    fn faults_tell_the_device_from_the_connection() {
+        assert!(matches!(fault("AFC error 7 (operation 0x10)".into()), Fault::Refused(_)));
+        assert!(matches!(fault("install failed: APIInternalError".into()), Fault::Refused(_)));
+        assert!(matches!(fault("the tunnel closed: connection reset".into()), Fault::Lost(_)));
+        assert!(matches!(fault("early eof".into()), Fault::Lost(_)));
+    }
 }

@@ -175,6 +175,8 @@ struct Inner {
     targets: Option<Vec<Json>>,
     app_ids: Option<Vec<Json>>,
     jit_apps: Option<Vec<Json>>,
+    /// Whether the connected iPhone has TXM (JIT memory made by the debugger).
+    jit_txm: bool,
     catalog: Vec<sources::App>,
     sources: Vec<sources::Source>,
     refreshing: bool,
@@ -190,6 +192,9 @@ struct Inner {
 }
 
 type Apple = (gsa::GrandSlam, gsa::Account);
+
+/// Changes with every new catalog (`App::snapshot_having`).
+static CATALOG_REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 #[derive(Clone)]
 pub struct App {
@@ -251,6 +256,15 @@ impl App {
     // ------------------------------------------------------------ the page
 
     pub fn snapshot(&self) -> Json {
+        self.snapshot_having(None)
+    }
+
+    /// The state for the page, without the catalog when the page has it
+    /// already (`have`: the `catalog_rev` it got last). The catalog is most
+    /// of the state, and the page asks every 0.6 s while a task runs: in iSH,
+    /// writing it out each time took from the upload.
+    pub fn snapshot_having(&self, have: Option<u64>) -> Json {
+        let rev = CATALOG_REV.load(std::sync::atomic::Ordering::Relaxed);
         let i = lock(&self.inner);
         let choice = i.choice.clone().unwrap_or(Choice { build: Build::ILoaderX, channel: Channel::Stable, version: None });
         let builds: Vec<Json> = Build::ALL.iter().map(|b| json!({
@@ -291,9 +305,11 @@ impl App {
             "targets": i.targets,
             "app_ids": i.app_ids,
             "jit_apps": i.jit_apps,
+            "jit_txm": i.jit_txm,
             "sources": i.sources,
             "suggested": sources::suggested(&i.sources),
-            "catalog": i.catalog,
+            "catalog": if have == Some(rev) { Json::Null } else { json!(i.catalog) },
+            "catalog_rev": rev,
             "refreshing": i.refreshing,
             "updates": updates,
             "tracks": tracks,
@@ -540,6 +556,45 @@ impl App {
         }
         *guard = Some(s.clone());
         Ok(s)
+    }
+
+    /// Uploads and installs `prepared`, through a lost connection too. The
+    /// tunnel is checked right before (signing can take minutes in iSH, and
+    /// a tunnel left idle meanwhile may be gone); when it goes during the
+    /// upload or the install (LocalDevVPN, Wi-Fi, iOS taking the sockets of
+    /// a program it stopped), a new one is opened and the upload goes on
+    /// from what the iPhone has, up to `LOST_TRIES` times. The session it
+    /// ended on, for what comes after (the hand-off).
+    async fn install_prepared(&self, prepared: &install::Prepared, progress: &dyn Fn(&str, u32))
+                              -> Result<Arc<Session>, String> {
+        const LOST_TRIES: u32 = 4;
+        let remote = services::staging_path();
+        let mut lost = 0;
+        let result = loop {
+            let session = match self.device_for_tool().await {
+                Ok(s) => s,
+                Err(e) if lost > 0 => break Err(format!("the connection to the iPhone went and couldn't be made again: {e}")),
+                Err(e) => break Err(e),
+            };
+            let step = async {
+                services::upload(&session, &prepared.ipa, &remote, &mut |stage, pct| progress(stage, pct)).await?;
+                services::install_staged(&session, &remote, &mut |stage, pct| progress(stage, pct)).await
+            }.await;
+            match step {
+                Ok(()) => break Ok(session),
+                Err(services::Fault::Lost(why)) if lost < LOST_TRIES => {
+                    lost += 1;
+                    logf!("install: the connection went ({why}); a new tunnel, try {lost} of {LOST_TRIES}");
+                    *self.session.lock().await = None;
+                    self.status(format!("Connecting to the iPhone again ({lost}/{LOST_TRIES})"));
+                    rt::time::sleep(Duration::from_millis(500 * u64::from(lost))).await;
+                }
+                Err(f) => break Err(f.text()),
+            }
+        };
+        let _ = std::fs::remove_file(&prepared.ipa);
+        result.map_err(|e| if e.starts_with("the connection") { format!("{}{}.", e[..1].to_uppercase(), &e[1..]) }
+                           else { install::explain(&e) })
     }
 
     /// The device for a tool: a pairing is needed already.
@@ -968,7 +1023,7 @@ impl App {
 
         // 2 · Get pairing file, 3 · Open the device link.
         let mut paired_now = false;
-        let session = loop {
+        let _session = loop {
             if flow::load_record().is_none() {
                 self.set_step("pair", StepState::Waiting);
                 self.pair_now().await.map_err(fail)?;
@@ -1079,7 +1134,7 @@ impl App {
         // 7 · Install.
         self.set_step("install", StepState::Active);
         let app = self.clone();
-        install::install(&session, &prepared, &move |stage, pct| {
+        let session = self.install_prepared(&prepared, &move |stage, pct| {
             let what = if stage == "Uploading" { "Uploading" } else { "Installing" };
             app.progress(format!("{what} {pct}%"), pct);
         }).await.map_err(fail)?;
@@ -1220,7 +1275,7 @@ impl App {
         if list.is_empty() {
             return Err("siboot X didn't install this app, so it has no IPA to sign it again from.".into());
         }
-        let session = self.device_for_tool().await?;
+        let mut session = self.device_for_tool().await?;
         let mut signer = self.signer().await?;
         let on_device: Vec<String> = services::installed_apps(&session).await.unwrap_or_default().iter()
             .map(|a| text(a, "CFBundleIdentifier")).collect();
@@ -1270,9 +1325,10 @@ impl App {
                         match self.sign_with(&mut signer, &path, Build::from_key(&entry.build), &opts).await {
                             Ok(prepared) => {
                                 let app = self.clone();
-                                install::install(&session, &prepared, &move |stage, pct| {
+                                self.install_prepared(&prepared, &move |stage, pct| {
                                     app.progress(format!("{stage} {pct}%"), pct);
-                                }).await.map(|()| {
+                                }).await.map(|now| {
+                                    session = now;
                                     let name = entry.name.clone();
                                     resigned(entry, &prepared, signer.team());
                                     name
@@ -1553,7 +1609,9 @@ impl App {
                 json!({"bundle_id": id, "name": name, "jit_auto": auto})
             }).collect();
         list.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-        lock(&self.inner).jit_apps = Some(list);
+        let mut i = lock(&self.inner);
+        i.jit_apps = Some(list);
+        i.jit_txm = jit::has_txm(&facts.0, &facts.1);
         Ok(String::new())
     }
 
@@ -1627,7 +1685,7 @@ impl App {
         rt::spawn(async move {
             let (catalog, list) = sources::refresh().await;
             let mut i = lock(&app.inner);
-            i.catalog = catalog;
+            i.catalog = catalog; CATALOG_REV.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             i.sources = list;
             i.refreshing = false;
         });
@@ -1779,7 +1837,7 @@ impl App {
         if !path.is_file() {
             return Err("siboot X no longer has this app's IPA. The change is kept for its next update.".into());
         }
-        let session = self.device_for_tool().await?;
+        let _session = self.device_for_tool().await?;
         let mut signer = self.signer().await?;
         // Over itself: under the App ID it has, whatever it was installed under; with an enterprise
         // certificate, an app another team signed is installed anew beside it (BariStore 1.3.3).
@@ -1789,7 +1847,7 @@ impl App {
         let prepared = self.sign_with(&mut signer, &path, Build::from_key(&e.build), &opts).await
             .map_err(|err| sign_failure(&err).0)?;
         let app = self.clone();
-        install::install(&session, &prepared, &move |stage, pct| app.progress(format!("{stage} {pct}%"), pct)).await?;
+        self.install_prepared(&prepared, &move |stage, pct| app.progress(format!("{stage} {pct}%"), pct)).await?;
         let (name, memory_wanted) = (e.name.clone(), e.options.increased_memory);
         resigned(e, &prepared, signer.team());
         if self.load_apps().await.is_err() {
@@ -1926,7 +1984,7 @@ impl App {
         {
             let mut i = lock(&self.inner);
             *i = Inner::default();
-            i.catalog = sources::cached_catalog();
+            i.catalog = sources::cached_catalog(); CATALOG_REV.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             i.sources = sources::sources();
             i.run.steps = steps_for(Build::ILoaderX);
         }
@@ -2335,7 +2393,7 @@ impl App {
         Ok(if total == 1 { last } else { format!("{total} apps updated.") })
     }
 
-    async fn update_one(&self, signer: &mut Signer, session: &Session, bundle_id: &str) -> Result<String, String> {
+    async fn update_one(&self, signer: &mut Signer, _session: &Session, bundle_id: &str) -> Result<String, String> {
         let mut e = install::installed().into_iter().find(|x| x.bundle_id == bundle_id)
             .ok_or("siboot X didn't install this app.")?;
         let (a, v) = {
@@ -2369,7 +2427,7 @@ impl App {
         let prepared = self.sign_with(signer, &dest, Build::from_key(&e.build), &opts).await
             .map_err(|err| sign_failure(&err).0)?;
         let app = self.clone();
-        install::install(session, &prepared, &move |stage, pct| app.progress(format!("{stage} {pct}%"), pct)).await?;
+        self.install_prepared(&prepared, &move |stage, pct| app.progress(format!("{stage} {pct}%"), pct)).await?;
         e.ipa = dest.to_string_lossy().into_owned();
         e.version = if prepared.version.is_empty() { v.version.clone() } else { prepared.version.clone() };
         e.source_url = v.url.clone();
@@ -2427,7 +2485,7 @@ impl App {
         let (catalog, list) = sources::refresh().await;
         {
             let mut i = lock(&self.inner);
-            i.catalog = catalog;
+            i.catalog = catalog; CATALOG_REV.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             i.sources = list;
         }
         self.status("Checking for a newer siboot X");
@@ -2556,7 +2614,7 @@ fn fresh_inner() -> Inner {
         i.account.team_name = name;
         i.account.free = free;
     }
-    i.catalog = sources::cached_catalog();
+    i.catalog = sources::cached_catalog(); CATALOG_REV.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     i.sources = sources::sources();
     i.enterprise = crate::enterprise::load().map(|e| e.json());
     i.run.steps = steps_for(Build::ILoaderX);
@@ -2738,6 +2796,18 @@ mod tests {
                 "source": src, "source_url": format!("https://{src}"), "channel": channel, "version": v, "date": "",
                 "url": format!("https://{src}/{v}.ipa"), "size": 1, "sha256": "", "min_os": "", "notes": "", "warning": ""})).collect::<Vec<_>>(),
         })).unwrap()
+    }
+
+    /// The page's poll gets the catalog only when it doesn't have this one.
+    #[test]
+    fn the_catalog_is_sent_once_per_change() {
+        let app = App::new();
+        lock(&app.inner).catalog = vec![listed("com.delta", &[("a", "", "1.6")])];
+        let first = app.snapshot_having(None);
+        let rev = first["catalog_rev"].as_u64().unwrap();
+        assert_eq!(first["catalog"].as_array().map(Vec::len), Some(1));
+        assert!(app.snapshot_having(Some(rev))["catalog"].is_null());
+        assert_eq!(app.snapshot_having(Some(rev - 1))["catalog"].as_array().map(Vec::len), Some(1));
     }
 
     /// BariStore's My Apps › Updates: the same source and track the app came

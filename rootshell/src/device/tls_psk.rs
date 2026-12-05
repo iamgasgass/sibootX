@@ -247,6 +247,14 @@ pub struct TlsWriter<W> {
 }
 
 impl<W: AsyncWrite + Unpin> TlsWriter<W> {
+    /// The suite the server chose, for the log.
+    pub fn suite_name(&self) -> &'static str {
+        match self.keys.suite {
+            Suite::Aes256Sha384 => "AES-256/SHA-384",
+            Suite::Aes128Sha => "AES-128/SHA-1",
+        }
+    }
+
     pub async fn write(&mut self, data: &[u8]) -> std::io::Result<()> {
         // Per record at most: header, IV, MAC and padding.
         let mut out = Vec::with_capacity(data.len() + data.len().div_ceil(MAX_PLAINTEXT) * 85);
@@ -282,8 +290,16 @@ impl<R: AsyncRead + Unpin> TlsReader<R> {
     }
 }
 
-/// Runs the handshake on `reader`/`writer` (two halves of one connection).
-pub async fn connect<R, W>(mut reader: R, mut writer: W, psk: &[u8])
+/// Both suites, iOS's preferred first.
+pub const BOTH: &[u16] = &[0x00AF, 0x008C];
+/// AES-128 with HMAC-SHA1 alone: on a 32-bit x86 (iSH emulates one) its
+/// MAC is about six times as fast as SHA-384's, which works on 64-bit
+/// words, and AES-128 has 10 rounds to AES-256's 14 (`speed::seal_speed`).
+pub const LIGHT: &[u16] = &[0x008C];
+
+/// Runs the handshake on `reader`/`writer` (two halves of one connection),
+/// offering `suites`.
+pub async fn connect<R, W>(mut reader: R, mut writer: W, psk: &[u8], suites: &[u16])
     -> std::io::Result<(TlsReader<R>, TlsWriter<W>)>
 where R: AsyncRead + Unpin, W: AsyncWrite + Unpin
 {
@@ -291,7 +307,10 @@ where R: AsyncRead + Unpin, W: AsyncWrite + Unpin
     let mut hello = VERSION.to_vec();
     hello.extend_from_slice(&client_random);
     hello.push(0);
-    hello.extend_from_slice(&[0, 4, 0x00, 0xAF, 0x00, 0x8C]);
+    hello.extend_from_slice(&((suites.len() * 2) as u16).to_be_bytes());
+    for id in suites {
+        hello.extend_from_slice(&id.to_be_bytes());
+    }
     hello.extend_from_slice(&[1, 0]);
     let hello = handshake_msg(1, &hello);
     let mut transcript = hello.clone();
@@ -326,7 +345,8 @@ where R: AsyncRead + Unpin, W: AsyncWrite + Unpin
                     let at = 39 + msg[38] as usize;
                     let id = u16::from_be_bytes([*msg.get(at).ok_or_else(|| io_err("short ServerHello"))?,
                                                  *msg.get(at + 1).ok_or_else(|| io_err("short ServerHello"))?]);
-                    suite = Some(Suite::from_id(id).ok_or_else(|| io_err(format!("server chose suite 0x{id:04X}")))?);
+                    suite = Some(Suite::from_id(id).filter(|_| suites.contains(&id))
+                        .ok_or_else(|| io_err(format!("server chose suite 0x{id:04X}")))?);
                 }
                 14 => done = true,
                 _ => {}
@@ -385,6 +405,12 @@ mod tests {
     use super::*;
 
     async fn against_openssl(cipher: &str) {
+        against_openssl_offering(cipher, BOTH, None).await.expect("handshake");
+    }
+
+    /// A handshake offering `suites` to a server with `cipher`, and an echo
+    /// through it; the suite it chose must be `expected` when one is named.
+    async fn against_openssl_offering(cipher: &str, suites: &[u16], expected: Option<Suite>) -> std::io::Result<()> {
         let psk = [0x5Au8; 32];
         let port = 20000 + (rand::random::<u16>() % 20000);
         let mut server = std::process::Command::new("openssl")
@@ -404,7 +430,17 @@ mod tests {
             crate::rt::time::sleep(std::time::Duration::from_millis(100)).await;
         }
         let (r, w) = stream.expect("server up").into_split();
-        let (mut reader, mut writer) = connect(r, w, &psk).await.expect("handshake");
+        let shook = connect(r, w, &psk, suites).await;
+        let (mut reader, mut writer) = match shook {
+            Ok(halves) => halves,
+            Err(e) => {
+                let _ = server.kill();
+                return Err(e);
+            }
+        };
+        if let Some(suite) = expected {
+            assert_eq!(writer.keys.suite, suite);
+        }
         writer.write(b"hello siboot\n").await.unwrap();
         let mut got = Vec::new();
         while !got.ends_with(b"\n") {
@@ -412,6 +448,19 @@ mod tests {
         }
         assert_eq!(got, b"toobis olleh\n");
         let _ = server.kill();
+        Ok(())
+    }
+
+    /// iSH's offer: a server with both suites (as iOS) takes the light one;
+    /// one with AES-256 alone refuses it, and offering both then works.
+    #[test]
+    fn the_light_suite_is_taken_and_refused_cleanly() {
+        crate::rt::block_on(async {
+            against_openssl_offering("PSK-AES256-CBC-SHA384:PSK-AES128-CBC-SHA:@SECLEVEL=0", LIGHT,
+                                     Some(Suite::Aes128Sha)).await.expect("the light suite");
+            assert!(against_openssl_offering("PSK-AES256-CBC-SHA384", LIGHT, None).await.is_err());
+            against_openssl_offering("PSK-AES256-CBC-SHA384", BOTH, Some(Suite::Aes256Sha384)).await.expect("both");
+        });
     }
 
     #[test]
@@ -470,7 +519,7 @@ mod tests {
             crate::rt::time::sleep(std::time::Duration::from_millis(100)).await;
         }
         let (r, w) = stream.expect("server up").into_split();
-        let (mut reader, mut writer) = connect(r, w, &psk).await.expect("handshake");
+        let (mut reader, mut writer) = connect(r, w, &psk, BOTH).await.expect("handshake");
         let lines: Vec<Vec<u8>> = (0..6).map(|i| (0..12000).map(|j| b'a' + ((i * 7 + j * 13) % 26) as u8).collect()).collect();
         let mut sent = Vec::new();
         for l in &lines {
@@ -494,5 +543,37 @@ mod tests {
     #[test]
     fn aes128_sha_with_openssl() {
         crate::rt::block_on(against_openssl("PSK-AES128-CBC-SHA:@SECLEVEL=0"));
+    }
+}
+
+#[cfg(test)]
+mod speed {
+    use super::*;
+
+    /// How fast each suite seals and opens 32 MB (cargo test --release
+    /// -- --ignored seal_speed --nocapture).
+    #[test]
+    #[ignore]
+    fn seal_speed() {
+        let data = vec![0x5au8; 256 * 1024];
+        for suite in [Suite::Aes256Sha384, Suite::Aes128Sha] {
+            let key = vec![7u8; suite.key_len()];
+            let mac = vec![9u8; suite.mac_len()];
+            let mut keys = Keys::new(suite, &mac, &key);
+            let started = std::time::Instant::now();
+            let mut out = Vec::new();
+            for _ in 0..128 {
+                out.clear();
+                keys.seal_into(CT_DATA, &data, &mut out);
+            }
+            let seal = started.elapsed().as_secs_f64();
+            let mut opener = Keys::new(suite, &mac, &key);
+            let started = std::time::Instant::now();
+            for _ in 0..128 {
+                let _ = opener.suite.mac(&opener.mac, &[&data[..16384]]);
+            }
+            let open = started.elapsed().as_secs_f64();
+            println!("{suite:?}: seal {:.1} MB/s, MAC of 2 MB in {:.3} s", 32.0 / seal, open);
+        }
     }
 }

@@ -319,7 +319,10 @@ async fn handle(mut stream: TcpStream, app: App) -> std::io::Result<()> {
                                 Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n");
             stream.write_all(head.as_bytes()).await
         }
-        ("GET", "/api/state") => json_reply(&mut stream, &app.snapshot()).await,
+        ("GET", "/api/state") => {
+            let have = query.split('&').find_map(|p| p.strip_prefix("catalog=")).and_then(|v| v.parse().ok());
+            json_reply(&mut stream, &app.snapshot_having(have)).await
+        }
         ("GET", "/api/icon") => {
             // A picture the user chose as an app's icon (app-icons/), by its name.
             let name = query.split('&').find_map(|p| p.strip_prefix("name=")).map(percent_decode)

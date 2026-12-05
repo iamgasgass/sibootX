@@ -780,9 +780,12 @@ async function poll() {
   if (quit) return render();
   const since = actions, calm = acting === 0;
   try {
-    const r = await fetch('api/state', {cache: 'no-store'});
+    // The catalog comes only when it changed (most of the state, and iSH writes it out slowly).
+    const have = S && S.catalog && S.catalog_rev ? '?catalog=' + S.catalog_rev : '';
+    const r = await fetch('api/state' + have, {cache: 'no-store'});
     if (!r.ok) throw new Error('HTTP ' + r.status);
     const next = await r.json();
+    if (next.catalog === null && S && next.catalog_rev === S.catalog_rev) next.catalog = S.catalog;
     lost = 0;
     // An answer that may predate a tap would undo what the tap showed.
     if (calm && since === actions) {
@@ -1692,20 +1695,22 @@ function pairingBody() {
   ];
 }
 
-const JIT_NAMES = {universal: 'Universal', legacy: 'Legacy', geode: 'Geode', macios: 'maciOS', detach: 'Attach only'};
-/** The app's JIT script, as StikDebug's (BariStore 1.3.3's): Universal, Legacy, Geode and maciOS answer the app's
- *  JIT requests while it runs (an emulator, LiveContainer's apps), Attach only marks it debugged and lets go. Auto:
- *  as StikDebug chooses (no TXM: attach only; its lists; else what siboot X found in the app's code). Kept for the
- *  app, `sibootx openjit` too. */
+const JIT_NAMES = {universal: 'Universal', legacy: 'Legacy', geode: 'Geode', macios: 'maciOS'};
+/** The app's JIT script on an iPhone with TXM, as iLoader X offers it: Universal, Legacy, Geode and maciOS answer the
+ *  app's JIT requests while it runs (an emulator, LiveContainer's apps). Auto: StikDebug's lists, else what siboot X
+ *  found in the app's code, else Universal. Attach only isn't a choice: it's what every app gets on an iPhone without
+ *  TXM, and on one with it it gives no JIT memory (a pick of it saved earlier reads as Auto). Kept for the app,
+ *  `sibootx openjit` too. */
 function jitScriptPick(a) {
-  const saved = ((S.settings || {}).jit_scripts || {})[a.bundle_id] || '';
+  let saved = ((S.settings || {}).jit_scripts || {})[a.bundle_id] || '';
+  if (!JIT_NAMES[saved]) saved = '';
   const opt = (v, label) => h('option', {value: v, selected: saved === v}, label);
   return h('select', {class: 'pick', 'aria-label': 'JIT script for ' + a.name, onchange: e => {
     const m = Object.assign({}, (S.settings || {}).jit_scripts || {});
     if (e.target.value) m[a.bundle_id] = e.target.value; else delete m[a.bundle_id];
     saveSetting({jit_scripts: m});
-  }}, opt('', 'Auto (' + (JIT_NAMES[a.jit_auto] || 'Attach only') + ')'), opt('universal', 'Universal'),
-     opt('legacy', 'Legacy'), opt('geode', 'Geode'), opt('macios', 'maciOS'), opt('detach', 'Attach only'));
+  }}, opt('', 'Auto (' + (JIT_NAMES[a.jit_auto] || 'Universal') + ')'), opt('universal', 'Universal'),
+     opt('legacy', 'Legacy'), opt('geode', 'Geode'), opt('macios', 'maciOS'));
 }
 function jitBody() {
   const list = S.jit_apps;
@@ -1713,8 +1718,10 @@ function jitBody() {
     taskBox('jit'),
     card(meta('For emulators and other apps that need JIT.'),
       h('div', {class: 'btns'}, secondary(list ? 'Reload' : 'Load apps', () => act('jit_apps'), {disabled: busy()})),
+      list && list.length && !S.jit_txm && meta('This iPhone has no TXM: every app is attached and let go at once, which is all JIT takes here.'),
       list && (list.length ? h('div', {class: 'rows'}, list.map(a => h('div', {class: 'row jitrow', 'data-k': a.bundle_id},
-          h('div', {class: 'grow text'}, h('div', {class: 'strong ellipsis'}, a.name), jitScriptPick(a)),
+          h('div', {class: 'grow text'}, h('div', {class: 'strong ellipsis'}, a.name),
+            S.jit_txm ? jitScriptPick(a) : h('div', {class: 'meta'}, 'Attached, then let go')),
           secondary('Enable JIT', () => act('jit', {bundle_id: a.bundle_id, name: a.name}), {small: true, icon: 'bolt', disabled: busy()}))))
         : meta('No app here can use JIT. Apps siboot X installs can.'))),
   ];

@@ -31,7 +31,7 @@ mod tls;
 #[cfg(feature = "ish")]
 pub mod keepalive;
 #[cfg(feature = "ish")]
-pub use native::{local_address_toward, readable};
+pub use native::{local_address_toward, readable, ready};
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::nap;
 /// Sleeps the one thread (rootshell has no other way).

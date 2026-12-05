@@ -653,7 +653,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod interop {
+pub(crate) mod interop {
     //! Our stack against smoltcp, an independent TCP/IPv6 implementation that
     //! plays the device: it listens, echoes everything back, and we check a
     //! large transfer arrives intact in both directions.
@@ -697,6 +697,50 @@ mod interop {
             c.max_transmission_unit = self.mtu;
             c
         }
+    }
+
+    /// Plays a device service on `port` over smoltcp: every byte that
+    /// arrives goes into a buffer `answer` takes requests from (it leaves
+    /// what isn't a whole request yet), and what it returns is sent back.
+    pub(crate) fn serve(stack: Stack, mut link_rx: mpsc::UnboundedReceiver<Vec<u8>>, port: u16,
+                        mut answer: impl FnMut(&mut Vec<u8>) -> Vec<u8> + 'static) {
+        let theirs: Ipv6Addr = "fd00::1".parse().unwrap();
+        crate::rt::spawn(async move {
+            let mut dev = Dev { rx: VecDeque::new(), tx: Vec::new(), mtu: 9000 };
+            let mut iface = Interface::new(Config::new(HardwareAddress::Ip), &mut dev, SInstant::now());
+            iface.update_ip_addrs(|a| { a.push(IpCidr::new(IpAddress::Ipv6(theirs), 64)).unwrap(); });
+            let mut socket = tcp::Socket::new(
+                tcp::SocketBuffer::new(vec![0; 1 << 20]), tcp::SocketBuffer::new(vec![0; 1 << 20]));
+            socket.listen(port).unwrap();
+            let mut sockets = SocketSet::new(vec![]);
+            let handle = sockets.add(socket);
+            let (mut got, mut out) = (Vec::new(), Vec::<u8>::new());
+            loop {
+                while let Ok(p) = link_rx.try_recv() {
+                    dev.rx.push_back(p);
+                }
+                iface.poll(SInstant::now(), &mut dev, &mut sockets);
+                let s = sockets.get_mut::<tcp::Socket>(handle);
+                while s.can_recv() {
+                    let mut chunk = vec![0u8; 65536];
+                    let n = s.recv_slice(&mut chunk).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    got.extend_from_slice(&chunk[..n]);
+                }
+                out.extend(answer(&mut got));
+                if !out.is_empty() && s.can_send() {
+                    let n = s.send_slice(&out).unwrap();
+                    out.drain(..n);
+                }
+                iface.poll(SInstant::now(), &mut dev, &mut sockets);
+                for p in dev.tx.drain(..) {
+                    stack.deliver(p);
+                }
+                crate::rt::time::sleep(Duration::from_millis(1)).await;
+            }
+        });
     }
 
     #[test]

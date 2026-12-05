@@ -367,6 +367,18 @@ pub fn turn(deadline: Option<Instant>) {
         return;
     }
     let ms = |until: Instant| until.saturating_duration_since(Instant::now()).as_millis().clamp(1, 60_000) as u32;
+    // iSH: one wait over every socket (rootshell has no such call).
+    #[cfg(feature = "ish")]
+    if readers.len() > 1 {
+        let fds: Vec<i32> = readers.iter().map(|s| s.fd).collect();
+        let ready = rs::ready(&fds, if quick { 0 } else { ms(limit) });
+        for (s, r) in readers.iter().zip(ready) {
+            if r {
+                s.fill(1);
+            }
+        }
+        return;
+    }
     let start = CURSOR.with(|c| {
         let s = c.get();
         c.set(s.wrapping_add(1));

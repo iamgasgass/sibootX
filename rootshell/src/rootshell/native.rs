@@ -15,17 +15,20 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use super::errno::*;
 
+/// Sockets are shared (`Arc`), not cloned, for each call: a clone is a
+/// `dup` and a `close`, two more system calls per send and receive, which
+/// iSH emulates at a cost.
 enum Entry {
     /// TCP, before connect or listen: the port `bind` gave.
     Tcp(u16),
-    Listener(TcpListener),
-    Stream(TcpStream),
-    Udp(Option<UdpSocket>, u16),
+    Listener(Arc<TcpListener>),
+    Stream(Arc<TcpStream>),
+    Udp(Option<Arc<UdpSocket>>, u16),
     #[cfg(feature = "ish")]
     Tls(super::tls::Shared),
 }
@@ -112,6 +115,55 @@ pub fn readable(sock: &impl std::os::fd::AsRawFd, timeout: Option<Duration>) -> 
     }
 }
 
+/// Which of `fds` (rootshell's socket numbers) have something to read,
+/// waiting `ms` at most for any of them: one `poll` over all of them, in
+/// place of a short wait on each in turn (runtime `io::turn`), so the
+/// tunnel's acknowledgements are read the moment they come while Safari
+/// keeps its own connections to the page open. A TLS socket counts as
+/// ready (rustls may hold bytes already decrypted); one that isn't a
+/// connected socket never is.
+#[cfg(feature = "ish")]
+pub fn ready(fds: &[i32], ms: u32) -> Vec<bool> {
+    use std::os::fd::AsRawFd;
+    use std::os::raw::{c_int, c_short};
+    const POLLIN: c_short = 1;
+    let mut out = vec![false; fds.len()];
+    let mut polled: Vec<PollFd> = Vec::new();
+    let mut at: Vec<usize> = Vec::new();
+    {
+        let t = lock();
+        for (i, fd) in fds.iter().enumerate() {
+            let raw = match t.get(fd).map(|s| &s.entry) {
+                Some(Entry::Stream(st)) => st.as_raw_fd(),
+                Some(Entry::Udp(Some(u), _)) => u.as_raw_fd(),
+                Some(Entry::Tls(_)) => {
+                    out[i] = true;
+                    continue;
+                }
+                _ => continue,
+            };
+            polled.push(PollFd { fd: raw, events: POLLIN, revents: 0 });
+            at.push(i);
+        }
+    }
+    if polled.is_empty() {
+        return out;
+    }
+    // Something to read already: only a look at the others.
+    let wait = if out.iter().any(|r| *r) { 0 } else { ms.min(c_int::MAX as u32) as c_int };
+    // SAFETY: `polled` is alive and its length is passed.
+    let n = unsafe { poll(polled.as_mut_ptr(), polled.len() as std::os::raw::c_ulong, wait) };
+    if n > 0 {
+        for (p, i) in polled.iter().zip(at) {
+            // Readable, closed or failed: a receive says which.
+            if p.revents != 0 {
+                out[i] = true;
+            }
+        }
+    }
+    out
+}
+
 /// Sleeps for `d`. Not `std::thread::sleep` in iSH: musl sleeps with
 /// `clock_nanosleep`, which iSH doesn't have (ENOSYS), and std then panics;
 /// `poll` with nothing to wait on sleeps there.
@@ -138,11 +190,29 @@ fn readable<T>(_: &T, _: Option<Duration>) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The socket's receive time limit. Not in iSH, which can't set one
+/// (`readable` waits in `poll` there): a call iOS refuses, at every receive.
+#[cfg(feature = "ish")]
+fn set_limit(_: &TcpStream, _: Option<Duration>) {}
+
+#[cfg(not(feature = "ish"))]
+fn set_limit(s: &TcpStream, timeout: Option<Duration>) {
+    let _ = s.set_read_timeout(timeout);
+}
+
+#[cfg(feature = "ish")]
+fn set_limit_udp(_: &UdpSocket, _: Option<Duration>) {}
+
+#[cfg(not(feature = "ish"))]
+fn set_limit_udp(u: &UdpSocket, timeout: Option<Duration>) {
+    let _ = u.set_read_timeout(timeout);
+}
+
 /// What a blocking call works on, cloned so the table is free meanwhile.
 enum Handle {
-    Listener(TcpListener),
-    Stream(TcpStream, Option<Duration>),
-    Udp(UdpSocket, Option<Duration>),
+    Listener(Arc<TcpListener>),
+    Stream(Arc<TcpStream>, Option<Duration>),
+    Udp(Arc<UdpSocket>, Option<Duration>),
     #[cfg(feature = "ish")]
     Tls(super::tls::Shared, Option<Duration>),
 }
@@ -151,13 +221,13 @@ fn handle(fd: i32) -> Result<Handle, i32> {
     let mut t = lock();
     let s = t.get_mut(&fd).ok_or(EBADF)?;
     Ok(match &mut s.entry {
-        Entry::Listener(l) => Handle::Listener(l.try_clone().map_err(|e| errno_of(&e))?),
-        Entry::Stream(st) => Handle::Stream(st.try_clone().map_err(|e| errno_of(&e))?, s.timeout),
+        Entry::Listener(l) => Handle::Listener(l.clone()),
+        Entry::Stream(st) => Handle::Stream(st.clone(), s.timeout),
         Entry::Udp(sock, port) => {
             if sock.is_none() {
-                *sock = Some(UdpSocket::bind((Ipv4Addr::UNSPECIFIED, *port)).map_err(|e| errno_of(&e))?);
+                *sock = Some(Arc::new(UdpSocket::bind((Ipv4Addr::UNSPECIFIED, *port)).map_err(|e| errno_of(&e))?));
             }
-            Handle::Udp(sock.as_ref().unwrap().try_clone().map_err(|e| errno_of(&e))?, s.timeout)
+            Handle::Udp(sock.as_ref().unwrap().clone(), s.timeout)
         }
         Entry::Tcp(_) => return Err(EINVAL),
         #[cfg(feature = "ish")]
@@ -209,7 +279,7 @@ pub unsafe fn rootshell_socket_listen(fd: i32, _backlog: i32) -> i32 {
     let ip = if cfg!(all(feature = "ish", not(test))) { Ipv4Addr::from(s.ip) } else { Ipv4Addr::LOCALHOST };
     match TcpListener::bind((ip, port)) {
         Ok(l) => {
-            s.entry = Entry::Listener(l);
+            s.entry = Entry::Listener(Arc::new(l));
             0
         }
         Err(e) => errno_of(&e),
@@ -221,7 +291,7 @@ pub unsafe fn rootshell_socket_accept(fd: i32, fd_out: *mut i32) -> i32 {
     match l.accept() {
         Ok((stream, _)) => {
             // SAFETY: the caller's out-parameter.
-            unsafe { *fd_out = insert(Entry::Stream(stream)) };
+            unsafe { *fd_out = insert(Entry::Stream(Arc::new(stream))) };
             0
         }
         Err(e) => errno_of(&e),
@@ -258,7 +328,7 @@ pub unsafe fn rootshell_socket_connect_host(fd: i32, host: *const u8, host_len: 
             Ok(stream) => {
                 let _ = stream.set_nodelay(true);
                 if let Some(s) = lock().get_mut(&fd) {
-                    s.entry = Entry::Stream(stream);
+                    s.entry = Entry::Stream(Arc::new(stream));
                 }
                 return 0;
             }
@@ -286,7 +356,13 @@ pub unsafe fn rootshell_socket_tls_connect_host(fd: i32, host: *const u8, host_l
     // SAFETY: as above.
     let host = unsafe { text(host, host_len) };
     let stream = match lock().remove(&fd) {
-        Some(Socket { entry: Entry::Stream(s), .. }) => s,
+        Some(Socket { entry: Entry::Stream(s), .. }) => match Arc::try_unwrap(s) {
+            Ok(s) => s,
+            Err(shared) => match shared.try_clone() {
+                Ok(s) => s,
+                Err(e) => return errno_of(&e),
+            },
+        },
         _ => return EBADF,
     };
     match super::tls::connect(host, stream) {
@@ -305,7 +381,7 @@ pub unsafe fn rootshell_socket_send(fd: i32, buf: *const u8, len: i32, sent: *mu
     // SAFETY: the caller's buffer.
     let data = unsafe { std::slice::from_raw_parts(buf, len as usize) };
     match handle(fd) {
-        Ok(Handle::Stream(mut s, _)) => match s.write_all(data) {
+        Ok(Handle::Stream(s, _)) => match (&*s).write_all(data) {
             Ok(()) => {
                 // SAFETY: the caller's out-parameter.
                 unsafe { *sent = len as u32 };
@@ -339,13 +415,13 @@ pub unsafe fn rootshell_socket_recv(fd: i32, buf: *mut u8, len: i32, got: *mut u
     // SAFETY: the caller's buffer.
     let buf = unsafe { std::slice::from_raw_parts_mut(buf, len as usize) };
     let result = match handle(fd) {
-        Ok(Handle::Stream(mut s, timeout)) => {
-            let _ = s.set_read_timeout(timeout);
-            readable(&s, timeout).and_then(|()| s.read(buf))
+        Ok(Handle::Stream(s, timeout)) => {
+            set_limit(&*s, timeout);
+            readable(&*s, timeout).and_then(|()| (&*s).read(buf))
         }
         Ok(Handle::Udp(u, timeout)) => {
-            let _ = u.set_read_timeout(timeout);
-            readable(&u, timeout).and_then(|()| u.recv(buf))
+            set_limit_udp(&u, timeout);
+            readable(&*u, timeout).and_then(|()| u.recv(buf))
         }
         #[cfg(feature = "ish")]
         Ok(Handle::Tls(t, timeout)) => super::tls::read(&t, buf, timeout),
@@ -405,10 +481,10 @@ pub unsafe fn rootshell_socket_sendto_host(fd: i32, buf: *const u8, len: i32, ho
 pub unsafe fn rootshell_socket_recvfrom(fd: i32, buf: *mut u8, len: i32, addr: *mut u8, addrlen_io: *mut i32,
                                         got: *mut u32) -> i32 {
     let Ok(Handle::Udp(u, timeout)) = handle(fd) else { return EBADF };
-    let _ = u.set_read_timeout(timeout);
+    set_limit_udp(&u, timeout);
     // SAFETY: the caller's buffer.
     let buf = unsafe { std::slice::from_raw_parts_mut(buf, len as usize) };
-    match readable(&u, timeout).and_then(|()| u.recv_from(buf)) {
+    match readable(&*u, timeout).and_then(|()| u.recv_from(buf)) {
         Ok((n, from)) => {
             // SAFETY: the caller's out-parameters, `addr` with 16 bytes room.
             unsafe {

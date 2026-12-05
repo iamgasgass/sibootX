@@ -21,6 +21,8 @@ import os
 import plistlib
 import re
 import threading
+import time
+import urllib.parse
 import uuid
 
 from .. import ashell, awake, http, state
@@ -276,39 +278,90 @@ def ensure_ddi(session, client, progress):
 
 # --- app service ----------------------------------------------------------------------
 
-def launch(session, bundle_id, stopped):
-    """Launches the app, stopped at its first instruction when `stopped`
-    (apps served through brk must not run before the debugger is there); its
-    pid."""
-    conn = session.connect((APP_SERVICE,))
-    try:
-        x = RemoteXpc.connect(conn)
+class AppService:
+    """CoreDevice's app service on one RemoteXPC connection, asked again and
+    again (the process list is read every 30 ms while a relaunch is followed)."""
+
+    def __init__(self, session):
+        self.conn = session.connect((APP_SERVICE,))
+        try:
+            self.x = RemoteXpc.connect(self.conn)
+        except BaseException:
+            self.conn.close()
+            raise
+
+    def close(self):
+        self.conn.close()
+
+    def invoke(self, feature, input, what):
+        """One CoreDevice feature with `input`: its output."""
         version = {"originalComponentsCount": I64(2), "components": [629, 3], "stringValue": "629.3"}
-        request = {
+        self.x.send({
             "CoreDevice.CoreDeviceDDIProtocolVersion": I64(0),
             "CoreDevice.action": {},
             "CoreDevice.coreDeviceVersion": version,
             "CoreDevice.deviceIdentifier": str(uuid.uuid4()),
-            "CoreDevice.featureIdentifier": "com.apple.coredevice.feature.launchapplication",
-            "CoreDevice.input": {
-                "applicationSpecifier": {"bundleIdentifier": {"_0": bundle_id}},
-                "options": {"arguments": [], "environmentVariables": {}, "standardIOUsesPseudoterminals": True,
-                            "startStopped": stopped, "terminateExisting": True, "user": {"active": True},
-                            "platformSpecificOptions": plistlib.dumps({}, fmt=plistlib.FMT_XML)},
-                "standardIOIdentifiers": {}},
+            "CoreDevice.featureIdentifier": feature,
+            "CoreDevice.input": input,
             "CoreDevice.invocationIdentifier": str(uuid.uuid4()),
-        }
-        x.send(request, True)
-        reply = x.recv()
+        }, True)
+        reply = self.x.recv()
+        output = _d(reply, "CoreDevice.output")
+        if not isinstance(output, dict):
+            raise JitError("the device refused the %s: %r" % (what, _d(reply, "CoreDevice.error")))
+        return output
+
+    def launch(self, bundle_id, stopped):
+        """Launches the app, stopped at its first instruction when `stopped`
+        (apps served through brk must not run before the debugger is there);
+        its pid."""
+        output = self.invoke("com.apple.coredevice.feature.launchapplication", {
+            "applicationSpecifier": {"bundleIdentifier": {"_0": bundle_id}},
+            "options": {"arguments": [], "environmentVariables": {}, "standardIOUsesPseudoterminals": True,
+                        "startStopped": stopped, "terminateExisting": True, "user": {"active": True},
+                        "platformSpecificOptions": plistlib.dumps({}, fmt=plistlib.FMT_XML)},
+            "standardIOIdentifiers": {}}, "launch")
+        pid = _d(output, "processToken", "processIdentifier")
+        if not isinstance(pid, int):
+            raise JitError("the launch answer has no process id")
+        return pid
+
+    def processes(self):
+        """The processes running on the device (what iLoader X reads from
+        DVT's device info; CoreDevice's list here, as `devicectl device info
+        processes`)."""
+        return parse_processes(self.invoke("com.apple.coredevice.feature.listprocesses", {}, "process list"))
+
+
+def parse_processes(output):
+    """CoreDevice's `processTokens`, each with `processIdentifier` and
+    `executableURL` (`{relative: "file:///…"}`): (pid, path) pairs, the path
+    empty when it is left out."""
+    out = []
+    for t in output.get("processTokens") or []:
+        if not isinstance(t, dict) or not isinstance(t.get("processIdentifier"), int):
+            continue
+        url = t.get("executableURL")
+        if isinstance(url, dict):
+            url = url.get("relative")
+        url = url if isinstance(url, str) else ""
+        path = urllib.parse.unquote(url[len("file://"):] if url.startswith("file://") else url)
+        out.append((t["processIdentifier"], path))
+    return out
+
+
+def process_name(path):
+    """The executable's name, the path's last part."""
+    return path.rstrip("/").rsplit("/", 1)[-1]
+
+
+def launch(session, bundle_id, stopped):
+    """Launches the app on a connection of its own; its pid."""
+    apps = AppService(session)
+    try:
+        return apps.launch(bundle_id, stopped)
     finally:
-        conn.close()
-    output = _d(reply, "CoreDevice.output")
-    if not isinstance(output, dict):
-        raise JitError("the device did not launch the app: %r" % (_d(reply, "CoreDevice.error"),))
-    pid = _d(output, "processToken", "processIdentifier")
-    if not isinstance(pid, int):
-        raise JitError("the launch answer has no process id")
-    return pid
+        apps.close()
 
 
 # --- debugserver -------------------------------------------------------------------------
@@ -351,6 +404,75 @@ class Gdb:
         if self.ack:
             self.send_raw(b"+")
         return out.decode("utf-8", "replace")
+
+
+def open_gdb(session):
+    """A debugserver connection on `session`, acknowledgements off (StikDebug
+    opens it the same way and goes on whatever it answers)."""
+    gdb = Gdb(session.connect((DEBUG_PROXY,)))
+    try:
+        gdb.send_raw(b"++")
+        answer = gdb.command("QStartNoAckMode")
+        if answer == "OK":
+            gdb.ack = False
+        else:
+            log("jit: debugserver answered QStartNoAckMode with %r" % answer)
+    except TimeoutError:
+        gdb.conn.close()
+        raise JitError("debugserver did not answer")
+    except BaseException:
+        gdb.conn.close()
+        raise
+    return gdb
+
+
+def is_output(answer):
+    """An O packet: what the app printed, hex encoded ("OK" is not one)."""
+    return answer.startswith("O") and answer != "OK"
+
+
+def resume(gdb, packet, timeout=None):
+    """Sends `packet` and waits for the stop it ends with: what the app
+    prints comes first, as O packets."""
+    timeout = FOREVER if timeout is None else timeout
+    answer = gdb.command(packet, timeout=timeout)
+    while is_output(answer):
+        answer = gdb.response(timeout)
+    return answer
+
+
+def attach(gdb, pid):
+    """Attaches to `pid` (iLoader X's way): an error, or no answer, is tried
+    again once half a second later, as the app may not be ready to be attached
+    to yet; an app that ended fails; any other answer that is not a stop is
+    logged and gone on from, as StikDebug does."""
+    for attempt in (1, 2):
+        try:
+            answer = resume(gdb, "vAttach;%x" % pid, timeout=20)
+        except TimeoutError:
+            raise JitError("debugserver did not answer the attach")
+        if answer.startswith(("T", "S")):
+            return
+        if answer.startswith(("W", "X")):
+            raise JitError("the app ended before the debugger attached (%s)." % answer)
+        if not answer or answer.startswith("E"):
+            log("jit: debugserver answered the attach with %r (attempt %d)" % (answer, attempt))
+            if attempt == 1:
+                time.sleep(0.5)
+                continue
+            raise JitError("debugserver could not attach (%s)." % answer)
+        log("jit: debugserver answered the attach with %r; going on, as StikDebug does" % answer[:40])
+        return
+
+
+def exit_status(stop):
+    """The exit status of a W stop reply ("W2d", "W2d;process:1f3")."""
+    if not stop.startswith("W"):
+        return None
+    try:
+        return int(stop[1:].split(";")[0], 16)
+    except ValueError:
+        return None
 
 
 def register(stop, number):
@@ -416,6 +538,7 @@ SCRIPTS = (DETACH, UNIVERSAL_JS, LEGACY_JS, GEODE_JS, MACIOS_JS)
 ASSIGNED = (
     (UNIVERSAL_JS, ("Amethyst", "Andarium", "MeloNX", "XeniOS", "MeloCafe", "Manic EMU", "DukeX", "TachyonU",
                     "touchHLE", "HyperHLE", "Applesauce", "RPCS3", "AetherPS4", "Husk", "Utsuro", "Henge")),
+    (UNIVERSAL_JS, ("LiveContainer",)),
     (GEODE_JS, ("Geode",)),
     (LEGACY_JS, ("UTM", "DolphiniOS", "Flycast", "ARMSX2 iOS")),
     (MACIOS_JS, ("maciOS",)))
@@ -432,6 +555,15 @@ UNIVERSAL_BRK, LEGACY_BRK, SCRIPT_BRK, COPY_BRK, LET_GO_BRK = 0xF00D, 0x69, 0x68
 # Legacy requests a script answers before it lets go (legacy.js one, maciOS.js three).
 LEGACY_REQUESTS = {LEGACY_JS: 1, MACIOS_JS: 3}
 FOREVER = 24 * 3600
+# What PT_DENY_ATTACH ends a debugged process with: LiveContainer relaunches
+# itself that way to open an app (LCSharedUtils launchToGuestApp), and the
+# copy iOS opens would run the app without a debugger.
+RELAUNCH_STATUS = 45
+# iLoader X's limits: relaunches followed per session, and how long the new
+# copy is looked for (every 30 ms).
+LARGEST_RELAUNCHES, RELAUNCH_WAIT = 8, 4.0
+# How often LiveContainer's multitask windows are looked for.
+MULTITASK_INTERVAL = 0.25
 
 
 def _plain(name):
@@ -463,29 +595,58 @@ def has_txm(facts):
 
 
 def choose(name, bundle_id, requests, facts, chosen=None):
-    """The script for an app: the user's (`chosen`), else StikDebug's choice:
-    none without TXM, its lists by name, LiveContainer served; for apps it
-    does not list, what siboot X found in the app's code when it signed it
-    (`requests`, codesign.jit_requests), so that any app made to ask is
-    answered; else attach only. `facts` None (no connection yet): as with TXM."""
-    if chosen in SCRIPTS:
-        return chosen
+    """The script for an app, as iLoader X resolves its JIT modes: without
+    TXM attach and detach whatever was picked (being debugged is all an app
+    needs there); else the user's pick (`chosen`; "detach", a pick of earlier
+    versions, reads as Auto, as it gives no JIT memory on TXM), else
+    StikDebug's lists by bundle ID (LiveContainer and its copies) and by name
+    (LiveContainer included: it hands its apps StikDebug's universal.js), else
+    what siboot X found in the app's code when it signed it (`requests`,
+    codesign.jit_requests: legacy only when it asks for legacy alone), else
+    universal, the calls apps written for iOS 26 make. `facts` None (no
+    connection yet): as with TXM."""
     if facts is not None and not has_txm(facts):
         return DETACH
+    if chosen in SCRIPTS and chosen != DETACH:
+        return chosen
     if bundle_id.lower().startswith(SERVED_HOSTS):
         return UNIVERSAL_JS
     for script, names in ASSIGNED:
         if _plain(name) in {_plain(n) for n in names}:
             return script
-    for script in (UNIVERSAL_JS, LEGACY_JS):
-        if script in requests:
-            return script
-    return DETACH
+    return LEGACY_JS if LEGACY_JS in requests and UNIVERSAL_JS not in requests else UNIVERSAL_JS
+
+
+def is_live_container(bundle_id):
+    """LiveContainer and its copies (com.kdt.livecontainer2, 3): kept
+    attached, it relaunches itself into apps and opens them in multitask
+    windows."""
+    return bundle_id.lower().startswith(SERVED_HOSTS)
+
+
+def app_folder(path):
+    """The `.app` folder a path is in, with the slash: CoreDevice gives the
+    executable in it (`…/LiveContainer.app/LiveContainer`) or the bundle."""
+    if path.endswith(".app"):
+        return path + "/"
+    if path.endswith(".app/"):
+        return path
+    at = path.rfind(".app/")
+    return path[:at + 5] if at >= 0 else None
+
+
+def is_multitask_window(path, folder):
+    """A process of LiveContainer's own extensions (the multitask windows'
+    LiveProcess, `…/LiveContainer.app/PlugIns/LiveProcess.appex/…`), not
+    LiveContainer itself; by name when the path does not tell."""
+    return bool(folder and path.startswith(folder) and ".appex" in path[len(folder):]) \
+        or process_name(path).startswith("LiveProcess")
 
 
 def serve(gdb, script):
-    """Answers the app's JIT requests until `script` lets go: "detached", or
-    "ended" when the app quit meanwhile. Every script answers a universal and
+    """Answers the app's JIT requests until `script` lets go: "detached",
+    "ended" when the app quit meanwhile, or "relaunched" when it ended with
+    exit status 45, as LiveContainer does to reopen itself into an app. Every script answers a universal and
     a legacy request alike (an app's universal request under legacy.js, a
     legacy app inside LiveContainer); what differs is when it lets go, as
     StikDebug's scripts do: universal.js when the app says so (and, as
@@ -495,13 +656,16 @@ def serve(gdb, script):
     (a brk of its own included: kept, it would trap again at once, forever)."""
     left = LEGACY_REQUESTS.get(script)
     universal = False
-    stop = gdb.command("c", timeout=FOREVER)
+    stop = resume(gdb, "c")
     while True:
         tid, pc = thread_of(stop), register(stop, "20")
         if tid is None or pc is None:
+            if exit_status(stop) == RELAUNCH_STATUS:
+                return "relaunched"
             if stop.startswith(("W", "X")):
+                log("jit: the app ended (%s)" % stop)
                 return "ended"
-            stop = gdb.command("c", timeout=FOREVER)
+            stop = resume(gdb, "c")
             continue
         word = gdb.command("m%x,4" % pc)
         try:
@@ -514,7 +678,7 @@ def serve(gdb, script):
                 or (script == GEODE_JS and immediate in (COPY_BRK, LET_GO_BRK))):
             # The stop's own reply is the next stop: none is lost (a signal
             # sent to a thread included).
-            stop = gdb.command("vCont;S%s:%s" % (stop[1:3], tid), timeout=FOREVER)
+            stop = resume(gdb, "vCont;S%s:%s" % (stop[1:3], tid))
             continue
         x0, x1, x2, x16 = (register(stop, r) or 0 for r in ("00", "01", "02", "10"))
         gdb.command("P20=%s;thread:%s;" % (le_hex(pc + 4), tid))     # past the brk
@@ -553,7 +717,7 @@ def serve(gdb, script):
             copy_memory(gdb, x0, x1, x2)
         else:
             return "detached"
-        stop = gdb.command("c", timeout=FOREVER)
+        stop = resume(gdb, "c")
 
 
 _serving = []
@@ -568,28 +732,162 @@ def serving():
         return list(_serving)
 
 
-def _serve_on(own, gdb, conn, script, name):
+def _serve_on(own, gdb, script, name, bundle_id, pid, follow, owns=True):
     """Serves on the app's own tunnel (`own`), with what StikDebug keeps for a
     debug session: the device's heartbeat answered, and a-Shell kept running
     behind the app (silent audio): a request that comes while a-Shell is
-    stopped is never answered."""
+    stopped is never answered. An app attached as it was launched (`follow`)
+    is followed through its relaunches, as iLoader X does: LiveContainer ends
+    with exit status 45 to reopen itself into an app, and the new copy (same
+    path, a new pid, looked for every 30 ms for 4 s, 8 times at most) is
+    attached to over a spare debugserver connection, opened beforehand so no
+    time is lost. While LiveContainer is served, the apps it opens in
+    multitask windows are attached to and served too; the tunnel is closed
+    (`owns`) once they end as well."""
     beating = threading.Event()
     threading.Thread(target=_heartbeat, args=(own, beating), daemon=True, name="heartbeat").start()
     release = awake.hold()
+    apps = process = spare = None
+    watching = threading.Event()
+    windows = []
     try:
-        how = serve(gdb, script)
-        if how != "ended":
-            gdb.command("D")
-        log("jit: %s %s" % (name, how))
+        if follow:
+            try:
+                apps = AppService(own)
+                process = next(((p, path) for p, path in apps.processes() if p == pid and path), None)
+            except Exception as e:
+                log("jit: no process list (%s): a relaunch of %s is not followed" % (e, name))
+            if process is not None:
+                try:
+                    spare = open_gdb(own)
+                except Exception as e:
+                    log("jit: no spare debugger connection (%s)" % e)
+        main = [pid]
+        if follow and is_live_container(bundle_id):
+            threading.Thread(target=_watch_multitask, args=(own, main, name, bundle_id, watching, windows),
+                             daemon=True, name="multitask").start()
+        relaunches = 0
+        while True:
+            how = serve(gdb, script)
+            if how == "relaunched" and process is not None and relaunches < LARGEST_RELAUNCHES:
+                found = _follow_relaunch(apps, process, spare, own, name)
+                spare = None
+                if found is None:
+                    break
+                relaunches += 1
+                gdb.conn.close()
+                gdb, process = found
+                main[0] = process[0]
+                try:
+                    spare = open_gdb(own)
+                except Exception:
+                    spare = None
+                continue
+            if how == "detached":
+                gdb.command("D")
+            log("jit: %s %s" % (name, "detached" if how == "detached" else "ended"))
+            break
     except Exception as e:
         # The tunnel went (a-Shell stopped, the device locked and slept): the
         # app runs on with what it was given.
         log("jit: serving %s ended: %s" % (name, e))
     finally:
+        watching.set()
+        for t in list(windows):
+            t.join()
         beating.set()
         release()
-        conn.close()
-        own.close()
+        for c in (gdb, spare):
+            if c is not None:
+                c.conn.close()
+        if apps is not None:
+            apps.close()
+        if owns:
+            own.close()
+
+
+def _follow_relaunch(apps, old, spare, own, name):
+    """The copy of the app that started after `old` (pid, path) ended (same
+    path, another pid), attached to over `spare` (or a new connection: the
+    old one may close with the process it served): (gdb, (pid, path)), or
+    None when none started in time."""
+    log("jit: %s relaunched itself to open an app (exit status 45); looking for the new copy" % name)
+    started = time.monotonic()
+    gdb = spare or open_gdb(own)
+    try:
+        while True:
+            found = next(((p, path) for p, path in apps.processes() if p != old[0] and path == old[1]), None)
+            if found is not None:
+                break
+            if time.monotonic() - started >= RELAUNCH_WAIT:
+                log("jit: no new copy of %s started within %d s" % (name, RELAUNCH_WAIT))
+                gdb.conn.close()
+                return None
+            time.sleep(0.03)
+        attach(gdb, found[0])
+    except BaseException:
+        gdb.conn.close()
+        raise
+    log("jit: attached to the new copy of %s (pid %d) %.2f s after the old one ended"
+        % (name, found[0], time.monotonic() - started))
+    return gdb, found
+
+
+def _watch_multitask(own, main, name, bundle_id, done, windows):
+    """LiveContainer's multitask windows (its LiveProcess extension, a
+    process per window): new ones are attached to by pid and served the
+    universal calls on a thread of their own, as iLoader X does. What already
+    runs when the watch starts is not a window opened from now on."""
+    try:
+        apps = AppService(own)
+    except Exception as e:
+        log("jit: couldn't watch LiveContainer's multitask windows (%s)" % e)
+        return
+    log("jit: watching for apps %s opens in multitask windows" % name)
+    seen, folder, folder_pid = None, None, None
+    try:
+        while not done.is_set():
+            try:
+                listed = apps.processes()
+            except Exception as e:
+                log("jit: the multitask watch ended (%s)" % e)
+                return
+            if seen is None:
+                seen = {p for p, _ in listed}
+            m = main[0]
+            if m != folder_pid:
+                for p, path in listed:
+                    if p == m:
+                        folder, folder_pid = app_folder(path), m
+                        log("jit: %s runs from %r; multitask windows are looked for in %r" % (name, path, folder))
+            for p, path in listed:
+                if p in seen:
+                    continue
+                seen.add(p)
+                if p == m or not is_multitask_window(path, folder):
+                    continue
+                log("jit: %s opened an app in a multitask window (pid %d, %s); attaching to it" % (name, p, path))
+                t = threading.Thread(target=_serve_window, args=(own, p, "%s multitask window (pid %d)" % (name, p),
+                                                                bundle_id), daemon=True, name="jit-window-%d" % p)
+                windows.append(t)
+                t.start()
+            done.wait(MULTITASK_INTERVAL)
+    finally:
+        apps.close()
+
+
+def _serve_window(own, pid, name, bundle_id):
+    try:
+        gdb = open_gdb(own)
+        try:
+            attach(gdb, pid)
+        except BaseException:
+            gdb.conn.close()
+            raise
+    except Exception as e:
+        log("jit: %s: %s" % (name, e))
+        return
+    _serve_on(own, gdb, UNIVERSAL_JS, name, bundle_id, pid, False, owns=False)
 
 
 def _heartbeat(own, done):
@@ -611,6 +909,8 @@ def enable(session, open_own, bundle_id, name, progress, script):
     if served:
         progress("Connecting for %s" % name)
         own = open_own()
+    gdb = None
+    handed = False
     try:
         progress("Starting %s" % name)
         # An app that is only attached and detached starts running: one started
@@ -618,23 +918,8 @@ def enable(session, open_own, bundle_id, name, progress, script):
         pid = launch(own or session, bundle_id, served)
         log("jit: %s launched as pid %d" % (bundle_id, pid))
         progress("Attaching the debugger")
-        conn = (own or session).connect((DEBUG_PROXY,))
-    except BaseException:
-        if own is not None:
-            own.close()
-        raise
-    handed = False
-    try:
-        gdb = Gdb(conn)
-        try:
-            gdb.send_raw(b"++")
-            if gdb.command("QStartNoAckMode") == "OK":
-                gdb.ack = False
-            attach = gdb.command("vAttach;%x" % pid)
-        except TimeoutError:
-            raise JitError("debugserver did not answer")
-        if attach.startswith("E"):
-            raise JitError("debugserver could not attach (%s)." % attach)
+        gdb = open_gdb(own or session)
+        attach(gdb, pid)
         if not served:
             # All JIT takes without TXM (StikDebug runs no script there): the
             # app is marked as debugged and makes its pages itself.
@@ -643,7 +928,7 @@ def enable(session, open_own, bundle_id, name, progress, script):
             except (TimeoutError, OSError):
                 pass
             return "%s started with JIT." % name
-        t = threading.Thread(target=_serve_on, args=(own, gdb, conn, script, name), daemon=True,
+        t = threading.Thread(target=_serve_on, args=(own, gdb, script, name, bundle_id, pid, True), daemon=True,
                              name="jit-%s" % bundle_id)
         with _serving_lock:
             _serving.append(t)
@@ -651,7 +936,8 @@ def enable(session, open_own, bundle_id, name, progress, script):
         handed = True
     finally:
         if not handed:
-            conn.close()
+            if gdb is not None:
+                gdb.conn.close()
             if own is not None:
                 own.close()
     return "%s started with JIT. Keep %s open in the background." % (name, ashell.app_name())

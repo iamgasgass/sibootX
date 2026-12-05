@@ -2,9 +2,9 @@
 
 > [!TIP]
 > **The recommended siboot X.** Pairing with Settings ("Pair with siboot X") and installing iLoader X
-> are confirmed on an iPhone in iSH (siboot X 1.1.1, December 2026). siboot X 1.3.0 for iSH has
-> everything siboot X for a-Shell 2.4.0 has, BariStore 1.3.3's engine and siboot 2.1.0's fixes included
-> ([below](#whats-new-in-130)).
+> are confirmed on an iPhone in iSH (siboot X 1.1.1, December 2026). siboot X 1.4.0 for iSH is the
+> fastest yet and keeps the iPhone through an install (a tunnel that goes is opened again and the upload
+> goes on where it stopped), with iLoader X 1.6's JIT ([below](#whats-new-in-140)).
 
 siboot X, the same app as [in rootshell](../rootshell#readme), running in
 [iSH](https://apps.apple.com/app/id1436902243) (free, App Store). It installs
@@ -108,6 +108,40 @@ that version, siboot X says so at start, answers DNS meanwhile, and resolves
 its own lookups through the servers the iPhone had
 ([`src/pairing/dnssd.rs`](../rootshell/src/pairing/dnssd.rs)). Set it back
 anyway: Settings › Wi-Fi › ⓘ › Configure DNS › **Automatic**.
+
+## What's new in 1.4.0
+
+Faster in iSH, and an install that no longer loses the iPhone:
+
+- **The upload goes on where it stopped.** The tunnel is checked again just before the upload (signing
+  takes minutes in iSH, and a tunnel opened before it could be gone by then). When the connection goes
+  during the upload or the install, siboot X connects again (up to 4 times, "Connecting to the iPhone
+  again (n/4)") and sends only what the iPhone doesn't have yet: the file's size on the iPhone is read,
+  and the rest is appended. An error iOS gives (the 3-app limit, a signature it refused) is told as
+  before, without trying again.
+- **Faster upload:** two 1 MiB writes in flight instead of one at a time, its speed in the log.
+- **A lighter tunnel cipher:** TLS-PSK with AES-128 and SHA-1 is asked for first (SHA-384, the MAC of
+  the other suite, is about 6× slower on iSH's 32-bit x86: sealing went from 49 to 79 MB/s here).
+  If iOS refuses it, the usual AES-256/SHA-384 suite is used, and the refusal is remembered.
+- **Less work per packet:** sockets are no longer duplicated and closed for each read and write, and
+  every connection is waited on at once (one `poll`) instead of one after another.
+- **A lighter page:** the app catalog is sent only when it changes, not with every refresh of the page.
+- **Built with full link-time optimization** (`lto = "fat"`, one codegen unit).
+
+JIT, as iLoader X 1.6 does it:
+
+- **Auto picks Universal for an app no list names** on an iPhone with TXM (apps written for iOS 26
+  make the universal calls), Legacy when the app's code asks only for legacy. LiveContainer is known by
+  its name too.
+- **"Attach only" is no longer a choice.** Without TXM every app is attached and let go (the page says
+  so, with no menu); with TXM it gives no JIT memory. A pick of it saved earlier reads as Auto.
+- **LiveContainer's relaunches are followed.** LiveContainer ends with exit status 45 to reopen itself
+  into an app; siboot X finds the new copy (every 30 ms, for up to 4 s, 8 times at most) and attaches
+  to it over a debugserver connection opened beforehand, so the app opens with JIT.
+- **LiveContainer's multitask windows:** while LiveContainer is served, each new LiveProcess window is
+  attached to and served too.
+- **Attaching:** what the app prints first is read past, and an error is tried again once, half a
+  second later.
 
 ## What's new in 1.3.0
 
@@ -297,6 +331,17 @@ cd root && ../ish/build/ish -r . /bin/sh -c '/bin/siboot-tests --test-threads=1 
 ```
 
 ## What's been tested
+
+- **siboot X 1.4.0 for iSH** (5 December 2026): the upload that goes on
+  where it stopped, the light cipher with its fallback, the faster socket
+  waits and iLoader X 1.6's JIT. Off an iPhone: 109 tests, all passing,
+  among them an upload with two writes in flight against a userspace TCP
+  peer, an upload resumed by appending, the device's errors told apart from
+  a lost connection, both cipher suites against OpenSSL (and the light one
+  refused cleanly), the catalog sent once per change, and the process list,
+  relaunch and multitask rules. Not yet run on an iPhone: whether iOS takes
+  the AES-128/SHA-1 suite (if not, siboot X falls back to the usual one),
+  and the relaunch and multitask following with LiveContainer.
 
 - **siboot X 1.3.0 for iSH** (4 December 2026), siboot 2.1.0 (`8ef2e21`)
   ported: `sibootx refresh <bundle ID>`, pairing announced again after a

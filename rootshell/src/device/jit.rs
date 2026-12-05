@@ -264,49 +264,128 @@ pub async fn ensure_ddi(session: &Session, progress: &dyn Fn(String)) -> Result<
 
 // ------------------------------------------------------------- app service
 
-/// Launches `bundle_id` stopped; returns its pid.
-/// Launches the app, stopped at its first instruction when `stopped` (apps
-/// served through brk must not run before the debugger is there).
-async fn launch(session: &Session, bundle_id: &str, stopped: bool) -> Result<u64, String> {
-    let mut x = RemoteXpc::connect(session.connect(&[APP_SERVICE]).await?).await?;
-    let version = d(vec![
-        ("originalComponentsCount", Xpc::Int(2)),
-        ("components", Xpc::Array(vec![Xpc::Uint(629), Xpc::Uint(3)])),
-        ("stringValue", Xpc::String("629.3".into())),
-    ]);
-    let mut empty_plist = Vec::new();
-    plist::to_writer_xml(&mut empty_plist, &Value::Dictionary(Dictionary::new())).map_err(|e| e.to_string())?;
-    let input = d(vec![
-        ("applicationSpecifier", d(vec![("bundleIdentifier", d(vec![("_0", Xpc::String(bundle_id.into()))]))])),
-        ("options", d(vec![
-            ("arguments", Xpc::Array(vec![])),
-            ("environmentVariables", d(vec![])),
-            ("standardIOUsesPseudoterminals", Xpc::Bool(true)),
-            ("startStopped", Xpc::Bool(stopped)),
-            ("terminateExisting", Xpc::Bool(true)),
-            ("user", d(vec![("active", Xpc::Bool(true))])),
-            ("platformSpecificOptions", Xpc::Data(empty_plist)),
-        ])),
-        ("standardIOIdentifiers", d(vec![])),
-    ]);
-    let request = d(vec![
-        ("CoreDevice.CoreDeviceDDIProtocolVersion", Xpc::Int(0)),
-        ("CoreDevice.action", d(vec![])),
-        ("CoreDevice.coreDeviceVersion", version),
-        ("CoreDevice.deviceIdentifier", Xpc::String(uuid::Uuid::new_v4().to_string())),
-        ("CoreDevice.featureIdentifier", Xpc::String("com.apple.coredevice.feature.launchapplication".into())),
-        ("CoreDevice.input", input),
-        ("CoreDevice.invocationIdentifier", Xpc::String(uuid::Uuid::new_v4().to_string())),
-    ]);
-    x.send(&request, true).await?;
-    let reply = crate::rt::time::timeout(Duration::from_secs(60), x.recv()).await
-        .map_err(|_| "the device did not answer the launch".to_string())??.to_plist();
-    let reply = reply.into_dictionary().ok_or("the launch answer is not a dictionary")?;
-    let Some(output) = reply.get("CoreDevice.output").and_then(Value::as_dictionary) else {
-        return Err(format!("the device did not launch the app: {:?}", reply.get("CoreDevice.error")));
-    };
-    output.get("processToken").and_then(Value::as_dictionary).and_then(|t| t.get("processIdentifier"))
-        .and_then(Value::as_unsigned_integer).ok_or_else(|| "the launch answer has no process id".into())
+/// CoreDevice's app service on one RemoteXPC connection, asked again and
+/// again (the process list is read every 30 ms while a relaunch is followed).
+struct AppService {
+    x: RemoteXpc,
+}
+
+/// A process running on the device: its pid and the path it runs from
+/// (`…/LiveContainer.app/LiveContainer`), empty when CoreDevice leaves it out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Process {
+    pid: u64,
+    path: String,
+}
+
+impl Process {
+    /// The executable's name, the path's last part.
+    fn name(&self) -> &str {
+        self.path.trim_end_matches('/').rsplit('/').next().unwrap_or("")
+    }
+}
+
+impl AppService {
+    async fn open(session: &Session) -> Result<AppService, String> {
+        Ok(AppService { x: RemoteXpc::connect(session.connect(&[APP_SERVICE]).await?).await? })
+    }
+
+    /// One CoreDevice feature with `input`: its output.
+    async fn invoke(&mut self, feature: &str, input: Xpc, what: &str) -> Result<Dictionary, String> {
+        let version = d(vec![
+            ("originalComponentsCount", Xpc::Int(2)),
+            ("components", Xpc::Array(vec![Xpc::Uint(629), Xpc::Uint(3)])),
+            ("stringValue", Xpc::String("629.3".into())),
+        ]);
+        let request = d(vec![
+            ("CoreDevice.CoreDeviceDDIProtocolVersion", Xpc::Int(0)),
+            ("CoreDevice.action", d(vec![])),
+            ("CoreDevice.coreDeviceVersion", version),
+            ("CoreDevice.deviceIdentifier", Xpc::String(uuid::Uuid::new_v4().to_string())),
+            ("CoreDevice.featureIdentifier", Xpc::String(feature.into())),
+            ("CoreDevice.input", input),
+            ("CoreDevice.invocationIdentifier", Xpc::String(uuid::Uuid::new_v4().to_string())),
+        ]);
+        self.x.send(&request, true).await?;
+        let reply = crate::rt::time::timeout(Duration::from_secs(60), self.x.recv()).await
+            .map_err(|_| format!("the device did not answer the {what}"))??.to_plist();
+        let mut reply = reply.into_dictionary().ok_or_else(|| format!("the {what} answer is not a dictionary"))?;
+        match reply.remove("CoreDevice.output") {
+            Some(Value::Dictionary(output)) => Ok(output),
+            _ => Err(format!("the device refused the {what}: {:?}", reply.get("CoreDevice.error"))),
+        }
+    }
+
+    /// Launches the app, stopped at its first instruction when `stopped`
+    /// (apps served through brk must not run before the debugger is there);
+    /// returns its pid.
+    async fn launch(&mut self, bundle_id: &str, stopped: bool) -> Result<u64, String> {
+        let mut empty_plist = Vec::new();
+        plist::to_writer_xml(&mut empty_plist, &Value::Dictionary(Dictionary::new())).map_err(|e| e.to_string())?;
+        let input = d(vec![
+            ("applicationSpecifier", d(vec![("bundleIdentifier", d(vec![("_0", Xpc::String(bundle_id.into()))]))])),
+            ("options", d(vec![
+                ("arguments", Xpc::Array(vec![])),
+                ("environmentVariables", d(vec![])),
+                ("standardIOUsesPseudoterminals", Xpc::Bool(true)),
+                ("startStopped", Xpc::Bool(stopped)),
+                ("terminateExisting", Xpc::Bool(true)),
+                ("user", d(vec![("active", Xpc::Bool(true))])),
+                ("platformSpecificOptions", Xpc::Data(empty_plist)),
+            ])),
+            ("standardIOIdentifiers", d(vec![])),
+        ]);
+        let output = self.invoke("com.apple.coredevice.feature.launchapplication", input, "launch").await?;
+        output.get("processToken").and_then(Value::as_dictionary).and_then(|t| t.get("processIdentifier"))
+            .and_then(Value::as_unsigned_integer).ok_or_else(|| "the launch answer has no process id".into())
+    }
+
+    /// The processes running on the device (what iLoader X reads from DVT's
+    /// device info, CoreDevice's list here, as Xcode's `devicectl device info
+    /// processes`).
+    async fn processes(&mut self) -> Result<Vec<Process>, String> {
+        let output = self.invoke("com.apple.coredevice.feature.listprocesses", d(vec![]), "process list").await?;
+        Ok(parse_processes(&output))
+    }
+}
+
+/// The list CoreDevice answers: `processTokens`, each with
+/// `processIdentifier` and `executableURL` (`{relative: "file:///…"}`).
+fn parse_processes(output: &Dictionary) -> Vec<Process> {
+    output.get("processTokens").and_then(Value::as_array).map(|tokens| tokens.iter().filter_map(|t| {
+        let t = t.as_dictionary()?;
+        let pid = t.get("processIdentifier").and_then(|v| v.as_unsigned_integer()
+            .or_else(|| v.as_signed_integer().map(|i| i as u64)))?;
+        let url = match t.get("executableURL") {
+            Some(Value::Dictionary(u)) => u.get("relative").and_then(Value::as_string).unwrap_or(""),
+            Some(Value::String(u)) => u.as_str(),
+            _ => "",
+        };
+        let path = url.strip_prefix("file://").unwrap_or(url);
+        let path = percent(path);
+        Some(Process { pid, path })
+    }).collect()).unwrap_or_default()
+}
+
+/// A file URL's path with its %XX escapes undone ("My%20App.app").
+fn percent(path: &str) -> String {
+    let b = path.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            let hex = |c: u8| (c as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                let v = (h * 16 + l) as u8;
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 // ------------------------------------------------------------- debugserver
@@ -359,6 +438,75 @@ impl Gdb {
         }
         Ok(String::from_utf8_lossy(&out).into_owned())
     }
+}
+
+impl Gdb {
+    /// A debugserver connection on `session`, acknowledgements off (StikDebug
+    /// opens it the same way and goes on whatever it answers).
+    async fn open(session: &Session) -> Result<Gdb, String> {
+        let mut gdb = Gdb { conn: session.connect(&[DEBUG_PROXY]).await?, ack: true };
+        crate::rt::time::timeout(Duration::from_secs(20), async {
+            gdb.send_raw(b"++").await?;
+            let answer = gdb.command("QStartNoAckMode").await?;
+            if answer == "OK" {
+                gdb.ack = false;
+            } else {
+                logf!("jit: debugserver answered QStartNoAckMode with {answer:?}");
+            }
+            Ok::<(), String>(())
+        }).await.map_err(|_| "debugserver did not answer".to_string())??;
+        Ok(gdb)
+    }
+
+    /// Sends `packet` and waits for the stop it ends with: what the app
+    /// prints comes first, as O packets.
+    async fn resume(&mut self, packet: &str) -> Result<String, String> {
+        let mut answer = self.command(packet).await?;
+        while is_output(&answer) {
+            answer = self.response().await?;
+        }
+        Ok(answer)
+    }
+
+    /// Attaches to `pid` (iLoader X's way): an error, or no answer, is tried
+    /// again once half a second later, as the app may not be ready to be
+    /// attached to yet; an app that ended fails; any other answer that is not
+    /// a stop is logged and gone on from, as StikDebug does.
+    async fn attach(&mut self, pid: u64) -> Result<(), String> {
+        for attempt in 1..=2 {
+            let answer = crate::rt::time::timeout(Duration::from_secs(20), self.resume(&format!("vAttach;{pid:x}")))
+                .await.map_err(|_| "debugserver did not answer the attach".to_string())??;
+            if answer.starts_with('T') || answer.starts_with('S') {
+                return Ok(());
+            }
+            if answer.starts_with('W') || answer.starts_with('X') {
+                return Err(format!("the app ended before the debugger attached ({answer})."));
+            }
+            if answer.is_empty() || answer.starts_with('E') {
+                logf!("jit: debugserver answered the attach with {answer:?} (attempt {attempt})");
+                if attempt == 1 {
+                    crate::rt::time::sleep(Duration::from_millis(500)).await;
+                    continue;
+                }
+                return Err(format!("debugserver could not attach ({answer})."));
+            }
+            logf!("jit: debugserver answered the attach with {:?}; going on, as StikDebug does",
+                  answer.chars().take(40).collect::<String>());
+            return Ok(());
+        }
+        unreachable!()
+    }
+}
+
+/// An O packet: what the app printed, hex encoded ("OK" is not one).
+fn is_output(answer: &str) -> bool {
+    answer.starts_with('O') && answer != "OK"
+}
+
+/// The exit status of a W stop reply ("W2d", "W2d;process:1f3").
+fn exit_status(stop: &str) -> Option<u8> {
+    let hex = stop.strip_prefix('W')?;
+    u8::from_str_radix(hex.split(';').next()?, 16).ok()
 }
 
 /// A register from a stop reply ("…;10:0011223344556677;…"), little-endian hex.
@@ -432,8 +580,9 @@ pub const MACIOS_JS: &str = "macios";
 pub const SCRIPTS: [&str; 5] = [DETACH, UNIVERSAL_JS, LEGACY_JS, GEODE_JS, MACIOS_JS];
 /// The apps StikDebug gives each script (AutoScriptAssignments.swift, the
 /// same day), by their name on the device.
-const ASSIGNED: [(&str, &[&str]); 4] = [
+const ASSIGNED: [(&str, &[&str]); 5] = [
     (UNIVERSAL_JS, &UNIVERSAL),
+    (UNIVERSAL_JS, &["LiveContainer"]),
     (GEODE_JS, &["Geode"]),
     (LEGACY_JS, &LEGACY),
     (MACIOS_JS, &["maciOS"]),
@@ -488,22 +637,26 @@ pub fn has_txm(product: &str, os: &str) -> bool {
     version >= if kind == "iPad" { 14.5 } else { 14.2 }
 }
 
-/// The script for an app: the user's (`chosen`), else StikDebug's choice:
-/// none without TXM, its lists by name, LiveContainer served; for apps it
-/// does not list, what siboot X found in the app's code when it signed it
-/// (`requests`, codesign::jit_requests), so that any app made to ask is
-/// answered; else attach only. `facts` (ProductType, OSVersion) None: no
-/// connection yet, as with TXM.
+/// The script for an app, as iLoader X resolves its JIT modes: without TXM
+/// attach and detach whatever was picked (being debugged is all an app needs
+/// there); else the user's pick (`chosen`; "detach", a pick of earlier
+/// versions, reads as Auto, as it gives no JIT memory on TXM), else
+/// StikDebug's lists by bundle ID (LiveContainer and its copies) and by name
+/// (LiveContainer included: it hands its apps StikDebug's universal.js), else
+/// what siboot X found in the app's code when it signed it (`requests`,
+/// codesign::jit_requests: legacy only when it asks for legacy alone), else
+/// universal, the calls apps written for iOS 26 make. `facts` (ProductType,
+/// OSVersion) None: no connection yet, as with TXM.
 pub fn choose(name: &str, bundle_id: &str, requests: &[String], facts: Option<(&str, &str)>, chosen: Option<&str>)
     -> &'static str
 {
-    if let Some(c) = chosen.and_then(|c| SCRIPTS.iter().find(|s| **s == c)) {
-        return c;
-    }
     if let Some((product, os)) = facts {
         if !has_txm(product, os) {
             return DETACH;
         }
+    }
+    if let Some(c) = chosen.and_then(|c| SCRIPTS.iter().find(|s| **s == c)).filter(|c| **c != DETACH) {
+        return c;
     }
     let lower = bundle_id.to_lowercase();
     if SERVED_HOSTS.iter().any(|h| lower.starts_with(h)) {
@@ -515,7 +668,8 @@ pub fn choose(name: &str, bundle_id: &str, requests: &[String], facts: Option<(&
             return script;
         }
     }
-    [UNIVERSAL_JS, LEGACY_JS].into_iter().find(|s| requests.iter().any(|r| r == s)).unwrap_or(DETACH)
+    let asks = |s: &str| requests.iter().any(|r| r == s);
+    if asks(LEGACY_JS) && !asks(UNIVERSAL_JS) { LEGACY_JS } else { UNIVERSAL_JS }
 }
 
 /// How serving ended.
@@ -524,7 +678,21 @@ enum Served {
     Detached,
     /// The app quit meanwhile.
     Ended,
+    /// The app ended with exit status 45, as LiveContainer does to relaunch
+    /// itself into an app: the new copy is looked for.
+    Relaunched,
 }
+
+/// What PT_DENY_ATTACH ends a debugged process with: LiveContainer relaunches
+/// itself that way to open an app (LCSharedUtils launchToGuestApp), and the
+/// copy iOS opens would run the app without a debugger.
+const RELAUNCH_STATUS: u8 = 45;
+/// iLoader X's limits: relaunches followed per session, and how long the new
+/// copy is looked for (every 30 ms).
+const LARGEST_RELAUNCHES: u32 = 8;
+const RELAUNCH_WAIT: Duration = Duration::from_secs(4);
+/// How often LiveContainer's multitask windows are looked for.
+const MULTITASK_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Answers the app's JIT requests until `script` lets go. Every script
 /// answers a universal and a legacy request alike (an app's universal
@@ -538,13 +706,17 @@ enum Served {
 async fn serve(gdb: &mut Gdb, script: &str) -> Result<Served, String> {
     let mut left: Option<u32> = match script { LEGACY_JS => Some(1), MACIOS_JS => Some(3), _ => None };
     let mut universal = false;
-    let mut stop = gdb.command("c").await?;
+    let mut stop = gdb.resume("c").await?;
     loop {
         let (Some(tid), Some(pc)) = (thread_of(&stop).map(str::to_string), register(&stop, "20")) else {
+            if exit_status(&stop) == Some(RELAUNCH_STATUS) {
+                return Ok(Served::Relaunched);
+            }
             if stop.starts_with('W') || stop.starts_with('X') {
+                logf!("jit: the app ended ({stop})");
                 return Ok(Served::Ended);
             }
-            stop = gdb.command("c").await?;
+            stop = gdb.resume("c").await?;
             continue;
         };
         let word = gdb.command(&format!("m{pc:x},4")).await?;
@@ -556,7 +728,7 @@ async fn serve(gdb: &mut Gdb, script: &str) -> Result<Served, String> {
         if insn & 0xFFE0_001F != 0xD420_0000 || !ours {
             // The stop's own reply is the next stop: none is lost (a signal
             // sent to a thread included).
-            stop = gdb.command(&format!("vCont;S{}:{tid}", stop.get(1..3).unwrap_or("00"))).await?;
+            stop = gdb.resume(&format!("vCont;S{}:{tid}", stop.get(1..3).unwrap_or("00"))).await?;
             continue;
         }
         let r = |n: &str| register(&stop, n).unwrap_or(0);
@@ -600,7 +772,7 @@ async fn serve(gdb: &mut Gdb, script: &str) -> Result<Served, String> {
             COPY_BRK => copy_memory(gdb, x0, x1, x2).await?,
             _ => return Ok(Served::Detached),
         }
-        stop = gdb.command("c").await?;
+        stop = gdb.resume("c").await?;
     }
 }
 
@@ -612,9 +784,42 @@ pub fn serving() -> usize {
     SERVING.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// LiveContainer and its copies (com.kdt.livecontainer2, 3): kept attached,
+/// it relaunches itself into apps and opens them in multitask windows.
+fn is_live_container(bundle_id: &str) -> bool {
+    SERVED_HOSTS.iter().any(|h| bundle_id.to_lowercase().starts_with(h))
+}
+
+/// The `.app` folder a path is in, with the slash: CoreDevice gives the
+/// executable in it (`…/LiveContainer.app/LiveContainer`) or the bundle.
+fn app_folder(path: &str) -> Option<String> {
+    if path.ends_with(".app") {
+        return Some(format!("{path}/"));
+    }
+    if path.ends_with(".app/") {
+        return Some(path.to_string());
+    }
+    path.rfind(".app/").map(|i| path[..i + 5].to_string())
+}
+
+/// A process of LiveContainer's own extensions (the multitask windows'
+/// LiveProcess, `…/LiveContainer.app/PlugIns/LiveProcess.appex/…`), not
+/// LiveContainer itself; by name when the path does not tell.
+fn is_multitask_window(process: &Process, folder: Option<&str>) -> bool {
+    folder.is_some_and(|f| process.path.strip_prefix(f).is_some_and(|rest| rest.contains(".appex")))
+        || process.name().starts_with("LiveProcess")
+}
+
 /// Serves on the app's own tunnel (`own`), with what StikDebug keeps for a
-/// debug session: the device's heartbeat answered.
-async fn serve_on(own: std::sync::Arc<Session>, mut gdb: Gdb, script: &'static str, name: String) {
+/// debug session: the device's heartbeat answered. An app attached as it
+/// was launched (`follow`) is followed through its relaunches, as iLoader X
+/// does: LiveContainer ends with exit status 45 to reopen itself into an
+/// app, and the new copy (same path, a new pid, looked for every 30 ms for 4
+/// s, 8 times at most) is attached to over a spare debugserver connection,
+/// opened beforehand so no time is lost. While LiveContainer is served, the
+/// apps it opens in multitask windows are attached to and served too.
+async fn serve_on(own: std::sync::Arc<Session>, mut gdb: Gdb, script: &'static str, name: String,
+                  bundle_id: String, pid: u64, follow: bool) {
     let beat = {
         let own = own.clone();
         crate::rt::spawn(async move {
@@ -623,19 +828,152 @@ async fn serve_on(own: std::sync::Arc<Session>, mut gdb: Gdb, script: &'static s
             }
         })
     };
-    match serve(&mut gdb, script).await {
-        Ok(how) => {
-            if how != Served::Ended {
-                let _ = crate::rt::time::timeout(Duration::from_secs(20), gdb.command("D")).await;
+    let main = std::rc::Rc::new(std::cell::Cell::new(pid));
+    let mut apps = None;
+    let mut process = None;
+    let mut spare = None;
+    if follow {
+        match AppService::open(&own).await {
+            Ok(mut a) => {
+                process = a.processes().await.ok()
+                    .and_then(|l| l.into_iter().find(|p| p.pid == pid && !p.path.is_empty()));
+                apps = Some(a);
             }
-            logf!("jit: {name} {}", if how == Served::Ended { "ended" } else { "detached" });
+            Err(e) => logf!("jit: no process list ({e}): a relaunch of {name} is not followed"),
         }
-        // The tunnel went (iSH stopped, the device locked and slept): the app
-        // runs on with what it was given.
-        Err(e) => logf!("jit: serving {name} ended: {e}"),
+        if process.is_some() {
+            spare = Gdb::open(&own).await.map_err(|e| logf!("jit: no spare debugger connection ({e})")).ok();
+        }
+    }
+    let watcher = (follow && is_live_container(&bundle_id))
+        .then(|| crate::rt::spawn(watch_multitask(own.clone(), main.clone(), name.clone(), bundle_id.clone())));
+    let mut relaunches = 0;
+    loop {
+        match serve(&mut gdb, script).await {
+            Ok(Served::Relaunched) if process.is_some() && relaunches < LARGEST_RELAUNCHES => {
+                let (Some(old), Some(list)) = (process.take(), apps.as_mut()) else { break };
+                match follow_relaunch(list, &old, spare.take(), &own, &name).await {
+                    Ok(Some((next, found))) => {
+                        relaunches += 1;
+                        gdb = next;
+                        main.set(found.pid);
+                        process = Some(found);
+                        spare = Gdb::open(&own).await.ok();
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        logf!("jit: following {name} failed: {e}");
+                        break;
+                    }
+                }
+            }
+            Ok(how) => {
+                if how == Served::Detached {
+                    let _ = crate::rt::time::timeout(Duration::from_secs(20), gdb.command("D")).await;
+                }
+                logf!("jit: {name} {}", match how { Served::Detached => "detached", _ => "ended" });
+                break;
+            }
+            // The tunnel went (iSH stopped, the device locked and slept): the app
+            // runs on with what it was given.
+            Err(e) => {
+                logf!("jit: serving {name} ended: {e}");
+                break;
+            }
+        }
+    }
+    if let Some(w) = watcher {
+        w.abort();
     }
     beat.abort();
     SERVING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// The copy of the app that started after `old` ended (same path, another
+/// pid), attached to over `spare` (or a new connection: the old one may
+/// close with the process it served). None when none started in time.
+async fn follow_relaunch(apps: &mut AppService, old: &Process, spare: Option<Gdb>, own: &Session, name: &str)
+    -> Result<Option<(Gdb, Process)>, String>
+{
+    logf!("jit: {name} relaunched itself to open an app (exit status 45); looking for the new copy");
+    let started = std::time::Instant::now();
+    let mut gdb = match spare {
+        Some(g) => g,
+        None => Gdb::open(own).await?,
+    };
+    let found = loop {
+        if let Some(p) = apps.processes().await?.into_iter().find(|p| p.pid != old.pid && p.path == old.path) {
+            break p;
+        }
+        if started.elapsed() >= RELAUNCH_WAIT {
+            logf!("jit: no new copy of {name} started within {} s", RELAUNCH_WAIT.as_secs());
+            return Ok(None);
+        }
+        crate::rt::time::sleep(Duration::from_millis(30)).await;
+    };
+    gdb.attach(found.pid).await?;
+    logf!("jit: attached to the new copy of {name} (pid {}) {:.2} s after the old one ended",
+          found.pid, started.elapsed().as_secs_f64());
+    Ok(Some((gdb, found)))
+}
+
+/// LiveContainer's multitask windows (its LiveProcess extension, a process
+/// per window): new ones are attached to by pid and served the universal
+/// calls on a task of their own, as iLoader X does. What already runs when
+/// the watch starts is not a window opened from now on.
+async fn watch_multitask(own: std::sync::Arc<Session>, main: std::rc::Rc<std::cell::Cell<u64>>, name: String,
+                         bundle_id: String) {
+    let mut apps = match AppService::open(&own).await {
+        Ok(a) => a,
+        Err(e) => {
+            logf!("jit: couldn't watch LiveContainer's multitask windows ({e})");
+            return;
+        }
+    };
+    logf!("jit: watching for apps {name} opens in multitask windows");
+    let mut seen: Option<std::collections::HashSet<u64>> = None;
+    let (mut folder, mut folder_pid) = (None::<String>, 0);
+    loop {
+        if let Ok(list) = apps.processes().await {
+            let seen = seen.get_or_insert_with(|| list.iter().map(|p| p.pid).collect());
+            let m = main.get();
+            if m != folder_pid {
+                if let Some(p) = list.iter().find(|p| p.pid == m) {
+                    folder = app_folder(&p.path);
+                    folder_pid = m;
+                    logf!("jit: {name} runs from {:?}; multitask windows are looked for in {:?}", p.path, folder);
+                }
+            }
+            for p in list {
+                if !seen.insert(p.pid) || p.pid == m || !is_multitask_window(&p, folder.as_deref()) {
+                    continue;
+                }
+                logf!("jit: {name} opened an app in a multitask window (pid {}, {}); attaching to it", p.pid, p.path);
+                let (own, window) = (own.clone(), format!("{name} multitask window (pid {})", p.pid));
+                let bundle_id = bundle_id.clone();
+                SERVING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                crate::rt::spawn(async move {
+                    let attached = async {
+                        let mut gdb = Gdb::open(&own).await?;
+                        gdb.attach(p.pid).await?;
+                        Ok::<Gdb, String>(gdb)
+                    }.await;
+                    match attached {
+                        Ok(gdb) => {
+                            let serving: std::pin::Pin<Box<dyn std::future::Future<Output = ()>>> =
+                                Box::pin(serve_on(own, gdb, UNIVERSAL_JS, window, bundle_id, p.pid, false));
+                            serving.await;
+                        }
+                        Err(e) => {
+                            logf!("jit: {window}: {e}");
+                            SERVING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                    }
+                });
+            }
+        }
+        crate::rt::time::sleep(MULTITASK_INTERVAL).await;
+    }
 }
 
 /// Enables JIT for `bundle_id` (`name`: its display name) with `script`
@@ -650,31 +988,21 @@ pub async fn enable(session: &Session, own: Option<std::sync::Arc<Session>>, bun
     progress(format!("Starting {name}"));
     // An app that is only attached and detached starts running: one started
     // stopped stayed frozen after the detach (owner: JITProbe hung).
-    let pid = launch(on, bundle_id, served).await?;
+    let pid = AppService::open(on).await?.launch(bundle_id, served).await?;
     logf!("jit: {bundle_id} launched as pid {pid}");
     progress("Attaching the debugger".into());
-    let mut gdb = Gdb { conn: on.connect(&[DEBUG_PROXY]).await?, ack: true };
-    let step = Duration::from_secs(20);
-    let attach = crate::rt::time::timeout(step, async {
-        gdb.send_raw(b"++").await?;
-        if gdb.command("QStartNoAckMode").await? == "OK" {
-            gdb.ack = false;
-        }
-        gdb.command(&format!("vAttach;{pid:x}")).await
-    }).await.map_err(|_| "debugserver did not answer".to_string())??;
-    if attach.starts_with('E') {
-        return Err(format!("debugserver could not attach ({attach})."));
-    }
+    let mut gdb = Gdb::open(on).await?;
+    gdb.attach(pid).await?;
     match own.filter(|_| served) {
         None => {
             // All JIT takes without TXM (StikDebug runs no script there): the
             // app is marked as debugged and makes its pages itself.
-            let _ = crate::rt::time::timeout(step, gdb.command("D")).await;
+            let _ = crate::rt::time::timeout(Duration::from_secs(20), gdb.command("D")).await;
             Ok(format!("{name} started with JIT."))
         }
         Some(own) => {
             SERVING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            crate::rt::spawn(serve_on(own, gdb, script, name.to_string()));
+            crate::rt::spawn(serve_on(own, gdb, script, name.to_string(), bundle_id.to_string(), pid, true));
             Ok(format!("{name} started with JIT. Keep {} open in the background.", crate::rootshell::HOST))
         }
     }
@@ -703,15 +1031,52 @@ mod tests {
         assert_eq!(choose("UTM", "a.b", &[], txm, None), LEGACY_JS);
         assert_eq!(choose("Geode", "a.b", &[], txm, None), GEODE_JS);
         assert_eq!(choose("maciOS", "a.b", &[], txm, None), MACIOS_JS);
-        assert_eq!(choose("Delta", "a.b", &[], txm, None), DETACH);
+        // Unknown apps on TXM make the universal calls (iLoader X's Auto).
+        assert_eq!(choose("Delta", "a.b", &[], txm, None), UNIVERSAL_JS);
         assert_eq!(choose("Delta", "a.b", &["legacy".into()], txm, None), LEGACY_JS);
         assert_eq!(choose("Delta", "a.b", &["legacy".into(), "universal".into()], None, None), UNIVERSAL_JS);
         assert_eq!(choose("X", "com.kdt.LiveContainer2.T", &[], txm, None), UNIVERSAL_JS);
-        // Without TXM, attach and detach is all it takes.
+        assert_eq!(choose("LiveContainer", "z.y", &[], txm, None), UNIVERSAL_JS);
+        // Without TXM, attach and detach is all it takes, whatever was picked.
         assert_eq!(choose("MeloNX", "a.b", &[], Some(("iPhone12,1", "26.1")), None), DETACH);
         assert_eq!(choose("MeloNX", "a.b", &[], Some(("iPhone17,1", "18.5")), None), DETACH);
+        assert_eq!(choose("UTM", "a.b", &[], Some(("iPhone17,1", "18.5")), Some("geode")), DETACH);
         assert_eq!(choose("Delta", "a.b", &[], txm, Some("geode")), GEODE_JS);
-        assert_eq!(choose("Delta", "a.b", &[], txm, Some("nonsense")), DETACH);
+        assert_eq!(choose("Delta", "a.b", &[], txm, Some("nonsense")), UNIVERSAL_JS);
+        // A "detach" saved by an earlier version reads as Auto.
+        assert_eq!(choose("UTM", "a.b", &[], txm, Some("detach")), LEGACY_JS);
+    }
+
+    #[test]
+    fn processes_and_stops_as_iloader_x_reads_them() {
+        let mut token = Dictionary::new();
+        token.insert("processIdentifier".into(), Value::Integer(512.into()));
+        let mut url = Dictionary::new();
+        url.insert("relative".into(), "file:///private/var/containers/Bundle/Application/X/LiveContainer.app/LiveContainer".into());
+        token.insert("executableURL".into(), Value::Dictionary(url));
+        let mut window = Dictionary::new();
+        window.insert("processIdentifier".into(), Value::Integer(600.into()));
+        window.insert("executableURL".into(), "file:///private/var/containers/Bundle/Application/X/LiveContainer.app/PlugIns/LiveProcess.appex/Live%20Process".into());
+        let mut output = Dictionary::new();
+        output.insert("processTokens".into(), Value::Array(vec![Value::Dictionary(token), Value::Dictionary(window)]));
+        let list = parse_processes(&output);
+        assert_eq!(list[0].pid, 512);
+        assert_eq!(list[0].name(), "LiveContainer");
+        assert_eq!(list[1].name(), "Live Process");
+        let folder = app_folder(&list[0].path);
+        assert_eq!(folder.as_deref(), Some("/private/var/containers/Bundle/Application/X/LiveContainer.app/"));
+        assert!(is_multitask_window(&list[1], folder.as_deref()));
+        assert!(!is_multitask_window(&list[0], folder.as_deref()));
+        assert!(is_multitask_window(&Process { pid: 1, path: "/x/LiveProcess".into() }, None));
+        assert!(!is_multitask_window(&Process { pid: 1, path: "/y/Other.app/PlugIns/W.appex/W".into() }, folder.as_deref()));
+        assert_eq!(exit_status("W2d"), Some(45));
+        assert_eq!(exit_status("W2d;process:1f3"), Some(45));
+        assert_eq!(exit_status("W00"), Some(0));
+        assert_eq!(exit_status("T05"), None);
+        assert!(is_output("O48656c6c6f"));
+        assert!(!is_output("OK"));
+        assert!(is_live_container("com.kdt.LiveContainer2.ABCDE"));
+        assert!(!is_live_container("com.example.app"));
     }
 
     #[test]

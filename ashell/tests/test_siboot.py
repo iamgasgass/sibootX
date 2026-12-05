@@ -1781,7 +1781,7 @@ class MoreOfBariStore(unittest.TestCase):
         install.save([again])
         self.assertEqual(app_mod.jit_requests_of("com.x.emu.T"), ["legacy"])
         self.assertEqual(jit.choose("Emu", "com.x.emu.T", app_mod.jit_requests_of("com.x.emu.T"), None), "legacy")
-        self.assertEqual(jit.choose("Emu", "com.x.emu.T", [], None), "detach")
+        self.assertEqual(jit.choose("Emu", "com.x.emu.T", [], None), "universal")
         self.assertEqual(jit.choose("Emu", "com.x.emu.T", ["legacy"], None, "macios"), "macios")
         self.assertEqual(install.Prepared(requests={"universal", "legacy"}).requests, ["legacy", "universal"])
 

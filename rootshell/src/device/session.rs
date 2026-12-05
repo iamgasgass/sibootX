@@ -304,10 +304,25 @@ pub struct Tunnel {
     pub rsd_port: u16,
 }
 
+/// The iPhone refused the light TLS suite once: both are offered since.
+static LIGHT_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 impl Tunnel {
     /// Pair-verify, createListener, TLS-PSK, CDTunnel, and our TCP stack on it,
     /// through the pairing service at `host`:`pairing_port`.
     pub async fn open_at(record: &PairingRecord, host: &str, pairing_port: u16) -> Result<Tunnel, OpenError> {
+        let before = LIGHT_REFUSED.load(std::sync::atomic::Ordering::Relaxed);
+        match Tunnel::open_once(record, host, pairing_port).await {
+            // The iPhone refused the light suite and then the second listener too: all over, with both.
+            Err(e) if !before && LIGHT_REFUSED.load(std::sync::atomic::Ordering::Relaxed) => {
+                logf!("device: {e}; pair-verify again, offering both suites");
+                Tunnel::open_once(record, host, pairing_port).await
+            }
+            opened => opened,
+        }
+    }
+
+    async fn open_once(record: &PairingRecord, host: &str, pairing_port: u16) -> Result<Tunnel, OpenError> {
         let mut control = match Control::open(host, pairing_port, record).await {
             Ok(c) => c,
             Err(VerifyError::NotPaired) => return Err(OpenError::NotPaired),
@@ -318,13 +333,27 @@ impl Tunnel {
             Err(VerifyError::Other(why)) => return Err(OpenError::Failed(format!("pair-verify: {why}"))),
         };
         logf!("device: pair-verify ok");
-        let port = control.create_tcp_listener().await.map_err(|e| OpenError::Failed(format!("tunnel listener: {e}")))?;
-        let tunnel = TcpStream::connect(host, port).await
-            .map_err(|e| OpenError::Failed(format!("tunnel port {port}: {e}")))?;
-        let (r, w) = tunnel.into_split();
-        let (mut reader, mut writer) = tls_psk::connect(r, w, &control.psk).await
-            .map_err(|e| OpenError::Failed(format!("TLS-PSK: {e}")))?;
-        logf!("device: TLS-PSK tunnel up on port {port}");
+        // In iSH the tunnel's encryption is most of an upload's work: the light suite first, both
+        // when the iPhone refuses it (remembered, so it's asked once).
+        let light = cfg!(feature = "ish") && !LIGHT_REFUSED.load(std::sync::atomic::Ordering::Relaxed);
+        let mut offers: Vec<&[u16]> = if light { vec![tls_psk::LIGHT, tls_psk::BOTH] } else { vec![tls_psk::BOTH] };
+        let (port, mut reader, mut writer) = loop {
+            let suites = offers.remove(0);
+            let port = control.create_tcp_listener().await
+                .map_err(|e| OpenError::Failed(format!("tunnel listener: {e}")))?;
+            let tunnel = TcpStream::connect(host, port).await
+                .map_err(|e| OpenError::Failed(format!("tunnel port {port}: {e}")))?;
+            let (r, w) = tunnel.into_split();
+            match tls_psk::connect(r, w, &control.psk, suites).await {
+                Ok((reader, writer)) => break (port, reader, writer),
+                Err(e) if !offers.is_empty() => {
+                    logf!("device: the iPhone refused AES-128/SHA-1 ({e}); offering both suites");
+                    LIGHT_REFUSED.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                Err(e) => return Err(OpenError::Failed(format!("TLS-PSK: {e}"))),
+            }
+        };
+        logf!("device: TLS-PSK tunnel up on port {port} ({})", writer.suite_name());
 
         let request = serde_json::to_vec(&json!({"type": "clientHandshakeRequest", "mtu": 16000})).unwrap();
         let mut hello = b"CDTunnel".to_vec();
