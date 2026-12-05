@@ -248,7 +248,7 @@ class App:
             "enterprise": None, "self_update": None,
             "run": self._run(catalog.ILOADERX), "task": None,
             "question": None, "next_id": 0, "pairing": None, "versions": None, "madeira_stable": None,
-            "apps": None, "certs": None, "targets": None, "app_ids": None, "jit_apps": None, "jit_txm": False,
+            "apps": None, "certs": None, "targets": None, "app_ids": None, "app_ids_info": None, "jit_apps": None, "jit_txm": False,
             "catalog": sources.cached_catalog(), "sources": sources.sources(), "refreshing": False,
         }
         record = flow.load_record()
@@ -293,7 +293,7 @@ class App:
                 "choice": dict(choice, version=choice["version"].json() if choice["version"] else None),
                 "builds": builds, "custom": i["custom"], "run": i["run"], "task": i["task"],
                 "question": i["question"], "pairing": i["pairing"], "versions": versions, "apps": i["apps"],
-                "certs": i["certs"], "targets": i["targets"], "app_ids": i["app_ids"], "jit_apps": i["jit_apps"], "jit_txm": i["jit_txm"],
+                "certs": i["certs"], "targets": i["targets"], "app_ids": i["app_ids"], "app_ids_info": i["app_ids_info"], "jit_apps": i["jit_apps"], "jit_txm": i["jit_txm"],
                 "sources": i["sources"], "suggested": sources.suggested(i["sources"]), "catalog": i["catalog"],
                 "refreshing": i["refreshing"], "updates": sources_updates(i["catalog"], entries),
                 "tracks": {e.bundle_id: tracks(i["catalog"], e) for e in entries},
@@ -1093,19 +1093,21 @@ class App:
                     raise Cancelled("Install cancelled.")
                 self.set_step("sign", ACTIVE)
         opts = self.install_options()
-        try:
-            prepared = enterprise.sign(ent, ipa, known, opts, self.status, self.progress) if ent else \
-                install.sign(ctx, sh, ipa, known, record, opts)
-        except (install.InstallError, portal_mod.PortalError, bundle.BundleError, p12.P12Error) as e:
-            raise sign_failure(e)
+
+        def signed(opts):
+            try:
+                return enterprise.sign(ent, ipa, known, opts, self.status, self.progress) if ent else \
+                    install.sign(ctx, sh, ipa, known, record, opts)
+            except (install.InstallError, portal_mod.PortalError, bundle.BundleError, p12.P12Error) as e:
+                raise sign_failure(e)
+        prepared = signed(opts)
         self.set_step("sign", DONE)
 
         # 7 · Install.
         self.set_step("install", ACTIVE)
         self.check_cancel()
         try:
-            install.install(session, prepared, lambda stage, pct: self.progress(
-                "%s %d%%" % ("Uploading" if stage == "Uploading" else "Installing", pct), pct))
+            prepared, opts = self.install_or_ask(session, prepared, opts, ent, signed)
         except install.InstallError as e:
             raise Failure(str(e))
         self.set_step("install", DONE)
@@ -1143,12 +1145,13 @@ class App:
             ipa=ipa, team=team.id,
             cert_serial=prepared.cert_serial, expires=prepared.expires, installed_at=install.now(),
             source_url=source.get("url", ""), origin=source.get("origin", ""), store_key=source.get("key", ""),
-            options=opts, jit_requests=prepared.requests, jit_read=True))
+            options=opts, jit_requests=prepared.requests, jit_read=True, ext_ids=prepared.ext_ids))
         if opts.increased_memory and not prepared.increased_memory and prepared.build != catalog.MADEIRA and \
                 prepared.special not in install.STORES:
             notes.append("Apple didn't add Increased Memory Limit to its profile.")
         with self.lock:
-            self.i["apps"] = self.i["targets"] = self.i["jit_apps"] = None
+            # New App IDs, maybe: My Apps › App IDs reads them again.
+            self.i["apps"] = self.i["targets"] = self.i["jit_apps"] = self.i["app_ids"] = None
         self.set_step("finish", DONE)
         if release is not None:
             log("install: %s %s installed as %s" % (catalog.NAMES[build], release.version, prepared.bundle_id))
@@ -1247,7 +1250,9 @@ class App:
                         # another application-identifier, so it's installed anew beside that copy (BariStore 1.3.3).
                         moved.append(entry.name)
                     prepared = sign(entry.ipa, catalog.from_key(entry.build), opts)
-                    install.install(session, prepared, lambda stage, pct: self.progress("%s %d%%" % (stage, pct), pct))
+                    prepared, opts = self.install_or_ask(session, prepared, opts, ent,
+                                                         lambda o: sign(entry.ipa, catalog.from_key(entry.build), o))
+                    entry.options = opts
                     resigned(entry, prepared, team)
                     expires = prepared.expires
                 entry.expires = expires
@@ -1464,7 +1469,9 @@ class App:
         moved = getattr(sign, "enterprise", None) is not None and e.team != sign.team
         opts.app_id = "" if moved else e.bundle_id
         prepared = sign(dest, catalog.from_key(e.build), opts)
-        install.install(session, prepared, lambda stage, pct: self.progress("%s %d%%" % (stage, pct), pct))
+        prepared, opts = self.install_or_ask(session, prepared, opts, getattr(sign, "enterprise", None),
+                                             lambda o: sign(dest, catalog.from_key(e.build), o))
+        e.options = opts
         e.ipa, e.version, e.source_url = dest, prepared.version or v["version"], v["url"]
         e.origin = e.origin or v.get("source_url") or ""
         e.store_key = e.store_key or a["key"]
@@ -1501,6 +1508,48 @@ class App:
 
     # --- Install options and an app's own (BariStore's) ---------------------------------------------
 
+    def install_or_ask(self, session, prepared, opts, ent, again):
+        """Installs `prepared`. When iOS refuses an app whose extensions were
+        signed with its profile (Use main profile), the user picks another way
+        (BariStore 1.3.4): an App ID for each extension, or without them; the
+        app is signed again that way (`again(opts)`) and installed. What was
+        installed, and the options it was signed with."""
+        while True:
+            try:
+                install.install(session, prepared, lambda stage, pct: self.progress("%s %d%%" % (stage, pct), pct))
+                return prepared, opts
+            except install.InstallError as e:
+                other = self.main_profile_refused(e, opts, prepared, ent)
+                if other is None:
+                    raise
+                opts = other
+                self.status("Signing %s again" % prepared.name)
+                prepared = again(opts)
+
+    def main_profile_refused(self, error, opts, prepared, ent):
+        """How to install an app iOS refused with its extensions on its
+        profile, for what that can cause (their signature, entitlements,
+        identifiers or profile): Options for an App ID for each extension, or
+        without them; None: the refusal stands (Cancel, an enterprise
+        certificate, or a refusal of another kind)."""
+        why = str(error)
+        if ent is not None or not opts.main_profile or not prepared.extensions or opts.remove_extensions or \
+                not any(w in why.lower() for w in SIGNING_WORDS):
+            return None
+        log("install: iOS refused %s with its extensions on the main profile: %s" % (prepared.name, why))
+        each = "An App ID for each extension (%d more)" % prepared.extensions
+        without = "Install without extensions"
+        pick = self.choose("Main profile refused", "iOS refused %s with its extensions on the main profile (%s)."
+                           % (prepared.name, why), [each, without, "Cancel"])
+        o = install.Options.of(opts.json())
+        if pick == each:
+            o.main_profile = False
+            return o
+        if pick == without:
+            o.remove_extensions = True
+            return o
+        return None
+
     def install_options(self):
         """What the Install tab's Install options say for the next install,
         over Settings › Install options (the defaults)."""
@@ -1516,7 +1565,7 @@ class App:
             return
         with self.lock:
             o = dict(self.i.get("options") or {})
-            for k in ("remove_extensions", "increased_memory"):
+            for k in ("remove_extensions", "increased_memory", "main_profile"):
                 if isinstance(patch.get(k), bool):
                     o[k] = patch[k]
             for k in ("icon", "app_id", "copy"):
@@ -1566,7 +1615,9 @@ class App:
         moved = ent is not None and e.team != ent.team
         opts.app_id = "" if moved else e.bundle_id
         prepared = sign(e.ipa, catalog.from_key(e.build), opts)
-        install.install(session, prepared, lambda stage, pct: self.progress("%s %d%%" % (stage, pct), pct))
+        prepared, opts = self.install_or_ask(session, prepared, opts, ent,
+                                             lambda o: sign(e.ipa, catalog.from_key(e.build), o))
+        e.options = opts
         resigned(e, prepared, sign.team)
         try:
             self.load_apps()
@@ -1598,7 +1649,7 @@ class App:
         services.uninstall(s, bundle_id)
         install.save([e for e in install.installed() if e.bundle_id != bundle_id])
         with self.lock:
-            self.i["apps"] = None
+            self.i["apps"] = self.i["app_ids"] = None
         return "Deleted."
 
     def load_certs(self):
@@ -1764,14 +1815,26 @@ class App:
         return "Paired with %s." % record.peer.name
 
     def load_app_ids(self):
-        """Tools › Entitlements: the team's App IDs."""
+        """The team's App IDs, for Tools › Entitlements and My Apps › App IDs
+        (BariStore's): each one labelled with the app that holds it (the
+        iPhone's apps when My Apps has read them, else siboot X's own list),
+        and how many a free team has left (`app_ids_left`)."""
         apple = self.apple()
         team = self.team(apple)
         self.status("Reading the App IDs")
-        listed = [{"id": a.id, "identifier": a.identifier, "name": a.name, "expires": a.expires}
-                  for a in self.portal(apple).app_ids(team.id)]
+        ids = self.portal(apple).app_ids(team.id)
+        with self.lock:
+            read = self.i["apps"]
+        entries = install.installed()
+        apps = [(a["bundle_id"], a["name"]) for a in read if a.get("name")] if read \
+            else [(e.bundle_id, e.name) for e in entries]
+        labels = {x["identifier"]: x for x in label_app_ids(ids, apps, entries)}
+        listed = [dict({"id": a.id, "identifier": a.identifier, "name": a.name, "expires": a.expires},
+                       **{k: labels[a.identifier][k] for k in ("title", "note", "app")}) for a in ids]
         with self.lock:
             self.i["app_ids"] = listed
+            self.i["app_ids_info"] = {"free": bool(team.free), "max": portal_mod.FREE_APP_IDS,
+                                      "left": max(portal_mod.FREE_APP_IDS - len(ids), 0)}
         return ""
 
     def add_capabilities(self, app_id, capabilities):
@@ -1873,9 +1936,10 @@ class App:
         if not url.startswith(("https://", "http://")):
             raise Failure("Paste the source's full https:// link.")
         listed = sources.sources()
-        if any(s["url"] == url for s in listed):
-            raise Failure("You already have that source.")
-        listed.append({"url": url, "name": catalog.host_of(url), "error": ""})
+        have = sources.listed_as(listed, url)
+        if have is not None:
+            raise Failure("You have this source already: %s." % have["name"])
+        listed.append({"url": url, "name": catalog.host_of(url), "error": "", "identifier": "", "also": []})
         sources.save_sources(listed)
         with self.lock:
             self.i["sources"] = sources.sources()
@@ -2165,6 +2229,26 @@ class App:
         threading.Thread(target=restart, daemon=True).start()
         return "Updated to %s. siboot X starts again; this page reloads by itself." % version
 
+    def report_issue(self, kind, title, text, logs):
+        """Settings › Help › Report a problem or Request or suggestion: a new
+        GitHub issue with it, opened in the browser (`doctor.issue`). The
+        whole report is copied when the address holds less, or when the
+        browser didn't open. {opened, url, whole, cut, message}"""
+        from . import doctor
+        if not (title.strip() or text.strip()):
+            raise Failure("Write what happened first." if kind == "bug" else "Write your request first.")
+        url, whole, cut = doctor.issue(self, kind, title, text, logs)
+        opened = self.open_app(url)
+        copied = bool((cut or not opened) and ashell.copy(whole))
+        if not opened:
+            message = "GitHub didn't open. " + ("The report is copied: paste it in a new issue at "
+                                               "github.com/iamgasgass/sibootX/issues." if copied else
+                                               "Open it with the link below.")
+        else:
+            message = "GitHub shows your report: check it and submit it there." + (
+                " It was too long for GitHub's link: it's copied, paste it there." if copied else "")
+        return {"opened": opened, "url": url, "whole": whole, "cut": cut, "copied": copied, "message": message}
+
     def open_app(self, url):
         """Hands an app's URL to iOS (a-Shell's `openurl`): whether it opened."""
         opened = ashell.open_url(url, lambda: self.hidden_at)
@@ -2204,6 +2288,11 @@ def forget_missing(entries, on_device):
     return kept
 
 
+# What installd says when it refuses an app for its signature, entitlements, identifiers, profile or extensions
+# (ApplicationVerificationFailed, MismatchedApplicationIdentifierEntitlement, …), in lower case (BariStore 1.3.4).
+SIGNING_WORDS = ("verif", "entitlement", "identifier", "profile", "signature", "plugin", "extension", "appex")
+
+
 def resigned(entry, prepared, team):
     """Keeps what signing `entry` again gave: its certificate, its end, and
     (with an enterprise certificate, whose profile can give it another) its
@@ -2212,6 +2301,7 @@ def resigned(entry, prepared, team):
     entry.cert_serial, entry.expires = prepared.cert_serial, prepared.expires
     entry.bundle_id, entry.team = prepared.bundle_id, team
     entry.jit_requests, entry.jit_read = prepared.requests, True
+    entry.ext_ids = list(getattr(prepared, "ext_ids", []))
     install.save([e for e in install.installed() if e.bundle_id not in (old, entry.bundle_id)] + [entry])
 
 
@@ -2293,3 +2383,40 @@ def jit_target(name):
     e = next((x for x in entries if x.bundle_id.lower() == want), None) or next(
         (x for x in entries if x.original_id.lower() == want), None)
     return (e.bundle_id, e.name) if e else (name.strip(), name.strip())
+
+
+def label_app_ids(ids, apps, entries):
+    """What My Apps › App IDs says about each App ID (BariStore's): an app
+    installed under the App ID of another (a reused one) is named as the App
+    ID, "used by" the app; its extensions' App IDs, made under that App ID,
+    are named as the app, "created under" the App ID. A free App ID under
+    another says which. `apps`: (bundle id, name) of the apps on the iPhone."""
+    def holder(i):
+        matches = [(b, n) for b, n in apps if i == b or i.startswith(b + ".")]
+        return max(matches, key=lambda m: len(m[0])) if matches else None
+
+    def app_id_name(i):
+        return next((a.name for a in ids if a.identifier == i), None)
+
+    def reused(b, app_name):
+        e = next((x for x in entries if x.bundle_id == b), None)
+        if e is not None:
+            return bool(e.original_id) and not b.startswith(e.original_id)
+        n = app_id_name(b)
+        return n is not None and n.lower() != portal_mod.clean_name(app_name).lower()
+
+    out = []
+    for a in ids:
+        h = holder(a.identifier)
+        if h and h[0] == a.identifier:
+            title, note, app = (a.name, "used by %s" % h[1], h[1]) if reused(*h) else (h[1], "", h[1])
+        elif h:
+            parent = app_id_name(h[0]) if reused(*h) else None
+            title, note, app = h[1], "created under the %s App ID" % parent if parent else "extension", h[1]
+        else:
+            parents = [p for p in ids if a.identifier.startswith(p.identifier + ".")]
+            parent = max(parents, key=lambda p: len(p.identifier)) if parents else None
+            title, note, app = a.name, "under %s" % parent.name if parent else "", ""
+        out.append({"identifier": a.identifier, "name": a.name, "expires": a.expires, "app": app, "title": title,
+                    "note": note})
+    return out

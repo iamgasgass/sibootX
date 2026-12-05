@@ -7,7 +7,10 @@ ask Apple for a new certificate or to revoke one. The key bag uses PBES2
 and Apple's Security framework write them (LiveContainer's OpenSSL 3 opens
 it; the `cryptography` a-Shell ships would write 3DES/RC2, which it does
 not). `open_p12` reads such a file back (Options › Apple ID › Certificates ›
-Import)."""
+Import, an enterprise certificate), and the older encryption too: SHA-1
+key derivation with Triple DES or RC2 (RFC 7292 appendix C), as Keychain
+Access, OpenSSL 1.x and certificate sellers write it (BariStore 1.3.3 read only
+PBES2: a user's Kravasign .p12 did not open)."""
 
 import hashlib
 import hmac
@@ -21,9 +24,15 @@ ENCRYPTED_DATA = "1.2.840.113549.1.7.6"
 KEY_BAG = "1.2.840.113549.1.12.10.1.1"
 SHROUDED_KEY_BAG = "1.2.840.113549.1.12.10.1.2"
 CERT_BAG = "1.2.840.113549.1.12.10.1.3"
-OLD_ENCRYPTION = ("This .p12 uses an older encryption siboot X cannot open. Export the certificate from sibootx "
-                  "(Options › Apple ID › Certificates › Export) and import that file.")
-NOT_P12 = "not a .p12 file siboot X can read"
+# pkcs-12PbeIds: (cipher, key length). The RC4 ones (.1, .2) are not used for keys and certificates.
+LEGACY = {"1.2.840.113549.1.12.1.3": ("3des", 24), "1.2.840.113549.1.12.1.4": ("3des", 16),
+          "1.2.840.113549.1.12.1.5": ("rc2", 16), "1.2.840.113549.1.12.1.6": ("rc2", 5)}
+# The MAC's digest.
+DIGESTS = {"1.3.14.3.2.26": "sha1", "2.16.840.1.101.3.4.2.4": "sha224", "2.16.840.1.101.3.4.2.1": "sha256",
+           "2.16.840.1.101.3.4.2.2": "sha384", "2.16.840.1.101.3.4.2.3": "sha512"}
+OLD_ENCRYPTION = "This .p12 uses an encryption siboot X cannot open. Export it again with another tool."
+NOT_P12 = "That is not a .p12 file siboot X can read."
+WRONG_PASSWORD = "Wrong password for the .p12."
 
 
 class P12Error(Exception):
@@ -34,9 +43,16 @@ def _bmp(s):
     return s.encode("utf-16-be")
 
 
-def pkcs12_kdf(password, salt, id, iterations, n):
-    """RFC 7292 appendix B.2 key derivation with SHA-256 (u = 32, v = 64)."""
-    v = 64
+def _secrets(password):
+    """The password as PKCS#12's key derivation takes it: BMPString with two
+    zero bytes. An empty one may have been written as nothing at all, as
+    OpenSSL does for no password: both are tried."""
+    return [_bmp(password) + b"\0\0"] + ([b""] if password == "" else [])
+
+
+def pkcs12_kdf(secret, salt, id, iterations, n, hash_name="sha256"):
+    """RFC 7292 appendix B.2 key derivation; `secret` from `_secrets`."""
+    v = hashlib.new(hash_name).block_size
 
     def fill(src):
         if not src:
@@ -44,18 +60,66 @@ def pkcs12_kdf(password, salt, id, iterations, n):
         size = v * ((len(src) + v - 1) // v)
         return (src * (size // len(src) + 1))[:size]
 
-    i = bytearray(fill(salt) + fill(_bmp(password) + b"\0\0"))
+    i = bytearray(fill(salt) + fill(secret))
     out = b""
     while len(out) < n:
-        a = hashlib.sha256(bytes((id,)) * v + bytes(i)).digest()
+        a = hashlib.new(hash_name, bytes((id,)) * v + bytes(i)).digest()
         for _ in range(1, iterations):
-            a = hashlib.sha256(a).digest()
-        b = int.from_bytes((a * 2)[:v], "big")
+            a = hashlib.new(hash_name, a).digest()
+        b = int.from_bytes((a * (v // len(a) + 1))[:v], "big")
         for at in range(0, len(i), v):
             block = (int.from_bytes(i[at:at + v], "big") + b + 1) % (1 << (8 * v))
             i[at:at + v] = block.to_bytes(v, "big")
         out += a[:n - len(out)]
     return out
+
+
+# RC2 (RFC 2268), decryption only: no library a-Shell has offers it.
+_PITABLE = bytes.fromhex(
+    "d978f9c419ddb5ed28e9fd794aa0d89d" "c67e37832b76538e624c6488448bfba2" "179a59f587b34f1361456d8d09817d32"
+    "bd8f40eb86b77b0bf09521225c6b4e82" "54d66593ce60b21c7356c014a78cf1dc" "1275ca1f3bbee4d1423dd430a33cb626"
+    "6fbf0eda4669075727f21d9bbc944303" "f811c7f690ef3ee706c3d52fc8661ed7" "08e8eade8052eef784aa72ac354d6a2a"
+    "961ad2715a1549744b9fd05e0418a4ec" "c2e0416e0f51cbcc2491af50a1f47039" "997c3a8523b8b47afc02365b25559731"
+    "2d5dfa98e38a92ae05df2910676cbac9" "d300e6cfe19ea82c6316013f58e289a9" "0d38341bab33ffb0bb480c5fb9b1cd2e"
+    "c5f3db47e5a59c770aa62068fe7fc1ad")
+
+
+def _rc2_key(key, bits):
+    """The 64 words of RC2's expanded key, `bits` its effective key length."""
+    t, t8 = len(key), (bits + 7) // 8
+    lk = bytearray(128)
+    lk[:t] = key
+    for i in range(t, 128):
+        lk[i] = _PITABLE[(lk[i - 1] + lk[i - t]) & 255]
+    lk[128 - t8] = _PITABLE[lk[128 - t8] & (255 % (1 << (8 + bits - 8 * t8)))]
+    for i in range(127 - t8, -1, -1):
+        lk[i] = _PITABLE[lk[i + 1] ^ lk[i + t8]]
+    return [lk[2 * i] | lk[2 * i + 1] << 8 for i in range(64)]
+
+
+def rc2_decrypt_block(k, block):
+    r = [block[2 * i] | block[2 * i + 1] << 8 for i in range(4)]
+    j = 63
+    for rounds in (5, -1, 6, -1, 5):
+        if rounds < 0:      # one mashing round, reversed
+            for i in (3, 2, 1, 0):
+                r[i] = (r[i] - k[r[i - 1] & 63]) & 0xFFFF
+            continue
+        for _ in range(rounds):     # mixing rounds, reversed
+            for i, s in ((3, 5), (2, 3), (1, 2), (0, 1)):
+                x = ((r[i] >> s) | (r[i] << (16 - s))) & 0xFFFF
+                r[i] = (x - k[j] - (r[i - 1] & r[i - 2]) - (~r[i - 1] & r[i - 3])) & 0xFFFF
+                j -= 1
+    return b"".join(w.to_bytes(2, "little") for w in r)
+
+
+def rc2_cbc_decrypt(key, bits, iv, data):
+    k, out, prev = _rc2_key(key, bits), bytearray(), iv
+    for at in range(0, len(data), 8):
+        block = data[at:at + 8]
+        out += bytes(a ^ b for a, b in zip(rc2_decrypt_block(k, block), prev))
+        prev = block
+    return bytes(out)
 
 
 def _content_info_data(content):
@@ -82,7 +146,7 @@ def pkcs12(cert, key, password, name):
     key_bag = der.seq(der.oid(SHROUDED_KEY_BAG), der.ctx(0, der.seq(pbes2, der.octets(sealed))), attrs)
     auth_safe = der.seq(_content_info_data(der.seq(cert_bag)), _content_info_data(der.seq(key_bag)))
     mac_salt = os.urandom(16)
-    mac_key = pkcs12_kdf(password, mac_salt, 3, ITERATIONS, 32)
+    mac_key = pkcs12_kdf(_secrets(password)[0], mac_salt, 3, ITERATIONS, 32)
     digest = hmac.new(mac_key, auth_safe, hashlib.sha256).digest()
     mac_data = der.seq(der.seq(der.seq(der.oid("2.16.840.1.101.3.4.2.1"), der.null()), der.octets(digest)),
                        der.octets(mac_salt), der.integer(ITERATIONS))
@@ -104,9 +168,62 @@ def _first(content):
     return der.read(content)[0]
 
 
-def _decrypt(alg, data, password):
-    """PBES2: PBKDF2 (HMAC-SHA1 or -SHA256) and AES-128/192/256-CBC."""
+PRFS = {"1.2.840.113549.2.7": "sha1", "1.2.840.113549.2.8": "sha224", "1.2.840.113549.2.9": "sha256",
+        "1.2.840.113549.2.10": "sha384", "1.2.840.113549.2.11": "sha512"}
+# PBES2's ciphers: (cipher, key length, IV length).
+CIPHERS = {"2.16.840.1.101.3.4.1.2": ("aes", 16, 16), "2.16.840.1.101.3.4.1.22": ("aes", 24, 16),
+           "2.16.840.1.101.3.4.1.42": ("aes", 32, 16), "1.2.840.113549.3.7": ("3des", 24, 8)}
+
+
+def _oid_in(t, table):
+    return next((v for dotted, v in table.items() if _is(t, dotted)), None)
+
+
+def _iterations(t):
+    if t.tag != 0x02 or len(t.content) > 4:
+        raise P12Error(OLD_ENCRYPTION)
+    n = int.from_bytes(t.content, "big")
+    if not 0 < n <= 1 << 24:
+        raise P12Error(OLD_ENCRYPTION)
+    return n
+
+
+def _unseal(cipher, key, iv, data):
+    """Decrypted and unpadded; WRONG_PASSWORD when the padding says so."""
+    block = 16 if cipher == "aes" else 8
+    if not data or len(data) % block:
+        raise P12Error(OLD_ENCRYPTION)
+    if cipher == "aes":
+        plain = crypto.aes_cbc(key, iv, data, False)
+    elif cipher == "3des":
+        plain = crypto.des3_cbc_decrypt(key, iv, data)
+    else:
+        plain = rc2_cbc_decrypt(key, len(key) * 8, iv, data)
+    try:
+        return crypto.pkcs7_unpad(plain, block)
+    except ValueError:
+        raise P12Error(WRONG_PASSWORD)
+
+
+def _decrypt(alg, data, password, secrets):
+    """PBES2 (PBKDF2 with HMAC-SHA1/224/256/384/512; AES-128/192/256-CBC or
+    Triple DES) or PKCS#12's own (SHA-1, Triple DES or RC2)."""
     alg = _parts(alg)
+    legacy = _oid_in(alg[0], LEGACY) if alg else None
+    if legacy:
+        params = _parts(alg[1]) if len(alg) > 1 else []
+        if len(params) < 2 or params[0].tag != 0x04:
+            raise P12Error(OLD_ENCRYPTION)
+        salt, iterations = params[0].content, _iterations(params[1])
+        cipher, size = legacy
+        for secret in secrets:
+            key = pkcs12_kdf(secret, salt, 1, iterations, size, "sha1")
+            iv = pkcs12_kdf(secret, salt, 2, iterations, 8, "sha1")
+            try:
+                return _unseal(cipher, key, iv, data)
+            except P12Error as e:
+                if str(e) != WRONG_PASSWORD or secret is secrets[-1]:
+                    raise
     if len(alg) < 2 or not _is(alg[0], "1.2.840.113549.1.5.13"):
         raise P12Error(OLD_ENCRYPTION)
     scheme = _parts(alg[1])
@@ -116,31 +233,38 @@ def _decrypt(alg, data, password):
     if len(kdf) < 2 or not _is(kdf[0], "1.2.840.113549.1.5.12") or len(enc) < 2:
         raise P12Error(OLD_ENCRYPTION)
     params = _parts(kdf[1])
-    if len(params) < 2 or params[0].tag != 0x04 or params[1].tag != 0x02 or len(params[1].content) > 4:
+    if len(params) < 2 or params[0].tag != 0x04:
         raise P12Error(OLD_ENCRYPTION)
-    salt, iterations = params[0].content, int.from_bytes(params[1].content, "big")
-    if not 0 < iterations <= 1 << 24:
-        raise P12Error(OLD_ENCRYPTION)
+    salt, iterations = params[0].content, _iterations(params[1])
     prf = next((t for t in params if t.tag == 0x30), None)
-    if prf is None:
-        hash_name = "sha1"
-    else:
-        prf = _parts(prf)
-        if prf and _is(prf[0], "1.2.840.113549.2.7"):
-            hash_name = "sha1"
-        elif prf and _is(prf[0], "1.2.840.113549.2.9"):
-            hash_name = "sha256"
-        else:
-            raise P12Error(OLD_ENCRYPTION)
-    size = next((n for oid, n in (("2.16.840.1.101.3.4.1.2", 16), ("2.16.840.1.101.3.4.1.22", 24),
-                                  ("2.16.840.1.101.3.4.1.42", 32)) if _is(enc[0], oid)), None)
-    if size is None or len(enc[1].content) != 16 or len(data) % 16:
+    hash_name = _oid_in(_parts(prf)[0], PRFS) if prf is not None and _parts(prf) else "sha1"
+    cipher = _oid_in(enc[0], CIPHERS)
+    if hash_name is None or cipher is None or enc[1].tag != 0x04 or len(enc[1].content) != cipher[2]:
         raise P12Error(OLD_ENCRYPTION)
-    key = hashlib.pbkdf2_hmac(hash_name, password.encode(), salt, iterations, size)
-    try:
-        return crypto.pkcs7_unpad(crypto.aes_cbc(key, enc[1].content, data, False))
-    except ValueError:
-        raise P12Error("Wrong password.")
+    key = hashlib.pbkdf2_hmac(hash_name, password.encode(), salt, iterations, cipher[1])
+    return _unseal(cipher[0], key, enc[1].content, data)
+
+
+def _mac_secrets(pfx, auth_safe, password):
+    """The password's forms (`_secrets`) the file's MAC takes; WRONG_PASSWORD
+    when it takes none. A file without a MAC, or with one siboot X does not
+    know, keeps them all."""
+    secrets = _secrets(password)
+    if len(pfx) < 3 or pfx[2].tag != 0x30:
+        return secrets
+    mac = _parts(pfx[2])
+    info = _parts(mac[0]) if mac and mac[0].tag == 0x30 else []
+    alg = _parts(info[0]) if info and info[0].tag == 0x30 else []
+    hash_name = _oid_in(alg[0], DIGESTS) if alg else None
+    if hash_name is None or len(info) < 2 or len(mac) < 2 or mac[1].tag != 0x04:
+        return secrets
+    iterations = _iterations(mac[2]) if len(mac) > 2 else 1
+    digest = info[1].content
+    good = [s for s in secrets if hmac.compare_digest(digest, hmac.new(
+        pkcs12_kdf(s, mac[1].content, 3, iterations, len(digest), hash_name), auth_safe, hash_name).digest())]
+    if not good:
+        raise P12Error(WRONG_PASSWORD)
+    return good
 
 
 def _data_content(info):
@@ -153,8 +277,7 @@ def _data_content(info):
 
 
 def open_p12(p12, password):
-    """(certificate DER, RSA key) a .p12 holds (PBES2 encryption, as
-    siboot X, OpenSSL 3 and current Apple tools write it)."""
+    """(certificate DER, RSA key) a .p12 holds."""
     try:
         return _open(p12, password)
     except ValueError as e:
@@ -166,6 +289,7 @@ def _open(p12, password):
     if len(pfx) < 2:
         raise P12Error(NOT_P12)
     auth_safe = _data_content(_parts(pfx[1]))
+    secrets = _mac_secrets(pfx, auth_safe, password)
     certs, keys = [], []
     for info in _parts(_first(auth_safe)):
         info = _parts(info)
@@ -179,7 +303,7 @@ def _open(p12, password):
             content = _parts(encrypted[1])
             if len(content) < 3 or content[2].tag != 0x80:
                 raise P12Error(OLD_ENCRYPTION)
-            bags = _decrypt(content[1], content[2].content, password)
+            bags = _decrypt(content[1], content[2].content, password, secrets)
         else:
             bags = _data_content(info)
         for bag in _parts(_first(bags)):
@@ -197,7 +321,7 @@ def _open(p12, password):
                 shrouded = _parts(value)
                 if len(shrouded) < 2:
                     raise P12Error(NOT_P12)
-                keys.append(_decrypt(shrouded[0], shrouded[1].content, password))
+                keys.append(_decrypt(shrouded[0], shrouded[1].content, password, secrets))
     if not keys:
         raise P12Error("The .p12 holds no private key.")
     try:

@@ -107,8 +107,7 @@ fn certificate_for(plist: &Dictionary, key: &RsaPrivateKey) -> Option<Vec<u8>> {
 /// Checks the .p12 and the profile belong together, aren't expired and
 /// cover this iPhone, then keeps them; the Enterprise.
 pub fn save(p12: &[u8], password: &str, profile: &[u8], udid: &str) -> Result<Enterprise, String> {
-    let key = crate::sign::p12::key(p12, password)
-        .map_err(|e| format!("The .p12 doesn't open with that password ({e})."))?;
+    let key = crate::sign::p12::key(p12, password)?;
     let plist = crate::sign::bundle::profile_plist(profile)
         .map_err(|e| format!("That isn't a provisioning profile ({e})."))?;
     let cert = certificate_for(&plist, &key).ok_or("The profile wasn't made for this certificate.")?;
@@ -180,7 +179,7 @@ mod tests {
             xml
         };
         assert_eq!(save(&p12, "nope", &profile(None, "*", vec![cert.clone()]), "U").err().unwrap_or_default()
-                       .starts_with("The .p12 doesn't open"), true);
+                       .starts_with("Wrong password"), true);
         assert_eq!(save(&p12, "pw", &profile(None, "*", vec![]), "U").err().as_deref(),
                    Some("The profile wasn't made for this certificate."));
         assert_eq!(save(&p12, "pw", &profile(Some("OTHER"), "*", vec![cert.clone()]), "U").err().as_deref(),

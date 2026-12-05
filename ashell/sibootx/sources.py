@@ -22,6 +22,13 @@ SUGGESTED = [
     ("https://apps.sidestore.io", "SideStore"),
     ("https://apps.altstore.io", "AltStore"),
     ("https://github.com/LiveContainer/LiveContainer/releases/download/1.0/apps_ss_lc.json", "LiveContainer + SideStore"),
+    # BariStore 1.3.4: the addresses their READMEs and site give.
+    ("https://ios.armsx2.net/apps.json", "ARMSX2"),
+    ("https://raw.githubusercontent.com/NuvioMedia/NuvioMobile/cmp-rewrite/store.json", "Nuvio"),
+    ("https://github.com/luqmanfadlli/NuvioMobile-Enhanced/raw/refs/heads/enhanced/store.json", "Nuvio Enhanced"),
+    # Stremio's own source is for AltStore PAL (Apple's encrypted marketplace
+    # packages, which can't be signed); this one serves Stremio's own IPA.
+    ("https://gorlev.github.io/stremio-altstore/stremio-ios.json", "Stremio"),
 ]
 
 
@@ -29,8 +36,41 @@ def client():
     return http.Client(timeout=30, user_agent="sibootx/%s" % VERSION)
 
 
-def _source(url, name, error=""):
-    return {"url": url, "name": name, "error": error}
+def _source(url, name, error="", identifier="", also=()):
+    return {"url": url, "name": name, "error": error, "identifier": identifier, "also": list(also)}
+
+
+def address(url):
+    """A source's address as compared (BariStore 1.3.4): the same file under
+    another spelling (http or https, www., a trailing slash, the letters of a
+    host or of a GitHub owner and repository, GitHub's raw, blob and
+    refs/heads forms of one file) is the same source."""
+    u = url.strip()
+    scheme, sep, rest = u.partition("://")
+    if not sep:
+        rest = u
+    host, _, path = rest.partition("/")
+    host = host.lower()
+    if host.startswith("www."):
+        host = host[4:]
+    path, _, query = path.partition("?")
+    parts = [p for p in path.split("/") if p]
+    if host == "github.com" and len(parts) > 3 and parts[2] in ("raw", "blob"):
+        host, parts = "raw.githubusercontent.com", parts[:2] + parts[3:]
+        query = "" if query == "raw=true" else query
+    if host == "raw.githubusercontent.com" and len(parts) > 2:
+        parts[:2] = [parts[0].lower(), parts[1].lower()]
+        if parts[2:4] == ["refs", "heads"]:
+            del parts[2:4]
+    return host + "/" + "/".join(parts) + ("?" + query if query else "")
+
+
+def listed_as(listed, url):
+    """The source of `listed` that `url` is (its address, or one found to be
+    the same source: `also`), or None."""
+    a = address(url)
+    return next((s for s in listed if a == address(s["url"]) or any(a == address(u) for u in s.get("also") or [])),
+                None)
 
 
 def sources():
@@ -44,19 +84,25 @@ def sources():
         saved = []
     out = [_source(BUILT_IN, "iLoader X")]
     for s in saved if isinstance(saved, list) else []:
-        if isinstance(s, dict) and isinstance(s.get("url"), str) and s["url"] != BUILT_IN and \
-                not any(o["url"] == s["url"] for o in out):
-            out.append(_source(s["url"], s.get("name") if isinstance(s.get("name"), str) else s["url"]))
+        if isinstance(s, dict) and isinstance(s.get("url"), str) and listed_as(out, s["url"]) is None:
+            also = [u for u in s.get("also") or [] if isinstance(u, str)] if isinstance(s.get("also"), list) else []
+            out.append(_source(s["url"], s.get("name") if isinstance(s.get("name"), str) else s["url"],
+                               identifier=_text(s, "identifier"), also=also))
     return out
 
 
 def suggested(listed):
     """The suggested sources the user's list doesn't have."""
-    return [_source(u, n) for u, n in SUGGESTED if not any(s["url"] == u for s in listed)]
+    return [_source(u, n) for u, n in SUGGESTED if listed_as(listed, u) is None]
 
 
 def save_sources(listed):
-    kept = [{"url": s["url"], "name": s["name"]} for s in listed if s["url"] != BUILT_IN]
+    def saved(s):
+        d = {"url": s["url"], "name": s["name"]}
+        d.update({k: s[k] for k in ("identifier", "also") if s.get(k)})
+        return d
+
+    kept = [saved(s) for s in listed if s["url"] != BUILT_IN]
     try:
         state.write_private(state.path("sources.json"), json.dumps(kept, indent=2))
     except OSError:
@@ -192,15 +238,26 @@ def refresh():
     with ThreadPoolExecutor(max(1, min(len(listed), 8))) as pool:
         results = list(pool.map(fetch, listed))
     cached = cached_catalog()
-    merged = {}
+    merged, kept = {}, []
     for s, doc in zip(listed, results):
         if isinstance(doc, dict):
             s["name"], apps = parse_source(doc, s)
-            s["error"] = ""
+            s["identifier"], s["error"] = _text(doc, "identifier"), ""
         else:
             log("sources: %s: %s" % (s["url"], doc))
             s["error"] = doc
-            apps = [a for a in cached if any(v["source_url"] == s["url"] for v in a["versions"])]
+            # Its own versions only, in copies: another source's cached ones
+            # would keep that source's newer ones out (BariStore 1.3.4).
+            apps = [dict(a, versions=[dict(v) for v in a["versions"] if v.get("source_url") == s["url"]])
+                    for a in cached if any(v.get("source_url") == s["url"] for v in a["versions"])]
+        # One identifier is one source (AltStore adds a source once by it): a
+        # second address of it is kept as the first's (`also`), not listed.
+        same = next((k for k in kept if s.get("identifier") and k.get("identifier") == s["identifier"]), None)
+        if same is not None and s["url"] != BUILT_IN:
+            log("sources: %s is %s (%s): left out" % (s["url"], same["url"], s["identifier"]))
+            same["also"] = (same.get("also") or []) + [s["url"]] + (s.get("also") or [])
+            continue
+        kept.append(s)
         for app in apps:
             have = merged.get(app["key"])
             if have is None:
@@ -209,6 +266,11 @@ def refresh():
             for v in app["versions"]:
                 if not any(x["source_url"] == v["source_url"] and x["channel"] == v["channel"]
                            for x in have["versions"]):
+                    # The name this source gives it, when it's another (Nuvio
+                    # Enhanced has Nuvio's bundle identifier).
+                    name = v.pop("app_name", None) or app["name"]
+                    if name and name != have["name"]:
+                        v["app_name"] = name
                     have["versions"].append(v)
             for k in ("icon", "screenshots", "category"):
                 if not have[k]:
@@ -220,6 +282,7 @@ def refresh():
             json.dump(catalog, f)
     except OSError:
         pass
+    listed = kept
     save_sources(listed)
     return catalog, listed
 

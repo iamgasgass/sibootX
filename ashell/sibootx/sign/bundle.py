@@ -339,6 +339,9 @@ class Ipa:
         self.order = []
         self.leftovers = 0
         self.watch_apps = []
+        # Only Payload/ is kept, the app the iPhone installs, as AltStore, SideStore, iloader and BariStore 1.3.4
+        # send it: an App Store IPA's iTunesMetadata.plist, SwiftSupport/ and Symbols/ are for Apple's store.
+        self.left_out = 0
         z = archive(path)
         try:
             infos = []
@@ -350,6 +353,9 @@ class Ipa:
                     raise BundleError("unsafe path in IPA: %s" % name)
                 if macos_leftover(z, info):
                     self.leftovers += 1
+                    continue
+                if not name.startswith("Payload/"):
+                    self.left_out += 1
                     continue
                 watch = watch_app(name)
                 if watch:

@@ -85,8 +85,9 @@ def read_text(name, default=""):
 # (OLED), the install defaults (Increased Memory Limit on where it's safe, as
 # siboot X always did), the anisette server chosen ("" = Auto) and
 # the ones the user added, and the JIT script chosen for each app.
+# main_profile: Use main profile, one App ID for an app and its extensions (BariStore 1.3.4, issues 26-28).
 DEFAULTS = {"theme": "system", "oled": False, "increased_memory": True, "remove_extensions": False,
-            "anisette": "", "anisette_servers": [], "jit_scripts": {}}
+            "main_profile": True, "anisette": "", "anisette_servers": [], "jit_scripts": {}}
 
 _settings_lock = threading.Lock()
 

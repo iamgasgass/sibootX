@@ -2,7 +2,7 @@
 
 > [!TIP]
 > **The recommended siboot X.** Pairing with Settings ("Pair with siboot X") and installing iLoader X
-> are confirmed on an iPhone in iSH (siboot X 1.1.1, December 2026). siboot X 1.4.1 for iSH is the
+> are confirmed on an iPhone in iSH (siboot X 1.1.1, December 2026). siboot X 1.5.0 for iSH is the
 > fastest yet and keeps the iPhone through an install (a tunnel that goes is opened again and the upload
 > goes on where it stopped), with iLoader X 1.6's JIT ([below](#whats-new-in-140)).
 
@@ -108,6 +108,39 @@ that version, siboot X says so at start, answers DNS meanwhile, and resolves
 its own lookups through the servers the iPhone had
 ([`src/pairing/dnssd.rs`](../rootshell/src/pairing/dnssd.rs)). Set it back
 anyway: Settings › Wi-Fi › ⓘ › Configure DNS › **Automatic**.
+
+## What's new in 1.5.0
+
+BariStore 1.3.4's changes, in siboot X's page:
+
+- **My Apps › App IDs.** A second tab beside My apps lists your team's App IDs, soonest to expire first:
+  each named after the app that holds it (an extension shows its name under it), "Not on this iPhone"
+  when no app holds it any more, the day it frees up, and how many of the 10 a free Apple ID has left
+  this week. Reload and Capabilities are under it.
+- **Use main profile** (Install options and Settings › Install options, on by default): the extensions
+  are signed with the app's App ID and profile, so an app takes one App ID. Turned off, each extension
+  gets an App ID and a profile of its own. If iOS refuses an app for its extensions' signing, siboot X
+  asks: an App ID for each extension, install without extensions, or cancel; the choice is kept for
+  the app's refreshes and updates. Increased Memory Limit is now asked for the app only, never for its
+  extensions.
+- **Too few App IDs** says how many the app needs and how many are left, and that Use main profile
+  needs only one. A custom App ID is registered under its identifier ("XC com example app"), not the
+  app's name.
+- **Only Payload/ is signed and sent:** iTunesMetadata, SwiftSupport and other files beside it are left
+  out of the signed IPA (the log says how many).
+- **Sources:** ARMSX2, Nuvio, Nuvio Enhanced and Stremio are suggested. The same source under another
+  address (http/https, www., a trailing slash, GitHub's raw, blob and refs/heads forms, or one
+  identifier) is one source: adding it again says "You have this source already". Tapping a source
+  shows its apps only; an app a source names otherwise shows that name. A source that doesn't answer
+  keeps only its own versions from the cache.
+- **Downloads are checked whole:** an IPA must end as a whole zip does (its directory inside the file),
+  so an error page or a download cut short is refused.
+- **Older .p12 files open:** SHA-1 with Triple DES or RC2, as Keychain Access, OpenSSL 1.x and
+  certificate sellers write them, and PBES2 with Triple DES; no password, too. A wrong password says so.
+- **Wi-Fi on any `en` interface,** not only en0 (an iPhone14,5 had its Wi-Fi on en2).
+- **Settings › Help:** Report a problem and Request or suggestion open a new GitHub issue on siboot X's
+  repository, with the log if you want it; your Apple ID, names and the iPhone's name are left out.
+- "Uploading" is now "Sending".
 
 ## What's new in 1.4.1
 
@@ -344,6 +377,14 @@ cd root && ../ish/build/ish -r . /bin/sh -c '/bin/siboot-tests --test-threads=1 
 ```
 
 ## What's been tested
+
+- **siboot X 1.5.0 for iSH** (5 December 2026): BariStore 1.3.4's changes. Off an iPhone: 119 tests,
+  among them App IDs labelled by the app that holds them, Use main profile's App ID names, Payload-only
+  IPAs, one source under several addresses, whole-zip downloads, older .p12 files written by OpenSSL
+  (RC2-40, RC2-128, 2-key and 3-key Triple DES, PBES2 with Triple DES, no password) with RFC 2268's RC2
+  vectors, Wi-Fi on en2, and an issue that hides the Apple ID and cuts the log to GitHub's limit. The
+  page was looked at in Chromium (My Apps › App IDs, Sources, Settings › Help). Not yet run on an
+  iPhone.
 
 - **siboot X 1.4.1 for iSH** (5 December 2026), after a log from an
   iPhone 14 Pro: 1.4.0's install resumed and the light cipher refused by

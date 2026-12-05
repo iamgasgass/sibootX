@@ -73,12 +73,17 @@ pub struct Options {
     pub icon: String,
     pub app_id: String,
     pub copy: String,
+    /// Use main profile: the extensions signed with the app's App ID and
+    /// profile, as SideStore's "Keep App Extensions (Use Main Profile)" and
+    /// BariStore 1.3.4 sign them (one App ID for the whole app, siboot X's
+    /// way since its start); off, an App ID and profile for each.
+    pub main_profile: bool,
 }
 
 impl Default for Options {
     fn default() -> Options {
         Options { remove_extensions: false, increased_memory: true, icon: String::new(), app_id: String::new(),
-                  copy: String::new() }
+                  copy: String::new(), main_profile: true }
     }
 }
 
@@ -91,7 +96,8 @@ impl Options {
         let copy = text("copy");
         Options { remove_extensions: flag("remove_extensions", false), increased_memory: flag("increased_memory", true),
                   icon: text("icon"), app_id: text("app_id"),
-                  copy: if LIVECONTAINER_COPIES.contains(&copy.as_str()) { copy } else { String::new() } }
+                  copy: if LIVECONTAINER_COPIES.contains(&copy.as_str()) { copy } else { String::new() },
+                  main_profile: flag("main_profile", true) }
     }
 }
 
@@ -250,6 +256,10 @@ pub struct Prepared {
     pub store: bool,
     /// The Apple Watch apps signing left out.
     pub watch_apps: Vec<String>,
+    /// Its extensions' own App IDs (signed without Use main profile), and
+    /// how many extensions it has.
+    pub ext_ids: Vec<String>,
+    pub extensions: usize,
 }
 
 /// Says in the log what reading the IPA left out (siboot 2.1.0).
@@ -259,6 +269,9 @@ fn log_left_out(ipa: &Ipa) -> Result<(), String> {
     }
     if ipa.leftovers > 0 {
         logf!("install: {} file(s) macOS added to the IPA left out (__MACOSX, ._ files)", ipa.leftovers);
+    }
+    if ipa.left_out > 0 {
+        logf!("install: {} file(s) outside Payload/ left out (iOS installs only Payload/)", ipa.left_out);
     }
     Ok(())
 }
@@ -365,31 +378,51 @@ pub async fn sign(ctx: &Context<'_>, shared: &mut Shared, ipa_path: &Path, build
         MemoryLimit::Preferred
     };
     let main_new = if opts.app_id.is_empty() { new_identifier(&main.id, team) } else { custom_identifier(&opts.app_id, team)? };
+    let apps: Vec<&bundle::Bundle> = bundles.iter().filter(|b| b.kind != Kind::Framework).collect();
+    let ids: HashMap<String, String> = apps.iter().map(|b| (b.dir.clone(),
+        if b.dir == main.dir { main_new.clone() } else { extension_identifier(&b.id, &main.id, &main_new) })).collect();
+    // Use main profile (the default): the app alone gets an App ID and a profile; else each extension too.
+    let own: Vec<&bundle::Bundle> = apps.iter().copied().filter(|b| b.dir == main.dir || !opts.main_profile).collect();
 
-    // The App ID: the team's, or a new one.
-    let app_id = match shared.app_ids.iter().find(|a| a.identifier == main_new) {
-        Some(a) => a.clone(),
-        None => {
-            if ctx.team.free && shared.app_ids.len() >= FREE_APP_IDS {
-                let next = shared.app_ids.iter().map(|a| a.expires).filter(|e| *e > 0).min();
-                return Err(format!("This Apple ID has used all {FREE_APP_IDS} App IDs for this week.{}",
-                    next.map(|e| format!(" Another frees up on {}.", date(e))).unwrap_or_default()));
+    // The App IDs: the team's, new ones only for what is missing.
+    let missing = own.iter().filter(|b| !shared.app_ids.iter().any(|a| a.identifier == ids[&b.dir])).count();
+    let left = if ctx.team.free { FREE_APP_IDS.saturating_sub(shared.app_ids.len()) } else { usize::MAX };
+    if missing > left {
+        let next = shared.app_ids.iter().map(|a| a.expires).filter(|e| *e > 0).min();
+        let when = next.map(|e| format!(" Another frees up on {}.", date(e))).unwrap_or_default();
+        return Err(if left == 0 {
+            format!("This Apple ID has used all {FREE_APP_IDS} App IDs for this week.{when}{}", fewer(own.len()))
+        } else {
+            format!("Not enough App IDs: this app needs {missing}, {left} of {FREE_APP_IDS} are left this week.{when}{}",
+                    fewer(own.len()))
+        });
+    }
+    let mut app_ids: HashMap<String, AppId> = HashMap::new();
+    for b in &own {
+        let wanted = &ids[&b.dir];
+        let found = match shared.app_ids.iter().find(|a| &a.identifier == wanted) {
+            Some(a) => a.clone(),
+            None => {
+                (ctx.status)(format!("Registering an App ID for {}", b.name));
+                let name = app_id_name(&main.id, &main_new, wanted, &b.name, team);
+                let added = ctx.portal.add_app_id(team, wanted, &name).await.map_err(|e| {
+                    if e.code == 9120 || e.code == 9401 || e.message.to_lowercase().contains("maximum") {
+                        format!("Apple has no App ID left for {} this week ({e}). Wait for one to expire.{}", b.name,
+                                fewer(own.len()))
+                    } else {
+                        format!("Apple refused the App ID {wanted} ({e}).")
+                    }
+                })?;
+                logf!("install: new App ID {}", added.identifier);
+                shared.app_ids.push(added.clone());
+                added
             }
-            (ctx.status)(format!("Registering an App ID for {}", main.name));
-            let added = ctx.portal.add_app_id(team, &main_new, &main.name).await.map_err(|e| {
-                if e.code == 9120 || e.code == 9401 || e.message.to_lowercase().contains("maximum") {
-                    format!("Apple has no App ID left for {} this week ({e}). Wait for one to expire.", main.name)
-                } else {
-                    format!("Apple refused the App ID {main_new} ({e}).")
-                }
-            })?;
-            logf!("install: new App ID {}", added.identifier);
-            shared.app_ids.push(added.clone());
-            added
-        }
-    };
+        };
+        app_ids.insert(b.dir.clone(), found);
+    }
+    let app_id = app_ids[&main.dir].clone();
 
-    // Increased Memory Limit, then the app group, then the profile.
+    // Increased Memory Limit (the app's), then the app group, then the profiles.
     if memory != MemoryLimit::Off {
         (ctx.status)("Turning on Increased Memory Limit".into());
         match ctx.portal.add_capability(team, &app_id, INCREASED_MEMORY).await {
@@ -408,37 +441,65 @@ pub async fn sign(ctx: &Context<'_>, shared: &mut Shared, ipa_path: &Path, build
     if let Some(group) = &group {
         (ctx.status)("Setting up the app group".into());
         match ctx.portal.group_id(team, group).await {
-            Ok(Some(id)) => grouped = ctx.portal.assign_group(team, &app_id, &id).await.map_err(|e| e.to_string())?,
+            Ok(Some(id)) => {
+                grouped = ctx.portal.assign_group(team, &app_id, &id).await.map_err(|e| e.to_string())?;
+                for b in own.iter().skip(1) {
+                    if let Err(e) = ctx.portal.assign_group(team, &app_ids[&b.dir], &id).await {
+                        logf!("install: app group for {}: {e}", b.name);
+                    }
+                }
+            }
             Ok(None) => logf!("install: the team refuses app groups"),
             Err(e) => logf!("install: app group {group}: {e}"),
         }
     }
-    (ctx.status)(format!("Getting the profile for {}", main.name));
-    let profile = ctx.portal.profile(team, &app_id).await
-        .map_err(|e| format!("Apple wouldn't issue a provisioning profile for {} ({e}).", main.name))?;
-    let p = bundle::profile_plist(&profile)?;
-    let expires = match p.get("ExpirationDate") {
-        Some(Value::Date(d)) => std::time::SystemTime::from(*d).duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs()).unwrap_or(0),
-        _ => 0,
-    };
-    let mut entitlements = p.get("Entitlements").and_then(Value::as_dictionary).cloned()
-        .ok_or("Apple's provisioning profile has no entitlements")?;
-    let increased_memory = entitlements.get(INCREASED_MEMORY_ENTITLEMENT).and_then(Value::as_boolean) == Some(true);
-    entitlements.insert("application-identifier".into(), Value::String(format!("{team}.{main_new}")));
-    entitlements.insert("com.apple.developer.team-identifier".into(), Value::String(team.into()));
-    if matches!(special, Some(Special::SideStoreLc | Special::LiveContainer)) {
-        let mut groups = vec![Value::String(format!("{team}.com.kdt.livecontainer.shared"))];
-        groups.extend((1..128).map(|n| Value::String(format!("{team}.com.kdt.livecontainer.shared.{n}"))));
-        entitlements.insert("keychain-access-groups".into(), Value::Array(groups));
+    let mut profiles: HashMap<String, (Vec<u8>, Dictionary)> = HashMap::new();
+    let mut expires = 0u64;
+    for b in &own {
+        (ctx.status)(format!("Getting the profile for {}", b.name));
+        let profile = ctx.portal.profile(team, &app_ids[&b.dir]).await
+            .map_err(|e| format!("Apple wouldn't issue a provisioning profile for {} ({e}).", b.name))?;
+        let p = bundle::profile_plist(&profile)?;
+        let until = match p.get("ExpirationDate") {
+            Some(Value::Date(d)) => std::time::SystemTime::from(*d).duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs()).unwrap_or(0),
+            _ => 0,
+        };
+        expires = if expires > 0 && until > 0 { expires.min(until) } else { expires.max(until) };
+        let entitlements = p.get("Entitlements").and_then(Value::as_dictionary).cloned()
+            .ok_or("Apple's provisioning profile has no entitlements")?;
+        profiles.insert(b.dir.clone(), (profile, entitlements));
+    }
+    let increased_memory = profiles[&main.dir].1.get(INCREASED_MEMORY_ENTITLEMENT).and_then(Value::as_boolean) == Some(true);
+    if own.len() < apps.len() {
+        logf!("install: {} extension(s) signed with the profile of {main_new}", apps.len() - own.len());
+    } else if own.len() > 1 {
+        logf!("install: {} extension(s) signed with App IDs of their own", own.len() - 1);
     }
 
-    // Every app and extension bundle: the app's profile and entitlements.
+    // Every app and extension bundle: its profile (the app's, with Use main profile) and entitlements.
     let mut planned = HashMap::new();
-    for b in bundles.iter().filter(|b| b.kind != Kind::Framework) {
-        let new_id = if b.dir == main.dir { main_new.clone() } else { extension_identifier(&b.id, &main.id, &main_new) };
-        planned.insert(b.dir.clone(), Signing { new_id, profile: profile.clone(), entitlements: entitlements.clone() });
+    for b in &apps {
+        let (signed_as, (profile, entitlements)) = match profiles.get(&b.dir) {
+            Some(p) => (ids[&b.dir].clone(), p),
+            None => (main_new.clone(), &profiles[&main.dir]),
+        };
+        let mut entitlements = entitlements.clone();
+        if b.dir != main.dir {
+            // Increased Memory Limit is the app's (BariStore 1.3.4).
+            entitlements.remove(INCREASED_MEMORY_ENTITLEMENT);
+        }
+        entitlements.insert("application-identifier".into(), Value::String(format!("{team}.{signed_as}")));
+        entitlements.insert("com.apple.developer.team-identifier".into(), Value::String(team.into()));
+        if matches!(special, Some(Special::SideStoreLc | Special::LiveContainer)) {
+            let mut groups = vec![Value::String(format!("{team}.com.kdt.livecontainer.shared"))];
+            groups.extend((1..128).map(|n| Value::String(format!("{team}.com.kdt.livecontainer.shared.{n}"))));
+            entitlements.insert("keychain-access-groups".into(), Value::Array(groups));
+        }
+        planned.insert(b.dir.clone(), Signing { new_id: ids[&b.dir].clone(), profile: profile.clone(), entitlements });
     }
+    let ext_ids: Vec<String> = own.iter().filter(|b| b.dir != main.dir).map(|b| ids[&b.dir].clone()).collect();
+    let extensions = apps.len() - 1;
 
     // What AltServer gives AltStore-family apps.
     let cert = &shared.cert;
@@ -508,7 +569,28 @@ pub async fn sign(ctx: &Context<'_>, shared: &mut Shared, ipa_path: &Path, build
         executable, sidestore_executable, requests, increased_memory,
         store: matches!(special, Some(Special::SideStore | Special::SideStoreLc | Special::AltStore | Special::StikStore)),
         watch_apps: ipa.watch_apps.clone(),
+        ext_ids, extensions,
     })
+}
+
+/// The name the App ID `identifier` of a bundle called `name` is registered
+/// with, for an app first `original` installed as `main_identifier`
+/// (BariStore 1.3.4): the bundle's name under the app's own identifier, else
+/// the identifier as Xcode names its App IDs ("XC com example app"): an app
+/// under a custom or random identifier is not named to Apple (BariStore's
+/// issue 22: a custom App ID still sent the app's name).
+pub fn app_id_name(original: &str, main_identifier: &str, identifier: &str, name: &str, team: &str) -> String {
+    let plain = |i: &str| i.split('.').filter(|p| *p != team).collect::<Vec<_>>().join(".");
+    let (base, own) = (plain(main_identifier), plain(original));
+    if base == own || base.strip_prefix(own.as_str()).is_some_and(|r| !r.is_empty() && r.chars().all(|c| c.is_ascii_digit())) {
+        return name.to_string();
+    }
+    format!("XC {}", plain(identifier).replace('.', " "))
+}
+
+/// What makes an app need fewer App IDs, said when Apple has too few.
+fn fewer(own: usize) -> &'static str {
+    if own > 1 { " Use main profile needs only one." } else { "" }
 }
 
 /// `sign` for the enterprise certificate: the same reading and signing,
@@ -604,6 +686,8 @@ pub fn sign_enterprise(ent: &crate::enterprise::Enterprise, ipa_path: &Path, bui
         increased_memory: ent.entitlements.get(INCREASED_MEMORY_ENTITLEMENT).and_then(Value::as_boolean) == Some(true),
         store: matches!(special, Some(Special::SideStore | Special::SideStoreLc | Special::AltStore | Special::StikStore)),
         watch_apps: ipa.watch_apps.clone(),
+        ext_ids: Vec::new(),
+        extensions: bundles.iter().filter(|b| b.kind != Kind::Framework).count().saturating_sub(1),
     })
 }
 
@@ -655,6 +739,9 @@ pub struct Installed {
     pub store_key: String,
     /// The install options it was signed with, applied again at every signing.
     pub options: Options,
+    /// Its extensions' own App IDs, when it was signed without Use main
+    /// profile (their profiles are refreshed with the app's).
+    pub ext_ids: Vec<String>,
 }
 
 fn registry() -> PathBuf {
@@ -692,21 +779,27 @@ pub async fn refresh_profile(ctx: &Context<'_>, session: &Session, shared: &Shar
     if entry.cert_serial != shared.cert.serial {
         return Err("it's signed with another certificate".into());
     }
-    let app_id = shared.app_ids.iter().find(|a| a.identifier == entry.bundle_id)
-        .ok_or("its App ID expired")?;
-    let profile = ctx.portal.profile(&ctx.team.id, app_id).await.map_err(|e| e.to_string())?;
-    let p = bundle::profile_plist(&profile)?;
-    let lists_cert = p.get("DeveloperCertificates").and_then(Value::as_array).into_iter().flatten()
-        .any(|c| c.as_data() == Some(shared.cert.der.as_slice()));
-    if !lists_cert {
-        return Err("the new profile doesn't list its certificate".into());
+    let mut expires = 0u64;
+    for identifier in std::iter::once(&entry.bundle_id).chain(&entry.ext_ids) {
+        let app_id = shared.app_ids.iter().find(|a| &a.identifier == identifier).ok_or_else(||
+            if *identifier == entry.bundle_id { "its App ID expired".to_string() }
+            else { format!("its App ID {identifier} expired") })?;
+        let profile = ctx.portal.profile(&ctx.team.id, app_id).await.map_err(|e| e.to_string())?;
+        let p = bundle::profile_plist(&profile)?;
+        let lists_cert = p.get("DeveloperCertificates").and_then(Value::as_array).into_iter().flatten()
+            .any(|c| c.as_data() == Some(shared.cert.der.as_slice()));
+        if !lists_cert {
+            return Err("the new profile doesn't list its certificate".into());
+        }
+        services::install_profile(session, &profile).await?;
+        let until = match p.get("ExpirationDate") {
+            Some(Value::Date(d)) => std::time::SystemTime::from(*d).duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs()).unwrap_or(0),
+            _ => 0,
+        };
+        expires = if expires > 0 && until > 0 { expires.min(until) } else { expires.max(until) };
     }
-    services::install_profile(session, &profile).await?;
-    Ok(match p.get("ExpirationDate") {
-        Some(Value::Date(d)) => std::time::SystemTime::from(*d).duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs()).unwrap_or(0),
-        _ => 0,
-    })
+    Ok(expires)
 }
 
 #[cfg(test)]
@@ -742,13 +835,26 @@ mod tests {
         assert_eq!(date(0), "1970-01-01");
     }
 
+    /// BariStore 1.3.4 (issue 22): an App ID under the app's own identifier
+    /// is named after the bundle; a custom or random one after its identifier.
+    #[test]
+    fn a_custom_app_id_is_not_named_after_the_app() {
+        assert_eq!(app_id_name("com.a.b", "com.a.b.T1", "com.a.b.T1", "Bee", "T1"), "Bee");
+        assert_eq!(app_id_name("com.a.b", "com.a.b2.T1", "com.a.b2.T1.ext", "Ext", "T1"), "Ext");
+        assert_eq!(app_id_name("com.a.b", "com.me.x.T1", "com.me.x.T1.widget", "Widget", "T1"), "XC com me x widget");
+        assert_eq!(fewer(3), " Use main profile needs only one.");
+        assert_eq!(fewer(1), "");
+    }
+
     #[test]
     fn install_options_and_typed_app_ids() {
         let o = Options::of(&serde_json::json!({"remove_extensions": true, "icon": "x", "copy": "LiveContainer9"}),
                             &serde_json::json!({"increased_memory": false}));
         assert_eq!(o, Options { remove_extensions: true, increased_memory: false, icon: "x".into(), app_id: String::new(),
-                                copy: String::new() });
+                                copy: String::new(), main_profile: true });
         assert!(Options::of(&serde_json::Value::Null, &serde_json::Value::Null).increased_memory);
+        assert!(!Options::of(&serde_json::json!({"main_profile": false}), &serde_json::Value::Null).main_profile);
+        assert!(!Options::of(&serde_json::Value::Null, &serde_json::json!({"main_profile": false})).main_profile);
         assert_eq!(Options::of(&serde_json::json!({"copy": "LiveContainer3"}), &serde_json::Value::Null).copy, "LiveContainer3");
         assert_eq!(custom_identifier(" com.me.app ", "T1").unwrap(), "com.me.app.T1");
         assert_eq!(custom_identifier("com.me.app.T1", "T1").unwrap(), "com.me.app.T1");

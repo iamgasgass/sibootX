@@ -18,7 +18,9 @@ import socket
 import sys
 import threading
 import time
+import tempfile
 import unittest
+from unittest import mock
 import urllib.parse
 import urllib.request
 import zipfile
@@ -287,6 +289,34 @@ class Install(unittest.TestCase):
         self.assertTrue(any("PlugIns/W.appex/W" in n for n in out))
         self.assertIn(("add_capability", "com.example.emu.TEAM123456", "INCREASED_MEMORY_LIMIT"), fake.calls)
 
+    def test_use_main_profile_and_its_alternative(self):
+        # Use main profile (the default): one App ID; the widget signed with the app's profile, without the app's
+        # Increased Memory Limit.
+        prepared, fake, out = self.sign(self.APP_WITH_WIDGET + [("iTunesMetadata.plist", b"x", 0o644),
+                                                                ("SwiftSupport/libswiftCore.dylib", b"x", 0o644)])
+        self.assertEqual([c[1] for c in fake.calls if c[0] == "add_app_id"], ["com.example.emu.TEAM123456"])
+        self.assertEqual((prepared.ext_ids, prepared.extensions), ([], 1))
+        self.assertFalse([n for n in out if not n.startswith("Payload/")], "only Payload/ is signed and sent")
+        # An App ID for each extension: the widget's own App ID and profile, in the app's group.
+        prepared, fake, out = self.sign(self.APP_WITH_WIDGET, opts=install.Options(main_profile=False))
+        self.assertEqual([c[1] for c in fake.calls if c[0] == "add_app_id"],
+                         ["com.example.emu.TEAM123456", "com.example.emu.TEAM123456.Widget"])
+        self.assertEqual(prepared.ext_ids, ["com.example.emu.TEAM123456.Widget"])
+        self.assertIn(("assign_group", "com.example.emu.TEAM123456.Widget", "GRP-group.com.example.emu.TEAM123456"),
+                      fake.calls)
+        # Too few App IDs left for both: said, with what needs fewer.
+        nine = [portal.AppId(str(n), "com.x%d.TEAM123456" % n, "X", {}, 1900000000 + n) for n in range(9)]
+        with self.assertRaises(install.InstallError) as e:
+            self.sign(self.APP_WITH_WIDGET, app_ids=nine, opts=install.Options(main_profile=False))
+        self.assertIn("needs 2, 1 of 10", str(e.exception))
+        self.assertIn("Use main profile needs only one", str(e.exception))
+
+    def test_a_custom_app_id_is_not_named_after_the_app(self):
+        # BariStore's issue 22: an App ID typed is registered as Xcode names them, not with the app's name.
+        self.assertEqual(install.app_id_name("com.a.emu", "com.a.emu.T", "com.a.emu.T", "Emu", "T"), "Emu")
+        self.assertEqual(install.app_id_name("com.a.emu", "com.a.emu2.T", "com.a.emu2.T", "Emu", "T"), "Emu")
+        self.assertEqual(install.app_id_name("com.a.emu", "com.me.x.T", "com.me.x.T.W", "W", "T"), "XC com me x W")
+
     def test_an_icon_of_the_users(self):
         from sibootx import icons, png
         picture = png.encode(64, 64, bytes([200, 30, 60]) * 64 * 64)
@@ -325,7 +355,7 @@ class Install(unittest.TestCase):
         e = install.Installed(bundle_id="a.b.T", options={"remove_extensions": True, "icon": "x.png"})
         back = install.Installed(**json.loads(json.dumps(e.json())))
         self.assertEqual(back.options.json(), {"remove_extensions": True, "increased_memory": True, "icon": "x.png",
-                                               "app_id": "", "copy": ""})
+                                               "app_id": "", "copy": "", "main_profile": True})
         old = install.Installed(bundle_id="a.b.T")     # a record from before options: siboot X's defaults
         self.assertEqual((old.options.remove_extensions, old.options.increased_memory), (False, True))
         state.save_settings({"increased_memory": False})
@@ -617,7 +647,81 @@ class Sources(unittest.TestCase):
         sources.save_sources([{"url": "https://other", "name": "Other"}, {"url": sources.BUILT_IN, "name": "x"}])
         listed = sources.sources()
         self.assertEqual([s["url"] for s in listed], [sources.BUILT_IN, "https://other"])
-        self.assertEqual([s["name"] for s in sources.suggested(listed)], ["SideStore", "AltStore", "LiveContainer + SideStore"])
+        self.assertEqual([s["name"] for s in sources.suggested(listed)],
+                         ["SideStore", "AltStore", "LiveContainer + SideStore", "ARMSX2", "Nuvio", "Nuvio Enhanced", "Stremio"])
+
+    def test_one_source_under_another_spelling(self):
+        # BariStore 1.3.4: http or https, www., a trailing slash, GitHub's raw/blob/refs-heads forms are one file.
+        a = sources.address
+        self.assertEqual(a("https://www.Example.com/apps.json/"), a("http://example.com/apps.json"))
+        self.assertEqual(a("https://github.com/Luqmanfadlli/NuvioMobile-Enhanced/raw/refs/heads/enhanced/store.json"),
+                         a("https://raw.githubusercontent.com/luqmanfadlli/nuviomobile-enhanced/enhanced/store.json"))
+        self.assertEqual(a("https://github.com/o/r/blob/main/s.json?raw=true"), a("https://raw.githubusercontent.com/o/r/main/s.json"))
+        self.assertNotEqual(a("https://example.com/a.json"), a("https://example.com/b.json"))
+        listed = [{"url": "https://example.com/x.json", "name": "X", "also": ["https://mirror.example/x.json"]}]
+        self.assertEqual(sources.listed_as(listed, "http://www.example.com/x.json/")["name"], "X")
+        self.assertEqual(sources.listed_as(listed, "https://mirror.example/x.json")["name"], "X")
+        self.assertIsNone(sources.listed_as(listed, "https://example.com/y.json"))
+        sources.save_sources([{"url": "https://raw.githubusercontent.com/NuvioMedia/NuvioMobile/cmp-rewrite/store.json",
+                               "name": "Mine"}])
+        self.assertNotIn("Nuvio", [s["name"] for s in sources.suggested(sources.sources())])
+
+    def test_two_addresses_of_one_identifier_are_one_source(self):
+        doc = lambda name: {"name": name, "identifier": "com.example.source", "apps": [
+            {"bundleIdentifier": "com.example.app", "name": name + " App",
+             "versions": [{"version": "1", "downloadURL": "https://example.com/%s.ipa" % name}]}]}
+        sources.save_sources([{"url": "https://one.example/s.json", "name": "One"},
+                              {"url": "https://two.example/s.json", "name": "Two"}])
+        answers = {"https://one.example/s.json": doc("One"), "https://two.example/s.json": doc("Two")}
+
+        class R:
+            def __init__(self, d):
+                self.d, self.ok, self.status = d, d is not None, 200 if d else 404
+
+            def json(self):
+                return self.d
+
+            def read(self):
+                return b""
+
+        with mock.patch.object(sources, "get", lambda c, url, accept: R(answers.get(url))):
+            catalog, listed = sources.refresh()
+        self.assertEqual([s["url"] for s in listed], [sources.BUILT_IN, "https://one.example/s.json"])
+        self.assertEqual(listed[1]["also"], ["https://two.example/s.json"])
+        self.assertIsNotNone(sources.listed_as(sources.sources(), "https://two.example/s.json"))
+        app = next(a for a in catalog if a["key"] == "com.example.app")
+        self.assertEqual(len(app["versions"]), 1)
+
+    def test_an_issue_hides_what_is_private(self):
+        from sibootx import doctor
+        words = ["me@example.com", "Dev"]
+        self.assertEqual(doctor.redact("Dev of me@example.com, Developer", words), "[hidden] of [hidden], Developer")
+        log = "siboot X log\n--- last log lines ---\n" + "".join("line %d by me@example.com\n" % n for n in range(2000))
+        with mock.patch.object(doctor, "report", lambda app, checks: log):
+            url, whole, cut = doctor.issue(None, "bug", "", "It broke  badly", True, words=words)
+            self.assertTrue(url.startswith("https://github.com/iamgasgass/sibootX/issues/new?title=%5BBug%5D%20It%20broke%20badly"))
+            self.assertTrue(len(url) <= doctor.URL_LIMIT and cut)
+            self.assertIn("line%201999", url)
+            self.assertNotIn("me@example.com", whole)
+            url, _, cut = doctor.issue(None, "idea", "More", "Please", True, words=words)
+            self.assertIn("labels=enhancement", url)
+            self.assertFalse(cut or "line" in url)
+
+    def test_a_whole_zip(self):
+        d = tempfile.mkdtemp()
+        whole = os.path.join(d, "w.ipa")
+        with zipfile.ZipFile(whole, "w") as z:
+            z.writestr("Payload/A.app/Info.plist", b"x" * 1000)
+        self.assertTrue(catalog.whole_zip(whole))
+        data = open(whole, "rb").read()
+        cut = os.path.join(d, "c.ipa")
+        with open(cut, "wb") as f:
+            f.write(data[:len(data) // 2])
+        self.assertFalse(catalog.whole_zip(cut))
+        page = os.path.join(d, "p.ipa")
+        with open(page, "wb") as f:
+            f.write(b"<html>not found</html>")
+        self.assertFalse(catalog.whole_zip(page))
 
 
 # ---------------------------------------------------------------- the page
@@ -1614,7 +1718,7 @@ class Enterprise(unittest.TestCase):
     def test_refused(self):
         from sibootx import enterprise
         other, _, _ = identity()
-        cases = [("wrong", enterprise_profile(self.cert), "doesn't open"),
+        cases = [("wrong", enterprise_profile(self.cert), "Wrong password"),
                  ("secret", enterprise_profile(other.leaf), "wasn't made for this certificate"),
                  ("secret", enterprise_profile(self.cert, ExpirationDate=datetime.datetime(2020, 1, 1)), "expired"),
                  ("secret", enterprise_profile(self.cert, ProvisionsAllDevices=False, ProvisionedDevices=["other"]),
@@ -1868,3 +1972,64 @@ class Switching(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AppIdLabels(unittest.TestCase):
+    """My Apps › App IDs (BariStore's): which app each App ID is for."""
+
+    def test_labels(self):
+        from sibootx.apple import portal
+        ids = [portal.AppId(**{"id": "", "identifier": i, "name": n, "features": {}, "expires": 0})
+               for i, n in (("com.a.app.T", "App"), ("com.a.app.T.Widget", "Widget"), ("com.old.thing.T", "Old Thing"),
+                            ("com.old.thing.T.Share", "Share"), ("com.gone.T", "Gone"), ("com.gone.T.Ext", "Gone Ext"))]
+        apps = [("com.a.app.T", "App"), ("com.old.thing.T", "Delta")]
+        entries = [install.Installed(bundle_id="com.old.thing.T", original_id="com.delta")]
+        got = [(x["title"], x["note"], x["app"]) for x in app_mod.label_app_ids(ids, apps, entries)]
+        self.assertEqual(got, [("App", "", "App"), ("App", "extension", "App"),
+                               ("Old Thing", "used by Delta", "Delta"),
+                               ("Delta", "created under the Old Thing App ID", "Delta"),
+                               ("Gone", "", ""), ("Gone Ext", "under Gone", "")])
+
+
+class MainProfileRefused(unittest.TestCase):
+    """BariStore 1.3.4: iOS refuses an app whose extensions are on its profile; the user picks another way."""
+
+    def run_with(self, pick, error="iOS wouldn't install the app (ApplicationVerificationFailed)", ent=None):
+        a = app_mod.App()
+        asked, signed = [], []
+        a.choose = lambda title, message, options: asked.append(options) or (
+            next((o for o in options if o.startswith(pick)), None) if pick else None)
+        tries = [install.InstallError(error)]
+
+        def fake_install(session, prepared, status):
+            if tries:
+                raise tries.pop()
+        old = install.install
+        install.install = fake_install
+        try:
+            prepared = install.Prepared(name="Emu", extensions=2)
+
+            def again(o):
+                signed.append(o.json())
+                return install.Prepared(name="Emu", extensions=0 if o.remove_extensions else 2)
+            return a.install_or_ask(None, prepared, install.Options(), ent, again), asked, signed
+        finally:
+            install.install = old
+
+    def test_an_app_id_for_each_extension(self):
+        (prepared, opts), asked, signed = self.run_with("An App ID")
+        self.assertEqual(asked, [["An App ID for each extension (2 more)", "Install without extensions", "Cancel"]])
+        self.assertFalse(opts.main_profile)
+        self.assertFalse(signed[0]["main_profile"])
+
+    def test_without_extensions(self):
+        (prepared, opts), _, signed = self.run_with("Install without")
+        self.assertTrue(opts.remove_extensions)
+
+    def test_cancel_and_other_refusals_stand(self):
+        with self.assertRaises(install.InstallError):
+            self.run_with(None)
+        with self.assertRaises(install.InstallError):
+            self.run_with("An App ID", error="A free Apple Account can have 3 apps at once.")
+        with self.assertRaises(install.InstallError):
+            self.run_with("An App ID", ent=object())

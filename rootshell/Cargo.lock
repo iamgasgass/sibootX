@@ -524,6 +524,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "des"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ffdd80ce8ce993de27e9f063a444a4d53ce8e8db4c1f00cc03af5ad5a9867a1e"
+dependencies = [
+ "cipher 0.4.4",
+]
+
+[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1570,13 +1579,14 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "sibootx"
-version = "1.4.1"
+version = "1.5.0"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm 0.10.3",
  "base64 0.22.1",
  "cbc",
  "chacha20poly1305 0.10.1",
+ "des",
  "ed25519-dalek 2.2.0",
  "flate2",
  "futures-util",

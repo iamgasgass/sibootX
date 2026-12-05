@@ -332,7 +332,7 @@ class Handler(BaseHTTPRequestHandler):
                 except OSError:
                     piece = b""
                 if not piece:
-                    failure = "The upload stopped before the end."
+                    failure = "Sending stopped before the end."
                     break
                 try:
                     f.write(piece)
@@ -689,6 +689,10 @@ def action(app, r, web):
             # The report to share (BariStore's Options › Log); Run checks also tries the network, the tunnel and
             # a sign-in through the anisette server, which takes a moment.
             return {"ok": True, "message": app.report(a == "checks")}
+        if a == "report":
+            out = app.report_issue("bug" if _s(r, "kind") == "bug" else "idea", _s(r, "title"), _s(r, "text"),
+                             r.get("logs") is True)
+            return dict(out, ok=True)
         if a == "open_shortcuts":
             return {"ok": app.open_app("shortcuts://")}
         if a == "quit":

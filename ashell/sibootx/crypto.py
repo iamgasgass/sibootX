@@ -35,6 +35,20 @@ def aes_cbc(key, iv, data, encrypt):
     return op.update(data) + op.finalize()
 
 
+def des3_cbc_decrypt(key, iv, data):
+    """Triple DES (a 24- or 16-byte key) in CBC, without padding: what older
+    .p12 files lock their key with. In newer `cryptography` it lives in its
+    `decrepit` module; a 16-byte key is given as the 24 bytes it stands for."""
+    if len(key) == 16:
+        key += key[:8]
+    try:
+        from cryptography.hazmat.decrepit.ciphers.algorithms import TripleDES
+    except ImportError:
+        TripleDES = algorithms.TripleDES
+    d = Cipher(TripleDES(key), modes.CBC(iv), backend=BACKEND).decryptor()
+    return d.update(data) + d.finalize()
+
+
 def pkcs7_pad(data, block=16):
     n = block - len(data) % block
     return data + bytes((n,)) * n

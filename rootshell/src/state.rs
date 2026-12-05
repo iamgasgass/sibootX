@@ -51,7 +51,7 @@ pub fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
 /// scripts picked per app. The same file and keys as siboot X's other
 /// builds, so a switch file carries them.
 pub fn defaults() -> serde_json::Value {
-    serde_json::json!({"theme": "system", "oled": false, "increased_memory": true, "remove_extensions": false,
+    serde_json::json!({"theme": "system", "oled": false, "increased_memory": true, "remove_extensions": false, "main_profile": true,
                        "anisette": "", "anisette_servers": [], "jit_scripts": {}})
 }
 

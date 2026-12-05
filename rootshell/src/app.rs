@@ -174,6 +174,8 @@ struct Inner {
     certs: Option<Vec<portal::CertSummary>>,
     targets: Option<Vec<Json>>,
     app_ids: Option<Vec<Json>>,
+    /// A free team's App IDs: {free, left, max}.
+    app_ids_info: Option<Json>,
     jit_apps: Option<Vec<Json>>,
     /// Whether the connected iPhone has TXM (JIT memory made by the debugger).
     jit_txm: bool,
@@ -304,6 +306,7 @@ impl App {
             "certs": i.certs,
             "targets": i.targets,
             "app_ids": i.app_ids,
+            "app_ids_info": i.app_ids_info,
             "jit_apps": i.jit_apps,
             "jit_txm": i.jit_txm,
             "sources": i.sources,
@@ -595,6 +598,54 @@ impl App {
         let _ = std::fs::remove_file(&prepared.ipa);
         result.map_err(|e| if e.starts_with("the connection") { format!("{}{}.", e[..1].to_uppercase(), &e[1..]) }
                            else { install::explain(&e) })
+    }
+
+    /// `install_prepared`, and when iOS refuses an app whose extensions are
+    /// signed with its profile (Use main profile) for what that can cause,
+    /// the choice BariStore 1.3.4 gives: an App ID for each extension, or
+    /// the app without them, signed again from `path` and installed. What
+    /// was installed, with the options it was signed with.
+    async fn install_or_ask(&self, signer: &mut Signer, path: &std::path::Path, build: Option<Build>,
+                            mut prepared: install::Prepared, mut opts: install::Options,
+                            progress: &dyn Fn(&str, u32))
+                            -> Result<(install::Prepared, install::Options, Arc<Session>), String> {
+        loop {
+            match self.install_prepared(&prepared, progress).await {
+                Ok(session) => return Ok((prepared, opts, session)),
+                Err(why) => {
+                    let enterprise = matches!(signer, Signer::Enterprise(_));
+                    let Some(again) = self.main_profile_refused(&why, &opts, &prepared, enterprise).await else {
+                        return Err(why);
+                    };
+                    opts = again;
+                    prepared = self.sign_with(signer, path, build, &opts).await.map_err(|e| sign_failure(&e).0)?;
+                }
+            }
+        }
+    }
+
+    /// How to install an app iOS refused with its extensions on its profile:
+    /// the options to sign it again with, or None (the refusal stands).
+    async fn main_profile_refused(&self, why: &str, opts: &install::Options, prepared: &install::Prepared,
+                                  enterprise: bool) -> Option<install::Options> {
+        if enterprise || !opts.main_profile || prepared.extensions == 0 || opts.remove_extensions
+            || !refused_for_signing(why) {
+            return None;
+        }
+        logf!("install: iOS refused {} with its extensions on the main profile: {why}", prepared.name);
+        let each = format!("An App ID for each extension ({} more)", prepared.extensions);
+        let without = "Install without extensions".to_string();
+        let message = format!("iOS refused {} with its extensions on the main profile ({why}).", prepared.name);
+        let pick = self.choose("Main profile refused", &message, vec![each.clone(), without.clone(), "Cancel".into()]).await?;
+        let mut o = opts.clone();
+        if pick == each {
+            o.main_profile = false;
+        } else if pick == without {
+            o.remove_extensions = true;
+        } else {
+            return None;
+        }
+        Some(o)
     }
 
     /// The device for a tool: a pairing is needed already.
@@ -1134,8 +1185,8 @@ impl App {
         // 7 · Install.
         self.set_step("install", StepState::Active);
         let app = self.clone();
-        let session = self.install_prepared(&prepared, &move |stage, pct| {
-            let what = if stage == "Uploading" { "Uploading" } else { "Installing" };
+        let (prepared, opts, session) = self.install_or_ask(&mut signer, &ipa, known, prepared, opts, &move |stage, pct| {
+            let what = if stage == "Sending" { "Sending" } else { "Installing" };
             app.progress(format!("{what} {pct}%"), pct);
         }).await.map_err(fail)?;
         self.set_step("install", StepState::Done);
@@ -1196,12 +1247,15 @@ impl App {
             expires: prepared.expires, installed_at: install::now(),
             jit_requests: prepared.requests.clone(), jit_read: true,
             source_url: field("url"), origin: field("origin"), store_key: field("key"), options: opts.clone(),
+            ext_ids: prepared.ext_ids.clone(),
         });
         {
             let mut i = lock(&self.inner);
             i.apps = None;
             i.targets = None;
             i.jit_apps = None;
+            // New App IDs, maybe: My Apps › App IDs reads them again.
+            i.app_ids = None;
         }
         self.set_step("finish", StepState::Done);
         if let Some(r) = &release {
@@ -1322,14 +1376,17 @@ impl App {
                                 moved.push(entry.name.clone());
                             }
                         }
-                        match self.sign_with(&mut signer, &path, Build::from_key(&entry.build), &opts).await {
+                        let build = Build::from_key(&entry.build);
+                        match self.sign_with(&mut signer, &path, build, &opts).await {
                             Ok(prepared) => {
                                 let app = self.clone();
-                                self.install_prepared(&prepared, &move |stage, pct| {
+                                self.install_or_ask(&mut signer, &path, build, prepared, opts, &move |stage, pct| {
                                     app.progress(format!("{stage} {pct}%"), pct);
-                                }).await.map(|now| {
+                                }).await.map(|(prepared, opts, now)| {
                                     session = now;
                                     let name = entry.name.clone();
+                                    let mut entry = entry;
+                                    keep_choice(&mut entry.options, &opts);
                                     resigned(entry, &prepared, signer.team());
                                     name
                                 })
@@ -1384,7 +1441,11 @@ impl App {
         let mut kept = install::installed();
         kept.retain(|e| e.bundle_id != bundle_id);
         install::save(&kept);
-        lock(&self.inner).apps = None;
+        {
+            let mut i = lock(&self.inner);
+            i.apps = None;
+            i.app_ids = None;
+        }
         Ok("Deleted.".into())
     }
 
@@ -1558,14 +1619,32 @@ impl App {
     }
 
     /// Tools › Entitlements: the team's App IDs.
+    /// The team's App IDs, for Tools › Entitlements and My Apps › App IDs
+    /// (BariStore's): each labelled with the app that holds it (the iPhone's
+    /// apps when My Apps has read them, else siboot X's own list), and how
+    /// many a free team has left (`app_ids_info`).
     pub async fn load_app_ids(&self) -> Result<String, String> {
         let apple = self.apple().await?;
         let team = self.team(&apple).await?;
         self.status("Reading the App IDs");
         let ids = portal::Portal { gs: &apple.0, account: &apple.1 }.app_ids(&team.id).await.map_err(|e| e.to_string())?;
-        let list: Vec<Json> = ids.iter().map(|a| json!({"id": a.id, "identifier": a.identifier, "name": a.name,
-                                                        "expires": a.expires})).collect();
-        lock(&self.inner).app_ids = Some(list);
+        let entries = install::installed();
+        let read = lock(&self.inner).apps.clone();
+        let apps: Vec<(String, String)> = match read {
+            Some(list) if !list.is_empty() => list.iter().filter_map(|a| {
+                let name = a["name"].as_str().filter(|n| !n.is_empty())?;
+                Some((a["bundle_id"].as_str()?.to_string(), name.to_string()))
+            }).collect(),
+            _ => entries.iter().map(|e| (e.bundle_id.clone(), e.name.clone())).collect(),
+        };
+        let labels = label_app_ids(&ids, &apps, &entries);
+        let list: Vec<Json> = ids.iter().zip(labels).map(|(a, (title, note, app))| json!({"id": a.id,
+            "identifier": a.identifier, "name": a.name, "expires": a.expires, "title": title, "note": note,
+            "app": app})).collect();
+        let mut i = lock(&self.inner);
+        i.app_ids = Some(list);
+        i.app_ids_info = Some(json!({"free": team.free, "max": portal::FREE_APP_IDS,
+                                     "left": portal::FREE_APP_IDS.saturating_sub(ids.len())}));
         Ok(String::new())
     }
 
@@ -1697,10 +1776,10 @@ impl App {
             return Err("Paste the source's full https:// link.".into());
         }
         let mut list = sources::sources();
-        if list.iter().any(|s| s.url == url) {
-            return Err("You already have that source.".into());
+        if let Some(have) = sources::listed_as(&list, url) {
+            return Err(format!("You have this source already: {}.", have.name));
         }
-        list.push(sources::Source { url: url.into(), name: catalog::host_of(url), error: String::new() });
+        list.push(sources::Source { url: url.into(), name: catalog::host_of(url), ..Default::default() });
         sources::save_sources(&list);
         lock(&self.inner).sources = sources::sources();
         self.refresh_catalog();
@@ -1788,7 +1867,7 @@ impl App {
         let Some(patch) = patch.as_object() else { return Ok(()) };
         let mut i = lock(&self.inner);
         let mut o = i.options.as_object().cloned().unwrap_or_default();
-        for k in ["remove_extensions", "increased_memory"] {
+        for k in ["remove_extensions", "increased_memory", "main_profile"] {
             if let Some(v) = patch.get(k).filter(|v| v.is_boolean()) {
                 o.insert(k.into(), v.clone());
             }
@@ -1844,10 +1923,14 @@ impl App {
         let moved = matches!(&signer, Signer::Enterprise(ent) if e.team != ent.team);
         let mut opts = e.options.clone();
         opts.app_id = if moved { String::new() } else { e.bundle_id.clone() };
-        let prepared = self.sign_with(&mut signer, &path, Build::from_key(&e.build), &opts).await
+        let build = Build::from_key(&e.build);
+        let prepared = self.sign_with(&mut signer, &path, build, &opts).await
             .map_err(|err| sign_failure(&err).0)?;
         let app = self.clone();
-        self.install_prepared(&prepared, &move |stage, pct| app.progress(format!("{stage} {pct}%"), pct)).await?;
+        let (prepared, opts, _) = self.install_or_ask(&mut signer, &path, build, prepared, opts,
+            &move |stage, pct| app.progress(format!("{stage} {pct}%"), pct)).await?;
+        let mut e = e;
+        keep_choice(&mut e.options, &opts);
         let (name, memory_wanted) = (e.name.clone(), e.options.increased_memory);
         resigned(e, &prepared, signer.team());
         if self.load_apps().await.is_err() {
@@ -2240,6 +2323,21 @@ impl Signer {
 /// Keeps what signing `entry` again gave: its certificate, its end, and
 /// (with an enterprise certificate, whose profile can give it another) its
 /// identifier and team, in place of the record it had.
+/// What iOS refuses an app for when its extensions' signing is at fault.
+const SIGNING_WORDS: [&str; 8] = ["verif", "entitlement", "identifier", "profile", "signature", "plugin", "extension", "appex"];
+
+fn refused_for_signing(why: &str) -> bool {
+    let why = why.to_lowercase();
+    SIGNING_WORDS.iter().any(|w| why.contains(w))
+}
+
+/// The choice made when iOS refused the main profile, kept for the app's
+/// next signings.
+fn keep_choice(kept: &mut install::Options, used: &install::Options) {
+    kept.main_profile = used.main_profile;
+    kept.remove_extensions = used.remove_extensions;
+}
+
 fn resigned(mut entry: Installed, prepared: &install::Prepared, team: &str) {
     let old = entry.bundle_id.clone();
     entry.cert_serial = prepared.cert_serial.clone();
@@ -2248,6 +2346,7 @@ fn resigned(mut entry: Installed, prepared: &install::Prepared, team: &str) {
     entry.team = team.to_string();
     entry.jit_requests = prepared.requests.clone();
     entry.jit_read = true;
+    entry.ext_ids = prepared.ext_ids.clone();
     let mut list = install::installed();
     list.retain(|e| e.bundle_id != old && e.bundle_id != entry.bundle_id);
     list.push(entry);
@@ -2424,10 +2523,13 @@ impl App {
         let moved = matches!(&*signer, Signer::Enterprise(ent) if e.team != ent.team);
         let mut opts = e.options.clone();
         opts.app_id = if moved { String::new() } else { e.bundle_id.clone() };
-        let prepared = self.sign_with(signer, &dest, Build::from_key(&e.build), &opts).await
+        let build = Build::from_key(&e.build);
+        let prepared = self.sign_with(signer, &dest, build, &opts).await
             .map_err(|err| sign_failure(&err).0)?;
         let app = self.clone();
-        self.install_prepared(&prepared, &move |stage, pct| app.progress(format!("{stage} {pct}%"), pct)).await?;
+        let (prepared, opts, _) = self.install_or_ask(signer, &dest, build, prepared, opts,
+            &move |stage, pct| app.progress(format!("{stage} {pct}%"), pct)).await?;
+        keep_choice(&mut e.options, &opts);
         e.ipa = dest.to_string_lossy().into_owned();
         e.version = if prepared.version.is_empty() { v.version.clone() } else { prepared.version.clone() };
         e.source_url = v.url.clone();
@@ -2800,6 +2902,25 @@ mod tests {
 
     /// The page's poll gets the catalog only when it doesn't have this one.
     #[test]
+    fn app_ids_say_which_app_holds_them() {
+        let id = |identifier: &str, name: &str| portal::AppId { id: String::new(), identifier: identifier.into(),
+            name: name.into(), features: Default::default(), expires: 0 };
+        let ids = [id("com.a.app.T", "App"), id("com.a.app.T.Widget", "Widget"), id("com.old.thing.T", "Old Thing"),
+                   id("com.old.thing.T.Share", "Share"), id("com.gone.T", "Gone"), id("com.gone.T.Ext", "Gone Ext")];
+        let apps = [("com.a.app.T".to_string(), "App".to_string()), ("com.old.thing.T".to_string(), "Delta".to_string())];
+        let entries = [install::Installed { bundle_id: "com.old.thing.T".into(), original_id: "com.delta".into(),
+                                            ..Default::default() }];
+        let l = label_app_ids(&ids, &apps, &entries);
+        let t = |n: usize| (l[n].0.as_str(), l[n].1.as_str(), l[n].2.as_str());
+        assert_eq!(t(0), ("App", "", "App"));
+        assert_eq!(t(1), ("App", "extension", "App"));
+        assert_eq!(t(2), ("Old Thing", "used by Delta", "Delta"));
+        assert_eq!(t(3), ("Delta", "created under the Old Thing App ID", "Delta"));
+        assert_eq!(t(4), ("Gone", "", ""));
+        assert_eq!(t(5), ("Gone Ext", "under Gone", ""));
+    }
+
+    #[test]
     fn the_catalog_is_sent_once_per_change() {
         let app = App::new();
         lock(&app.inner).catalog = vec![listed("com.delta", &[("a", "", "1.6")])];
@@ -2865,4 +2986,41 @@ mod tests {
         assert!(sign_failure("something else").1.is_none());
         assert_eq!(livecontainer_certificate_url(&[0xFB, 0xFF], "a b"), "livecontainer://certificate?cert=%2B%2F8%3D&password=a%20b");
     }
+}
+
+/// What My Apps › App IDs says about each App ID, (title, note, app),
+/// BariStore's way: an app installed under the App ID of another (a reused
+/// one) is named as the App ID, "used by" the app; its extensions' App IDs,
+/// made under that App ID, are named as the app, "created under" the App ID.
+/// A free App ID under another says which. `apps`: (bundle id, name) of the
+/// apps on the iPhone.
+fn label_app_ids(ids: &[portal::AppId], apps: &[(String, String)], entries: &[install::Installed])
+    -> Vec<(String, String, String)>
+{
+    let holder = |i: &str| apps.iter().filter(|(b, _)| i == b || i.starts_with(&format!("{b}.")))
+        .max_by_key(|(b, _)| b.len());
+    let app_id_name = |i: &str| ids.iter().find(|a| a.identifier == i).map(|a| a.name.clone());
+    let reused = |b: &str, app_name: &str| match entries.iter().find(|e| e.bundle_id == b) {
+        Some(e) => !e.original_id.is_empty() && !b.starts_with(&e.original_id),
+        None => app_id_name(b).is_some_and(|n| n.to_lowercase() != portal::clean_name(app_name).to_lowercase()),
+    };
+    ids.iter().map(|a| match holder(&a.identifier) {
+        Some((b, n)) if *b == a.identifier => if reused(b, n) {
+            (a.name.clone(), format!("used by {n}"), n.clone())
+        } else {
+            (n.clone(), String::new(), n.clone())
+        },
+        Some((b, n)) => {
+            let note = match reused(b, n).then(|| app_id_name(b)).flatten() {
+                Some(parent) => format!("created under the {parent} App ID"),
+                None => "extension".into(),
+            };
+            (n.clone(), note, n.clone())
+        }
+        None => {
+            let parent = ids.iter().filter(|p| a.identifier.starts_with(&format!("{}.", p.identifier)))
+                .max_by_key(|p| p.identifier.len());
+            (a.name.clone(), parent.map(|p| format!("under {}", p.name)).unwrap_or_default(), String::new())
+        }
+    }).collect()
 }

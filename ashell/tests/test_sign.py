@@ -297,9 +297,46 @@ class P12(unittest.TestCase):
         self.assertEqual(p12.open_p12(data, "secret")[0], cert_der)
         with self.assertRaises(p12.P12Error):
             p12.open_p12(data, "wrong")
+        with self.assertRaisesRegex(p12.P12Error, "Wrong password"):
+            p12.open_p12(data, "wrong")
         with self.assertRaises(p12.P12Error):
             p12.open_p12(b"not a p12", "x")
+        # The older encryption, as Keychain Access, OpenSSL 1.x and certificate sellers (Kravasign: 1.3.3 refused
+        # it) write it: SHA-1 key derivation, the certificates in RC2, the key in Triple DES; and the other
+        # pkcs-12PbeIds, PBES2 with Triple DES, and an empty password.
+        for name, password, extra in (("rc2-40", "secret", ["-certpbe", "PBE-SHA1-RC2-40", "-keypbe", "PBE-SHA1-3DES",
+                                                             "-macalg", "sha1"]),
+                                      ("rc2-128", "secret", ["-certpbe", "PBE-SHA1-RC2-128", "-keypbe", "PBE-SHA1-2DES"]),
+                                      ("pbes2-3des", "secret", ["-certpbe", "DES-EDE3-CBC", "-keypbe", "DES-EDE3-CBC"]),
+                                      ("empty", "", ["-certpbe", "PBE-SHA1-RC2-40", "-keypbe", "PBE-SHA1-3DES"])):
+            out = os.path.join(d, name + ".p12")
+            r = subprocess.run(["openssl", "pkcs12", "-export", "-legacy", "-inkey", key, "-in", cert, "-passout",
+                                "pass:" + password, "-out", out, *extra], capture_output=True, text=True)
+            if r.returncode:
+                self.skipTest("this OpenSSL cannot write %s: %s" % (name, r.stderr.strip()[:100]))
+            with open(out, "rb") as f:
+                data = f.read()
+            c, back = p12.open_p12(data, password)
+            self.assertEqual(c, cert_der, name)
+            self.assertEqual(back.private_numbers(), k.private_numbers(), name)
+            with self.assertRaisesRegex(p12.P12Error, "Wrong password", msg=name):
+                p12.open_p12(data, "wrong")
         helpers.rmtree(d)
+
+    def test_rc2_vectors(self):
+        """RFC 2268's test vectors: (key, effective bits, plaintext, ciphertext)."""
+        for key, bits, plain, sealed in (
+                ("0000000000000000", 63, "0000000000000000", "ebb773f993278eff"),
+                ("ffffffffffffffff", 64, "ffffffffffffffff", "278b27e42e2f0d49"),
+                ("3000000000000000", 64, "1000000000000001", "30649edf9be7d2c2"),
+                ("88", 64, "0000000000000000", "61a8a244adacccf0"),
+                ("88bca90e90875a", 64, "0000000000000000", "6ccf4308974c267f"),
+                ("88bca90e90875a7f0f79c384627bafb2", 64, "0000000000000000", "1a807d272bbe5db1"),
+                ("88bca90e90875a7f0f79c384627bafb2", 128, "0000000000000000", "2269552ab0f85ca6"),
+                ("88bca90e90875a7f0f79c384627bafb216f80a6f85920584c42fceb0be255daf1e", 129, "0000000000000000",
+                 "5b78d3a43dfff1f1")):
+            got = p12.rc2_decrypt_block(p12._rc2_key(bytes.fromhex(key), bits), bytes.fromhex(sealed))
+            self.assertEqual(got.hex(), plain)
 
 
 class Der(unittest.TestCase):

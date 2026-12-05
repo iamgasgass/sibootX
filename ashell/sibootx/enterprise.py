@@ -86,7 +86,7 @@ def save(p12_data, password, profile, udid):
     try:
         cert, key = p12.open_p12(p12_data, password)
     except p12.P12Error as e:
-        raise EnterpriseError("The .p12 doesn't open with that password (%s)." % e)
+        raise EnterpriseError(str(e))
     try:
         ent = Enterprise(cert, key, profile)
     except (ValueError, bundle.BundleError) as e:

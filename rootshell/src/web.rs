@@ -645,6 +645,17 @@ async fn action(app: &App, r: &Value) -> Value {
         "log" | "checks" => json!({"ok": true, "message": crate::doctor::report(a == "checks").await}),
         // iSH's /dev/clipboard is the iPhone's pasteboard.
         "copy" => json!({"ok": copy(&s(r, "text"))}),
+        "report" => match crate::doctor::report_issue(s(r, "kind") == "bug", &s(r, "title"), &s(r, "text"),
+                                                       r["logs"] == json!(true)).await {
+            Ok((url, whole, cut)) => {
+                // iSH has no way to open GitHub itself: the page's link does, on a tap.
+                let copied = cut && copy(&whole);
+                json!({"ok": true, "opened": false, "url": url, "whole": whole, "cut": cut, "copied": copied,
+                       "message": if cut { "The report was too long for GitHub's link: it's copied, paste it there." }
+                                  else { "Open GitHub to check your report and submit it." }})
+            }
+            Err(e) => json!({"ok": false, "message": e}),
+        },
         "delete_download" => reply(crate::catalog::delete_kept(&s(r, "file"))),
         "devmode_show" | "devmode_on" => {
             let on = a == "devmode_on";
@@ -710,7 +721,7 @@ async fn upload(stream: &mut TcpStream, app: &App, first: &[u8], length: usize) 
     drop(file);
     if !saved || received < length {
         let _ = std::fs::remove_file(&part);
-        return fail(if saved { "The upload stopped before the end." } else { "Couldn't save the file (is the iPhone full?)." });
+        return fail(if saved { "Sending stopped before the end." } else { "Couldn't save the file (is the iPhone full?)." });
     }
     if !crate::catalog::is_zip(&part) {
         let _ = std::fs::remove_file(&part);

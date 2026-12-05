@@ -72,16 +72,20 @@ class Options:
     the app's own; app_id, an App ID the user typed or picked to reuse (with
     the team), "" for siboot X's own; copy, "LiveContainer2" or
     "LiveContainer3" made from LiveContainer as LiveContainer makes them, ""
-    for the app as it is."""
+    for the app as it is; main_profile, the extensions signed with the app's
+    App ID and profile, as SideStore's "Keep App Extensions (Use Main
+    Profile)" and BariStore 1.3.4 sign them (one App ID for the whole app,
+    siboot X's way since its start), else an App ID and profile for each."""
 
-    def __init__(self, remove_extensions=False, increased_memory=True, icon="", app_id="", copy=""):
+    def __init__(self, remove_extensions=False, increased_memory=True, icon="", app_id="", copy="", main_profile=True):
         self.remove_extensions, self.increased_memory, self.icon = remove_extensions, increased_memory, icon
         self.app_id = app_id
         self.copy = copy if copy in LIVECONTAINER_COPIES else ""
+        self.main_profile = main_profile
 
     def json(self):
         return {"remove_extensions": self.remove_extensions, "increased_memory": self.increased_memory,
-                "icon": self.icon, "app_id": self.app_id, "copy": self.copy}
+                "icon": self.icon, "app_id": self.app_id, "copy": self.copy, "main_profile": self.main_profile}
 
     @classmethod
     def of(cls, d, defaults=None):
@@ -93,7 +97,7 @@ class Options:
             base[k] if isinstance(base.get(k), bool) else default
         text = lambda k: d.get(k) if isinstance(d.get(k), str) else ""
         return cls(flag("remove_extensions", False), flag("increased_memory", True), text("icon"), text("app_id"),
-                   text("copy"))
+                   text("copy"), flag("main_profile", True))
 
     @classmethod
     def defaults(cls):
@@ -202,7 +206,7 @@ class Prepared:
 
     def __init__(self, **kw):
         self.increased_memory, self.special, self.requests = True, None, []
-        self.watch_apps = []
+        self.watch_apps, self.ext_ids, self.extensions = [], [], 0
         self.__dict__.update(kw)
         self.requests = sorted(self.requests)
 
@@ -217,6 +221,25 @@ def extension_identifier(ext, main_old, main_new):
     if ext.startswith(main_old + "."):
         return "%s.%s" % (main_new, ext[len(main_old) + 1:])
     return "%s.%s" % (main_new, ext.rsplit(".", 1)[-1] or "extension")
+
+
+def app_id_name(original, main_identifier, identifier, name, team):
+    """The name the App ID `identifier` of a bundle called `name` is
+    registered with, for an app first `original` installed as
+    `main_identifier` (BariStore 1.3.4): the bundle's name under the app's
+    own identifier, else the identifier as Xcode names its App IDs ("XC com
+    example app"): an app under a custom or random identifier is not named to
+    Apple (BariStore's issue 22: a custom App ID still sent the app's name)."""
+    plain = lambda i: ".".join(p for p in i.split(".") if p != team)
+    base, own = plain(main_identifier), plain(original)
+    if base == own or (base.startswith(own) and base[len(own):].isdigit()):
+        return name
+    return "XC " + plain(identifier).replace(".", " ")
+
+
+def fewer(own):
+    """What makes an app need fewer App IDs, said when Apple has too few."""
+    return " Use main profile needs only one." if len(own) > 1 else ""
 
 
 INTERMEDIATES = ("AppleWWDRCAG3.cer", "AppleWWDRCAG4.cer", "AppleWWDRCAG5.cer", "AppleWWDRCAG6.cer",
@@ -301,6 +324,8 @@ def sign(ctx, sh, ipa_path, build, record, opts=None):
     bundles = ipa.bundles()
     if ipa.watch_apps:
         log("install: %s's Apple Watch app left out (%s)" % (main.name, ", ".join(ipa.watch_apps)))
+    if ipa.left_out:
+        log("install: %d file(s) outside Payload/ left out" % ipa.left_out)
     if ipa.leftovers:
         log("install: %d file(s) macOS added to the IPA left out (__MACOSX, ._ files)" % ipa.leftovers)
     special = special_of(main, bundles)
@@ -315,26 +340,42 @@ def sign(ctx, sh, ipa_path, build, record, opts=None):
     else:
         memory = PREFERRED
     main_new = custom_identifier(opts.app_id, team) if opts.app_id else new_identifier(main.id, team)
+    apps = [b for b in bundles if b.kind != bundle.FRAMEWORK]
+    ids = {b.dir: main_new if b.dir == main.dir else extension_identifier(b.id, main.id, main_new) for b in apps}
+    # Use main profile (the default): the app alone gets an App ID and a profile; else each extension too.
+    own = [b for b in apps if b.dir == main.dir or not opts.main_profile]
 
-    # The App ID: the team's, or a new one.
-    app_id = next((a for a in sh.app_ids if a.identifier == main_new), None)
-    if app_id is None:
-        if ctx.team.free and len(sh.app_ids) >= portal_mod.FREE_APP_IDS:
-            nxt = min((a.expires for a in sh.app_ids if a.expires > 0), default=None)
-            raise InstallError("This Apple Account has used all %d App IDs for this week.%s" % (
-                portal_mod.FREE_APP_IDS, " Another frees up on %s." % date(nxt) if nxt else ""))
-        ctx.status("Registering an App ID for %s" % main.name)
-        try:
-            app_id = ctx.portal.add_app_id(team, main_new, main.name)
-        except portal_mod.PortalError as e:
-            if e.code in (9120, 9401) or "maximum" in e.message.lower():
-                raise InstallError("Apple has no App ID left for %s this week (%s). Wait for one to expire."
-                                   % (main.name, e))
-            raise InstallError("Apple refused the App ID %s (%s)." % (main_new, e))
-        log("install: new App ID %s" % app_id.identifier)
-        sh.app_ids.append(app_id)
+    # The App IDs: the team's, new ones only for what is missing.
+    known = lambda i: next((a for a in sh.app_ids if a.identifier == i), None)
+    missing = [b for b in own if known(ids[b.dir]) is None]
+    left = max(portal_mod.FREE_APP_IDS - len(sh.app_ids), 0) if ctx.team.free else 1 << 30
+    if len(missing) > left:
+        nxt = min((a.expires for a in sh.app_ids if a.expires > 0), default=None)
+        when = " Another frees up on %s." % date(nxt) if nxt else ""
+        if left == 0:
+            raise InstallError("This Apple Account has used all %d App IDs for this week.%s%s" % (
+                portal_mod.FREE_APP_IDS, when, fewer(own)))
+        raise InstallError("Not enough App IDs: this app needs %d, %d of %d are left this week.%s%s" % (
+            len(missing), left, portal_mod.FREE_APP_IDS, when, fewer(own)))
+    app_ids = {}
+    for b in own:
+        found = known(ids[b.dir])
+        if found is None:
+            ctx.status("Registering an App ID for %s" % b.name)
+            try:
+                found = ctx.portal.add_app_id(team, ids[b.dir], app_id_name(main.id, main_new, ids[b.dir], b.name,
+                                                                            team))
+            except portal_mod.PortalError as e:
+                if e.code in (9120, 9401) or "maximum" in e.message.lower():
+                    raise InstallError("Apple has no App ID left for %s this week (%s). Wait for one to expire.%s"
+                                       % (b.name, e, fewer(own)))
+                raise InstallError("Apple refused the App ID %s (%s)." % (ids[b.dir], e))
+            log("install: new App ID %s" % found.identifier)
+            sh.app_ids.append(found)
+        app_ids[b.dir] = found
+    app_id = app_ids[main.dir]
 
-    # Increased Memory Limit, then the app group, then the profile.
+    # Increased Memory Limit (the app's), then the app group, then the profiles.
     if memory != OFF:
         ctx.status("Turning on Increased Memory Limit")
         try:
@@ -353,35 +394,50 @@ def sign(ctx, sh, ipa_path, build, record, opts=None):
             group_id = ctx.portal.group_id(team, group)
             if group_id:
                 grouped = ctx.portal.assign_group(team, app_id, group_id)
+                for b in own[1:]:
+                    try:
+                        ctx.portal.assign_group(team, app_ids[b.dir], group_id)
+                    except portal_mod.PortalError as e:
+                        log("install: app group for %s: %s" % (b.name, e))
             else:
                 log("install: the team refuses app groups")
         except portal_mod.PortalError as e:
             log("install: app group %s: %s" % (group, e))
-    ctx.status("Getting the profile for %s" % main.name)
-    try:
-        profile = ctx.portal.profile(team, app_id)
-    except portal_mod.PortalError as e:
-        raise InstallError("Apple wouldn't issue a provisioning profile for %s (%s)." % (main.name, e))
-    p = bundle.profile_plist(profile)
-    expires = _unix(p.get("ExpirationDate"))
-    entitlements = p.get("Entitlements")
-    if not isinstance(entitlements, dict):
-        raise InstallError("Apple's provisioning profile has no entitlements")
-    entitlements = dict(entitlements)
-    increased_memory = entitlements.get(INCREASED_MEMORY_ENTITLEMENT) is True
-    entitlements["application-identifier"] = "%s.%s" % (team, main_new)
-    entitlements["com.apple.developer.team-identifier"] = team
-    if special in (SIDESTORE_LC, LIVECONTAINER):
-        entitlements["keychain-access-groups"] = ["%s.com.kdt.livecontainer.shared" % team] + [
-            "%s.com.kdt.livecontainer.shared.%d" % (team, n) for n in range(1, 128)]
+    profiles = {}
+    expires = 0
+    for b in own:
+        ctx.status("Getting the profile for %s" % b.name)
+        try:
+            profile = ctx.portal.profile(team, app_ids[b.dir])
+        except portal_mod.PortalError as e:
+            raise InstallError("Apple wouldn't issue a provisioning profile for %s (%s)." % (b.name, e))
+        p = bundle.profile_plist(profile)
+        until = _unix(p.get("ExpirationDate"))
+        expires = min(expires, until) if expires and until else expires or until
+        entitlements = p.get("Entitlements")
+        if not isinstance(entitlements, dict):
+            raise InstallError("Apple's provisioning profile has no entitlements")
+        profiles[b.dir] = (profile, entitlements, ids[b.dir])
+    increased_memory = profiles[main.dir][1].get(INCREASED_MEMORY_ENTITLEMENT) is True
+    if len(own) < len(apps):
+        log("install: %d extension(s) signed with the profile of %s" % (len(apps) - len(own), main_new))
+    elif len(own) > 1:
+        log("install: %d extension(s) signed with App IDs of their own" % (len(own) - 1))
 
-    # Every app and extension bundle: the app's profile and entitlements.
+    # Every app and extension bundle: its profile (the app's, with Use main profile) and entitlements.
     planned = {}
-    for b in bundles:
-        if b.kind == bundle.FRAMEWORK:
-            continue
-        new_id = main_new if b.dir == main.dir else extension_identifier(b.id, main.id, main_new)
-        planned[b.dir] = bundle.Signing(new_id, profile, dict(entitlements))
+    for b in apps:
+        profile, entitlements, signed_as = profiles.get(b.dir) or profiles[main.dir]
+        entitlements = dict(entitlements)
+        if b.dir != main.dir:
+            # Increased Memory Limit is the app's (BariStore 1.3.4).
+            entitlements.pop(INCREASED_MEMORY_ENTITLEMENT, None)
+        entitlements["application-identifier"] = "%s.%s" % (team, signed_as)
+        entitlements["com.apple.developer.team-identifier"] = team
+        if special in (SIDESTORE_LC, LIVECONTAINER):
+            entitlements["keychain-access-groups"] = ["%s.com.kdt.livecontainer.shared" % team] + [
+                "%s.com.kdt.livecontainer.shared.%d" % (team, n) for n in range(1, 128)]
+        planned[b.dir] = bundle.Signing(ids[b.dir], profile, entitlements)
 
     # What AltServer gives AltStore-family apps.
     cert = sh.cert
@@ -436,7 +492,9 @@ def sign(ctx, sh, ipa_path, build, record, opts=None):
                     increased_memory=increased_memory, special=special,
                     info=dict(main.info), executable="%s/%s" % (main.dir, main.executable),
                     sidestore_executable="%s/%s" % (framework.dir, framework.executable) if framework else None,
-                    requests=packing.requests, watch_apps=list(ipa.watch_apps))
+                    requests=packing.requests, watch_apps=list(ipa.watch_apps),
+                    ext_ids=[ids[b.dir] for b in own if b.dir != main.dir],
+                    extensions=len(apps) - 1)
 
 
 def signed_path():
@@ -482,6 +540,10 @@ class Installed:
         r = kw.get("jit_requests")
         self.jit_requests = sorted(x for x in r if isinstance(x, str)) if isinstance(r, list) else []
         self.jit_read = kw.get("jit_read") is True
+        # Its extensions' own App IDs, when it was signed without Use main profile (their profiles are
+        # refreshed with the app's).
+        x = kw.get("ext_ids")
+        self.ext_ids = [i for i in x if isinstance(i, str)] if isinstance(x, list) else []
         # The install options it was signed with (Options), applied again at every signing.
         o = kw.get("options")
         self.options = o if isinstance(o, Options) else Options.of(o)
@@ -490,6 +552,7 @@ class Installed:
         d = {k: getattr(self, k) for k in FIELDS}
         d["options"] = self.options.json()
         d["jit_requests"], d["jit_read"] = self.jit_requests, self.jit_read
+        d["ext_ids"] = self.ext_ids
         return d
 
 
@@ -523,23 +586,29 @@ def now():
 
 def refresh_profile(ctx, session, sh, entry):
     """The quick refresh AltStore and SideStore do: an app signed with the
-    certificate siboot X still signs with only needs a new profile for its App
-    ID, which misagent installs; nothing is signed or uploaded. The profile's
-    expiry; InstallError says why it needs signing again."""
+    certificate siboot X still signs with only needs new profiles for its App
+    IDs (the app's, and its extensions' when they have their own), which
+    misagent installs; nothing is signed or sent. The soonest expiry;
+    InstallError says why it needs signing again."""
     if entry.cert_serial != sh.cert.serial:
         raise InstallError("it's signed with another certificate")
-    app_id = next((a for a in sh.app_ids if a.identifier == entry.bundle_id), None)
-    if app_id is None:
-        raise InstallError("its App ID expired")
-    try:
-        profile = ctx.portal.profile(ctx.team.id, app_id)
-    except portal_mod.PortalError as e:
-        raise InstallError(str(e))
-    p = bundle.profile_plist(profile)
-    if not any(c == sh.cert.der for c in p.get("DeveloperCertificates") or []):
-        raise InstallError("the new profile doesn't list its certificate")
-    try:
-        services.install_profile(session, profile)
-    except services.ServiceError as e:
-        raise InstallError(str(e))
-    return _unix(p.get("ExpirationDate"))
+    expires = 0
+    for identifier in [entry.bundle_id] + entry.ext_ids:
+        app_id = next((a for a in sh.app_ids if a.identifier == identifier), None)
+        if app_id is None:
+            raise InstallError("its App ID %s expired" % identifier if identifier != entry.bundle_id
+                               else "its App ID expired")
+        try:
+            profile = ctx.portal.profile(ctx.team.id, app_id)
+        except portal_mod.PortalError as e:
+            raise InstallError(str(e))
+        p = bundle.profile_plist(profile)
+        if not any(c == sh.cert.der for c in p.get("DeveloperCertificates") or []):
+            raise InstallError("the new profile doesn't list its certificate")
+        try:
+            services.install_profile(session, profile)
+        except services.ServiceError as e:
+            raise InstallError(str(e))
+        until = _unix(p.get("ExpirationDate"))
+        expires = min(expires, until) if expires and until else expires or until
+    return expires

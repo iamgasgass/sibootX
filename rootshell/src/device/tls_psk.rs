@@ -567,7 +567,7 @@ mod speed {
                 keys.seal_into(CT_DATA, &data, &mut out);
             }
             let seal = started.elapsed().as_secs_f64();
-            let mut opener = Keys::new(suite, &mac, &key);
+            let opener = Keys::new(suite, &mac, &key);
             let started = std::time::Instant::now();
             for _ in 0..128 {
                 let _ = opener.suite.mac(&opener.mac, &[&data[..16384]]);

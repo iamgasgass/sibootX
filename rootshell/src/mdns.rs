@@ -273,18 +273,28 @@ fn ifconfig_inets(text: &str) -> Vec<(String, [u8; 4])> {
     found
 }
 
-/// The IPv4 addresses `ifconfig` output names, en0's (Wi-Fi) first.
-pub fn ifconfig_addresses(text: &str) -> Vec<[u8; 4]> {
-    let found = ifconfig_inets(text);
-    let wifi = found.iter().filter(|(i, _)| i == "en0");
-    let other = found.iter().filter(|(i, _)| i != "en0");
-    wifi.chain(other).map(|(_, a)| *a).collect()
+/// Whether an interface is Wi-Fi (or Ethernet through an adapter): any `en`
+/// interface. Wi-Fi is usually en0, but not always: interface names are
+/// not API, and a user's iPhone14,5 had its Wi-Fi address on en2 and none on
+/// en0 (BariStore 1.3.4; Apple's forums report the same since iOS 16).
+fn is_lan(iface: &str) -> bool {
+    iface.strip_prefix("en").is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
 }
 
-/// Whether `ifconfig` output shows Wi-Fi joined: en0, the Wi-Fi interface
-/// on iPhone and iPad, has an IPv4 address only then.
+/// The IPv4 addresses `ifconfig` output names, the Wi-Fi's (en0, then any
+/// other `en`) first.
+pub fn ifconfig_addresses(text: &str) -> Vec<[u8; 4]> {
+    let found = ifconfig_inets(text);
+    let rank = |i: &str| if i == "en0" { 0 } else if is_lan(i) { 1 } else { 2 };
+    let mut ordered: Vec<&(String, [u8; 4])> = found.iter().collect();
+    ordered.sort_by_key(|(i, _)| rank(i));
+    ordered.into_iter().map(|(_, a)| *a).collect()
+}
+
+/// Whether `ifconfig` output shows Wi-Fi joined: an `en` interface has an
+/// IPv4 address only then.
 pub fn wifi_joined(text: &str) -> bool {
-    ifconfig_inets(text).iter().any(|(i, _)| i == "en0")
+    ifconfig_inets(text).iter().any(|(i, _)| is_lan(i))
 }
 
 /// This device's own addresses for the A record, and where they came from.
@@ -599,6 +609,18 @@ mod tests {
                     \tinet6 fe80::1%en0 prefixlen 64 secured scopeid 0xb\n\tstatus: inactive\n";
         assert!(!wifi_joined(text));
         assert_eq!(ifconfig_addresses(text), vec![[10, 142, 7, 9]]);
+    }
+
+    /// A user's iPhone14,5: Wi-Fi on en2, nothing on en0 (BariStore 1.3.4).
+    #[test]
+    fn wifi_on_en2() {
+        let text = "en0: flags=8822<BROADCAST,SMART,SIMPLEX,MULTICAST> mtu 1500\n\tether 1a:2b:3c:4d:5e:6f\n\
+                    en2: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n\
+                    \tinet 192.168.1.7 netmask 0xffffff00 broadcast 192.168.1.255\n\
+                    pdp_ip0: flags=8011<UP,POINTOPOINT,MULTICAST> mtu 1500\n\tinet 10.120.4.9 --> 10.120.4.9 netmask 0xff000000\n";
+        assert!(wifi_joined(text));
+        assert_eq!(ifconfig_addresses(text), vec![[192, 168, 1, 7], [10, 120, 4, 9]]);
+        assert!(!is_lan("bridge100") && !is_lan("en") && is_lan("en12"));
     }
 
     #[cfg(not(any(target_arch = "wasm32", feature = "ish")))]

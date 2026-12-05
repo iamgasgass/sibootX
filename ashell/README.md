@@ -233,6 +233,39 @@ uses, and LiveContainer2/3 copies from it).
   is never sent back to the page, and the log never holds an email, a password,
   a code or the page's key.
 
+## What's new in 2.6.0
+
+BariStore 1.3.4's changes, in siboot X's page:
+
+- **My Apps › App IDs.** A second tab beside My apps lists your team's App IDs, soonest to expire first:
+  each named after the app that holds it (an extension shows its name under it), "Not on this iPhone"
+  when no app holds it any more, the day it frees up, and how many of the 10 a free Apple ID has left
+  this week. Reload and Capabilities are under it.
+- **Use main profile** (Install options and Settings › Install options, on by default): the extensions
+  are signed with the app's App ID and profile, so an app takes one App ID. Turned off, each extension
+  gets an App ID and a profile of its own. If iOS refuses an app for its extensions' signing, siboot X
+  asks: an App ID for each extension, install without extensions, or cancel; the choice is kept for
+  the app's refreshes and updates. Increased Memory Limit is now asked for the app only, never for its
+  extensions.
+- **Too few App IDs** says how many the app needs and how many are left, and that Use main profile
+  needs only one. A custom App ID is registered under its identifier ("XC com example app"), not the
+  app's name.
+- **Only Payload/ is signed and sent:** iTunesMetadata, SwiftSupport and other files beside it are left
+  out of the signed IPA (the log says how many).
+- **Sources:** ARMSX2, Nuvio, Nuvio Enhanced and Stremio are suggested. The same source under another
+  address (http/https, www., a trailing slash, GitHub's raw, blob and refs/heads forms, or one
+  identifier) is one source: adding it again says "You have this source already". Tapping a source
+  shows its apps only; an app a source names otherwise shows that name. A source that doesn't answer
+  keeps only its own versions from the cache.
+- **Downloads are checked whole:** an IPA must end as a whole zip does (its directory inside the file),
+  so an error page or a download cut short is refused.
+- **Older .p12 files open:** SHA-1 with Triple DES or RC2, as Keychain Access, OpenSSL 1.x and
+  certificate sellers write them, and PBES2 with Triple DES; no password, too. A wrong password says so.
+- **Wi-Fi on any `en` interface,** not only en0 (an iPhone14,5 had its Wi-Fi on en2).
+- **Settings › Help:** Report a problem and Request or suggestion open a new GitHub issue on siboot X's
+  repository, with the log if you want it; your Apple ID, names and the iPhone's name are left out.
+- "Uploading" is now "Sending".
+
 ## How it runs in a-Shell
 
 a-Shell runs WebAssembly (`wasm`, `wasm3`, `wasmkit`) with no sockets, so the
@@ -359,6 +392,11 @@ cd ashell && python3 -c "import sys; sys.path.insert(0, '.'); from sibootx impor
 ```
 
 ## What's been tested
+
+- **siboot X 2.6.0** (5 December 2026): BariStore 1.3.4's changes (the same as iSH 1.5.0). Off an
+  iPhone: 196 tests, all passing, among them the older .p12 encryptions written by OpenSSL, RC2's
+  vectors, Wi-Fi on en2, sources under several addresses, whole-zip downloads, the main profile refused
+  and its two ways out, and the GitHub issue. Not yet run on an iPhone.
 
 - **siboot X 2.5.1** (5 December 2026): JIT for LiveContainer's apps.
   LiveContainer 3.8 first makes the legacy call with nothing to prepare;

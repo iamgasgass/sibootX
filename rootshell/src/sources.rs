@@ -12,10 +12,17 @@ use std::time::Duration;
 
 use crate::{http, logf, rt, state};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Source {
     pub url: String,
     pub name: String,
+    /// The identifier its document gives: one identifier is one source
+    /// (BariStore 1.3.4, as AltStore adds a source once by it).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub identifier: String,
+    /// Its other addresses, found to be the same source.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also: Vec<String>,
     /// Why this run's last fetch failed, for the page. Never read back from
     /// sources.json: an error saved by an earlier run showed as soon as the
     /// page opened, before the new fetch had even started (owner, 1.1.0).
@@ -32,7 +39,57 @@ pub const SUGGESTED: &[(&str, &str)] = &[
     ("https://apps.sidestore.io", "SideStore"),
     ("https://apps.altstore.io", "AltStore"),
     ("https://github.com/LiveContainer/LiveContainer/releases/download/1.0/apps_ss_lc.json", "LiveContainer + SideStore"),
+    // BariStore 1.3.4: the addresses their READMEs and site give.
+    ("https://ios.armsx2.net/apps.json", "ARMSX2"),
+    ("https://raw.githubusercontent.com/NuvioMedia/NuvioMobile/cmp-rewrite/store.json", "Nuvio"),
+    ("https://github.com/luqmanfadlli/NuvioMobile-Enhanced/raw/refs/heads/enhanced/store.json", "Nuvio Enhanced"),
+    // Stremio's own source is for AltStore PAL (Apple's encrypted marketplace
+    // packages, which can't be signed); this one serves Stremio's own IPA.
+    ("https://gorlev.github.io/stremio-altstore/stremio-ios.json", "Stremio"),
 ];
+
+/// A source's address as compared (BariStore 1.3.4): the same file under
+/// another spelling (http or https, www., a trailing slash, the letters of a
+/// host or of a GitHub owner and repository, GitHub's raw, blob and
+/// refs/heads forms of one file) is the same source.
+pub fn address(url: &str) -> String {
+    let u = url.trim();
+    let rest = u.split_once("://").map_or(u, |(_, r)| r);
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let mut host = host.to_lowercase();
+    if let Some(h) = host.strip_prefix("www.") {
+        host = h.to_string();
+    }
+    let (path, mut query) = path.split_once('?').map_or((path, String::new()), |(p, q)| (p, q.to_string()));
+    let mut parts: Vec<String> = path.split('/').filter(|p| !p.is_empty()).map(str::to_string).collect();
+    if host == "github.com" && parts.len() > 3 && (parts[2] == "raw" || parts[2] == "blob") {
+        host = "raw.githubusercontent.com".into();
+        parts.remove(2);
+        if query == "raw=true" {
+            query.clear();
+        }
+    }
+    if host == "raw.githubusercontent.com" && parts.len() > 2 {
+        parts[0] = parts[0].to_lowercase();
+        parts[1] = parts[1].to_lowercase();
+        if parts.len() > 3 && parts[2] == "refs" && parts[3] == "heads" {
+            parts.drain(2..4);
+        }
+    }
+    let mut out = format!("{host}/{}", parts.join("/"));
+    if !query.is_empty() {
+        out.push('?');
+        out.push_str(&query);
+    }
+    out
+}
+
+/// The source of `list` that `url` is (its address, or one found to be the
+/// same source: `also`).
+pub fn listed_as<'a>(list: &'a [Source], url: &str) -> Option<&'a Source> {
+    let a = address(url);
+    list.iter().find(|s| address(&s.url) == a || s.also.iter().any(|u| address(u) == a))
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Version {
@@ -49,6 +106,10 @@ pub struct Version {
     pub min_os: String,
     pub notes: String,
     pub warning: String,
+    /// The name this source gives the app, when it's another (Nuvio Enhanced
+    /// has Nuvio's bundle identifier).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub app_name: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -73,15 +134,19 @@ pub struct App {
 pub fn sources() -> Vec<Source> {
     let saved: Vec<Source> = std::fs::read(state::path("sources.json")).ok()
         .and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    let mut list = vec![Source { url: BUILT_IN.into(), name: "iLoader X".into(), error: String::new() }];
-    list.extend(saved.into_iter().filter(|s| s.url != BUILT_IN));
+    let mut list = vec![Source { url: BUILT_IN.into(), name: "iLoader X".into(), ..Default::default() }];
+    for s in saved {
+        if listed_as(&list, &s.url).is_none() {
+            list.push(s);
+        }
+    }
     list
 }
 
 /// The suggested sources the user's list doesn't have.
 pub fn suggested(list: &[Source]) -> Vec<Source> {
-    SUGGESTED.iter().filter(|(u, _)| !list.iter().any(|s| s.url == *u))
-        .map(|(u, n)| Source { url: u.to_string(), name: n.to_string(), error: String::new() }).collect()
+    SUGGESTED.iter().filter(|(u, _)| listed_as(list, u).is_none())
+        .map(|(u, n)| Source { url: u.to_string(), name: n.to_string(), ..Default::default() }).collect()
 }
 
 pub fn save_sources(list: &[Source]) {
@@ -164,6 +229,7 @@ pub fn parse_source(doc: &Json, source: &Source) -> (String, Vec<App>) {
         warning: if channel.is_empty() { String::new() } else {
             format!("A beta track ({channel}): pre-release builds may be unstable.")
         },
+        app_name: String::new(),
     };
     let mut apps = Vec::new();
     for a in doc.get("apps").and_then(Json::as_array).into_iter().flatten() {
@@ -186,6 +252,7 @@ pub fn parse_source(doc: &Json, source: &Source) -> (String, Vec<App>) {
                 version: text(a, "version"), date: text(a, "versionDate"), url: text(a, "downloadURL"),
                 size: a.get("size").and_then(Json::as_u64).unwrap_or(0), sha256: String::new(),
                 min_os: text(a, "minOSVersion"), notes: text(a, "versionDescription"), warning: String::new(),
+                app_name: String::new(),
             });
         }
         for (track, v) in tracks.iter().filter(|(t, _)| t != "stable") {
@@ -230,24 +297,46 @@ pub async fn refresh() -> (Vec<App>, Vec<Source>) {
     let results = futures_util::future::join_all(fetches).await;
     let cached = cached_catalog();
     let mut merged: BTreeMap<String, App> = BTreeMap::new();
+    let mut kept: Vec<Source> = Vec::new();
     for (i, (source, doc)) in results.into_iter().enumerate() {
         let apps = match doc {
             Ok(doc) => {
                 let (name, apps) = parse_source(&doc, &source);
                 list[i].name = name;
+                list[i].identifier = text(&doc, "identifier");
                 list[i].error.clear();
                 apps
             }
             Err(e) => {
                 list[i].error = e;
-                cached.iter().filter(|a| a.versions.iter().any(|v| v.source_url == source.url)).cloned().collect()
+                // Its own versions only: another source's cached ones would keep that source's newer ones out.
+                cached.iter().filter(|a| a.versions.iter().any(|v| v.source_url == source.url)).map(|a| {
+                    let mut a = a.clone();
+                    a.versions.retain(|v| v.source_url == source.url);
+                    a
+                }).collect()
             }
         };
+        // One identifier is one source: a second address of it is kept as the first's (`also`), not listed.
+        let s = list[i].clone();
+        if !s.identifier.is_empty() && s.url != BUILT_IN {
+            if let Some(same) = kept.iter_mut().find(|k| k.identifier == s.identifier) {
+                logf!("sources: {} is {} ({}): left out", s.url, same.url, s.identifier);
+                same.also.push(s.url.clone());
+                same.also.extend(s.also.iter().cloned());
+                continue;
+            }
+        }
+        kept.push(s);
         for app in apps {
             match merged.get_mut(&app.key) {
                 Some(existing) => {
-                    for v in app.versions {
+                    for mut v in app.versions {
                         if !existing.versions.iter().any(|x| x.source_url == v.source_url && x.channel == v.channel) {
+                            let name = if v.app_name.is_empty() { app.name.clone() } else { std::mem::take(&mut v.app_name) };
+                            if !name.is_empty() && name != existing.name {
+                                v.app_name = name;
+                            }
                             existing.versions.push(v);
                         }
                     }
@@ -271,8 +360,8 @@ pub async fn refresh() -> (Vec<App>, Vec<Source>) {
     if let Ok(b) = serde_json::to_vec(&catalog) {
         let _ = std::fs::write(state::path("catalog.json"), b);
     }
-    save_sources(&list);
-    (catalog, list)
+    save_sources(&kept);
+    (catalog, kept)
 }
 
 pub fn cached_catalog() -> Vec<App> {
@@ -283,6 +372,22 @@ pub fn cached_catalog() -> Vec<App> {
 mod tests {
     use super::*;
 
+    /// BariStore 1.3.4: one file under another spelling is one source.
+    #[test]
+    fn one_source_under_another_spelling() {
+        assert_eq!(address("https://www.Example.com/apps.json/"), address("http://example.com/apps.json"));
+        assert_eq!(address("https://github.com/Luqmanfadlli/NuvioMobile-Enhanced/raw/refs/heads/enhanced/store.json"),
+                   address("https://raw.githubusercontent.com/luqmanfadlli/nuviomobile-enhanced/enhanced/store.json"));
+        assert_eq!(address("https://github.com/o/r/blob/main/s.json?raw=true"), address("https://raw.githubusercontent.com/o/r/main/s.json"));
+        assert_ne!(address("https://example.com/a.json"), address("https://example.com/b.json"));
+        let list = vec![Source { url: "https://example.com/x.json".into(), name: "X".into(),
+                                 also: vec!["https://mirror.example/x.json".into()], ..Default::default() }];
+        assert_eq!(listed_as(&list, "http://www.example.com/x.json/").unwrap().name, "X");
+        assert!(listed_as(&list, "https://mirror.example/x.json").is_some());
+        assert!(listed_as(&list, "https://example.com/y.json").is_none());
+        assert_eq!(suggested(&list).len(), SUGGESTED.len());
+    }
+
     #[test]
     fn parses_versions_and_legacy() {
         let doc: Json = serde_json::json!({"name": "Demo", "apps": [
@@ -290,7 +395,7 @@ mod tests {
             {"name": "B", "bundleIdentifier": "c.d", "version": "1", "downloadURL": "https://x/b.ipa"},
             {"name": "C", "bundleIdentifier": ""}
         ]});
-        let src = Source { url: "https://s".into(), name: "S".into(), error: String::new() };
+        let src = Source { url: "https://s".into(), name: "S".into(), ..Default::default() };
         let (name, apps) = parse_source(&doc, &src);
         assert_eq!(name, "Demo");
         assert_eq!(apps.len(), 2);
@@ -309,7 +414,7 @@ mod tests {
                 {"track": "empty", "releases": []}]},
             {"name": "T", "bundleIdentifier": "t", "releaseChannels": [
                 {"track": "stable", "releases": [{"version": "1", "downloadURL": "https://x/t.ipa"}]}]}]});
-        let src = Source { url: "https://s".into(), name: "S".into(), error: String::new() };
+        let src = Source { url: "https://s".into(), name: "S".into(), ..Default::default() };
         let (_, apps) = parse_source(&doc, &src);
         let channels: Vec<(&str, &str)> = apps[0].versions.iter().map(|v| (v.channel.as_str(), v.version.as_str())).collect();
         assert_eq!(channels, [("", "0.6.4"), ("nightly", "0.7.0-2"), ("alpha", "0.7.0-1")]);
@@ -327,7 +432,7 @@ mod tests {
             {"name": "C", "bundleIdentifier": "c", "downloadURL": "https://x/c.ipa", "category": "Games",
              "screenshotURLs": ["https://s/old.png", "file:///etc/passwd"]}
         ]});
-        let src = Source { url: "https://s".into(), name: "S".into(), error: String::new() };
+        let src = Source { url: "https://s".into(), name: "S".into(), ..Default::default() };
         let (_, apps) = parse_source(&doc, &src);
         assert_eq!(apps[0].screenshots, ["https://s/1.png", "https://s/2.png"]);
         assert_eq!(apps[1].screenshots, ["https://s/phone.png", "https://s/pad.png"]);

@@ -158,6 +158,9 @@ a { color: var(--accent); text-decoration: none; }
 .field.picker { padding-left: 10px; }
 .field:disabled { opacity: .5; }
 .input { font-size: 17px; outline: none; -webkit-appearance: none; appearance: none; }
+a.btn { text-decoration: none; color: inherit; }
+.input.area { display: block; width: 100%; min-height: 110px; resize: vertical; font: inherit; margin-top: 8px; line-height: 1.35; }
+.card > .input { display: block; width: 100%; }
 .input::placeholder { color: var(--muted); }
 .input:focus { border-color: color-mix(in srgb, var(--accent) 55%, transparent); background: var(--hairline); }
 .appicon { width: 28px; height: 28px; border-radius: 7px; border: 1px solid var(--hairline); flex: none;
@@ -214,6 +217,11 @@ a { color: var(--accent); text-decoration: none; }
 .row .v { margin-left: auto; text-align: right; overflow-wrap: anywhere; min-width: 0; }
 .row input[type=checkbox] { width: 22px; height: 22px; accent-color: var(--blue); flex: none; margin: 0; }
 .row .text { display: flex; flex-direction: column; gap: 2px; }
+.row .text.end { align-items: flex-end; text-align: right; flex: none; }
+.row.picked { background: color-mix(in srgb, var(--accent) 8%, transparent); }
+button.text.plain { background: none; border: 0; padding: 0; margin: 0; color: inherit; font: inherit; text-align: left;
+  min-width: 0; cursor: pointer; }
+.mytabs { margin: 0 0 12px; }
 
 .badge { display: inline-block; margin-left: 8px; padding: 2px 7px; border-radius: 6px; font-size: 12px;
          font-weight: 600; color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); vertical-align: 1px; }
@@ -482,6 +490,7 @@ const ICONS = {
   list: 'M9 6.5h11M9 12h11M9 17.5h11M4.5 6.5h.01M4.5 12h.01M4.5 17.5h.01',
   sliders: 'M4 7h9M17 7h3M15 5v4M4 17h3M11 17h9M9 15v4M4 12h3M11 12h9M9 10v4',
   sun: 'M12 16.5a4.5 4.5 0 1 0 0-9 4.5 4.5 0 0 0 0 9zM12 2.5v2M12 19.5v2M4.6 4.6l1.4 1.4M18 18l1.4 1.4M2.5 12h2M19.5 12h2M4.6 19.4 6 18M18 6l1.4-1.4',
+  help: 'M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM9.6 9.5a2.5 2.5 0 1 1 3.4 2.3c-.6.3-1 .8-1 1.5v.7M12 16.9v.01',
   heart: 'M12 20s-7.5-4.6-7.5-10A4.3 4.3 0 0 1 12 7.4 4.3 4.3 0 0 1 19.5 10c0 5.4-7.5 10-7.5 10z',
 };
 
@@ -1131,7 +1140,7 @@ function render() {
   } else if (r === 'myapps') {
     fill('top', 'top', topBar);
     fill('header', J(myApps()), myAppsHeader);
-    fill('body', J([S.task, S.run.running, S.device.paired, S.apps, S.installed, S.catalog.length, S.updates, S.tracks, S.self_update, ui.appOpen, busy()]), myAppsBody);
+    fill('body', J([S.task, S.run.running, S.device.paired, S.apps, S.installed, S.catalog.length, S.updates, S.tracks, S.self_update, ui.appOpen, ui.myTab, S.app_ids, S.app_ids_info, S.account.email, busy()]), myAppsBody);
   } else if (r === 'tools') {
     fill('top', 'top', topBar);
     fill('title', 'title', () => h('h1', {class: 'page-title'}, 'Tools'));
@@ -1151,7 +1160,7 @@ function render() {
     fill('top', 'back', () => topBar('Tools', 'tools'));
     fill('header', tool.id, () => brand(tool.art, tool.title));
     fill('body', J([S.task, S.run.running, S.device, S.account, S[dataOf(tool.id)], S.installed, S.sources,
-                    S.suggested, S.catalog, S.updates, S.refreshing, ui.appId, [...ui.caps]]), TOOL_BODIES[tool.id]);
+                    S.suggested, S.catalog, S.updates, S.refreshing, ui.appId, ui.sourceShown, [...ui.caps]]), TOOL_BODIES[tool.id]);
   }
   const dirty = jobs.filter(([el, sig]) => el._sig !== sig);
   if (dirty.length) {
@@ -1177,6 +1186,7 @@ function autoload(r) {
   if (r === 'tools/pairing') load('targets', S.targets == null && d.paired);
   if (r === 'tools/certs') load('certs', S.certs == null && a.email);
   if (r === 'tools/entitlements') load('app_ids', S.app_ids == null && a.email);
+  if (r === 'myapps' && ui.myTab === 'ids' && !ui.loaded.ids) { ui.loaded.ids = true; if (S.app_ids == null && a.email) act('app_ids', null, true); }
 }
 
 function topBar(backLabel, backRoute) {
@@ -1451,7 +1461,8 @@ function advanced() {
 function installOptions() {
   const o = S.options || {}, b = buildOf(S.choice.build), running = S.run.running;
   const open = ui.options;
-  const changed = [o.remove_extensions && 'no extensions', o.increased_memory === false && 'no Increased Memory',
+  const changed = [o.remove_extensions && 'no extensions', !o.remove_extensions && o.main_profile === false && 'App ID per extension',
+                   o.increased_memory === false && 'no Increased Memory',
                    o.icon && 'own icon', o.app_id && 'App ID ' + o.app_id, o.copy].filter(Boolean);
   const head = h('button', {class: 'section-toggle', type: 'button', 'aria-expanded': open ? 'true' : 'false',
     onclick: () => { ui.options = !open; render(); }}, sectionTitle('sliders', 'Install options',
@@ -1463,6 +1474,9 @@ function installOptions() {
   const kids = [head, h('div', {class: 'rows'},
     toggleRow('remove_extensions', 'Remove extensions', 'Widgets and other extensions are left out.' + ext,
       o.remove_extensions, v => set({remove_extensions: v}), running),
+    !o.remove_extensions && toggleRow('main_profile', 'Use main profile', 'Extensions are signed with the app’s App ID ' +
+      'and profile: one App ID for the whole app. Off: an App ID for each extension.', o.main_profile !== false,
+      v => set({main_profile: v}), running),
     toggleRow('increased_memory', 'Increased Memory Limit', 'Asked of Apple for the app (stores that renew their own ' +
       'App ID never get it; Madeira always does).', o.increased_memory !== false, v => set({increased_memory: v}), running))];
   // The icon: a picture of the user's, or the app's own.
@@ -1605,7 +1619,49 @@ function trackPick(k) {
     }));
 }
 
+/** My Apps › My apps | App IDs (BariStore's My Apps › App IDs, in siboot X's look). */
 function myAppsBody() {
+  const signedIn = !!S.account.email;
+  if (!signedIn && ui.myTab === 'ids') ui.myTab = 'apps';
+  const seg = signedIn && h('div', {class: 'mytabs'}, segmented([['apps', 'My apps'], ['ids', 'App IDs']], ui.myTab || 'apps', v => {
+    ui.myTab = v;
+    if (v === 'ids' && S.app_ids == null && !busy()) act('app_ids', null, true);
+    render();
+  }));
+  return [seg, ...(ui.myTab === 'ids' ? appIdsBody() : myAppsList())];
+}
+
+/** The team's App IDs, soonest to expire first: the app each one is for (an extension's under its app; a reused
+ *  one "used by" the app), when it frees up, and how many a free team has left. Each app and each extension it
+ *  keeps needs one; a free Apple ID has 10, each freeing up 7 days after it was made. */
+function appIdsBody() {
+  const ids = S.app_ids, info = S.app_ids_info || {};
+  if (ids == null) {
+    return [taskBox('entitlements'), card(meta('Each app you install, and each extension it keeps, takes an App ID.'),
+      h('div', {class: 'btns'}, primary('Load App IDs', () => act('app_ids'), {icon: 'seal', disabled: busy()})))];
+  }
+  const rows = ids.slice().sort((a, b) => (a.expires || Infinity) - (b.expires || Infinity)).map(a => {
+    const e = a.expires ? expiry(a.expires) : null;
+    return h('div', {class: 'row', 'data-k': a.identifier},
+      h('div', {class: 'grow text'},
+        h('div', {class: 'strong ellipsis'}, a.title || a.name),
+        a.note && h('div', {class: 'meta ellipsis'}, h('span', {class: 'badge'}, a.note)),
+        h('div', {class: 'meta ellipsis'}, a.identifier)),
+      h('div', {class: 'text end'},
+        !a.app && h('div', {class: 'meta warning'}, 'Not on this iPhone'),
+        e && h('div', {class: 'meta'}, 'until ' + fmtDate(a.expires))));
+  });
+  return [
+    taskBox('entitlements'),
+    card(sectionTitle('seal', 'App IDs', info.free && h('span', {class: 'badge'}, info.left + ' of ' + info.max + ' left')),
+      rows.length ? h('div', {class: 'rows'}, rows) : meta('No App IDs yet.'),
+      meta('Each app and each of its extensions needs one.' + (info.free ? ' They free up 7 days after they were made.' : '')),
+      h('div', {class: 'btns'}, secondary('Reload', () => act('app_ids'), {disabled: busy()}),
+        secondary('Capabilities', () => go('tools/entitlements'), {icon: 'chevron'}))),
+  ];
+}
+
+function myAppsList() {
   const mine = myApps();
   const lasts = meta(S.account.free === false ? 'Apps on a paid team last a year.'
                                               : 'Apps on a free Apple ID last 7 days. Refresh starts them again.');
@@ -1651,7 +1707,7 @@ function myAppsBody() {
         meta('Its JIT-less mode signs apps with the certificate siboot X signs with.'),
         h('div', {class: 'btns'}, secondary('Give it the certificate', () => act('lc_certificate'), {small: true, icon: 'seal', disabled: busy()}))),
       trackPick(k),
-      meta([o.remove_extensions && 'Extensions removed', o.app_id && 'App ID ' + o.app_id, o.copy].filter(Boolean).join(' · ')));
+      meta([o.remove_extensions ? 'Extensions removed' : o.main_profile === false && 'App ID per extension', o.app_id && 'App ID ' + o.app_id, o.copy].filter(Boolean).join(' · ')));
   };
   return [
     taskBox('apps'),
@@ -1925,16 +1981,26 @@ function sourcesBody() {
     remoteIcon(a.icon), h('div', {class: 'grow text'}, h('div', {class: 'strong ellipsis'}, a.name),
       h('div', {class: 'meta ellipsis'}, a.subtitle || a.developer || (a.versions[0] ? a.versions[0].source : ''))),
     icon('chevron', 'muted'));
+  // A source tapped shows its apps only (BariStore 1.3.4); tapped again, every app.
+  const shown = S.sources.find(src => src.url === ui.sourceShown);
+  const fromShown = a => a.versions.some(v => v.source_url === shown.url);
+  const apps = shown ? S.catalog.filter(fromShown) : S.catalog;
+  const showSource = url => { ui.sourceShown = ui.sourceShown === url ? null : url; render(); };
   return [
     taskBox('install'),
     taskBox('apps'),
     updatesCard(),
-    card(sectionTitle('list', 'Apps', S.refreshing && spinner()),
-      S.catalog.length ? h('div', {class: 'rows'}, S.catalog.map(appRow))
-                       : meta(S.refreshing ? 'Loading sources…' : 'No apps yet.')),
+    card(sectionTitle('list', shown ? shown.name : 'Apps', [S.refreshing && spinner(),
+        shown && secondary('All apps', () => showSource(shown.url), {small: true})]),
+      apps.length ? h('div', {class: 'rows'}, apps.map(appRow))
+                  : meta(S.refreshing ? 'Loading sources…' : shown ? 'This source lists no app siboot X can install.' : 'No apps yet.')),
     card(sectionTitle('link', 'Sources'),
-      h('div', {class: 'rows'}, S.sources.map(src => h('div', {class: 'row', 'data-k': src.url},
-        h('div', {class: 'grow text'}, h('div', {class: 'strong'}, src.name), h('div', {class: 'meta break'}, src.url),
+      h('div', {class: 'rows'}, S.sources.map(src => h('div', {class: 'row' + (src.url === ui.sourceShown ? ' picked' : ''),
+          'data-k': src.url},
+        h('button', {class: 'grow text plain', type: 'button', onclick: () => showSource(src.url)},
+          h('div', {class: 'strong'}, src.name), h('div', {class: 'meta break'}, src.url),
+          h('div', {class: 'meta'}, (n => n === 1 ? '1 app' : n + ' apps')(S.catalog.filter(a =>
+            a.versions.some(v => v.source_url === src.url)).length)),
           src.error && h('div', {class: 'meta negative'}, src.error)),
         src.url !== BUILT_IN && secondary('Remove', () => act('remove_source', {url: src.url}), {small: true, danger: true})))),
       S.suggested.length > 0 && [h('div', {class: 'subhead'}, 'Suggested'), h('div', {class: 'rows'}, S.suggested.map(src =>
@@ -1976,6 +2042,7 @@ function sourceAppBody(key) {
       a.versions.length ? h('div', {class: 'rows'}, a.versions.map((v, i) => h('div', {class: 'row', 'data-k': v.url},
         h('div', {class: 'grow text'}, h('div', {class: 'strong'}, v.version + (v.channel ? ' · ' + cap(v.channel) : '')),
           h('div', {class: 'meta'}, [fmtDay(v.date), fmtSize(v.size), v.source, v.min_os && 'iOS ' + v.min_os + '+'].filter(Boolean).join(' · ')),
+          v.app_name && h('div', {class: 'meta'}, 'Named ' + v.app_name + ' there'),
           v.warning && h('div', {class: 'meta warning'}, v.warning)),
         h('div', {class: 'btns col'}, secondary('Get', () => act('source_get', {key, index: i}), {small: true, disabled: busy()}),
           secondary('To LiveContainer', () => act('lc_install', {key, index: i, name: a.name}), {small: true, disabled: busy()})))))
@@ -2050,7 +2117,8 @@ function drawSheet() {
   }
   const sig = JSON.stringify([S.account, S.anisette, S.anisette_servers, S.anisette_added, ui.anisette && [ui.anisette.http, ui.anisette.busy, ui.anisette.error], ui.sheetRedraw,
                              S.device, S.downloads, ui.log, ui.sizes, ui.checking, S.settings, S.enterprise, ui.switchFiles,
-                             taskFor('settings'), taskFor('about'), S.version, busy()]);
+                             taskFor('settings'), taskFor('about'), S.version, busy(),
+                             ui.report && [ui.report.kind, ui.report.logs, ui.report.sent]]);
   if (el._body._sig !== sig) {
     const at = el._body._sig === undefined ? null : measure(el._body);
     patch(el._body, sig, settingsBody);
@@ -2143,6 +2211,9 @@ function settingsBody() {
       h('div', {class: 'rows'},
         toggleRow('remove_extensions', 'Remove extensions', 'Widgets and other extensions are left out.',
           (S.settings || {}).remove_extensions, v => { saveSetting({remove_extensions: v}); }),
+        toggleRow('main_profile', 'Use main profile', 'One App ID for an app and its extensions, as SideStore’s ' +
+          '“Use Main Profile”. If iOS refuses an app so, siboot X asks what to do.',
+          (S.settings || {}).main_profile !== false, v => { saveSetting({main_profile: v}); }),
         toggleRow('increased_memory', 'Increased Memory Limit', 'Asked of Apple for each app where it’s safe.',
           (S.settings || {}).increased_memory !== false, v => { saveSetting({increased_memory: v}); }))),
     card(sectionTitle('sun', 'Appearance'),
@@ -2163,6 +2234,7 @@ function settingsBody() {
           'a custom IPA has to be picked again.',
           onok: async () => { const j = await act('clear_ipas'); if (j.ok) toast(j.message); loadSizes(); }}),
           {danger: true, disabled: busy()}))),
+    helpCard(),
     card(sectionTitle('list', 'Log'),
       meta('One block of text to share when something fails. Never includes passwords, codes, tokens or keys; the ' +
            'email and UDID are shortened.'),
@@ -2188,6 +2260,44 @@ function settingsBody() {
           message: 'Type sibootx in ' + APP() + ' to open it again.',
           onok: async () => { quit = true; await act('quit'); }}), {danger: true}))),
   ];
+}
+
+/** Settings › Help (BariStore 1.3.4): Report a problem or Request or suggestion, written here and opened as a new
+ *  GitHub issue on siboot X's repository. The Apple ID, names and the device's name never reach it; the log only with
+ *  Send logs. */
+function helpCard() {
+  const r = ui.report;
+  const pick = kind => { ui.report = {kind, title: '', text: '', logs: true, sent: null}; render(); };
+  if (!r) {
+    return card(sectionTitle('help', 'Help'),
+      meta('Something not working, or an idea? It goes to siboot X’s GitHub as a new issue, which you check and ' +
+           'submit there. Your Apple ID, names and the iPhone’s name are left out.'),
+      h('div', {class: 'btns'}, secondary('Report a problem', () => pick('bug'), {icon: 'warn'}),
+        secondary('Request or suggestion', () => pick('idea'), {icon: 'plus'})));
+  }
+  const bug = r.kind === 'bug';
+  const send = async () => {
+    const j = await act('report', {kind: r.kind, title: r.title, text: r.text, logs: bug && r.logs});
+    if (!j.ok) return;
+    r.sent = j;
+    toast(j.message, !j.opened && !j.url);
+    render();
+  };
+  return card(sectionTitle('help', bug ? 'Report a problem' : 'Request or suggestion',
+      secondary('Cancel', () => { ui.report = null; render(); }, {small: true})),
+    textInput('report-title', {placeholder: bug ? 'What went wrong, in a few words' : 'Your idea, in a few words',
+      value: r.title, oninput: e => { r.title = e.target.value; }, autocapitalize: 'sentences', autocorrect: 'on',
+      spellcheck: 'true'}),
+    h('textarea', {class: 'field input area', 'data-key': 'report-text', rows: 5, value: r.text,
+      placeholder: bug ? 'What you did, what you expected, what happened.' : 'What it should do, and why.',
+      oninput: e => { r.text = e.target.value; }}),
+    bug && h('div', {class: 'rows'}, toggleRow('report-logs', 'Send logs', 'The log has no password, token or key.',
+      r.logs, v => { r.logs = v; render(); })),
+    h('div', {class: 'btns'}, primary(r.sent ? 'Make it again' : 'Continue on GitHub', send, {disabled: busy()}),
+      r.sent && r.sent.url && !r.sent.opened && h('a', {class: 'btn secondary', href: r.sent.url, target: '_blank',
+        rel: 'noopener'}, 'Open GitHub'),
+      r.sent && r.sent.cut && secondary('Copy the report', () => copyText(r.sent.whole))),
+    r.sent && meta(r.sent.message));
 }
 
 /** Settings › Log: the report to share (BariStore's doctor); with checks, the network, tunnel and sign-in tried. */
