@@ -7,7 +7,7 @@
 **iLoader X from a terminal. Sideload straight from your iPhone. No PC, no certificate.**
 
 [![Install](https://img.shields.io/badge/Install-siboot%20X-AC1A32?style=for-the-badge)](#how-to-use-it)
-[![Version](https://img.shields.io/badge/iSH-1.4.0-AC1A32?style=for-the-badge)](ish#whats-been-tested)
+[![Version](https://img.shields.io/badge/iSH-1.4.1-AC1A32?style=for-the-badge)](ish#whats-been-tested)
 [![Platform](https://img.shields.io/badge/platform-iOS%2027%2B-lightgrey?style=for-the-badge&logo=apple)](#requirements)
 [![Runs in](https://img.shields.io/badge/runs%20in-iSH-orange?style=for-the-badge)](https://apps.apple.com/app/id1436902243)
 [![Runs in](https://img.shields.io/badge/runs%20in-a--Shell-orange?style=for-the-badge)](https://apps.apple.com/app/id1473805438)
@@ -117,7 +117,7 @@ with siboot X** in Settings; a Picture in Picture keeps siboot X running meanwhi
 while siboot X works: iOS stops it in the background. Pasted anywhere else, the line installs nothing
 and says where siboot X runs. Details: [ashell/README.md](ashell#readme).
 
-The iSH version (1.4.0) and the a-Shell version (2.5.0) both have BariStore 1.3.3's extras: themes (OLED black included), your own
+The iSH version (1.4.1) and the a-Shell version (2.5.1) both have BariStore 1.3.3's extras: themes (OLED black included), your own
 anisette servers, install options (extensions, Increased Memory Limit, your own icon, App ID,
 LiveContainer copies), an app's own options and Sign again, updates from sources, Install to
 LiveContainer, a certificate imported from Files, an enterprise certificate instead of the Apple ID,
@@ -214,8 +214,8 @@ against the SHA-256 they carry, and run nothing that doesn't match.
 
 | Path | What's in it |
 | :-- | :-- |
-| `ish/` | siboot X 1.4.0 for iSH (recommended): the Rust source in `rootshell/` built as a 32-bit x86 Linux program (`bin/sibootx-i586`), and its `install.sh` |
-| `ashell/` | siboot X 2.5.0 for a-Shell and a-Shell mini: a Python package (`sibootx/`), built into `bin/sibootx.zip` by `build.py`, its page, tests and `install.sh` |
+| `ish/` | siboot X 1.4.1 for iSH (recommended): the Rust source in `rootshell/` built as a 32-bit x86 Linux program (`bin/sibootx-i586`), and its `install.sh` |
+| `ashell/` | siboot X 2.5.1 for a-Shell and a-Shell mini: a Python package (`sibootx/`), built into `bin/sibootx.zip` by `build.py`, its page, tests and `install.sh` |
 | `rootshell/` | siboot X's Rust source (the iSH build's too); for rootshell a WebAssembly program (`bin/sibootx.wasm`), discontinued there |
 | `minis/` | siboot X 0.23.0 for Open Minis (discontinued): its own Rust program on SideInstaller's vendored idevice and isideload, built for aarch64 Linux (`bin/sibootx-aarch64`), and its `install.sh` |
 

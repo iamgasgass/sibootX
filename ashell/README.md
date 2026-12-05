@@ -360,6 +360,14 @@ cd ashell && python3 -c "import sys; sys.path.insert(0, '.'); from sibootx impor
 
 ## What's been tested
 
+- **siboot X 2.5.1** (5 December 2026): JIT for LiveContainer's apps.
+  LiveContainer 3.8 first makes the legacy call with nothing to prepare;
+  2.5.0 let go there. Universal now answers it with an error, as iLoader X
+  does, and stays attached; a legacy app's real request still gets its
+  region. SIGSTOP and SIGINT resumed, registers read when a stop lacks them,
+  one heartbeat per tunnel. Off an iPhone: 182 tests, all passing (5
+  skipped). Not yet run on an iPhone.
+
 - **siboot X 2.5.0** (5 December 2026), iLoader X 1.6's JIT: Auto picks
   Universal for an app no list names on an iPhone with TXM (Legacy when its
   code asks only for that), LiveContainer known by name too; "Attach only"

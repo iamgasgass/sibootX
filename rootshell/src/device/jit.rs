@@ -534,19 +534,34 @@ fn le_hex(v: u64) -> String {
 /// usable for JIT (StikDebug's prepare_memory_region).
 async fn prepare_region(gdb: &mut Gdb, start: u64, size: u64) -> Result<(), String> {
     const PAGE: u64 = 16_384;
+    if size == 0 {
+        return Ok(());
+    }
+    if size > LARGEST_REGION || start.checked_add(size).is_none() {
+        logf!("jit: {size} bytes asked for at {start:#x}: more than any region, skipped");
+        return Ok(());
+    }
     let pages = size.div_ceil(PAGE);
-    for batch in (0..pages).collect::<Vec<_>>().chunks(128) {
+    let mut refused = 0;
+    let mut first = 0;
+    while first < pages {
+        let count = (pages - first).min(128);
         let mut out = String::new();
-        for p in batch {
+        for p in first..first + count {
             let packet = format!("M{:x},1:69", start + p * PAGE);
             let sum = packet.bytes().fold(0u8, |a, b| a.wrapping_add(b));
             out.push_str(&format!("${packet}#{sum:02x}"));
         }
         gdb.send_raw(out.as_bytes()).await?;
-        for _ in batch {
-            gdb.response().await?;
+        for _ in 0..count {
+            if gdb.response().await? != "OK" {
+                refused += 1;
+            }
         }
+        first += count;
     }
+    logf!("jit: region ready at {start:#x} ({size} bytes, {pages} pages{})",
+          if refused > 0 { format!(", {refused} of them refused") } else { String::new() });
     Ok(())
 }
 
@@ -694,21 +709,49 @@ const RELAUNCH_WAIT: Duration = Duration::from_secs(4);
 /// How often LiveContainer's multitask windows are looked for.
 const MULTITASK_INTERVAL: Duration = Duration::from_millis(250);
 
-/// Answers the app's JIT requests until `script` lets go. Every script
-/// answers a universal and a legacy request alike (an app's universal
-/// request under legacy.js, a legacy app inside LiveContainer); what
-/// differs is when it lets go, as StikDebug's scripts do: universal.js when
-/// the app says so (and, as legacy.js, after a legacy request that came
-/// first), legacy.js after one legacy request, maciOS.js after three,
-/// Geode.js when Geode says so. Anything else that stops the app goes back
-/// to it, as without a debugger (a brk of its own included: kept, it would
-/// trap again at once, forever).
+/// What Universal answers the legacy call (`brk #0x69`) with, as StikDebug's
+/// universal script and iLoader X do: an error in x0, so an app that makes
+/// both (LiveContainer 3.8 and the apps it opens) moves on to the universal
+/// calls, the debugger still attached.
+const LEGACY_REFUSED: u64 = 0xE000_0069;
+/// iLoader X's limit on a region (anything larger is not one).
+const LARGEST_REGION: u64 = 32 << 30;
+
+/// A register of the stopped thread: from the stop when it came with it,
+/// else read (`p`), as iLoader X does.
+async fn reg(gdb: &mut Gdb, stop: &str, number: &str, tid: &str) -> Result<Option<u64>, String> {
+    if let Some(v) = register(stop, number) {
+        return Ok(Some(v));
+    }
+    let n = u32::from_str_radix(number, 16).unwrap_or(0);
+    let answer = gdb.command(&format!("p{n:x};thread:{tid};")).await?;
+    let Ok(bytes) = hex::decode(answer.get(..16).unwrap_or("")) else { return Ok(None) };
+    Ok(bytes.try_into().ok().map(u64::from_le_bytes))
+}
+
+/// Whether a stop's signal is a debugger's own (none, SIGINT, SIGSTOP): the
+/// app is resumed without it, as iLoader X does; any other goes back to it.
+fn debugger_signal(stop: &str) -> bool {
+    matches!(stop.get(1..3), Some("00") | Some("02") | Some("11"))
+}
+
+/// Answers the app's JIT requests until `script` lets go, as iLoader X 1.6
+/// does. Universal (universal.js): `brk #0xf00d` with the call in x16 (0
+/// lets go, 1 a region, allocated by debugserver when x0 is 0), the legacy
+/// call given its region when it names one (a legacy app inside
+/// LiveContainer), else answered with an error (`LEGACY_REFUSED`), the
+/// debugger kept either way.
+/// Legacy (legacy.js, maciOS.js): `brk #0x69` regions, letting go after one
+/// (maciOS: three). Geode: `#0x69` regions (64 KB when x1 is 0), `#0x70`
+/// copies, `#0x71` lets go. Every script answers the universal calls too.
+/// Anything else that stops the app goes back to it, as without a debugger
+/// (a brk of its own included: kept, it would trap again at once, forever).
 async fn serve(gdb: &mut Gdb, script: &str) -> Result<Served, String> {
     let mut left: Option<u32> = match script { LEGACY_JS => Some(1), MACIOS_JS => Some(3), _ => None };
-    let mut universal = false;
     let mut stop = gdb.resume("c").await?;
+    let mut unreadable = 0;
     loop {
-        let (Some(tid), Some(pc)) = (thread_of(&stop).map(str::to_string), register(&stop, "20")) else {
+        let Some(tid) = thread_of(&stop).map(str::to_string).filter(|_| stop.starts_with('T')) else {
             if exit_status(&stop) == Some(RELAUNCH_STATUS) {
                 return Ok(Served::Relaunched);
             }
@@ -716,7 +759,19 @@ async fn serve(gdb: &mut Gdb, script: &str) -> Result<Served, String> {
                 logf!("jit: the app ended ({stop})");
                 return Ok(Served::Ended);
             }
+            unreadable += 1;
+            if unreadable >= 5 {
+                return Err(format!("debugserver kept answering {:?}", stop.chars().take(40).collect::<String>()));
+            }
+            logf!("jit: debugserver answered {:?}; continuing", stop.chars().take(40).collect::<String>());
             stop = gdb.resume("c").await?;
+            continue;
+        };
+        unreadable = 0;
+        let pass = |stop: &str, tid: &str| if debugger_signal(stop) { "c".to_string() }
+            else { format!("vCont;S{}:{tid}", stop.get(1..3).unwrap_or("00")) };
+        let Some(pc) = reg(gdb, &stop, "20", &tid).await? else {
+            stop = gdb.resume(&pass(&stop, &tid)).await?;
             continue;
         };
         let word = gdb.command(&format!("m{pc:x},4")).await?;
@@ -728,44 +783,60 @@ async fn serve(gdb: &mut Gdb, script: &str) -> Result<Served, String> {
         if insn & 0xFFE0_001F != 0xD420_0000 || !ours {
             // The stop's own reply is the next stop: none is lost (a signal
             // sent to a thread included).
-            stop = gdb.resume(&format!("vCont;S{}:{tid}", stop.get(1..3).unwrap_or("00"))).await?;
+            stop = gdb.resume(&pass(&stop, &tid)).await?;
             continue;
         }
-        let r = |n: &str| register(&stop, n).unwrap_or(0);
-        let (x0, x1, x2, x16) = (r("00"), r("01"), r("02"), r("10"));
+        let mut r = [0u64; 4];
+        for (i, n) in ["00", "01", "02", "10"].into_iter().enumerate() {
+            r[i] = reg(gdb, &stop, n, &tid).await?.unwrap_or(if n == "10" { u64::MAX } else { 0 });
+        }
+        let [x0, x1, x2, x16] = r;
         // Moves the thread past the brk.
         gdb.command(&format!("P20={};thread:{tid};", le_hex(pc + 4))).await?;
         match immediate {
-            UNIVERSAL_BRK => {
-                universal = true;
-                match x16 {
-                    0 => return Ok(Served::Detached),
-                    1 if x0 != 0 || x1 != 0 => {
-                        let mut page = x0;
+            UNIVERSAL_BRK => match x16 {
+                0 => return Ok(Served::Detached),
+                1 if x0 != 0 || x1 != 0 => {
+                    let mut page = x0;
+                    if page == 0 {
+                        let r = gdb.command(&format!("_M{x1:x},rx")).await?;
+                        page = u64::from_str_radix(r.trim(), 16).ok().filter(|p| *p != 0 && !r.starts_with('E'))
+                            .unwrap_or(0);
                         if page == 0 {
-                            let r = gdb.command(&format!("_M{x1:x},rx")).await?;
-                            page = u64::from_str_radix(r.trim(), 16).map_err(|_| format!("no RX memory: {r}"))?;
+                            logf!("jit: debugserver couldn't allocate {x1} bytes ({r:?})");
                         }
+                    }
+                    if page != 0 {
                         prepare_region(gdb, page, x1).await?;
                         gdb.command(&format!("P0={};thread:{tid};", le_hex(page))).await?;
-                        logf!("jit: region ready at {page:#x} ({x1} bytes)");
                     }
-                    1 => {}
-                    2 => logf!("jit: the app sent a script for StikDebug's script engine: not run"),
-                    other => logf!("jit: command {other} is unknown"),
                 }
+                1 => {}
+                2 => logf!("jit: the app sent a script for StikDebug's script engine: not run"),
+                other => logf!("jit: JIT call {other} is unknown: skipped"),
+            },
+            LEGACY_BRK if script == UNIVERSAL_JS && x0 != 0 && x1 != 0 => {
+                // A legacy app (inside LiveContainer): its region, and the
+                // debugger stays, for the universal calls that may follow.
+                prepare_region(gdb, x0, x1).await?;
+            }
+            LEGACY_BRK if script == UNIVERSAL_JS => {
+                gdb.command(&format!("P0={};thread:{tid};", le_hex(LEGACY_REFUSED))).await?;
+                logf!("jit: the app made the legacy JIT call (brk #0x69) with nothing to prepare, answered with \
+                       an error as Universal does (it moves on to the universal calls)");
             }
             LEGACY_BRK => {
                 let size = if x1 == 0 && script == GEODE_JS { 0x10000 } else { x1 };
-                prepare_region(gdb, x0, size).await?;
-                logf!("jit: legacy region ready at {x0:#x} ({size} bytes)");
+                if x0 == 0 {
+                    logf!("jit: the app asked for a region at address 0: skipped");
+                } else {
+                    prepare_region(gdb, x0, size).await?;
+                }
                 if let Some(n) = left.as_mut() {
                     *n -= 1;
                     if *n == 0 {
                         return Ok(Served::Detached);
                     }
-                } else if script == UNIVERSAL_JS && !universal {
-                    return Ok(Served::Detached);
                 }
             }
             SCRIPT_BRK => logf!("jit: the app sent a script for StikDebug's script engine: not run"),
@@ -820,14 +891,16 @@ fn is_multitask_window(process: &Process, folder: Option<&str>) -> bool {
 /// apps it opens in multitask windows are attached to and served too.
 async fn serve_on(own: std::sync::Arc<Session>, mut gdb: Gdb, script: &'static str, name: String,
                   bundle_id: String, pid: u64, follow: bool) {
-    let beat = {
+    // One heartbeat per tunnel: a multitask window shares LiveContainer's.
+    let beat = follow.then(|| {
         let own = own.clone();
         crate::rt::spawn(async move {
             if let Err(e) = super::services::heartbeat(&own).await {
-                logf!("jit: heartbeat: {e}");
+                logf!("jit: the debugger heartbeat ended ({e}); the debugger stays attached without it while \
+                       the tunnel is up, as in iLoader X");
             }
         })
-    };
+    });
     let main = std::rc::Rc::new(std::cell::Cell::new(pid));
     let mut apps = None;
     let mut process = None;
@@ -885,7 +958,9 @@ async fn serve_on(own: std::sync::Arc<Session>, mut gdb: Gdb, script: &'static s
     if let Some(w) = watcher {
         w.abort();
     }
-    beat.abort();
+    if let Some(b) = beat {
+        b.abort();
+    }
     SERVING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
 }
 
@@ -1090,5 +1165,113 @@ mod tests {
         assert!(!has_txm("iPad8,11", "27.1"));
         assert!(!has_txm("iPhone17,1", "18.6"));
         assert!(!has_txm("iPhone17,1", ""));
+    }
+
+    /// debugserver as a served app's: scripted stops for each "c" or
+    /// "vCont", one instruction per pc, every packet kept.
+    struct FakeServer {
+        stops: std::collections::VecDeque<String>,
+        code: std::collections::HashMap<u64, u32>,
+        sent: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+    }
+
+    impl FakeServer {
+        fn answer(&mut self, got: &mut Vec<u8>) -> Vec<u8> {
+            let mut out = Vec::new();
+            loop {
+                let Some(start) = got.iter().position(|b| *b == b'$') else { got.clear(); break };
+                let Some(end) = got[start..].iter().position(|b| *b == b'#').map(|e| start + e) else { break };
+                if got.len() < end + 3 {
+                    break;
+                }
+                let packet = String::from_utf8_lossy(&got[start + 1..end]).into_owned();
+                got.drain(..end + 3);
+                self.sent.borrow_mut().push(packet.clone());
+                let reply = if packet == "c" || packet.starts_with("vCont") {
+                    let mut next = self.stops.pop_front().unwrap_or_else(|| "W00".into());
+                    // What the app prints goes out ahead of its stop.
+                    while is_output(&next) {
+                        let sum = next.bytes().fold(0u8, |a, b| a.wrapping_add(b));
+                        out.extend(format!("${next}#{sum:02x}").into_bytes());
+                        next = self.stops.pop_front().unwrap_or_else(|| "W00".into());
+                    }
+                    next
+                } else if let Some(m) = packet.strip_prefix('m') {
+                    let at = u64::from_str_radix(m.split(',').next().unwrap(), 16).unwrap();
+                    hex::encode(self.code.get(&at).copied().unwrap_or(0).to_le_bytes())
+                } else if packet.starts_with("_M") {
+                    "7000000000".into()
+                } else {
+                    "OK".into()
+                };
+                let sum = reply.bytes().fold(0u8, |a, b| a.wrapping_add(b));
+                out.extend(format!("${reply}#{sum:02x}").into_bytes());
+            }
+            out
+        }
+    }
+
+    fn stop(pc: u64, x0: u64, x1: u64, x16: u64, sig: &str) -> String {
+        format!("T{sig}thread:1a;00:{};01:{};10:{};20:{};", le_hex(x0), le_hex(x1), le_hex(x16), le_hex(pc))
+    }
+
+    fn brk(imm: u32) -> u32 {
+        0xD420_0000 | (imm << 5)
+    }
+
+    fn served(stops: Vec<String>, code: &[(u64, u32)], script: &'static str) -> (Served, Vec<String>) {
+        crate::rt::block_on(async move {
+            let (stack, link_rx) = super::super::tcp::Stack::start("fd00::2".parse().unwrap(),
+                                                                   "fd00::1".parse().unwrap(), 16000);
+            let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let mut fake = FakeServer { stops: stops.into(), code: code.iter().copied().collect(), sent: sent.clone() };
+            super::super::tcp::interop::serve(stack.clone(), link_rx, 5200, move |got| fake.answer(got));
+            let mut gdb = Gdb { conn: stack.connect(5200).await.expect("connect"), ack: false };
+            let how = serve(&mut gdb, script).await.unwrap();
+            let sent = sent.borrow().clone();
+            (how, sent)
+        })
+    }
+
+    /// LiveContainer 3.8 (and the app it relaunches into) makes the legacy
+    /// call first: Universal answers it with an error and stays attached,
+    /// as iLoader X does, and the universal calls that follow are served.
+    #[test]
+    fn universal_refuses_the_legacy_call_and_stays() {
+        let (how, sent) = served(vec![
+            stop(0x100, 0x1_08c4_0068, 0, 0, "05"),        // brk #0x69, nothing to prepare
+            "O48690a".into(),                               // what the app prints
+            stop(0x200, 0, 0x8000, 1, "05"),                // a region, allocated by debugserver
+            stop(0x300, 0, 0, 0, "11"),                     // SIGSTOP: resumed, not passed on
+            stop(0x400, 0, 0, 0, "0b"),                     // a signal of the app's own
+            stop(0x500, 0, 0, 0, "05"),                     // detach
+        ], &[(0x100, brk(0x69)), (0x200, brk(0xF00D)), (0x300, 0xD503_201F), (0x400, 0xD503_201F),
+             (0x500, brk(0xF00D))], UNIVERSAL_JS);
+        assert_eq!(how, Served::Detached);
+        assert!(sent.contains(&format!("P0={};thread:1a;", le_hex(LEGACY_REFUSED))), "{sent:?}");
+        assert!(!sent.iter().any(|p| p.starts_with("M108c4")), "nothing written for the legacy call");
+        assert!(sent.contains(&"_M8000,rx".to_string()));
+        assert!(sent.contains(&"M7000000000,1:69".to_string()));
+        assert!(sent.contains(&format!("P0={};thread:1a;", le_hex(0x70_0000_0000))));
+        assert!(!sent.contains(&"vCont;S11:1a".to_string()), "SIGSTOP is the debugger's own");
+        assert!(sent.contains(&"vCont;S0b:1a".to_string()));
+    }
+
+    #[test]
+    fn a_legacy_app_inside_livecontainer_gets_its_region() {
+        let (how, sent) = served(vec![stop(0x100, 0x500_0000, 0x8000, 0, "05"), stop(0x200, 0, 0, 0, "05")],
+                                 &[(0x100, brk(0x69)), (0x200, brk(0xF00D))], UNIVERSAL_JS);
+        assert_eq!(how, Served::Detached);
+        assert!(sent.contains(&"M5004000,1:69".to_string()));
+        assert!(!sent.iter().any(|p| p.starts_with("P0=")), "no error for a real request");
+    }
+
+    #[test]
+    fn legacy_prepares_its_region_then_lets_go() {
+        let (how, sent) = served(vec![stop(0x100, 0x9000000, 0x4000, 0, "05")], &[(0x100, brk(0x69))], LEGACY_JS);
+        assert_eq!(how, Served::Detached);
+        assert!(sent.contains(&"M9000000,1:69".to_string()));
+        let (how, _) = served(vec!["W2d".into()], &[], UNIVERSAL_JS);
+        assert_eq!(how, Served::Relaunched);
     }
 }

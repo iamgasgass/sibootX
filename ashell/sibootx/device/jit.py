@@ -502,18 +502,28 @@ def le_hex(v):
 
 def prepare_region(gdb, start, size):
     """Writes one byte to every 16 KiB page of the region, which makes the
-    pages usable for JIT (StikDebug's prepare_memory_region)."""
+    pages usable for JIT (StikDebug's prepare_memory_region), 128 writes a
+    round, then their answers."""
     page = 16384
-    pages = list(range((size + page - 1) // page))
-    for at in range(0, len(pages), 128):
-        batch = pages[at:at + 128]
+    if size <= 0:
+        return
+    if size > LARGEST_REGION or start + size > 0xFFFFFFFFFFFFFFFF:
+        log("jit: %d bytes asked for at %#x: more than any region, skipped" % (size, start))
+        return
+    count = (size + page - 1) // page
+    refused = 0
+    for first in range(0, count, 128):
+        batch = range(first, min(first + 128, count))
         out = b""
         for p in batch:
             packet = ("M%x,1:69" % (start + p * page)).encode()
             out += b"$%s#%02x" % (packet, sum(packet) & 0xFF)
         gdb.send_raw(out)
         for _ in batch:
-            gdb.response()
+            if gdb.response() != "OK":
+                refused += 1
+    log("jit: region ready at %#x (%d bytes, %d pages%s)"
+        % (start, size, count, ", %d of them refused" % refused if refused else ""))
 
 
 def copy_memory(gdb, dest, src, size):
@@ -643,29 +653,74 @@ def is_multitask_window(path, folder):
         or process_name(path).startswith("LiveProcess")
 
 
+# What Universal answers the legacy call (`brk #0x69`) with, as StikDebug's
+# universal script and iLoader X do: an error in x0, so an app that makes both
+# (LiveContainer 3.8 and the apps it opens) moves on to the universal calls,
+# the debugger still attached.
+LEGACY_REFUSED = 0xE0000069
+# iLoader X's limit on a region (anything larger is not one).
+LARGEST_REGION = 32 << 30
+
+
+def reg(gdb, stop, number, tid):
+    """A register of the stopped thread: from the stop when it came with it,
+    else read (`p`), as iLoader X does."""
+    v = register(stop, number)
+    if v is not None:
+        return v
+    answer = gdb.command("p%x;thread:%s;" % (int(number, 16), tid))
+    try:
+        return int.from_bytes(bytes.fromhex(answer[:16]), "little") if len(answer) >= 16 else None
+    except ValueError:
+        return None
+
+
+def debugger_signal(stop):
+    """Whether a stop's signal is a debugger's own (none, SIGINT, SIGSTOP):
+    the app is resumed without it, as iLoader X does; any other goes back to
+    it."""
+    return stop[1:3] in ("00", "02", "11")
+
+
 def serve(gdb, script):
-    """Answers the app's JIT requests until `script` lets go: "detached",
-    "ended" when the app quit meanwhile, or "relaunched" when it ended with
-    exit status 45, as LiveContainer does to reopen itself into an app. Every script answers a universal and
-    a legacy request alike (an app's universal request under legacy.js, a
-    legacy app inside LiveContainer); what differs is when it lets go, as
-    StikDebug's scripts do: universal.js when the app says so (and, as
-    legacy.js, after a legacy request that came first), legacy.js after one
-    legacy request, maciOS.js after three, Geode.js when Geode says so.
-    Anything else that stops the app goes back to it, as without a debugger
-    (a brk of its own included: kept, it would trap again at once, forever)."""
+    """Answers the app's JIT requests until `script` lets go, as iLoader X
+    1.6 does: "detached", "ended" when the app quit meanwhile, or
+    "relaunched" when it ended with exit status 45, as LiveContainer does to
+    reopen itself into an app. Universal (universal.js): `brk #0xf00d` with
+    the call in x16 (0 lets go, 1 a region, allocated by debugserver when x0
+    is 0), the legacy call given its region when it names one (a legacy app
+    inside LiveContainer), else answered with an error (`LEGACY_REFUSED`),
+    the debugger kept either way. Legacy (legacy.js, maciOS.js): `brk #0x69` regions,
+    letting go after one (maciOS: three). Geode: `#0x69` regions (64 KB when
+    x1 is 0), `#0x70` copies, `#0x71` lets go. Every script answers the
+    universal calls too. Anything else that stops the app goes back to it, as
+    without a debugger (a brk of its own included: kept, it would trap again
+    at once, forever)."""
     left = LEGACY_REQUESTS.get(script)
-    universal = False
+    unreadable = 0
     stop = resume(gdb, "c")
+
+    def passed(stop, tid):
+        return "c" if debugger_signal(stop) else "vCont;S%s:%s" % (stop[1:3], tid)
+
     while True:
-        tid, pc = thread_of(stop), register(stop, "20")
-        if tid is None or pc is None:
+        tid = thread_of(stop) if stop.startswith("T") else None
+        if tid is None:
             if exit_status(stop) == RELAUNCH_STATUS:
                 return "relaunched"
             if stop.startswith(("W", "X")):
                 log("jit: the app ended (%s)" % stop)
                 return "ended"
+            unreadable += 1
+            if unreadable >= 5:
+                raise JitError("debugserver kept answering %r" % stop[:40])
+            log("jit: debugserver answered %r; continuing" % stop[:40])
             stop = resume(gdb, "c")
+            continue
+        unreadable = 0
+        pc = reg(gdb, stop, "20", tid)
+        if pc is None:
+            stop = resume(gdb, passed(stop, tid))
             continue
         word = gdb.command("m%x,4" % pc)
         try:
@@ -678,12 +733,13 @@ def serve(gdb, script):
                 or (script == GEODE_JS and immediate in (COPY_BRK, LET_GO_BRK))):
             # The stop's own reply is the next stop: none is lost (a signal
             # sent to a thread included).
-            stop = resume(gdb, "vCont;S%s:%s" % (stop[1:3], tid))
+            stop = resume(gdb, passed(stop, tid))
             continue
-        x0, x1, x2, x16 = (register(stop, r) or 0 for r in ("00", "01", "02", "10"))
+        x0, x1, x2 = (reg(gdb, stop, r, tid) or 0 for r in ("00", "01", "02"))
+        x16 = reg(gdb, stop, "10", tid)
+        x16 = -1 if x16 is None else x16
         gdb.command("P20=%s;thread:%s;" % (le_hex(pc + 4), tid))     # past the brk
         if immediate == UNIVERSAL_BRK:
-            universal = True
             if x16 == 0:
                 return "detached"
             if x16 == 1 and (x0 or x1):
@@ -691,26 +747,37 @@ def serve(gdb, script):
                 if page == 0:
                     r = gdb.command("_M%x,rx" % x1)
                     try:
-                        page = int(r.strip(), 16)
+                        page = 0 if r.startswith("E") else int(r.strip(), 16)
                     except ValueError:
-                        raise JitError("no RX memory: %s" % r)
-                prepare_region(gdb, page, x1)
-                gdb.command("P0=%s;thread:%s;" % (le_hex(page), tid))
-                log("jit: region ready at %#x (%d bytes)" % (page, x1))
+                        page = 0
+                    if page == 0:
+                        log("jit: debugserver couldn't allocate %d bytes (%r)" % (x1, r))
+                if page:
+                    prepare_region(gdb, page, x1)
+                    gdb.command("P0=%s;thread:%s;" % (le_hex(page), tid))
             elif x16 == 2:
                 log("jit: the app sent a script for StikDebug's script engine: not run")
             elif x16 != 1:
-                log("jit: command %d is unknown" % x16)
+                log("jit: JIT call %d is unknown: skipped" % x16)
+        elif immediate == LEGACY_BRK and script == UNIVERSAL_JS:
+            if x0 and x1:
+                # A legacy app (inside LiveContainer): its region, and the
+                # debugger stays, for the universal calls that may follow.
+                prepare_region(gdb, x0, x1)
+            else:
+                gdb.command("P0=%s;thread:%s;" % (le_hex(LEGACY_REFUSED), tid))
+                log("jit: the app made the legacy JIT call (brk #0x69) with nothing to prepare, answered with an "
+                    "error as Universal does (it moves on to the universal calls)")
         elif immediate == LEGACY_BRK:
             size = x1 or (0x10000 if script == GEODE_JS else 0)
-            prepare_region(gdb, x0, size)
-            log("jit: legacy region ready at %#x (%d bytes)" % (x0, size))
+            if x0 == 0:
+                log("jit: the app asked for a region at address 0: skipped")
+            else:
+                prepare_region(gdb, x0, size)
             if left is not None:
                 left -= 1
                 if left == 0:
                     return "detached"
-            elif script == UNIVERSAL_JS and not universal:
-                return "detached"
         elif immediate == SCRIPT_BRK:
             log("jit: the app sent a script for StikDebug's script engine: not run")
         elif immediate == COPY_BRK:
@@ -745,7 +812,9 @@ def _serve_on(own, gdb, script, name, bundle_id, pid, follow, owns=True):
     multitask windows are attached to and served too; the tunnel is closed
     (`owns`) once they end as well."""
     beating = threading.Event()
-    threading.Thread(target=_heartbeat, args=(own, beating), daemon=True, name="heartbeat").start()
+    if owns:
+        # One heartbeat per tunnel: a multitask window shares LiveContainer's.
+        threading.Thread(target=_heartbeat, args=(own, beating), daemon=True, name="heartbeat").start()
     release = awake.hold()
     apps = process = spare = None
     watching = threading.Event()
@@ -894,7 +963,8 @@ def _heartbeat(own, done):
     try:
         services.heartbeat(own, done)
     except Exception as e:
-        log("jit: heartbeat: %s" % e)
+        log("jit: the debugger heartbeat ended (%s); the debugger stays attached without it while the tunnel is "
+            "up, as in iLoader X" % e)
 
 
 def enable(session, open_own, bundle_id, name, progress, script):

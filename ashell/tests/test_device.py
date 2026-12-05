@@ -252,17 +252,26 @@ class Serve(unittest.TestCase):
         self.assertIn("M5000000,1:69", gdb.sent)
 
     def test_a_legacy_app_under_universal(self):
-        # LiveContainer is served with universal.js; a legacy app inside asks with brk #0x69 (as legacy.js
-        # answers it, then lets go). 1.3.2 sent its SIGTRAP back: the app crashed.
-        gdb = FakeGdb([stop(0x100, 0x5000000, 0x8000)], {0x100: BRK(0x69)})
+        # LiveContainer is served with universal.js; a legacy app inside asks with brk #0x69: its region, and the
+        # debugger stays (1.3.2 sent its SIGTRAP back and the app crashed; 1.4.0 let go after it).
+        gdb = FakeGdb([stop(0x100, 0x5000000, 0x8000), stop(0x200, x16=0)], {0x100: BRK(0x69), 0x200: BRK(0xF00D)})
         self.assertEqual(jit.serve(gdb, jit.UNIVERSAL_JS), "detached")
         self.assertIn("M5004000,1:69", gdb.sent)
         self.assertNotIn("vCont;S05:1a", gdb.sent)
-        # After a universal request, a legacy one is answered and the app goes on.
-        gdb = FakeGdb([stop(0x100, 0, 0x4000, 1), stop(0x200, 0x6000000, 0x4000), stop(0x300, x16=0)],
-                      {0x100: BRK(0xF00D), 0x200: BRK(0x69), 0x300: BRK(0xF00D)})
+        self.assertEqual(gdb.stops, [], "still attached after the legacy call")
+
+    def test_livecontainer_legacy_probe_is_refused_and_kept(self):
+        # LiveContainer 3.8 (and the app it relaunches into) makes the legacy call with nothing to prepare first:
+        # answered with an error, as iLoader X and StikDebug's universal.js do, and the universal calls follow.
+        # 1.4.0 let go there, and the app had no JIT.
+        gdb = FakeGdb([stop(0x100, 0x108c40068, 0), "O4869", stop(0x200, 0, 0x8000, 1), stop(0x250, sig="11"),
+                       stop(0x300, x16=0)],
+                      {0x100: BRK(0x69), 0x200: BRK(0xF00D), 0x250: 0xD503201F, 0x300: BRK(0xF00D)})
         self.assertEqual(jit.serve(gdb, jit.UNIVERSAL_JS), "detached")
-        self.assertIn("M6000000,1:69", gdb.sent)
+        self.assertIn("P0=%s;thread:1a;" % jit.le_hex(jit.LEGACY_REFUSED), gdb.sent)
+        self.assertFalse([p for p in gdb.sent if p.startswith("M108c4")])
+        self.assertIn("M7000000000,1:69", gdb.sent)
+        self.assertNotIn("vCont;S11:1a", gdb.sent, "SIGSTOP is the debugger's own")
         self.assertEqual(gdb.stops, [])
 
     def test_a_universal_app_under_legacy(self):

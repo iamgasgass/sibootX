@@ -2,7 +2,7 @@
 
 > [!TIP]
 > **The recommended siboot X.** Pairing with Settings ("Pair with siboot X") and installing iLoader X
-> are confirmed on an iPhone in iSH (siboot X 1.1.1, December 2026). siboot X 1.4.0 for iSH is the
+> are confirmed on an iPhone in iSH (siboot X 1.1.1, December 2026). siboot X 1.4.1 for iSH is the
 > fastest yet and keeps the iPhone through an install (a tunnel that goes is opened again and the upload
 > goes on where it stopped), with iLoader X 1.6's JIT ([below](#whats-new-in-140)).
 
@@ -108,6 +108,19 @@ that version, siboot X says so at start, answers DNS meanwhile, and resolves
 its own lookups through the servers the iPhone had
 ([`src/pairing/dnssd.rs`](../rootshell/src/pairing/dnssd.rs)). Set it back
 anyway: Settings › Wi-Fi › ⓘ › Configure DNS › **Automatic**.
+
+## What's new in 1.4.1
+
+- **JIT works for LiveContainer's apps again.** LiveContainer 3.8, and the app it relaunches into,
+  first makes the legacy JIT call with nothing to prepare; 1.4.0 took it as a legacy request and let
+  go of the app, which then had no JIT (the log said "legacy region ready … (0 bytes)", then
+  "detached"). Universal now answers it with an error, as iLoader X and StikDebug's universal script
+  do, and stays attached for the universal calls that follow. A legacy app inside LiveContainer that
+  names a region still gets it, and the debugger stays.
+- SIGSTOP and SIGINT are resumed instead of handed back to the app; registers missing from a stop are
+  read from debugserver; a region larger than 32 GB is skipped, and each region's pages are logged.
+- One debugger heartbeat per tunnel (multitask windows share LiveContainer's), and when iOS closes it
+  the log says the debugger stays attached without it.
 
 ## What's new in 1.4.0
 
@@ -331,6 +344,14 @@ cd root && ../ish/build/ish -r . /bin/sh -c '/bin/siboot-tests --test-threads=1 
 ```
 
 ## What's been tested
+
+- **siboot X 1.4.1 for iSH** (5 December 2026), after a log from an
+  iPhone 14 Pro: 1.4.0's install resumed and the light cipher refused by
+  iOS (AES-256/SHA-384 used, as planned); LiveContainer's relaunches and
+  multitask windows followed, but let go at its legacy call. Off an iPhone:
+  112 tests, among them a debugserver played over the userspace TCP stack
+  with LiveContainer's legacy call, O packets and SIGSTOP. Not yet run on
+  an iPhone.
 
 - **siboot X 1.4.0 for iSH** (5 December 2026): the upload that goes on
   where it stopped, the light cipher with its fallback, the faster socket
