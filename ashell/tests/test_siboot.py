@@ -647,8 +647,7 @@ class Sources(unittest.TestCase):
         sources.save_sources([{"url": "https://other", "name": "Other"}, {"url": sources.BUILT_IN, "name": "x"}])
         listed = sources.sources()
         self.assertEqual([s["url"] for s in listed], [sources.BUILT_IN, "https://other"])
-        self.assertEqual([s["name"] for s in sources.suggested(listed)],
-                         ["SideStore", "AltStore", "LiveContainer + SideStore", "ARMSX2", "Nuvio", "Nuvio Enhanced", "Stremio"])
+        self.assertEqual([s["name"] for s in sources.suggested(listed)], ["SideStore", "AltStore", "LiveContainer + SideStore"])
 
     def test_one_source_under_another_spelling(self):
         # BariStore 1.3.4: http or https, www., a trailing slash, GitHub's raw/blob/refs-heads forms are one file.
@@ -662,9 +661,9 @@ class Sources(unittest.TestCase):
         self.assertEqual(sources.listed_as(listed, "http://www.example.com/x.json/")["name"], "X")
         self.assertEqual(sources.listed_as(listed, "https://mirror.example/x.json")["name"], "X")
         self.assertIsNone(sources.listed_as(listed, "https://example.com/y.json"))
-        sources.save_sources([{"url": "https://raw.githubusercontent.com/NuvioMedia/NuvioMobile/cmp-rewrite/store.json",
-                               "name": "Mine"}])
-        self.assertNotIn("Nuvio", [s["name"] for s in sources.suggested(sources.sources())])
+        # A suggested source the list has under another spelling isn't suggested again.
+        sources.save_sources([{"url": "http://www.apps.sidestore.io/", "name": "Mine"}])
+        self.assertNotIn("SideStore", [s["name"] for s in sources.suggested(sources.sources())])
 
     def test_two_addresses_of_one_identifier_are_one_source(self):
         doc = lambda name: {"name": name, "identifier": "com.example.source", "apps": [

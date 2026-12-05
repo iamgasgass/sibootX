@@ -39,13 +39,6 @@ pub const SUGGESTED: &[(&str, &str)] = &[
     ("https://apps.sidestore.io", "SideStore"),
     ("https://apps.altstore.io", "AltStore"),
     ("https://github.com/LiveContainer/LiveContainer/releases/download/1.0/apps_ss_lc.json", "LiveContainer + SideStore"),
-    // BariStore 1.3.4: the addresses their READMEs and site give.
-    ("https://ios.armsx2.net/apps.json", "ARMSX2"),
-    ("https://raw.githubusercontent.com/NuvioMedia/NuvioMobile/cmp-rewrite/store.json", "Nuvio"),
-    ("https://github.com/luqmanfadlli/NuvioMobile-Enhanced/raw/refs/heads/enhanced/store.json", "Nuvio Enhanced"),
-    // Stremio's own source is for AltStore PAL (Apple's encrypted marketplace
-    // packages, which can't be signed); this one serves Stremio's own IPA.
-    ("https://gorlev.github.io/stremio-altstore/stremio-ios.json", "Stremio"),
 ];
 
 /// A source's address as compared (BariStore 1.3.4): the same file under

@@ -125,9 +125,8 @@ LiveContainer, a certificate imported from Files, an enterprise certificate inst
 switch file
 ([in iSH](ish/README.md#whats-new-in-120), [in a-Shell](ashell/README.md#what-comes-from-baristore-210-to-230)).
 Both also have BariStore 1.3.4's: **My Apps › App IDs** (each App ID with the app that holds it and the
-day it frees up), Use main profile with a choice when iOS refuses an app's extensions, more suggested
-sources (ARMSX2, Nuvio, Stremio) and one source under several addresses, older .p12 files, Wi-Fi on
-any interface, and Settings › Help to report a problem on GitHub
+day it frees up), Use main profile with a choice when iOS refuses an app's extensions, one source under
+several addresses, older .p12 files, Wi-Fi on any interface, and Settings › Help to report a problem on GitHub
 ([in iSH](ish/README.md#whats-new-in-150), [in a-Shell](ashell/README.md#whats-new-in-260)).
 
 ### In rootshell (outdated)

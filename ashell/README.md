@@ -252,7 +252,7 @@ BariStore 1.3.4's changes, in siboot X's page:
   app's name.
 - **Only Payload/ is signed and sent:** iTunesMetadata, SwiftSupport and other files beside it are left
   out of the signed IPA (the log says how many).
-- **Sources:** ARMSX2, Nuvio, Nuvio Enhanced and Stremio are suggested. The same source under another
+- **Sources:** the same source under another
   address (http/https, www., a trailing slash, GitHub's raw, blob and refs/heads forms, or one
   identifier) is one source: adding it again says "You have this source already". Tapping a source
   shows its apps only; an app a source names otherwise shows that name. A source that doesn't answer
@@ -265,6 +265,10 @@ BariStore 1.3.4's changes, in siboot X's page:
 - **Settings › Help:** Report a problem and Request or suggestion open a new GitHub issue on siboot X's
   repository, with the log if you want it; your Apple ID, names and the iPhone's name are left out.
 - "Uploading" is now "Sending".
+- **My Apps links the refresh shortcut** under the app count (siboot's latest change): "You can automate
+  the refresh with a shortcut" opens Settings › Shortcuts, where `sibootx refresh` is (siboot's own
+  shortcut runs `siboot refresh`, which siboot X doesn't have).
+- About › Thanks to: BariStore is "The a-Shell and rootshell engine" in both versions.
 
 ## How it runs in a-Shell
 

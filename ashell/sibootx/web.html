@@ -140,6 +140,8 @@ a { color: var(--accent); text-decoration: none; }
 .brand h1 { margin: 0; font-size: 34px; line-height: 1.1; font-weight: 600; }
 .brand .sub { color: var(--secondary); font-size: 15px; margin-top: -4px; }
 .dotline { display: inline-flex; align-items: center; gap: 8px; font-size: 15px; color: var(--secondary); }
+.brand .note { color: var(--secondary); font-size: 15px; font-style: italic; margin: 2px 0 0; }
+.anchor { height: 0; scroll-margin-top: 64px; }
 .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; flex: none; transition: color .5s; }
 .page-title { text-align: center; font-size: 34px; font-weight: 500; margin: 0; padding-top: 4px; }
 
@@ -1575,7 +1577,23 @@ function myAppsHeader() {
     dot = soon ? dotLine(soon === 1 ? '1 app needs refreshing' : soon + ' apps need refreshing', 'warning')
                : dotLine(mine.length === 1 ? '1 app' : mine.length + ' apps', 'positive');
   }
-  return brand('AppsLogo', 'My Apps', dot);
+  return brand('AppsLogo', 'My Apps', dot && [dot, refreshShortcut()]);
+}
+
+/** Under the count (siboot's My apps): the refresh can run from Shortcuts, on a schedule too. siboot's shortcut runs
+ *  `siboot refresh`; siboot X's command is `sibootx refresh`, shown with how to add it in Settings › Shortcuts. */
+function refreshShortcut() {
+  return h('p', {class: 'note'}, 'You can automate the refresh with ',
+    h('a', {href: '#', onclick: e => { e.preventDefault(); openShortcuts(); }}, 'a shortcut'));
+}
+
+/** Settings, scrolled to its Shortcuts card. */
+function openShortcuts() {
+  openSettings();
+  setTimeout(() => {
+    const at = document.getElementById('shortcuts');
+    if (at) at.scrollIntoView({behavior: reduced ? 'auto' : 'smooth', block: 'start'});
+  }, 350);
 }
 
 /** An app's own art when it's one of siboot X's, its source's icon when it came from one. */
@@ -2074,7 +2092,7 @@ function aboutBody() {
       credit('iLoader X', 'The app siboot X installs first', 'https://github.com/iamgasgass/iLoaderX'),
       credit('siboot', 'What siboot X is a fork of, by FrizzleM (MIT)', 'https://github.com/FrizzleM/siboot'),
       credit('SideInstaller', 'What iLoader X is a fork of, by FrizzleM', 'https://github.com/FrizzleM/SideInstaller'),
-      credit('BariStore', 'The a-Shell engine (MIT)', 'https://github.com/barismd/BariStore'),
+      credit('BariStore', 'The a-Shell and rootshell engine (MIT)', 'https://github.com/barismd/BariStore'),
       credit('idevice', 'Device protocols (MIT)', 'https://github.com/jkcoxson/idevice'),
       credit('StikDebug', 'JIT', 'https://github.com/StephenDev0/StikDebug'),
       credit('SideStore, LiveContainer, AltStore, Madeira', 'The apps siboot X installs', null),
@@ -2242,6 +2260,7 @@ function settingsBody() {
         secondary(ui.checking ? 'Checking…' : 'Run checks', () => loadLog(true), {disabled: ui.checking}),
         ui.log && secondary('Copy', () => copyText(ui.log))),
       ui.log != null && h('pre', {class: 'log'}, ui.log || 'Empty.')),
+    h('div', {id: 'shortcuts', 'data-k': 'shortcuts', class: 'anchor'}),
     card(sectionTitle('bolt', 'Shortcuts'),
       meta('Shortcuts make siboot X one tap: add a “Run Command” action of ' + APP() + ' with one of these commands.'),
       h('div', {class: 'rows'},
