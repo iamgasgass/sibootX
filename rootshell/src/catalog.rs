@@ -670,76 +670,14 @@ fn unzip_ipa(zip_path: &Path, dest: &Path) -> Result<u64, String> {
 }
 
 /// An IPA is a zip: an error page or a cut-off download isn't.
-/// Whether the file starts and ends as a whole zip does: its end record
-/// there, and its directory inside the file (an error page or a download
-/// cut short has neither; BariStore 1.3.4).
 pub fn is_zip(path: &Path) -> bool {
-    use std::io::{Seek, SeekFrom};
-    let whole = || -> std::io::Result<bool> {
-        let mut f = std::fs::File::open(path)?;
-        let size = f.metadata()?.len();
-        let mut magic = [0u8; 4];
-        f.read_exact(&mut magic)?;
-        if &magic != b"PK\x03\x04" {
-            return Ok(false);
-        }
-        f.seek(SeekFrom::Start(size.saturating_sub(65558)))?;
-        let mut tail = Vec::new();
-        f.read_to_end(&mut tail)?;
-        Ok(match zip_directory(&tail) {
-            Some(ZipEnd::Found { at, size: dir }) => at + dir <= size,
-            Some(ZipEnd::Zip64 { record }) => record < size,
-            None => false,
-        })
-    };
-    whole().unwrap_or(false)
-}
-
-#[derive(Debug, PartialEq)]
-enum ZipEnd {
-    Found { at: u64, size: u64 },
-    Zip64 { record: u64 },
-}
-
-/// Where a zip's directory is, from the end of the file. The end record is
-/// 22 bytes and a comment: its signature starts 22 or more bytes before the end.
-fn zip_directory(tail: &[u8]) -> Option<ZipEnd> {
-    let le = |at: usize, n: usize| tail.get(at..at + n).map(|b| b.iter().rev().fold(0u64, |x, &c| x << 8 | u64::from(c)));
-    let end = (0..tail.len().saturating_sub(21)).rev().find(|&i| tail[i..].starts_with(b"PK\x05\x06"))?;
-    let (entries, size, at) = (le(end + 10, 2)?, le(end + 12, 4)?, le(end + 16, 4)?);
-    if entries == 0xFFFF || size == 0xFFFF_FFFF || at == 0xFFFF_FFFF {
-        let locator = (0..end).rev().find(|&i| tail[i..].starts_with(b"PK\x06\x07"))?;
-        return Some(ZipEnd::Zip64 { record: le(locator + 8, 8)? });
-    }
-    Some(ZipEnd::Found { at, size })
+    let mut magic = [0u8; 4];
+    std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut magic)).is_ok() && &magic == b"PK\x03\x04"
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// An error page or a download cut short isn't an IPA (BariStore 1.3.4).
-    #[test]
-    fn a_whole_zip() {
-        let dir = std::env::temp_dir().join(format!("sibootx-zip-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let whole = dir.join("w.ipa");
-        {
-            let mut z = zip::ZipWriter::new(std::fs::File::create(&whole).unwrap());
-            z.start_file("Payload/A.app/Info.plist", zip::write::SimpleFileOptions::default()).unwrap();
-            std::io::Write::write_all(&mut z, &[b'x'; 1000]).unwrap();
-            z.finish().unwrap();
-        }
-        assert!(is_zip(&whole));
-        let data = std::fs::read(&whole).unwrap();
-        let cut = dir.join("c.ipa");
-        std::fs::write(&cut, &data[..data.len() / 2]).unwrap();
-        assert!(!is_zip(&cut));
-        let page = dir.join("p.ipa");
-        std::fs::write(&page, b"<html>not found</html>").unwrap();
-        assert!(!is_zip(&page));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 
     /// A custom IPA, once installed, moves to a name of its own, with what it
     /// is beside it, so the next custom one can't take its place.

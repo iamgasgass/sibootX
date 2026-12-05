@@ -57,10 +57,6 @@ pub struct Ipa {
     /// How many files macOS added to the archive were left out
     /// (`macos_leftover`).
     pub leftovers: usize,
-    /// How many entries outside Payload/ were left out (BariStore 1.3.4:
-    /// iOS installs only Payload/; iTunesMetadata, SwiftSupport and the like
-    /// stay out of the signed IPA).
-    pub left_out: usize,
     /// The archive as read, for copying unchanged entries.
     source: zip::ZipArchive<Source>,
 }
@@ -368,7 +364,7 @@ impl Ipa {
     pub fn read(path: &Path, progress: &dyn Fn(u64, u64)) -> Result<Ipa, String> {
         let mut files = BTreeMap::new();
         let mut order = Vec::new();
-        let (mut watch_apps, mut leftovers, mut left_out) = (Vec::<String>::new(), 0, 0);
+        let (mut watch_apps, mut leftovers) = (Vec::<String>::new(), 0);
         let source = zip::ZipArchive::new(Source::open(path)?).map_err(|e| format!("not an IPA (zip): {e}"))?;
         {
             let mut zip = source.clone();
@@ -393,12 +389,6 @@ impl Ipa {
                     leftovers += 1;
                     continue;
                 }
-                if !name.starts_with("Payload/") {
-                    if !name.ends_with('/') {
-                        left_out += 1;
-                    }
-                    continue;
-                }
                 if let Some(w) = watch_app(&name) {
                     if !watch_apps.iter().any(|x| x == w) {
                         watch_apps.push(w.to_string());
@@ -418,7 +408,7 @@ impl Ipa {
                 progress(done, total);
             }
         }
-        Ok(Ipa { files, order, watch_apps, leftovers, left_out, source })
+        Ok(Ipa { files, order, watch_apps, leftovers, source })
     }
 
     pub fn bundles(&self) -> Result<Vec<Bundle>, String> {
@@ -1058,12 +1048,10 @@ pub mod tests {
             ("Payload/._N.app", double.clone(), 0o644),
             ("__MACOSX/Payload/N.app/._N", double, 0o644),
             ("Payload/N.app/._keep", b"not one".to_vec(), 0o644),
-            ("iTunesMetadata.plist", b"meta".to_vec(), 0o644),
         ]);
         let ipa = Ipa::read(&path, &|_, _| {}).unwrap();
         assert_eq!(ipa.watch_apps, vec!["NW.app".to_string()]);
         assert_eq!(ipa.leftovers, 2);
-        assert_eq!(ipa.left_out, 1);
         let mut kept: Vec<&str> = ipa.files.keys().map(String::as_str).collect();
         kept.sort();
         assert_eq!(kept, ["Payload/N.app/._keep", "Payload/N.app/Info.plist", "Payload/N.app/N"]);

@@ -239,10 +239,7 @@ def refresh():
         else:
             log("sources: %s: %s" % (s["url"], doc))
             s["error"] = doc
-            # Its own versions only, in copies: another source's cached ones
-            # would keep that source's newer ones out (BariStore 1.3.4).
-            apps = [dict(a, versions=[dict(v) for v in a["versions"] if v.get("source_url") == s["url"]])
-                    for a in cached if any(v.get("source_url") == s["url"] for v in a["versions"])]
+            apps = [a for a in cached if any(v["source_url"] == s["url"] for v in a["versions"])]
         # One identifier is one source (AltStore adds a source once by it): a
         # second address of it is kept as the first's (`also`), not listed.
         same = next((k for k in kept if s.get("identifier") and k.get("identifier") == s["identifier"]), None)
@@ -259,11 +256,6 @@ def refresh():
             for v in app["versions"]:
                 if not any(x["source_url"] == v["source_url"] and x["channel"] == v["channel"]
                            for x in have["versions"]):
-                    # The name this source gives it, when it's another (Nuvio
-                    # Enhanced has Nuvio's bundle identifier).
-                    name = v.pop("app_name", None) or app["name"]
-                    if name and name != have["name"]:
-                        v["app_name"] = name
                     have["versions"].append(v)
             for k in ("icon", "screenshots", "category"):
                 if not have[k]:

@@ -250,15 +250,9 @@ BariStore 1.3.4's changes, in siboot X's page:
 - **Too few App IDs** says how many the app needs and how many are left, and that Use main profile
   needs only one. A custom App ID is registered under its identifier ("XC com example app"), not the
   app's name.
-- **Only Payload/ is signed and sent:** iTunesMetadata, SwiftSupport and other files beside it are left
-  out of the signed IPA (the log says how many).
-- **Sources:** the same source under another
-  address (http/https, www., a trailing slash, GitHub's raw, blob and refs/heads forms, or one
-  identifier) is one source: adding it again says "You have this source already". Tapping a source
-  shows its apps only; an app a source names otherwise shows that name. A source that doesn't answer
-  keeps only its own versions from the cache.
-- **Downloads are checked whole:** an IPA must end as a whole zip does (its directory inside the file),
-  so an error page or a download cut short is refused.
+- **Sources:** the same source under another address (http/https, www., a trailing slash, GitHub's
+  raw, blob and refs/heads forms, or one identifier) is one source: adding it again says "You have this
+  source already".
 - **Older .p12 files open:** SHA-1 with Triple DES or RC2, as Keychain Access, OpenSSL 1.x and
   certificate sellers write them, and PBES2 with Triple DES; no password, too. A wrong password says so.
 - **Wi-Fi on any `en` interface,** not only en0 (an iPhone14,5 had its Wi-Fi on en2).
@@ -398,8 +392,8 @@ cd ashell && python3 -c "import sys; sys.path.insert(0, '.'); from sibootx impor
 ## What's been tested
 
 - **siboot X 2.6.0** (5 December 2026): BariStore 1.3.4's changes (the same as iSH 1.5.0). Off an
-  iPhone: 196 tests, all passing, among them the older .p12 encryptions written by OpenSSL, RC2's
-  vectors, Wi-Fi on en2, sources under several addresses, whole-zip downloads, the main profile refused
+  iPhone: 195 tests, all passing, among them the older .p12 encryptions written by OpenSSL, RC2's
+  vectors, Wi-Fi on en2, sources under several addresses, the main profile refused
   and its two ways out, and the GitHub issue. Not yet run on an iPhone.
 
 - **siboot X 2.5.1** (5 December 2026): JIT for LiveContainer's apps.

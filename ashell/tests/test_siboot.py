@@ -292,11 +292,9 @@ class Install(unittest.TestCase):
     def test_use_main_profile_and_its_alternative(self):
         # Use main profile (the default): one App ID; the widget signed with the app's profile, without the app's
         # Increased Memory Limit.
-        prepared, fake, out = self.sign(self.APP_WITH_WIDGET + [("iTunesMetadata.plist", b"x", 0o644),
-                                                                ("SwiftSupport/libswiftCore.dylib", b"x", 0o644)])
+        prepared, fake, out = self.sign(self.APP_WITH_WIDGET)
         self.assertEqual([c[1] for c in fake.calls if c[0] == "add_app_id"], ["com.example.emu.TEAM123456"])
         self.assertEqual((prepared.ext_ids, prepared.extensions), ([], 1))
-        self.assertFalse([n for n in out if not n.startswith("Payload/")], "only Payload/ is signed and sent")
         # An App ID for each extension: the widget's own App ID and profile, in the app's group.
         prepared, fake, out = self.sign(self.APP_WITH_WIDGET, opts=install.Options(main_profile=False))
         self.assertEqual([c[1] for c in fake.calls if c[0] == "add_app_id"],
@@ -705,22 +703,6 @@ class Sources(unittest.TestCase):
             url, _, cut = doctor.issue(None, "idea", "More", "Please", True, words=words)
             self.assertIn("labels=enhancement", url)
             self.assertFalse(cut or "line" in url)
-
-    def test_a_whole_zip(self):
-        d = tempfile.mkdtemp()
-        whole = os.path.join(d, "w.ipa")
-        with zipfile.ZipFile(whole, "w") as z:
-            z.writestr("Payload/A.app/Info.plist", b"x" * 1000)
-        self.assertTrue(catalog.whole_zip(whole))
-        data = open(whole, "rb").read()
-        cut = os.path.join(d, "c.ipa")
-        with open(cut, "wb") as f:
-            f.write(data[:len(data) // 2])
-        self.assertFalse(catalog.whole_zip(cut))
-        page = os.path.join(d, "p.ipa")
-        with open(page, "wb") as f:
-            f.write(b"<html>not found</html>")
-        self.assertFalse(catalog.whole_zip(page))
 
 
 # ---------------------------------------------------------------- the page

@@ -220,9 +220,6 @@ a.btn { text-decoration: none; color: inherit; }
 .row input[type=checkbox] { width: 22px; height: 22px; accent-color: var(--blue); flex: none; margin: 0; }
 .row .text { display: flex; flex-direction: column; gap: 2px; }
 .row .text.end { align-items: flex-end; text-align: right; flex: none; }
-.row.picked { background: color-mix(in srgb, var(--accent) 8%, transparent); }
-button.text.plain { background: none; border: 0; padding: 0; margin: 0; color: inherit; font: inherit; text-align: left;
-  min-width: 0; cursor: pointer; }
 .mytabs { margin: 0 0 12px; }
 
 .badge { display: inline-block; margin-left: 8px; padding: 2px 7px; border-radius: 6px; font-size: 12px;
@@ -1162,7 +1159,7 @@ function render() {
     fill('top', 'back', () => topBar('Tools', 'tools'));
     fill('header', tool.id, () => brand(tool.art, tool.title));
     fill('body', J([S.task, S.run.running, S.device, S.account, S[dataOf(tool.id)], S.installed, S.sources,
-                    S.suggested, S.catalog, S.updates, S.refreshing, ui.appId, ui.sourceShown, [...ui.caps]]), TOOL_BODIES[tool.id]);
+                    S.suggested, S.catalog, S.updates, S.refreshing, ui.appId, [...ui.caps]]), TOOL_BODIES[tool.id]);
   }
   const dirty = jobs.filter(([el, sig]) => el._sig !== sig);
   if (dirty.length) {
@@ -1999,26 +1996,16 @@ function sourcesBody() {
     remoteIcon(a.icon), h('div', {class: 'grow text'}, h('div', {class: 'strong ellipsis'}, a.name),
       h('div', {class: 'meta ellipsis'}, a.subtitle || a.developer || (a.versions[0] ? a.versions[0].source : ''))),
     icon('chevron', 'muted'));
-  // A source tapped shows its apps only (BariStore 1.3.4); tapped again, every app.
-  const shown = S.sources.find(src => src.url === ui.sourceShown);
-  const fromShown = a => a.versions.some(v => v.source_url === shown.url);
-  const apps = shown ? S.catalog.filter(fromShown) : S.catalog;
-  const showSource = url => { ui.sourceShown = ui.sourceShown === url ? null : url; render(); };
   return [
     taskBox('install'),
     taskBox('apps'),
     updatesCard(),
-    card(sectionTitle('list', shown ? shown.name : 'Apps', [S.refreshing && spinner(),
-        shown && secondary('All apps', () => showSource(shown.url), {small: true})]),
-      apps.length ? h('div', {class: 'rows'}, apps.map(appRow))
-                  : meta(S.refreshing ? 'Loading sources…' : shown ? 'This source lists no app siboot X can install.' : 'No apps yet.')),
+    card(sectionTitle('list', 'Apps', S.refreshing && spinner()),
+      S.catalog.length ? h('div', {class: 'rows'}, S.catalog.map(appRow))
+                       : meta(S.refreshing ? 'Loading sources…' : 'No apps yet.')),
     card(sectionTitle('link', 'Sources'),
-      h('div', {class: 'rows'}, S.sources.map(src => h('div', {class: 'row' + (src.url === ui.sourceShown ? ' picked' : ''),
-          'data-k': src.url},
-        h('button', {class: 'grow text plain', type: 'button', onclick: () => showSource(src.url)},
-          h('div', {class: 'strong'}, src.name), h('div', {class: 'meta break'}, src.url),
-          h('div', {class: 'meta'}, (n => n === 1 ? '1 app' : n + ' apps')(S.catalog.filter(a =>
-            a.versions.some(v => v.source_url === src.url)).length)),
+      h('div', {class: 'rows'}, S.sources.map(src => h('div', {class: 'row', 'data-k': src.url},
+        h('div', {class: 'grow text'}, h('div', {class: 'strong'}, src.name), h('div', {class: 'meta break'}, src.url),
           src.error && h('div', {class: 'meta negative'}, src.error)),
         src.url !== BUILT_IN && secondary('Remove', () => act('remove_source', {url: src.url}), {small: true, danger: true})))),
       S.suggested.length > 0 && [h('div', {class: 'subhead'}, 'Suggested'), h('div', {class: 'rows'}, S.suggested.map(src =>
@@ -2060,7 +2047,6 @@ function sourceAppBody(key) {
       a.versions.length ? h('div', {class: 'rows'}, a.versions.map((v, i) => h('div', {class: 'row', 'data-k': v.url},
         h('div', {class: 'grow text'}, h('div', {class: 'strong'}, v.version + (v.channel ? ' · ' + cap(v.channel) : '')),
           h('div', {class: 'meta'}, [fmtDay(v.date), fmtSize(v.size), v.source, v.min_os && 'iOS ' + v.min_os + '+'].filter(Boolean).join(' · ')),
-          v.app_name && h('div', {class: 'meta'}, 'Named ' + v.app_name + ' there'),
           v.warning && h('div', {class: 'meta warning'}, v.warning)),
         h('div', {class: 'btns col'}, secondary('Get', () => act('source_get', {key, index: i}), {small: true, disabled: busy()}),
           secondary('To LiveContainer', () => act('lc_install', {key, index: i, name: a.name}), {small: true, disabled: busy()})))))

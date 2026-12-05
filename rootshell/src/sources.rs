@@ -99,10 +99,6 @@ pub struct Version {
     pub min_os: String,
     pub notes: String,
     pub warning: String,
-    /// The name this source gives the app, when it's another (Nuvio Enhanced
-    /// has Nuvio's bundle identifier).
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub app_name: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -222,7 +218,6 @@ pub fn parse_source(doc: &Json, source: &Source) -> (String, Vec<App>) {
         warning: if channel.is_empty() { String::new() } else {
             format!("A beta track ({channel}): pre-release builds may be unstable.")
         },
-        app_name: String::new(),
     };
     let mut apps = Vec::new();
     for a in doc.get("apps").and_then(Json::as_array).into_iter().flatten() {
@@ -245,7 +240,6 @@ pub fn parse_source(doc: &Json, source: &Source) -> (String, Vec<App>) {
                 version: text(a, "version"), date: text(a, "versionDate"), url: text(a, "downloadURL"),
                 size: a.get("size").and_then(Json::as_u64).unwrap_or(0), sha256: String::new(),
                 min_os: text(a, "minOSVersion"), notes: text(a, "versionDescription"), warning: String::new(),
-                app_name: String::new(),
             });
         }
         for (track, v) in tracks.iter().filter(|(t, _)| t != "stable") {
@@ -302,12 +296,7 @@ pub async fn refresh() -> (Vec<App>, Vec<Source>) {
             }
             Err(e) => {
                 list[i].error = e;
-                // Its own versions only: another source's cached ones would keep that source's newer ones out.
-                cached.iter().filter(|a| a.versions.iter().any(|v| v.source_url == source.url)).map(|a| {
-                    let mut a = a.clone();
-                    a.versions.retain(|v| v.source_url == source.url);
-                    a
-                }).collect()
+                cached.iter().filter(|a| a.versions.iter().any(|v| v.source_url == source.url)).cloned().collect()
             }
         };
         // One identifier is one source: a second address of it is kept as the first's (`also`), not listed.
@@ -324,12 +313,8 @@ pub async fn refresh() -> (Vec<App>, Vec<Source>) {
         for app in apps {
             match merged.get_mut(&app.key) {
                 Some(existing) => {
-                    for mut v in app.versions {
+                    for v in app.versions {
                         if !existing.versions.iter().any(|x| x.source_url == v.source_url && x.channel == v.channel) {
-                            let name = if v.app_name.is_empty() { app.name.clone() } else { std::mem::take(&mut v.app_name) };
-                            if !name.is_empty() && name != existing.name {
-                                v.app_name = name;
-                            }
                             existing.versions.push(v);
                         }
                     }

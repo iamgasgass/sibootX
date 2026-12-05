@@ -324,8 +324,6 @@ def sign(ctx, sh, ipa_path, build, record, opts=None):
     bundles = ipa.bundles()
     if ipa.watch_apps:
         log("install: %s's Apple Watch app left out (%s)" % (main.name, ", ".join(ipa.watch_apps)))
-    if ipa.left_out:
-        log("install: %d file(s) outside Payload/ left out" % ipa.left_out)
     if ipa.leftovers:
         log("install: %d file(s) macOS added to the IPA left out (__MACOSX, ._ files)" % ipa.leftovers)
     special = special_of(main, bundles)

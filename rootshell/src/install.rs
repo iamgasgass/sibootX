@@ -270,9 +270,6 @@ fn log_left_out(ipa: &Ipa) -> Result<(), String> {
     if ipa.leftovers > 0 {
         logf!("install: {} file(s) macOS added to the IPA left out (__MACOSX, ._ files)", ipa.leftovers);
     }
-    if ipa.left_out > 0 {
-        logf!("install: {} file(s) outside Payload/ left out (iOS installs only Payload/)", ipa.left_out);
-    }
     Ok(())
 }
 

@@ -591,44 +591,10 @@ def unzip_ipa(zip_path, dest):
         z.close()
 
 
-def _le(b, at, n):
-    return int.from_bytes(b[at:at + n], "little")
-
-
-def zip_directory(tail):
-    """("found", at, size) or ("zip64", record offset) from the end of a zip
-    file, or None. The end record is 22 bytes and a comment: its signature
-    starts 22 or more bytes before the end (BariStore 1.3.4)."""
-    end = tail.rfind(b"PK\x05\x06", 0, max(len(tail) - 18, 0))
-    if end < 0:
-        return None
-    entries, size, at = _le(tail, end + 10, 2), _le(tail, end + 12, 4), _le(tail, end + 16, 4)
-    if 0xFFFF in (entries,) or 0xFFFFFFFF in (size, at):
-        locator = tail.rfind(b"PK\x06\x07", 0, end)
-        if locator < 0:
-            return None
-        return ("zip64", _le(tail, locator + 8, 8))
-    return ("found", at, size)
-
-
-def whole_zip(path):
-    """Whether the file starts and ends as a whole zip does: its end record
-    there, and its directory inside the file (an error page or a download cut
-    short has neither; BariStore 1.3.4)."""
+def is_zip(path):
+    """An IPA is a zip: an error page or a cut-off download isn't."""
     try:
-        size = os.path.getsize(path)
         with open(path, "rb") as f:
-            if f.read(4) != b"PK\x03\x04":
-                return False
-            f.seek(max(size - 65558, 0))
-            found = zip_directory(f.read())
+            return f.read(4) == b"PK\x03\x04"
     except OSError:
         return False
-    if found is None:
-        return False
-    return found[1] < size if found[0] == "zip64" else found[1] + found[2] <= size
-
-
-def is_zip(path):
-    """An IPA is a whole zip: an error page or a cut-off download isn't."""
-    return whole_zip(path)

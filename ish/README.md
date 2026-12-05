@@ -126,15 +126,9 @@ BariStore 1.3.4's changes, in siboot X's page:
 - **Too few App IDs** says how many the app needs and how many are left, and that Use main profile
   needs only one. A custom App ID is registered under its identifier ("XC com example app"), not the
   app's name.
-- **Only Payload/ is signed and sent:** iTunesMetadata, SwiftSupport and other files beside it are left
-  out of the signed IPA (the log says how many).
-- **Sources:** the same source under another
-  address (http/https, www., a trailing slash, GitHub's raw, blob and refs/heads forms, or one
-  identifier) is one source: adding it again says "You have this source already". Tapping a source
-  shows its apps only; an app a source names otherwise shows that name. A source that doesn't answer
-  keeps only its own versions from the cache.
-- **Downloads are checked whole:** an IPA must end as a whole zip does (its directory inside the file),
-  so an error page or a download cut short is refused.
+- **Sources:** the same source under another address (http/https, www., a trailing slash, GitHub's
+  raw, blob and refs/heads forms, or one identifier) is one source: adding it again says "You have this
+  source already".
 - **Older .p12 files open:** SHA-1 with Triple DES or RC2, as Keychain Access, OpenSSL 1.x and
   certificate sellers write them, and PBES2 with Triple DES; no password, too. A wrong password says so.
 - **Wi-Fi on any `en` interface,** not only en0 (an iPhone14,5 had its Wi-Fi on en2).
@@ -382,9 +376,9 @@ cd root && ../ish/build/ish -r . /bin/sh -c '/bin/siboot-tests --test-threads=1 
 
 ## What's been tested
 
-- **siboot X 1.5.0 for iSH** (5 December 2026): BariStore 1.3.4's changes. Off an iPhone: 119 tests,
-  among them App IDs labelled by the app that holds them, Use main profile's App ID names, Payload-only
-  IPAs, one source under several addresses, whole-zip downloads, older .p12 files written by OpenSSL
+- **siboot X 1.5.0 for iSH** (5 December 2026): BariStore 1.3.4's changes. Off an iPhone: 118 tests,
+  among them App IDs labelled by the app that holds them, Use main profile's App ID names, one
+  source under several addresses, older .p12 files written by OpenSSL
   (RC2-40, RC2-128, 2-key and 3-key Triple DES, PBES2 with Triple DES, no password) with RFC 2268's RC2
   vectors, Wi-Fi on en2, and an issue that hides the Apple ID and cuts the log to GitHub's limit. The
   page was looked at in Chromium (My Apps › App IDs, Sources, Settings › Help). Not yet run on an
