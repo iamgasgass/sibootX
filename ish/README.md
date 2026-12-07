@@ -2,7 +2,7 @@
 
 > [!TIP]
 > **The recommended siboot X.** Pairing with Settings ("Pair with siboot X") and installing iLoader X
-> are confirmed on an iPhone in iSH (siboot X 1.1.1, December 2026). siboot X 1.5.0 for iSH is the
+> are confirmed on an iPhone in iSH (siboot X 1.1.1, December 2026). siboot X 1.5.1 for iSH is the
 > fastest yet and keeps the iPhone through an install (a tunnel that goes is opened again and the upload
 > goes on where it stopped), with iLoader X 1.6's JIT ([below](#whats-new-in-140)).
 
@@ -108,6 +108,23 @@ that version, siboot X says so at start, answers DNS meanwhile, and resolves
 its own lookups through the servers the iPhone had
 ([`src/pairing/dnssd.rs`](../rootshell/src/pairing/dnssd.rs)). Set it back
 anyway: Settings › Wi-Fi › ⓘ › Configure DNS › **Automatic**.
+
+## What's new in 1.5.1
+
+[siboot 2.1.1](https://github.com/FrizzleM/siboot/commit/585b32a)'s fixes (SideInstaller 2.4.2's, for
+what siboot shares), as in siboot X 2.6.1 for a-Shell:
+
+- **SideStore's certificate from SideStore builds on AltSign** (SideInstaller #130): they write
+  ALTCertificate.p12 with the empty password, whatever password they send, and siboot X refused it as
+  "Wrong password". It now tries the password sent, then the empty one, then this Apple ID's certificate
+  IDs (machine ID and serial number), and only then says "SideStore's certificate didn't open". The
+  passwords never reach the log. SideStore 0.6.4's unencrypted .p12 and OpenSSL 1.x's (Triple DES, RC2)
+  already opened.
+- **JIT's developer disk image falls back to jsDelivr** (SideInstaller #179: GitHub answered HTTP 504):
+  each file comes from doronz88/DeveloperDiskImage on raw.githubusercontent.com, else from
+  `cdn.jsdelivr.net/gh/doronz88/DeveloperDiskImage@main`; the log says when jsDelivr gave it, and a
+  failure names each host's answer.
+- My Apps' link to the refresh shortcut (the third of 2.1.1's changes) came with 1.5.0 / 2.6.0.
 
 ## What's new in 1.5.0
 
@@ -376,6 +393,10 @@ cd root && ../ish/build/ish -r . /bin/sh -c '/bin/siboot-tests --test-threads=1 
 
 ## What's been tested
 
+- **siboot X 1.5.1 for iSH** (7 December 2026), siboot 2.1.1 (`585b32a`): 120 tests, among them
+  siboot 2.1.1's p12 fixtures (SideStore 0.6.4's unencrypted .p12, an AltSign build's with the empty
+  password, OpenSSL's with a certificate ID for its password) opened by trying passwords in turn, and
+  the disk image's two mirrors. Not yet run on an iPhone.
 - **siboot X 1.5.0 for iSH** (5 December 2026): BariStore 1.3.4's changes. Off an iPhone: 118 tests,
   among them App IDs labelled by the app that holds them, Use main profile's App ID names, one
   source under several addresses, older .p12 files written by OpenSSL

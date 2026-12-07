@@ -233,7 +233,7 @@ const ENCRYPTED_DATA: &str = "1.2.840.113549.1.7.6";
 const KEY_BAG: &str = "1.2.840.113549.1.12.10.1.1";
 const SHROUDED_KEY_BAG: &str = "1.2.840.113549.1.12.10.1.2";
 const OLD_ENCRYPTION: &str = "This .p12 uses an encryption siboot X can't open. Export it again with another tool.";
-const WRONG_PASSWORD: &str = "Wrong password for the .p12.";
+pub const WRONG_PASSWORD: &str = "Wrong password for the .p12.";
 /// pkcs-12PbeIds: (Triple DES?, key length). The RC4 ones (.1, .2) aren't used for keys and certificates.
 const LEGACY: [(&str, bool, usize); 4] = [("1.2.840.113549.1.12.1.3", true, 24), ("1.2.840.113549.1.12.1.4", true, 16),
                                          ("1.2.840.113549.1.12.1.5", false, 16), ("1.2.840.113549.1.12.1.6", false, 5)];
@@ -408,6 +408,20 @@ fn data_content<'a>(info: &[der::Tlv<'a>]) -> Result<&'a [u8], String> {
 /// from an AltSign build OpenSSL's, encrypted. The certificate is found in
 /// Apple's list by this key, so a bag of certificates encrypted the older
 /// way (RC2) is passed over.
+/// The key from the first of `passwords` that opens the .p12, and that
+/// password (siboot 2.1.1: SideStore's certificate). A wrong password moves
+/// on to the next; any other error stops. All wrong: WRONG_PASSWORD.
+pub fn key_trying(p12: &[u8], passwords: &[&str]) -> Result<(RsaPrivateKey, String), String> {
+    for password in passwords {
+        match key(p12, password) {
+            Ok(k) => return Ok((k, password.to_string())),
+            Err(e) if e == WRONG_PASSWORD => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(WRONG_PASSWORD.into())
+}
+
 pub fn key(p12: &[u8], password: &str) -> Result<RsaPrivateKey, String> {
     let pfx = parts(&first(p12)?)?;
     let auth_safe = data_content(&parts(pfx.get(1).ok_or(NOT_P12)?)?)?;
@@ -543,6 +557,26 @@ mod tests {
             assert_eq!(super::key(&data, "wrong").unwrap_err(), WRONG_PASSWORD, "{name}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// siboot 2.1.1's fixtures: SideStore's certificate as SideSign writes
+    /// it (no password at all), as an AltSign build does (the empty one)
+    /// and as OpenSSL does with a certificate ID for its password.
+    #[test]
+    fn sidestore_certificates() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../ashell/tests/p12");
+        let read = |n: &str| std::fs::read(dir.join(n)).unwrap();
+        let (side, alt, ossl) = (read("sidesign.p12"), read("altsign.p12"), read("openssl.p12"));
+        let k = super::key(&ossl, "5A3C9F01D2E4B6A8").unwrap();
+        assert_eq!(super::key(&alt, "").unwrap(), k);
+        assert_eq!(super::key(&side, "anything").unwrap(), k);
+        assert_eq!(super::key(&ossl, "").unwrap_err(), WRONG_PASSWORD);
+        assert_eq!(super::key(&alt, "sent").unwrap_err(), WRONG_PASSWORD);
+        let (got, pw) = super::key_trying(&ossl, &["sent", "", "ABC", "5A3C9F01D2E4B6A8"]).unwrap();
+        assert_eq!((got, pw.as_str()), (k.clone(), "5A3C9F01D2E4B6A8"));
+        assert_eq!(super::key_trying(&alt, &["sent", ""]).unwrap().1, "");
+        assert_eq!(super::key_trying(&ossl, &["sent", ""]).unwrap_err(), WRONG_PASSWORD);
+        assert_ne!(super::key_trying(b"junk", &["sent"]).unwrap_err(), WRONG_PASSWORD);
     }
 
     /// RFC 2268's test vectors: (key, effective bits, plaintext, ciphertext).

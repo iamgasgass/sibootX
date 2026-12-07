@@ -133,7 +133,11 @@ tab), with what a-Shell needs:
   popup offers it again.
 - SideStore answers its certificate request by opening siboot X's address in
   Safari: the page there says to go back to a-Shell, where siboot X asks before
-  it signs with that certificate.
+  it signs with that certificate. SideStore builds on AltSign write it with
+  the empty password, whatever password they send (SideInstaller #130): siboot
+  X tries the one sent, then the empty one, then this Apple ID's certificate
+  IDs, and reads the archives OpenSSL 1.x and LibreSSL write (Triple DES and
+  RC2, which a-Shell's `cryptography` lacks).
 - **Install to LiveContainer** hands a picked IPA to LiveContainer from an
   address of siboot X's own (one for that file), with a Picture in Picture
   keeping a-Shell running behind LiveContainer meanwhile.
@@ -232,6 +236,23 @@ uses, and LiveContainer2/3 copies from it).
 - An answer goes to the question that asked for it and no further: the password
   is never sent back to the page, and the log never holds an email, a password,
   a code or the page's key.
+
+## What's new in 2.6.1
+
+[siboot 2.1.1](https://github.com/FrizzleM/siboot/commit/585b32a)'s fixes (SideInstaller 2.4.2's, for
+what siboot shares), as in siboot X 1.5.1 for iSH:
+
+- **SideStore's certificate from SideStore builds on AltSign** (SideInstaller #130): they write
+  ALTCertificate.p12 with the empty password, whatever password they send, and siboot X refused it as
+  "Wrong password". It now tries the password sent, then the empty one, then this Apple ID's certificate
+  IDs (machine ID and serial number), and only then says "SideStore's certificate didn't open". The
+  passwords never reach the log. SideStore 0.6.4's unencrypted .p12 and OpenSSL 1.x's (Triple DES, RC2)
+  already opened.
+- **JIT's developer disk image falls back to jsDelivr** (SideInstaller #179: GitHub answered HTTP 504):
+  each file comes from doronz88/DeveloperDiskImage on raw.githubusercontent.com, else from
+  `cdn.jsdelivr.net/gh/doronz88/DeveloperDiskImage@main`; the log says when jsDelivr gave it, and a
+  failure names each host's answer.
+- My Apps' link to the refresh shortcut (the third of 2.1.1's changes) came with 1.5.0 / 2.6.0.
 
 ## What's new in 2.6.0
 
@@ -340,7 +361,9 @@ through another VPN. So while LocalDevVPN isn't on yet, Install gets the app
 first, over whatever VPN is on, then asks to connect LocalDevVPN. siboot X keeps
 each download: when GitHub can't be reached, it installs the copy it kept. A
 custom IPA from Files needs no download at all, and the install line itself
-falls back to jsDelivr.
+falls back to jsDelivr. So does JIT's developer disk image, which comes from
+doronz88/DeveloperDiskImage on raw.githubusercontent.com (SideInstaller #179:
+GitHub answered HTTP 504).
 
 ## Building
 
@@ -391,6 +414,11 @@ cd ashell && python3 -c "import sys; sys.path.insert(0, '.'); from sibootx impor
 
 ## What's been tested
 
+- **siboot X 2.6.1** (7 December 2026), siboot 2.1.1 merged (`585b32a`): 206 tests, all passing (5
+  skipped: the Rust oracles and smolpeer, not built here), among them siboot 2.1.1's p12 fixtures
+  (AltSign's, OpenSSL 1.x's Triple DES and RC2, SideStore 0.6.4's unencrypted one), SideStore's
+  certificate opened with the empty password and with another certificate's ID, and a stand-in
+  GitHub answering 504 with jsDelivr giving the disk image. Not yet run on an iPhone.
 - **siboot X 2.6.0** (5 December 2026): BariStore 1.3.4's changes (the same as iSH 1.5.0). Off an
   iPhone: 195 tests, all passing, among them the older .p12 encryptions written by OpenSSL, RC2's
   vectors, Wi-Fi on en2, sources under several addresses, the main profile refused

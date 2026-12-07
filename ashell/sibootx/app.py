@@ -1666,10 +1666,19 @@ class App:
         """Tools › Certificates › Use SideStore's certificate: SideStore's
         answer (the .p12 it keeps) checked against the team's certificates,
         then signed with from now on once the user says yes, so on a free
-        Apple ID siboot X and SideStore stop revoking each other's."""
-        _, key = p12.open_p12(data, password)
+        Apple ID siboot X and SideStore stop revoking each other's. SideStore
+        builds on AltSign write it with the empty password, whatever password
+        they send (siboot 2.1.1, SideInstaller #130): the one sent, the empty
+        one, then the team's certificate IDs are tried."""
+        key, refused = None, None
+        try:
+            key = p12.open_p12_trying(data, list(dict.fromkeys([password, ""])))[1]
+        except p12.WrongPassword as e:
+            refused = e
         apple = self.apple()
         team = self.team(apple)
+        if key is None:
+            key = self.sidestore_key(data, {password, ""}, apple, team, refused)
         self.status("Checking the certificate")
         cert = self.portal(apple).certificate_with_key(team.id, key)
         if cert is None:
@@ -1687,6 +1696,31 @@ class App:
         except Exception:
             pass
         return "siboot X now signs with “%s”." % cert.name
+
+    def sidestore_key(self, data, tried, apple, team, refused):
+        """The key in SideStore's .p12 when neither the password SideStore
+        sent nor the empty one opens it: SideStore 0.6.4 sends a certificate
+        kept from 0.5.x with its machine identifier, while AltSign wrote it
+        with the empty password, and other builds used the certificate's
+        machine identifier or serial number. So each of the team's
+        certificates' is tried, as SideStore does with its own archive
+        (siboot 2.1.1, SideInstaller #130). The passwords never reach the log."""
+        self.status("Opening SideStore's certificate")
+        more = []
+        for c in self.portal(apple).certificates(team.id):
+            for k in ("machineId", "serialNumber", "serialNum"):
+                v = c.get(k) if isinstance(c, dict) else None
+                if isinstance(v, str) and v and v not in tried:
+                    tried.add(v)
+                    more.append(v)
+        try:
+            _, key, _ = p12.open_p12_trying(data, more)
+        except p12.WrongPassword:
+            log("certs: SideStore's .p12 opened with none of %d passwords (%s)" % (len(tried), refused))
+            raise Failure("SideStore's certificate didn't open: neither the password SideStore sent, nor the "
+                          "empty one, nor any of this Apple ID's certificate IDs is its password.")
+        log("certs: SideStore's .p12 opened with one of the team's certificate IDs")
+        return key
 
     def import_certificate(self, data_base64, password):
         """Tools › Certificates › Import a certificate (BariStore's Options ›

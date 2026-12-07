@@ -39,6 +39,14 @@ class P12Error(Exception):
     pass
 
 
+class WrongPassword(P12Error):
+    """The archive's MAC (or its padding, without one) refuses the password
+    (siboot 2.1.1)."""
+
+    def __init__(self, message=WRONG_PASSWORD):
+        super().__init__(message)
+
+
 def _bmp(s):
     return s.encode("utf-16-be")
 
@@ -202,7 +210,7 @@ def _unseal(cipher, key, iv, data):
     try:
         return crypto.pkcs7_unpad(plain, block)
     except ValueError:
-        raise P12Error(WRONG_PASSWORD)
+        raise WrongPassword()
 
 
 def _decrypt(alg, data, password, secrets):
@@ -221,8 +229,8 @@ def _decrypt(alg, data, password, secrets):
             iv = pkcs12_kdf(secret, salt, 2, iterations, 8, "sha1")
             try:
                 return _unseal(cipher, key, iv, data)
-            except P12Error as e:
-                if str(e) != WRONG_PASSWORD or secret is secrets[-1]:
+            except WrongPassword:
+                if secret is secrets[-1]:
                     raise
     if len(alg) < 2 or not _is(alg[0], "1.2.840.113549.1.5.13"):
         raise P12Error(OLD_ENCRYPTION)
@@ -263,7 +271,7 @@ def _mac_secrets(pfx, auth_safe, password):
     good = [s for s in secrets if hmac.compare_digest(digest, hmac.new(
         pkcs12_kdf(s, mac[1].content, 3, iterations, len(digest), hash_name), auth_safe, hash_name).digest())]
     if not good:
-        raise P12Error(WRONG_PASSWORD)
+        raise WrongPassword()
     return good
 
 
@@ -282,6 +290,21 @@ def open_p12(p12, password):
         return _open(p12, password)
     except ValueError as e:
         raise P12Error(NOT_P12) from e
+
+
+def open_p12_trying(p12, passwords):
+    """open_p12 with each password in turn until one opens it:
+    (certificate DER, RSA key, the password that did). Only a wrong password
+    moves on to the next; when every one is wrong, the first refusal is
+    raised (siboot 2.1.1, SideInstaller #130)."""
+    first = None
+    for password in passwords:
+        try:
+            cert, key = open_p12(p12, password)
+            return cert, key, password
+        except WrongPassword as e:
+            first = first or e
+    raise first or WrongPassword()
 
 
 def _open(p12, password):

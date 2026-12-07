@@ -1464,11 +1464,21 @@ impl App {
     /// then signed with from now on once the user says yes, so on a free
     /// Apple ID siboot X and SideStore stop revoking each other's.
     pub async fn use_certificate(&self, p12: Vec<u8>, password: String) -> Result<String, String> {
-        let key = crate::sign::p12::key(&p12, &password)?;
+        // The password SideStore sent, then the empty one (siboot 2.1.1).
+        let opened = crate::sign::p12::key_trying(&p12, &[password.as_str(), ""]);
+        if let Err(e) = &opened {
+            if e != crate::sign::p12::WRONG_PASSWORD {
+                return Err(e.clone());
+            }
+        }
         let apple = self.apple().await?;
         let team = self.team(&apple).await?;
-        self.status("Checking the certificate");
         let portal = portal::Portal { gs: &apple.0, account: &apple.1 };
+        let key = match opened {
+            Ok((key, _)) => key,
+            Err(_) => self.sidestore_key(&p12, &portal, &team.id, &password).await?,
+        };
+        self.status("Checking the certificate");
         let Some(cert) = portal.certificate_with_key(&team.id, &key).await.map_err(|e| e.to_string())? else {
             return Err("That certificate isn't on this Apple ID. It may be revoked, or SideStore may use another \
                         Apple ID.".into());
@@ -1485,6 +1495,43 @@ impl App {
         logf!("certs: signing with {} ({}) from now on", cert.name, cert.serial);
         let _ = self.load_certs().await;
         Ok(format!("siboot X now signs with “{}”.", cert.name))
+    }
+
+    /// The key in SideStore's .p12 when neither the password SideStore sent
+    /// nor the empty one opens it: SideStore 0.6.4 sends a certificate kept
+    /// from 0.5.x with its machine identifier, while AltSign wrote it with
+    /// the empty password, and other builds used the certificate's machine
+    /// identifier or serial number. So each of the team's certificates' is
+    /// tried, as SideStore does with its own archive (siboot 2.1.1,
+    /// SideInstaller #130). The passwords never reach the log.
+    async fn sidestore_key(&self, p12: &[u8], portal: &portal::Portal<'_>, team: &str, sent: &str)
+                           -> Result<rsa::RsaPrivateKey, String> {
+        self.status("Opening SideStore's certificate");
+        let mut tried: Vec<String> = vec![sent.to_string(), String::new()];
+        let mut more = Vec::new();
+        for c in portal.certificates(team).await.map_err(|e| e.to_string())? {
+            for k in ["machineId", "serialNumber", "serialNum"] {
+                if let Some(v) = c.get(k).and_then(|v| v.as_string()) {
+                    if !v.is_empty() && !tried.iter().any(|t| t == v) {
+                        tried.push(v.to_string());
+                        more.push(v.to_string());
+                    }
+                }
+            }
+        }
+        let refs: Vec<&str> = more.iter().map(|s| s.as_str()).collect();
+        match crate::sign::p12::key_trying(p12, &refs) {
+            Ok((key, _)) => {
+                logf!("certs: SideStore's .p12 opened with one of the team's certificate IDs");
+                Ok(key)
+            }
+            Err(e) if e == crate::sign::p12::WRONG_PASSWORD => {
+                logf!("certs: SideStore's .p12 opened with none of {} passwords", tried.len());
+                Err("SideStore's certificate didn't open: neither the password SideStore sent, nor the empty \
+                     one, nor any of this Apple ID's certificate IDs is its password.".into())
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Tools › Certificates › Import a certificate (BariStore's Options ›

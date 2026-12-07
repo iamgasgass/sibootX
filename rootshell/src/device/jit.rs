@@ -4,7 +4,9 @@
 //! 1. The Developer Disk Image: on iOS 26.4+ a cryptex, installed through
 //!    cryptexd (`com.apple.security.cryptexd.remote`) with a Cryptex1 ticket
 //!    Apple's TSS signs for this device. The files come from
-//!    doronz88/DeveloperDiskImage, as StikDebug downloads them.
+//!    doronz88/DeveloperDiskImage, as StikDebug downloads them: from
+//!    raw.githubusercontent.com, or jsDelivr's copy when GitHub doesn't
+//!    answer (siboot 2.1.1, SideInstaller #179: an HTTP 504).
 //! 2. The app is launched stopped through CoreDevice's app service.
 //! 3. debugserver (`com.apple.internal.dt.remote.debugproxy`, there once the
 //!    image is installed) attaches. Apps that ask for JIT pages the iOS 26
@@ -25,8 +27,40 @@ use super::tcp::TcpConn;
 use super::xpc::{RemoteXpc, Xpc};
 use crate::{logf, state};
 
-const DDI_BASE: &str =
-    "https://raw.githubusercontent.com/doronz88/DeveloperDiskImage/main/PersonalizedImages/Xcode_iOS_DDI_Cryptex";
+const DDI_PATH: &str = "PersonalizedImages/Xcode_iOS_DDI_Cryptex";
+/// Each file is under jsDelivr's 20 MB limit for GitHub files.
+const DDI_MIRRORS: [&str; 2] = ["https://raw.githubusercontent.com/doronz88/DeveloperDiskImage/main",
+                                "https://cdn.jsdelivr.net/gh/doronz88/DeveloperDiskImage@main"];
+
+/// Where a disk image file comes from, in the order tried.
+pub fn ddi_urls(name: &str) -> Vec<String> {
+    DDI_MIRRORS.iter().map(|m| format!("{m}/{DDI_PATH}/{name}")).collect()
+}
+
+/// A disk image file from the first mirror that gives it: GitHub, then
+/// jsDelivr (siboot 2.1.1).
+async fn ddi_download(http: &crate::http::Client, name: &str) -> Result<Vec<u8>, String> {
+    let mut failed = Vec::new();
+    for url in ddi_urls(name) {
+        let host = url.split('/').nth(2).unwrap_or("").to_string();
+        let answer = match http.get(&url).timeout(Duration::from_secs(900)).send().await {
+            Ok(r) if r.status().is_success() => r.bytes().await.map_err(|e| e.to_string()),
+            Ok(r) => Err(format!("HTTP {}", r.status().as_u16())),
+            Err(e) => Err(e.to_string()),
+        };
+        match answer {
+            Ok(bytes) if !bytes.is_empty() => {
+                if !failed.is_empty() {
+                    logf!("jit: {name} came from jsDelivr ({})", failed.join("; "));
+                }
+                return Ok(bytes);
+            }
+            Ok(_) => failed.push(format!("{host}: empty")),
+            Err(e) => failed.push(format!("{host}: {e}")),
+        }
+    }
+    Err(format!("disk image download failed ({name}): {}", failed.join("; ")))
+}
 const TSS_URL: &str = "http://gs.apple.com/TSS/controller?action=2";
 const CRYPTEXD: &str = "com.apple.security.cryptexd.remote";
 const APP_SERVICE: &str = "com.apple.coredevice.appservice";
@@ -112,8 +146,7 @@ pub async fn ddi_download_size() -> Result<u64, String> {
     let manifest_path = dir.join("BuildManifest.plist");
     let manifest_bytes = match std::fs::read(&manifest_path) {
         Ok(b) if !b.is_empty() => b,
-        _ => http.get(format!("{DDI_BASE}/BuildManifest.plist")).send().await.and_then(|r| r.error_for_status())
-            .map_err(|e| format!("disk image: {e}"))?.bytes().await.map_err(|e| e.to_string())?.to_vec(),
+        _ => ddi_download(&http, "BuildManifest.plist").await?,
     };
     let manifest: Dictionary = plist::from_bytes(&manifest_bytes).map_err(|e| format!("BuildManifest: {e}"))?;
     let identity = cryptex_identity(&manifest)?;
@@ -124,8 +157,14 @@ pub async fn ddi_download_size() -> Result<u64, String> {
         if std::fs::metadata(dir.join(name)).is_ok_and(|m| m.len() > 0) {
             continue;
         }
-        total += http.head(format!("{DDI_BASE}/{name}")).send().await.ok()
-            .and_then(|r| r.content_length()).unwrap_or(0);
+        for url in ddi_urls(name) {
+            if let Ok(r) = http.head(&url).send().await {
+                if r.status().is_success() {
+                    total += r.content_length().unwrap_or(0);
+                    break;
+                }
+            }
+        }
     }
     Ok(total)
 }
@@ -144,9 +183,7 @@ async fn ddi_files(progress: &dyn Fn(String)) -> Result<(Dictionary, Vec<Vec<u8>
                     return Ok::<Vec<u8>, String>(bytes);
                 }
             }
-            let bytes = http.get(format!("{DDI_BASE}/{name}")).timeout(Duration::from_secs(900)).send().await
-                .and_then(|r| r.error_for_status()).map_err(|e| format!("disk image download failed: {e}"))?
-                .bytes().await.map_err(|e| format!("disk image download failed: {e}"))?.to_vec();
+            let bytes = ddi_download(&http, &name).await?;
             std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
             Ok(bytes)
         }
@@ -1086,6 +1123,15 @@ pub async fn enable(session: &Session, own: Option<std::sync::Arc<Session>>, bun
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// siboot 2.1.1: GitHub first, then jsDelivr's copy of the same path.
+    #[test]
+    fn disk_image_mirrors() {
+        assert_eq!(ddi_urls("Image.dmg"), [
+            "https://raw.githubusercontent.com/doronz88/DeveloperDiskImage/main/PersonalizedImages/Xcode_iOS_DDI_Cryptex/Image.dmg",
+            "https://cdn.jsdelivr.net/gh/doronz88/DeveloperDiskImage@main/PersonalizedImages/Xcode_iOS_DDI_Cryptex/Image.dmg",
+        ]);
+    }
 
     #[test]
     fn stop_reply_registers() {
