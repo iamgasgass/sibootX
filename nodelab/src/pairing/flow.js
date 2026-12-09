@@ -1,0 +1,86 @@
+'use strict';
+// One pairing run in Node.js Lab: announce siboot X as a pairable host and
+// wait for Settings to connect. The code is made when the iPhone asks for it
+// (after "Pair with siboot X" and the passcode) and shown in the page's
+// Picture in Picture over Settings, which is also what keeps Node.js Lab
+// running behind Settings. Up to three tries, each with a new code. Port of
+// ashell/sibootx/pairing/flow.py.
+
+const fs = require('fs');
+const state = require('../state');
+const { line: log } = require('../log');
+const announcer = require('./announcer');
+const identity = require('./identity');
+const ways = require('./ways');
+
+const DISPLAY_NAME = 'siboot X';
+const APP_NAME = 'Node.js Lab';
+const TRIES = 3;
+const WAIT_FOR_DEVICE = 10 * 60;
+// The first sends happen with Node.js Lab in front, where iOS asks for Local
+// Network access; nothing sent by then means it was refused.
+const LOCAL_NETWORK_WAIT = 20;
+const CANCELLED = 'Pairing cancelled.';
+const LOCAL_NETWORK = APP_NAME + ' may not use the local network: turn it on in Settings › Privacy & Security › Local Network.';
+
+function recordPath() { return state.path('pairing.plist'); }
+
+function loadRecord() {
+  try { return identity.PairingRecord.fromBytes(fs.readFileSync(recordPath())); } catch (e) { return null; }
+}
+
+class Failed extends Error {}
+
+function why(error) {
+  if (String(error).includes('Wi-Fi')) return 'Pairing needs Wi-Fi: join Wi-Fi and try again.';
+  return error;
+}
+
+/** Pairs; resolves to the PairingRecord. onEvent(kind, value): ['waiting',
+ * null], ['code', [code, attempt]], ['wrong', triesLeft], ['paired', name],
+ * ['suspended', seconds]. `cancelled` (util.Event): the page's Cancel. */
+async function run(onEvent, cancelled = null, options = {}) {
+  let wrong = 0;
+  let done;
+  const finished = new Promise(r => { done = r; });
+  let ann = null;
+  const onState = (st, text) => {
+    if (st === 'announcing') onEvent('waiting', null);
+    else if (st === 'code') onEvent('code', [text, ann.tries]);
+    else if (st === 'wrong') {
+      wrong += 1;
+      onEvent('wrong', TRIES - wrong);
+      if (wrong >= TRIES) done();
+    } else if (['paired', 'failed', 'stopped'].includes(st)) done();
+  };
+  ann = new announcer.Announcer(options.dir || state.home(), { name: DISPLAY_NAME, wayIds: options.ways || ways.DEFAULT,
+    netInfo: options.netInfo || null, onState, onLog: l => log('pair: ' + l),
+    onSuspend: s => onEvent('suspended', Math.floor(s)) });
+  if (!(await ann.start())) throw new Failed(why(ann.error));
+  const started = Date.now();
+  try {
+    for (;;) {
+      const ended = await Promise.race([finished.then(() => true), new Promise(r => setTimeout(() => r(false), 1000))]);
+      if (ended) break;
+      if (cancelled && cancelled.isSet()) throw new Failed(CANCELLED);
+      const waited = (Date.now() - started) / 1000;
+      if (waited > LOCAL_NETWORK_WAIT && ann.state === 'announcing' && !ann.sentOnce) {
+        log('pair: nothing could be sent (' + ann.ways.map(w => w.lastError).filter(Boolean).join('; ') + '): no Local Network access');
+        throw new Failed(LOCAL_NETWORK);
+      }
+      if (waited > WAIT_FOR_DEVICE && ann.state === 'announcing') throw new Failed('Settings did not connect within 10 minutes');
+    }
+    if (ann.state === 'paired' && ann.record) {
+      state.writePrivate(recordPath(), ann.record.toXml());
+      onEvent('paired', ann.record.peer.name);
+      return ann.record;
+    }
+    if (wrong >= TRIES) throw new Failed('Pairing failed after three tries');
+    throw new Failed(ann.error ? why(ann.error) : 'pairing stopped');
+  } finally {
+    await ann.stop();
+  }
+}
+
+module.exports = { DISPLAY_NAME, TRIES, WAIT_FOR_DEVICE, LOCAL_NETWORK_WAIT, CANCELLED, LOCAL_NETWORK, recordPath, loadRecord,
+  Failed, run };
