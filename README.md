@@ -11,6 +11,7 @@
 [![Platform](https://img.shields.io/badge/platform-iOS%2027%2B-lightgrey?style=for-the-badge&logo=apple)](#requirements)
 [![Runs in](https://img.shields.io/badge/runs%20in-iSH-orange?style=for-the-badge)](https://apps.apple.com/app/id1436902243)
 [![Runs in](https://img.shields.io/badge/runs%20in-a--Shell-orange?style=for-the-badge)](https://apps.apple.com/app/id1473805438)
+[![Runs in](https://img.shields.io/badge/runs%20in-Node.js%20Lab-orange?style=for-the-badge)](https://apps.apple.com/app/id1550710789)
 
 </div>
 
@@ -43,8 +44,8 @@ without a PC. But iLoader X is itself a sideloaded app, so something has to inst
 iOS 27 that something can be siboot X.
 
 siboot X is one small program that runs in [iSH](https://apps.apple.com/app/id1436902243), a free
-terminal on the App Store (or in [a-Shell](https://apps.apple.com/app/id1473805438) or
-[a-Shell mini](https://apps.apple.com/app/id1543537943)). It pairs the iPhone
+terminal on the App Store (or in [a-Shell](https://apps.apple.com/app/id1473805438),
+[a-Shell mini](https://apps.apple.com/app/id1543537943) or [Node.js Lab](https://apps.apple.com/app/id1550710789)). It pairs the iPhone
 with itself, signs iLoader X with **your own Apple Account**, installs it onto the iPhone it's running
 on, and then **hands iLoader X what it needs**:
 
@@ -71,7 +72,7 @@ tools:
 - An iPhone or iPad on **iOS 27 or later**
 - Wi-Fi
 - [iSH](https://apps.apple.com/app/id1436902243) (or [a-Shell](https://apps.apple.com/app/id1473805438) /
-  [a-Shell mini](https://apps.apple.com/app/id1543537943)) and
+  [a-Shell mini](https://apps.apple.com/app/id1543537943) / [Node.js Lab](https://apps.apple.com/app/id1550710789)) and
   [LocalDevVPN](https://apps.apple.com/app/id6755608044), all free on the App Store
 - Your Apple Account (a free one works; it's never stored)
 
@@ -117,14 +118,30 @@ with siboot X** in Settings; a Picture in Picture keeps siboot X running meanwhi
 while siboot X works: iOS stops it in the background. Pasted anywhere else, the line installs nothing
 and says where siboot X runs. Details: [ashell/README.md](ashell#readme).
 
-The iSH version (1.5.1) and the a-Shell version (2.6.1) both have BariStore 1.3.3's extras: themes (OLED black included), your own
+### In Node.js Lab
+
+Confirmed working on an iPhone in [Node.js Lab](https://apps.apple.com/app/id1550710789) (siboot X 2.6.1-nodelab.4, December 2026).
+
+1. **Developer Mode** on, and **LocalDevVPN** connected on Wi-Fi.
+2. Save [`nodelab/bin/app.js`](nodelab/bin/app.js) in Node.js Lab's root folder (the Files app's On
+   My iPhone › Node.js Lab › root, its **Local** tab) and run it (▶). The first time, it downloads
+   siboot X (one file, `sibootx.js`, checked against its SHA-256 before it runs) and starts it. Tap
+   **Allow** when Node.js Lab asks for the local network.
+3. Tap Node.js Lab's browser (🌐): siboot X's page opens.
+
+Pairing is the same: **Start pairing**, then **Pair with siboot X** in Settings; a Picture in Picture
+keeps Node.js Lab running meanwhile. Later, run `app.js` again; About › **Check for updates** gets the
+newest build. It's the a-Shell version written again in JavaScript, with the same page and tools.
+Details: [nodelab/README.md](nodelab#readme).
+
+The iSH version (1.5.1), the a-Shell version (2.6.1) and the Node.js Lab version (2.6.1) all have BariStore 1.3.3's extras: themes (OLED black included), your own
 anisette servers, install options (extensions, Increased Memory Limit, your own icon, App ID,
 LiveContainer copies), an app's own options and Sign again, updates from sources, Install to
 LiveContainer, a certificate imported from Files, an enterprise certificate instead of the Apple ID,
-`sibootx refresh` for Shortcuts, storage, log checks and Reset, and switching from BariStore with its
-switch file
+`sibootx refresh` for Shortcuts (not in Node.js Lab, which no Shortcut can run), storage, log checks
+and Reset, and switching from BariStore with its switch file
 ([in iSH](ish/README.md#whats-new-in-120), [in a-Shell](ashell/README.md#what-comes-from-baristore-210-to-230)).
-Both also have BariStore 1.3.4's: **My Apps › App IDs** (each App ID with the app that holds it and the
+All three also have BariStore 1.3.4's: **My Apps › App IDs** (each App ID with the app that holds it and the
 day it frees up), Use main profile with a choice when iOS refuses an app's extensions, one source under
 several addresses, older .p12 files, Wi-Fi on any interface, and Settings › Help to report a problem on GitHub
 ([in iSH](ish/README.md#whats-new-in-150), [in a-Shell](ashell/README.md#whats-new-in-260)).
@@ -161,7 +178,7 @@ wget -qO- https://raw.githubusercontent.com/iamgasgass/sibootX/main/minis/instal
 It pairs, signs and installs iLoader X, and hands it the pairing and the certificate, as above.
 Details: [minis/README.md](minis#readme).
 
-### Then, in iSH, a-Shell and rootshell
+### Then, in iSH, a-Shell, Node.js Lab and rootshell
 
 1. **Install iLoader X:** it's the first app on the Install tab. Tap **Install iLoader X**.
 2. **Sign in** with your Apple Account email, password and verification code. siboot X keeps the
@@ -172,11 +189,13 @@ Details: [minis/README.md](minis#readme).
    LiveContainer from iLoader X.
 
 A free account's apps last 7 days (**My apps** refreshes them); a paid team's last a year. Later, type
-`sibootx` in the terminal. `sibootx update` gets the newest build.
+`sibootx` in the terminal (in Node.js Lab, run `app.js`). `sibootx update` gets the newest build (in
+Node.js Lab, About › **Check for updates**).
 
 ### Where GitHub is blocked
 
-The install lines fall back to jsDelivr when `raw.githubusercontent.com` doesn't answer, and siboot X
+The install lines (and Node.js Lab's `app.js`) fall back to jsDelivr when `raw.githubusercontent.com`
+doesn't answer, and siboot X
 keeps each download, so later installs work even when GitHub can't be reached. JIT's developer disk
 image falls back to jsDelivr's copy too (siboot 2.1.1).
 
@@ -197,6 +216,7 @@ image falls back to jsDelivr's copy too (siboot 2.1.1).
 | --- | --- |
 | iOS 27+ in iSH | ✅ Yes, recommended: pairing and installing confirmed on an iPhone ([`ish/`](ish#readme)) |
 | iOS 27+ in a-Shell or a-Shell mini | ✅ Yes ([`ashell/`](ashell#readme)) |
+| iOS 27+ in Node.js Lab | ✅ Yes: confirmed on an iPhone ([`nodelab/`](nodelab#readme)) |
 | iOS 27+ in Open Minis 1.16+ | ⚠️ Discontinued (Open Minis left the App Store): still works where it is installed ([`minis/`](minis#readme)) |
 | iOS 27+ in a current rootshell | ❌ No: rootshell turned WebAssembly off ([`rootshell/`](rootshell#readme), discontinued) |
 | iOS 26 and older | ❌ No: use [iLoader X's other ways](https://iamgasgass.github.io/iLoaderX/install.html) |
@@ -213,7 +233,9 @@ a password or a code.
 every request's host and origin ([how](rootshell#how-the-page-is-kept-to-this-iphone-and-to-itself)).
 
 **Checked before it runs.** The install lines check `sibootx-i586`, `sibootx.zip`, `sibootx-aarch64` and `sibootx.wasm`
-against the SHA-256 they carry, and run nothing that doesn't match.
+against the SHA-256 they carry, and run nothing that doesn't match. In Node.js Lab, `app.js` and **Check
+for updates** check `sibootx.js` against the SHA-256 in `nodelab/bin/latest.json`, published beside it,
+and keep and run nothing that doesn't match.
 
 ## Project layout
 
@@ -221,12 +243,13 @@ against the SHA-256 they carry, and run nothing that doesn't match.
 | :-- | :-- |
 | `ish/` | siboot X 1.5.1 for iSH (recommended): the Rust source in `rootshell/` built as a 32-bit x86 Linux program (`bin/sibootx-i586`), and its `install.sh` |
 | `ashell/` | siboot X 2.6.1 for a-Shell and a-Shell mini: a Python package (`sibootx/`), built into `bin/sibootx.zip` by `build.py`, its page, tests and `install.sh` |
-| `nodelab/` | siboot X 2.6.1 for Node.js Lab, on the `nodelab` branch: the a-Shell build in JavaScript (`src/`), built into one file, `bin/sibootx.js`, by `build.js`, its page, tests and the `bin/app.js` that starts it ([nodelab/README.md](nodelab#readme)) |
+| `nodelab/` | siboot X 2.6.1 for Node.js Lab: the a-Shell version written again in JavaScript (`src/`), built into one file, `bin/sibootx.js` (its SHA-256 in `bin/latest.json`), by `build.js`, its page, tests, and `bin/app.js`, the file kept in Node.js Lab that downloads and starts it |
 | `rootshell/` | siboot X's Rust source (the iSH build's too); for rootshell a WebAssembly program (`bin/sibootx.wasm`), discontinued there |
 | `minis/` | siboot X 0.23.0 for Open Minis (discontinued): its own Rust program on SideInstaller's vendored idevice and isideload, built for aarch64 Linux (`bin/sibootx-aarch64`), and its `install.sh` |
 
 Pushing `main` publishes siboot X: the install lines and `sibootx update` read each folder's
-`install.sh` and its build in `bin/` straight from it.
+`install.sh` and its build in `bin/` straight from it, and Node.js Lab's `app.js` and Check for updates
+read `nodelab/bin/latest.json` and `nodelab/bin/sibootx.js`.
 
 ### Building
 
@@ -252,7 +275,7 @@ cd ashell && for t in tests/test_*.py; do python3 -I "$t"; done
 siboot X for Node.js Lab:
 
 ```sh
-cd nodelab && node build.js && node --test test/*.test.js   # bin/sibootx.js and bin/latest.json
+cd nodelab && node build.js && node --test test/*.test.js   # nodelab/bin/sibootx.js and its SHA-256 into bin/latest.json
 ```
 
 siboot X for Open Minis, from `minis/` (it builds on [SideInstaller](https://github.com/FrizzleM/SideInstaller)'s vendored crates at `58c5ea5`, cloned beside `minis/` first: [minis/README.md](minis#building)):
@@ -270,13 +293,13 @@ cargo test --locked
 - [siboot](https://github.com/FrizzleM/siboot) by FrizzleM: what siboot X is a fork of (MIT)
 - [iLoader X](https://github.com/iamgasgass/iLoaderX), and [SideInstaller](https://github.com/FrizzleM/SideInstaller)
   by FrizzleM, which iLoader X is a fork of
-- [BariStore](https://github.com/barismd/BariStore): the a-Shell and rootshell engine and the iSH and a-Shell versions' extras (MIT,
+- [BariStore](https://github.com/barismd/BariStore): the a-Shell, Node.js Lab and rootshell engine and the iSH, a-Shell and Node.js Lab versions' extras (MIT,
   [notices](ashell/THIRD_PARTY_NOTICES.md))
 - [idevice](https://github.com/jkcoxson/idevice): device protocols (MIT)
 - [StikDebug](https://github.com/StephenDev0/StikDebug): JIT
 - SideStore, LiveContainer, AltStore and Madeira: the apps siboot X installs
-- [iSH](https://github.com/ish-app/ish) and [a-Shell](https://github.com/holzschu/a-shell): the terminals
-  siboot X runs in
+- [iSH](https://github.com/ish-app/ish), [a-Shell](https://github.com/holzschu/a-shell) and
+  [Node.js Lab](https://apps.apple.com/app/id1550710789): where siboot X runs
 
 <div align="center">
 

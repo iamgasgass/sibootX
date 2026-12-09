@@ -7,9 +7,9 @@
 // module for module, with nothing from npm.
 
 module.exports = {
-  VERSION: '2.6.1-nodelab.4',
+  VERSION: '2.6.1-nodelab.5',
   // Where siboot X is published: the bootstrap and Check for updates read
   // nodelab/bin/sibootx.js and nodelab/bin/latest.json from this branch.
   REPOSITORY: 'iamgasgass/sibootX',
-  BRANCH: 'nodelab',
+  BRANCH: 'main',
 };

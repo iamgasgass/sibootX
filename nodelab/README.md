@@ -1,85 +1,112 @@
 # siboot X for Node.js Lab
 
-siboot X 2.6.1 (`2.6.1-nodelab.4`) for Node.js Lab on
-iOS: the a-Shell build ([`../ashell`](../ashell#readme)) written again in
-JavaScript for Node.js Lab's Node 18, with the same page (iLoader X's tabs) in
-Node.js Lab's browser. Nothing to install from npm: one file, Node's own modules.
+siboot X 2.6.1 (`2.6.1-nodelab.5`) for [Node.js Lab](https://apps.apple.com/app/id1550710789),
+free on the App Store: siboot X for a-Shell ([`../ashell`](../ashell#readme)) written again in
+JavaScript for Node.js Lab's Node 18, module for module, with the same page (iLoader X's tabs) in
+Node.js Lab's browser. Nothing from npm: one file, `sibootx.js`, and Node's own modules.
+
+It does what the a-Shell build does, with the same words on its page: pairing, iLoader X, SideStore,
+LiveContainer + SideStore, Madeira, AltStore or any IPA, My Apps and its refresh, App IDs, JIT,
+certificates (SideStore's, imported, enterprise), sources, install options, anisette servers,
+switching from BariStore, storage, Reset, and the report for GitHub. What it hands iLoader X after the
+install (the pairing file and the certificate) is in the [main README](../README.md#what-it-is).
 
 ## How to use it
 
-Before the first run, as for every siboot X: **Developer Mode: On**, and
-**LocalDevVPN** connected on Wi-Fi ([`../ashell`](../ashell#readme) has the steps).
+Before the first run, as for every siboot X:
 
-1. Save [`bin/app.js`](bin/app.js) in Node.js Lab's root folder (Files app,
-   On My iPhone › Node.js Lab › root).
-2. Run `app.js` in Node.js Lab. The first time, it downloads
-   [`bin/sibootx.js`](bin) from this branch (from jsDelivr where
+1. **Developer Mode: On** (Settings › Privacy & Security › Developer Mode, then Restart). Not
+   listed? It shows once siboot X is waiting to pair, so turn it on then.
+2. **LocalDevVPN:** on Wi-Fi, open it and tap **Connect**.
+3. **Local Network:** tap **Allow** when Node.js Lab asks (Settings › Privacy & Security › Local
+   Network › Node.js Lab, if it was turned down).
+
+Then:
+
+1. Save [`bin/app.js`](bin/app.js) in Node.js Lab's root folder: the Files app's On My iPhone ›
+   Node.js Lab › root, the **Local** tab in Node.js Lab.
+2. Open `app.js` in Node.js Lab and run it (▶). The first time, it downloads
+   [`bin/sibootx.js`](bin) from this repository's `main` (from jsDelivr where
    raw.githubusercontent.com is blocked), checks it against the SHA-256 in
-   [`bin/latest.json`](bin/latest.json) before it runs, and keeps it in
-   `.sibootx/app`.
-3. Tap Node.js Lab's browser (🌐) within 10 minutes: it opens
-   http://127.0.0.1/, which siboot X answers by taking you to its page (or
-   type **http://127.0.0.1:8790/**). After that, use the address the console
-   prints (it carries a key), or run `app.js` again: the plain address leads
-   to the page for 10 more minutes. Port 8790 taken? siboot X picks another
-   and prints it.
+   [`bin/latest.json`](bin/latest.json), and puts it beside `app.js`. A build that doesn't match is
+   not kept and not run.
+3. Tap Node.js Lab's browser (🌐) within 10 minutes. It opens http://127.0.0.1/, which siboot X
+   answers by taking you to its page (or type **http://127.0.0.1:8790/**). After that, use the
+   address the console prints (it ends with a long key), or run `app.js` again: with siboot X
+   running, it says so, and the plain address leads to the page for 10 more minutes. Port 8790
+   taken? siboot X picks another and prints it.
 
+Pick the app on the Install tab and tap **Install**. The first install pairs this iPhone with
+siboot X: tap **Start pairing**, open Settings › Privacy & Security › Developer Mode, scroll to the
+bottom, tap **Pair with siboot X**, and enter your passcode, then the 6-digit code. Then your Apple
+Account email, password and verification code; siboot X keeps the sign-in Apple gives back, never
+the password. After the first install, trust your Apple Account in Settings › General › VPN &
+Device Management. A free account's apps last 7 days (**My apps** refreshes them); a paid team's
+last a year.
 
-Pick the app on the Install tab and tap **Install**: pairing, your Apple
-Account, the trust in Settings › General › VPN & Device Management go as in
-a-Shell.
+Keep Node.js Lab in front while siboot X works, or let a **Picture in Picture** keep it running:
+the page starts one from your tap for pairing, SideStore's certificate and JIT, and offers it again
+(**Start Picture in Picture**) when a task needs Node.js Lab running behind another app. A task iOS
+cut short says so: run it again with Node.js Lab in front.
 
-Keep Node.js Lab in front while siboot X works, or let a **Picture in Picture**
-keep it running: the page starts one for pairing, SideStore's certificate and
-JIT, and offers it again (**Start Picture in Picture**) when a task needs
-Node.js Lab running behind another app. A task iOS cut short says so: run it
-again with Node.js Lab in front.
+### Updates
+
+About › **Check for updates** downloads the published build, checks it against `latest.json`'s
+SHA-256, keeps it in `.sibootx/app`, and starts siboot X again into it, in the same Node.js Lab run,
+at the same address. `app.js` always runs the newest build it has. `node sibootx.js update` does
+the same from Node.js Lab's terminal.
 
 ### What differs from a-Shell
 
-- Node.js Lab can't open other apps or use the clipboard: the page does it.
-  **Open**, LiveContainer's certificate link and SideStore's links open from
-  the page (siboot X asks it to, and the page shows an **Open** button if iOS
-  wants a tap). **Report an issue** opens GitHub and offers **Copy the report**.
-- An exported pairing file or certificate is saved in the Files app, On My
-  iPhone › Node.js Lab › root › sibootx.
-- Node.js Lab runs scripts in [vm2](https://github.com/patriksimek/vm2), on a
-  Node without ICU: siboot X takes what that sandbox lacks (`URL`,
-  `process.stdout`, a timer's `unref`, `\p{…}` in a regular expression) from
-  Node's modules or does without, and writes to the console with
-  `console.log`.
-- No Shortcuts action runs a command in Node.js Lab: Settings › **Running
-  siboot X** shows the page's address and the commands below.
+- Node.js Lab's Node can't open other apps or use the clipboard: the page does it. **Open**,
+  LiveContainer's certificate link and SideStore's links open from the page (siboot X asks it to,
+  and the page shows an **Open** button where iOS wants a tap). Settings › Help › **Report a
+  problem** gives an **Open GitHub** button, and **Copy the report** when the report is too long
+  for the address.
+- An exported pairing file or certificate is saved in the Files app, On My iPhone › Node.js Lab ›
+  root › sibootx.
+- siboot X keeps its own files in `.sibootx/` beside `app.js` (hidden in Files).
+- No Shortcuts action runs a command in Node.js Lab, so there's no refresh from Shortcuts:
+  **My apps** refreshes, and Settings › **Running siboot X** shows the page's address and the
+  commands below.
+- Node.js Lab runs a script in [vm2](https://github.com/patriksimek/vm2), on a Node without ICU.
+  siboot X takes what that sandbox lacks (`URL`, `TextDecoder`, `process.stdout`, a timer's
+  `unref`) from Node's modules or does without, uses no `\p{…}` in a regular expression, and writes
+  its console with `console.log`. Its console gets no typed input there.
 
-| Command | |
+| Command, in Node.js Lab's terminal | |
 |---|---|
 | `node sibootx.js` | Opens siboot X (what `app.js` runs). With siboot X running, prints its page's address. |
 | `node sibootx.js refresh` | Refreshes every app siboot X installed (`refresh <bundle ID>`: one of them), in the running siboot X if there is one. |
 | `node sibootx.js openjit APP` | Enables JIT for an app (its name or bundle id) and opens it. |
-| `node sibootx.js update` | Puts the published build in place of this one (also About › Check for updates, which starts siboot X again into it). |
-| `node sibootx.js log` | Prints siboot X's log. |
+| `node sibootx.js update` | Puts the published build in place of this one. |
+| `node sibootx.js log` | Prints siboot X's log, to share when something goes wrong. |
 | `node sibootx.js --version` | Its version. |
 
-siboot X runs until it's quit: Settings › **Quit siboot X**, or `quit` typed
-in its console (`refresh` there refreshes your apps). Quitting closes its
-server and timers and lets Node end on its own.
+siboot X runs until it's quit: Settings › **Quit siboot X** closes its page's server and ends it.
+
+## The page is yours alone
+
+As in a-Shell: siboot X's page is served on the iPhone's loopback (127.0.0.1) under a random
+128-bit key, and every request's host and origin are checked. Without the key, the address answers
+only with the way to the page, and only for 10 minutes after siboot X starts (or `app.js` is run
+again) and until the page is opened. Port 80 answers only with the way to siboot X's port.
 
 ## Building and testing
 
 ```sh
 cd nodelab
-node build.js            # bin/sibootx.js (src/ in one file, the page, art and certificates in it) and bin/latest.json
+node build.js            # bin/sibootx.js (src/ in one file, with the page, its art and the certificates) and bin/latest.json
 node build.js --check    # bin/ matches src/
 node --test test/*.test.js
 ```
 
-`src/` runs as it is too: `node src/main.js`. Pushing `nodelab` publishes the
-build: `app.js` and **Check for updates** read `bin/latest.json` and
-`bin/sibootx.js` from it.
+`src/` runs as it is too: `node src/main.js`. The build is the same from the same sources. Pushing
+`main` publishes it: `app.js` and **Check for updates** read `nodelab/bin/latest.json` and
+`nodelab/bin/sibootx.js` from it.
 
 ## Thanks
 
-The engine is siboot X for a-Shell's, which is
-[BariStore](https://github.com/barismd/BariStore)'s for a-Shell (MIT; see
-[`../ashell/THIRD_PARTY_NOTICES.md`](../ashell/THIRD_PARTY_NOTICES.md)), and the
-page is iLoader X's.
+The engine is siboot X for a-Shell's, which is [BariStore](https://github.com/barismd/BariStore)'s
+for a-Shell (MIT; see [`../ashell/THIRD_PARTY_NOTICES.md`](../ashell/THIRD_PARTY_NOTICES.md)), and
+the page is iLoader X's. [Node.js Lab](https://apps.apple.com/app/id1550710789) runs it.

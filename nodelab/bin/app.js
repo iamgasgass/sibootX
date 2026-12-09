@@ -3,7 +3,7 @@
 // Put it in Node.js Lab's Local folder (On My iPhone › Node.js Lab › root)
 // and run it. It runs the newest siboot X it has: the build Check for updates
 // kept (.sibootx/app/current), or sibootx.js beside it. With neither, it
-// downloads sibootx.js once from siboot X's branch, checked against its
+// downloads sibootx.js once from siboot X's main branch, checked against its
 // SHA-256 in latest.json. After an update siboot X starts again into the new
 // build here, in the same process, at the same address.
 //
@@ -18,8 +18,8 @@ const crypto = require('crypto');
 const HERE = __dirname;
 const HOME = process.env.SIBOOTX_HOME || path.join(HERE, '.sibootx');
 const BESIDE = path.join(HERE, 'sibootx.js');
-const BASES = ['https://raw.githubusercontent.com/iamgasgass/sibootX/nodelab',
-  'https://cdn.jsdelivr.net/gh/iamgasgass/sibootX@nodelab', 'https://fastly.jsdelivr.net/gh/iamgasgass/sibootX@nodelab'];
+const BASES = ['https://raw.githubusercontent.com/iamgasgass/sibootX/main',
+  'https://cdn.jsdelivr.net/gh/iamgasgass/sibootX@main', 'https://fastly.jsdelivr.net/gh/iamgasgass/sibootX@main'];
 
 /** The version a build names on its first line, or null. */
 function versionOf(file) {
