@@ -17,10 +17,13 @@ Before the first run, as for every siboot X: **Developer Mode: On**, and
    raw.githubusercontent.com is blocked), checks it against the SHA-256 in
    [`bin/latest.json`](bin/latest.json) before it runs, and keeps it in
    `.sibootx/app`.
-3. Open **http://127.0.0.1:8790/** in Node.js Lab's browser (🌐) within 10
-   minutes: it takes you to siboot X's page. After that, use the address the
-   console prints (it carries a key; the plain address doesn't open the page
-   again). Port 8790 taken? siboot X picks another and prints it.
+3. Tap Node.js Lab's browser (🌐) within 10 minutes: it opens
+   http://127.0.0.1/, which siboot X answers by taking you to its page (or
+   type **http://127.0.0.1:8790/**). After that, use the address the console
+   prints (it carries a key), or run `app.js` again: the plain address leads
+   to the page for 10 more minutes. Port 8790 taken? siboot X picks another
+   and prints it.
+
 
 Pick the app on the Install tab and tap **Install**: pairing, your Apple
 Account, the trust in Settings › General › VPN & Device Management go as in
@@ -40,6 +43,11 @@ again with Node.js Lab in front.
   wants a tap). **Report an issue** opens GitHub and offers **Copy the report**.
 - An exported pairing file or certificate is saved in the Files app, On My
   iPhone › Node.js Lab › root › sibootx.
+- Node.js Lab runs scripts in [vm2](https://github.com/patriksimek/vm2), on a
+  Node without ICU: siboot X takes what that sandbox lacks (`URL`,
+  `process.stdout`, a timer's `unref`, `\p{…}` in a regular expression) from
+  Node's modules or does without, and writes to the console with
+  `console.log`.
 - No Shortcuts action runs a command in Node.js Lab: Settings › **Running
   siboot X** shows the page's address and the commands below.
 

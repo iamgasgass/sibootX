@@ -86,7 +86,7 @@ async function download() {
       fs.writeFileSync(BESIDE + '.part', data);
       fs.renameSync(BESIDE + '.part', BESIDE);
       return true;
-    } catch (e) { last = `${new URL(base).host}: ${e.message}`; }
+    } catch (e) { last = `${base.split('/')[2]}: ${e.message}`; }
   }
   console.log(`Couldn't download siboot X (${last}). Check the internet connection (LocalDevVPN off), then run app.js again.`);
   return false;

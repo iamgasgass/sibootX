@@ -799,6 +799,32 @@ let n = 0; module.exports.main = async (argv, o) => { console.log(o.restarted ? 
     assert.strictEqual(r.stdout, 'first\nrestarted\n');
   });
 
+  test("the build runs in Node.js Lab: no ICU-only regular expression, no timer's unref taken for granted", () => {
+    const text = require('../build').build().text;
+    assert.ok(!/\\[pP]\{/.test(text.replace(/\\\\[pP]\{/g, '')), 'a \\p{…} escape needs ICU');
+    const unguarded = text.split('\n').filter(l => /\.unref\(\)/.test(l) && !/if \([\w.]+\.unref\)/.test(l) && !l.trim().startsWith('//'));
+    assert.deepStrictEqual(unguarded, []);
+    assert.strictEqual(require('../src/device/jit').plain(' MeloCafé ÀÇÑ '), 'melocafe acn');
+  });
+
+  test("port 80's door leads to siboot X's address, and only there", async () => {
+    const free = await new Promise(r => { const s = nodeHttp.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => r(p)); }); });
+    const door = new web.Door(8790, free);
+    assert.ok(await door.start());
+    try {
+      const ask = (p, host) => new Promise((resolve, reject) => {
+        nodeHttp.get({ host: '127.0.0.1', port: free, path: p, headers: { Host: host } }, res => { res.resume(); resolve([res.statusCode, res.headers.location]); })
+          .on('error', reject);
+      });
+      assert.deepStrictEqual(await ask('/', '127.0.0.1'), [302, 'http://127.0.0.1:8790/']);
+      assert.deepStrictEqual(await ask('/', `localhost:${free}`), [302, 'http://127.0.0.1:8790/']);
+      assert.deepStrictEqual(await ask('/', 'evil.example'), [403, undefined]);
+      assert.deepStrictEqual(await ask('/x/api/state', '127.0.0.1'), [404, undefined]);
+      assert.ok(!(await new web.Door(8790, free).start()), 'a port taken is let go');
+      assert.ok(!(await new web.Door(8790, 0).start()), 'none');
+    } finally { door.stop(); }
+  });
+
   test('siboot X quits without ending the process, and starts again after an update', async () => {
     process.env.SIBOOTX_DEVICE = '127.0.0.1:1';
     try {
@@ -812,6 +838,14 @@ let n = 0; module.exports.main = async (argv, o) => { console.log(o.restarted ? 
         for (let i = 0; i < 100 && !(running = main.Running.load()); i++) await sleep(20);
         assert.ok(running, 'it says where it runs');
         assert.ok(await running.answers());
+        const front = () => new Promise((resolve, reject) => {
+          nodeHttp.get(running.short(), res => { res.resume(); resolve(res.statusCode); }).on('error', reject);
+        });
+        assert.strictEqual(await front(), 302, 'the address without its key leads to the page');
+        await running.ask('api/state');
+        assert.strictEqual(await front(), 200, 'once the page is found, it says where the page is');
+        assert.strictEqual(await main.main([]), 0, 'app.js run again: siboot X runs already');
+        assert.strictEqual(await front(), 302, 'and the address leads to the page again');
         const ok = await running.ask('api/action', { action: 'quit' });
         assert.deepStrictEqual(ok, { ok: true });
         assert.strictEqual(await done, 0);

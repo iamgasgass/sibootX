@@ -3852,6 +3852,39 @@ module.exports = { CatalogError, ILOADERX, SIDESTORE, LIVECONTAINER, MADEIRA, AL
   repoGone, latest, versions, api, madeiraBuilds, altstoreVersions, download, keepInfo, fetch, hashFile, unzipIpa, isZip };
 
 };
+MODULES["src/compat.js"] = function (module, exports, require, __filename, __dirname) {
+'use strict';
+// Node.js Lab runs a script in vm2 (a NodeVM, whose modules are required in
+// its sandbox), on a Node built without ICU. The sandbox has the language's
+// globals, Buffer and the timers, but not Node's others (URL, TextDecoder,
+// performance…), and its process has no stdin, stdout, exit, execArgv or
+// hrtime.bigint; its timers have no unref. What siboot X uses of those comes
+// from Node's modules here, once, before anything else of siboot X loads; a
+// plain Node keeps its own.
+
+const g = typeof globalThis !== 'undefined' ? globalThis : global;
+
+function fill(name, get) {
+  if (typeof g[name] !== 'undefined') return;
+  try {
+    const value = get();
+    if (value !== undefined) g[name] = value;
+  } catch (e) { /* a Node without it */ }
+}
+
+fill('URL', () => require('url').URL);
+fill('URLSearchParams', () => require('url').URLSearchParams);
+fill('TextEncoder', () => require('util').TextEncoder);
+fill('TextDecoder', () => require('util').TextDecoder);
+fill('performance', () => require('perf_hooks').performance);
+fill('queueMicrotask', () => f => { Promise.resolve().then(f); });
+
+/** Whether siboot X runs in a sandbox like Node.js Lab's (no process.stdout: vm2's process). */
+const sandboxed = () => !process.stdout;
+
+module.exports = { fill, sandboxed };
+
+};
 MODULES["src/crypto.js"] = function (module, exports, require, __filename, __dirname) {
 'use strict';
 // The cryptography siboot X uses, on Node's own crypto (OpenSSL 3 in
@@ -4718,9 +4751,18 @@ const RELAUNCH_STATUS = 45;
 const LARGEST_RELAUNCHES = 8;
 const timing = { RELAUNCH_WAIT: 4.0, MULTITASK_INTERVAL: 0.25, ATTACH_RETRY: 500 };
 
+// Accented Latin letters as their plain ones: Node.js Lab's Node has no ICU (no \\p{…} in a regular expression,
+// and normalize() may leave a string as it is), so the letters NFKD takes apart are folded here too.
+const FOLDS = [['àáâãäåāăąǎ', 'a'], ['çćĉċč', 'c'], ['ď', 'd'], ['èéêëēĕėęě', 'e'], ['ĝğġģ', 'g'], ['ĥ', 'h'],
+  ['ìíîïĩīĭįǐ', 'i'], ['ĵ', 'j'], ['ķ', 'k'], ['ĺļľ', 'l'], ['ñńņň', 'n'], ['òóôõöōŏőǒ', 'o'], ['ŕŗř', 'r'],
+  ['śŝşšș', 's'], ['ţťț', 't'], ['ùúûüũūŭůűųǔ', 'u'], ['ŵ', 'w'], ['ýÿŷ', 'y'], ['źżž', 'z']];
+const FOLD = new Map(FOLDS.flatMap(([from, to]) => [...from].map(c => [c, to])));
+const MARKS = /[\u0300-\u036f\u1ab0-\u1aff\u1dc0-\u1dff\u20d0-\u20ff\ufe20-\ufe2f]/g;
+const decompose = s => { try { return s.normalize('NFKD'); } catch (e) { return s; } };
+
 /** A name compared without case and accents ("MeloCafé" is "melocafe"). */
-const plain = name => name.normalize('NFKD').replace(/\p{Mn}/gu, '')
-  .toLowerCase().trim();
+const plain = name => [...decompose(String(name)).toLowerCase().replace(MARKS, '')].map(c => FOLD.get(c) || c).join('')
+  .trim();
 
 /** Whether the device has TXM (StikDebug's rule, ProcessInfo+TXM.swift). */
 function hasTxm(facts) {
@@ -5463,7 +5505,7 @@ class Afc {
  * package. progress(status, percent). */
 async function install(session, ipa, progress) {
   const remote = '/PublicStaging/sibootx-' + crypto.randomBytes(6).toString('hex') + '.ipa';
-  const started = process.hrtime.bigint();
+  const started = Date.now();
   const size = fs.statSync(ipa).size;
   let afc = await Afc.open(session);
   try {
@@ -5476,7 +5518,7 @@ async function install(session, ipa, progress) {
   } finally {
     afc.close();
   }
-  const secs = Math.max(Number(process.hrtime.bigint() - started) / 1e9, 0.001);
+  const secs = Math.max((Date.now() - started) / 1000, 0.001);
   log('install: sent ' + Math.floor(size / 1e6) + ' MB in ' + secs.toFixed(1) + ' s (' + (size / 1e6 / secs).toFixed(1) + ' MB/s)');
   try {
     await using(session, INSTALL, async s => {
@@ -7064,7 +7106,9 @@ async function report(app, checks) {
   const add = (k, v) => out.push(pad(k, 11) + ' ' + v);
   add('app', host.isNodeLab() ? host.appName() : `no (${os.platform()})`);
   add('device', `${os.platform()} ${os.arch()}, ${Math.round(os.totalmem() / 1e6)} MB`);
-  add('Node', `${process.version}; OpenSSL ${process.versions.openssl}; V8 ${process.versions.v8}${process.execArgv.includes('--jitless') ? ' jitless' : ''}`);
+  const versions = process.versions || {}, flags = process.execArgv || [];
+  add('Node', `${process.version}; OpenSSL ${versions.openssl}; V8 ${versions.v8}${flags.includes('--jitless') ? ' jitless' : ''}`
+    + `${versions.icu ? '' : '; no ICU'}${require('./compat').sandboxed() ? '; vm2' : ''}`);
   add('home', state.home());
   const info = await netinfo.discover();
   const wifi = info.wifi;
@@ -7136,9 +7180,32 @@ function privateWords() {
 
 const escapeRe = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
+/** Whether `c` (one character) is part of a word: a digit, `_`, or a letter, any script's (a letter with case,
+ *  or one past Latin; Node.js Lab's Node has no ICU, so no \\p{L} in a regular expression). */
+function wordChar(c) {
+  if (c === undefined) return false;
+  if (/[0-9A-Za-z_]/.test(c)) return true;
+  const code = c.codePointAt(0);
+  if (code < 0xc0) return false;
+  if (c.toLowerCase() !== c.toUpperCase()) return true;
+  return !(code >= 0x2000 && code <= 0x2bff) && !(code >= 0x3000 && code <= 0x303f) && !(code >= 0xfe30 && code <= 0xfe6f)
+    && !(code >= 0xff00 && code <= 0xff0f) && !(code >= 0x1f000 && code <= 0x1faff) && code !== 0xd7 && code !== 0xf7;
+}
+
 /** `words` taken out where they stand as words ("Dev" stays in "Developer"). */
 function redact(text, words) {
-  for (const w of words) text = text.replace(new RegExp(`(?<![\\p{L}\\p{N}_])${escapeRe(w)}(?![\\p{L}\\p{N}_])`, 'gu'), '[hidden]');
+  for (const w of words) {
+    if (!w) continue;
+    let out = '', from = 0, at;
+    while ((at = text.indexOf(w, from)) !== -1) {
+      const low = at > 1 && /[\udc00-\udfff]/.test(text[at - 1]);
+      const before = at > 0 ? text.slice(at - (low ? 2 : 1), at) : undefined;
+      const after = at + w.length < text.length ? String.fromCodePoint(text.codePointAt(at + w.length)) : undefined;
+      if (!wordChar(before) && !wordChar(after)) { out += text.slice(from, at) + '[hidden]'; from = at + w.length; }
+      else { out += text.slice(from, at + 1); from = at + 1; }
+    }
+    text = out + text.slice(from);
+  }
   return text;
 }
 
@@ -7679,7 +7746,7 @@ function start() {
       for (const f of listeners) { try { f(last); } catch (e) { /* a listener's own */ } }
     }
   }, 1000);
-  timer.unref();
+  if (timer.unref) timer.unref();   // vm2 (Node.js Lab) gives timers without unref
 }
 
 /** Ends the ticker (siboot X stops, or starts again into a new build). */
@@ -7727,6 +7794,7 @@ MODULES["src/http.js"] = function (module, exports, require, __filename, __dirna
 // developer services present certificates under it). Errors name their cause
 // (DNS, refused, reset, TLS, time), not only "request failed".
 
+const { URL } = require('url');   // not a global in Node.js Lab's vm2 sandbox
 const http = require('http');
 const https = require('https');
 const tls = require('tls');
@@ -8018,6 +8086,7 @@ MODULES["src/icons.js"] = function (module, exports, require, __filename, __dirn
 // are kept as they are, Apple's CgBI icons are made plain, and the user's
 // icons are read and sized by png.js. Port of ashell/sibootx/icons.py.
 
+const { URL } = require('url');   // not a global in Node.js Lab's vm2 sandbox
 const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
@@ -8036,7 +8105,7 @@ const BUSY = 'is busy (HTTP 429)';
 const making = new Map(); // path -> Promise of the picture being made
 const failed = new Map(); // path -> [time to try again (ms), why]
 const busyHosts = new Map(); // host -> time to ask it again (ms)
-const now = () => performance.now();
+const now = () => require('perf_hooks').performance.now();
 
 class PictureError extends Error {
   constructor(message, again = AGAIN_MISSING) { super(message); this.again = again; }
@@ -8800,7 +8869,7 @@ function stamp() {
 /** One line, written whole. */
 function line(text) {
   const entry = stamp() + ' ' + text;
-  if (process.env.SIBOOTX_ECHO) process.stderr.write(entry + '\n');
+  if (process.env.SIBOOTX_ECHO && process.stderr) process.stderr.write(entry + '\n');
   const file = state.path('sibootx.log');
   if (written % 1000 === 0) trim(file);
   written++;
@@ -8819,6 +8888,7 @@ module.exports = { line, recent, trim, KEEP };
 };
 MODULES["src/main.js"] = function (module, exports, require, __filename, __dirname) {
 'use strict';
+require('./compat');   // first: what Node.js Lab's vm2 sandbox lacks
 // siboot X in Node.js Lab: what runs when sibootx.js is run (through the
 // bootstrap, app.js, or by itself). Port of ashell/sibootx/main.py.
 //
@@ -8931,8 +9001,8 @@ async function freePort(saved) {
   }
 }
 
-function showPage(r) {
-  say(`Open siboot X in ${host.appName()}'s browser (🌐):`);
+function showPage(r, door = false) {
+  say(`Open siboot X in ${host.appName()}'s browser (🌐)${door ? ', which opens http://127.0.0.1/ by itself, or' : ''}:`);
   say('  ' + r.short());
   say('or, any time:');
   say('  ' + r.url());
@@ -8970,7 +9040,8 @@ async function main(argv = [], { restarted = false, kept = {} } = {}) {
   }
   if (there && !restarted) {
     say('siboot X is running already.');
-    showPage(there);
+    const welcomed = await there.ask('api/welcome', {});
+    showPage(there, !!(welcomed && welcomed.door));
     return 0;
   }
   return serve(running, restarted, kept);
@@ -9096,8 +9167,10 @@ function typedLines(kept) {
   if (kept.lines) return kept.lines;
   const listeners = new Set();
   kept.lines = { listeners, stop: () => {} };
-  const input = process.stdin;
-  if (!input || process.env.SIBOOTX_NO_STDIN) return kept.lines;
+  if (process.env.SIBOOTX_NO_STDIN) return kept.lines;
+  let input = null;
+  try { input = process.stdin; } catch (e) { /* none: Node throws for a stdin it doesn't know */ }
+  if (!input || typeof input.on !== 'function') return kept.lines;
   try {
     const readline = require('readline');
     const rl = readline.createInterface({ input, terminal: false });
@@ -9131,6 +9204,7 @@ async function serve(saved, restarted, kept) {
   const finished = new Promise(r => { finish = r; });
   app.onUpdated = () => finish(UPDATED);
   const server = new web.Web(app, port, running.key, () => finish('quit'));
+  server.welcomeFor = WELCOME;
   server.welcomeUntil = Date.now() + WELCOME;
   try { await server.start(); } catch (e) {
     say(`siboot X can't serve its page on port ${port}: ${e.message}`);
@@ -9139,9 +9213,11 @@ async function serve(saved, restarted, kept) {
   }
   running.save();
   server.watch();
+  const door = new web.Door(port);
+  if (await door.start()) server.door = door;
   log(`siboot X ${VERSION} ${restarted ? 'started again' : 'starting'} on port ${port}`);
   if (!restarted) {
-    showPage(running);
+    showPage(running, !!server.door);
     say();
     say(`▶ siboot X runs while ${host.appName()} runs this. quit closes it, log prints its log, refresh refreshes your apps.`);
   }
@@ -9160,6 +9236,7 @@ async function serve(saved, restarted, kept) {
   lines.listeners.add(onLine);
   const event = await finished;
   lines.listeners.delete(onLine);
+  door.stop();
   server.stop();
   await app.dropSession();
   held.stop();
@@ -9173,7 +9250,13 @@ async function serve(saved, restarted, kept) {
   return 0;
 }
 
-module.exports = { write: t => process.stdout.write(t), UPDATED, WELCOME, PREFERRED_PORT, USAGE, say, checklist, Running, free, freePort, main, ended, followHere,
+/** The console's text: console.log, the one Node.js Lab shows (it runs siboot X in vm2, whose process.stdout writes
+ *  nowhere). `t` ends with its line's \n. */
+function write(t) {
+  console.log(t.endsWith('\n') ? t.slice(0, -1) : t);
+}
+
+module.exports = { write, UPDATED, WELCOME, PREFERRED_PORT, USAGE, say, checklist, Running, free, freePort, main, ended, followHere,
   followThere, refresh, refreshThere, openJit, update, serve };
 
 };
@@ -12600,7 +12683,7 @@ class ZipReader {
       } else pass.end();
       out = pass;
     }
-    const conn = new sock.Conn(Object.assign(out, { destroy: out.destroy.bind(out) }));
+    const conn = new sock.Conn(out);   // out as it is: vm2 (Node.js Lab) makes a stream from new read-only
     return new EntryStream(conn, out);
   }
 
@@ -13383,10 +13466,14 @@ function home() {
 function rootFolder() {
   if (process.env.SIBOOTX_ROOT) return process.env.SIBOOTX_ROOT;
   const main = require.main && require.main.filename ? path.dirname(require.main.filename) : '';
-  for (const d of [main, process.cwd()]) {
+  // __dirname is the one-file build's own folder (Documents/root); Node.js Lab runs it in vm2, where require.main
+  // may not be app.js.
+  let cwd = '';
+  try { cwd = process.cwd(); } catch (e) { /* none */ }
+  for (const d of [main, __dirname, cwd]) {
     if (d && /\/Documents\/root(\/|$)/.test(d)) return d.slice(0, d.indexOf('/Documents/root') + 15);
   }
-  return main || process.cwd() || os.homedir();
+  return main || cwd || os.homedir();
 }
 
 function p(name) { return path.join(home(), name); }
@@ -13944,6 +14031,7 @@ MODULES["src/web.js"] = function (module, exports, require, __filename, __dirnam
 // made again on the same port (`Web.watch`, BariStore's), and the page, which
 // keeps polling, goes on by itself.
 
+const { URLSearchParams } = require('url');   // not a global in Node.js Lab's vm2 sandbox
 const fs = require('fs');
 const path = require('path');
 const nodeHttp = require('http');
@@ -14253,6 +14341,8 @@ class Web {
   constructor(app, port, key, onQuit) {
     Object.assign(this, { app, port, key, quit: onQuit });
     this.server = null;
+    this.door = null;            // port 80's Door, made again with the listener
+    this.welcomeFor = 600000;    // ms the address without its key leads to the page, from start (or app.js run again)
     this.stopped = false;
     this.timer = null;
     this.every = 3; this.late = 8;      // watch: seconds between checks; a check this late means Node was stopped
@@ -14329,10 +14419,11 @@ class Web {
         for (let i = 0; i < 20 && !this.stopped; i++) {
           try { await this.start(); break; } catch (e) { await new Promise(r => setTimeout(r, 500)); }
         }
+        if (this.door && !this.stopped) { this.door.stop(); await this.door.start(); }   // iOS took it too
         misses = 0;
       } finally { checking = false; }
     }, this.every * 1000);
-    this.timer.unref();
+    if (this.timer.unref) this.timer.unref();   // vm2 (Node.js Lab) gives timers without unref
   }
 
   /** [route, query] for a request with the page's key, else null (and the answer sent). */
@@ -14451,6 +14542,13 @@ class Web {
       return json(res, await switchIn(app, parseJson(data)));
     }
     if (route === '/api/use') { await body(req, 1 << 10); return json(res, {}); }
+    if (route === '/api/welcome') {
+      // app.js run again while this siboot X runs (Node.js Lab's ■ leaves it running): the address without its key
+      // leads to the page again, as it did after start.
+      await body(req, 1 << 10);
+      this.welcomeUntil = Date.now() + this.welcomeFor;
+      return json(res, { ok: true, door: this.door !== null });
+    }
     const data = await body(req, 1 << 20);
     if (data === null) return send(res, 413);
     const kind = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
@@ -14506,6 +14604,48 @@ function send(res, code, data = '', kind = 'text/plain', cache = 'no-store', ext
   } catch (e) { /* the page went */ }
 }
 
+/** Port 80, the address Node.js Lab's browser opens by itself (http://127.0.0.1/): its / leads to siboot X's
+ *  address, whose own / takes it to the page while siboot X welcomes (Web.welcome). Nothing else is served there,
+ *  and only to this iPhone's names for itself. A port iOS doesn't give siboot X is let go without a word.
+ *  $SIBOOTX_DOOR: another port, or 0 for none. */
+class Door {
+  constructor(to, port = Door.port()) { this.to = to; this.port = port; this.server = null; }
+
+  static port() {
+    const v = process.env.SIBOOTX_DOOR;
+    return v === undefined || v === '' ? 80 : (/^\d+$/.test(v) ? parseInt(v, 10) : 0);
+  }
+
+  /** Whether it's open. */
+  start() {
+    if (!this.port || this.port === this.to) return Promise.resolve(false);
+    const server = nodeHttp.createServer((req, res) => {
+      const name = String(req.headers.host || '').replace(/:80$/, '');
+      if (!['127.0.0.1', 'localhost', `127.0.0.1:${this.port}`, `localhost:${this.port}`].includes(name)) return send(res, 403);
+      if (!['/', '/index.html'].includes(req.url) || !['GET', 'HEAD'].includes(req.method)) return send(res, 404);
+      return send(res, 302, '', 'text/plain', 'no-store', { Location: `http://127.0.0.1:${this.to}/` });
+    });
+    server.keepAliveTimeout = 2000;
+    server.on('clientError', (e, socket) => { try { socket.destroy(); } catch (err) { /* gone */ } });
+    return new Promise(resolve => {
+      server.once('error', () => resolve(false));
+      server.listen(this.port, '127.0.0.1', () => {
+        server.removeAllListeners('error');
+        server.on('error', () => {});
+        this.server = server;
+        resolve(true);
+      });
+    });
+  }
+
+  stop() {
+    if (this.server === null) return;
+    this.server.close();
+    if (this.server.closeAllConnections) this.server.closeAllConnections();
+    this.server = null;
+  }
+}
+
 const json = (res, value) => send(res, 200, JSON.stringify(value), 'application/json');
 
 function parseJson(data) {
@@ -14537,7 +14677,7 @@ function body(req, most) {
 function drain(req) { req.resume(); }
 
 module.exports = { WELCOME_PAGE, CSP, ART, HEAD_WAIT, BODY_WAIT, OPENABLE, SAVABLE, percentDecode, certificateLink, CERTIFICATE_PAGE,
-  Share, reply, sidestoreCertificateLink, switchIn, saveFile, action, Web };
+  Share, reply, sidestoreCertificateLink, switchIn, saveFile, action, Web, Door };
 
 };
 const RESOURCES = {

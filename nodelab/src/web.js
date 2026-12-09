@@ -25,6 +25,7 @@
 // made again on the same port (`Web.watch`, BariStore's), and the page, which
 // keeps polling, goes on by itself.
 
+const { URLSearchParams } = require('url');   // not a global in Node.js Lab's vm2 sandbox
 const fs = require('fs');
 const path = require('path');
 const nodeHttp = require('http');
@@ -334,6 +335,8 @@ class Web {
   constructor(app, port, key, onQuit) {
     Object.assign(this, { app, port, key, quit: onQuit });
     this.server = null;
+    this.door = null;            // port 80's Door, made again with the listener
+    this.welcomeFor = 600000;    // ms the address without its key leads to the page, from start (or app.js run again)
     this.stopped = false;
     this.timer = null;
     this.every = 3; this.late = 8;      // watch: seconds between checks; a check this late means Node was stopped
@@ -410,10 +413,11 @@ class Web {
         for (let i = 0; i < 20 && !this.stopped; i++) {
           try { await this.start(); break; } catch (e) { await new Promise(r => setTimeout(r, 500)); }
         }
+        if (this.door && !this.stopped) { this.door.stop(); await this.door.start(); }   // iOS took it too
         misses = 0;
       } finally { checking = false; }
     }, this.every * 1000);
-    this.timer.unref();
+    if (this.timer.unref) this.timer.unref();   // vm2 (Node.js Lab) gives timers without unref
   }
 
   /** [route, query] for a request with the page's key, else null (and the answer sent). */
@@ -532,6 +536,13 @@ class Web {
       return json(res, await switchIn(app, parseJson(data)));
     }
     if (route === '/api/use') { await body(req, 1 << 10); return json(res, {}); }
+    if (route === '/api/welcome') {
+      // app.js run again while this siboot X runs (Node.js Lab's ■ leaves it running): the address without its key
+      // leads to the page again, as it did after start.
+      await body(req, 1 << 10);
+      this.welcomeUntil = Date.now() + this.welcomeFor;
+      return json(res, { ok: true, door: this.door !== null });
+    }
     const data = await body(req, 1 << 20);
     if (data === null) return send(res, 413);
     const kind = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
@@ -587,6 +598,48 @@ function send(res, code, data = '', kind = 'text/plain', cache = 'no-store', ext
   } catch (e) { /* the page went */ }
 }
 
+/** Port 80, the address Node.js Lab's browser opens by itself (http://127.0.0.1/): its / leads to siboot X's
+ *  address, whose own / takes it to the page while siboot X welcomes (Web.welcome). Nothing else is served there,
+ *  and only to this iPhone's names for itself. A port iOS doesn't give siboot X is let go without a word.
+ *  $SIBOOTX_DOOR: another port, or 0 for none. */
+class Door {
+  constructor(to, port = Door.port()) { this.to = to; this.port = port; this.server = null; }
+
+  static port() {
+    const v = process.env.SIBOOTX_DOOR;
+    return v === undefined || v === '' ? 80 : (/^\d+$/.test(v) ? parseInt(v, 10) : 0);
+  }
+
+  /** Whether it's open. */
+  start() {
+    if (!this.port || this.port === this.to) return Promise.resolve(false);
+    const server = nodeHttp.createServer((req, res) => {
+      const name = String(req.headers.host || '').replace(/:80$/, '');
+      if (!['127.0.0.1', 'localhost', `127.0.0.1:${this.port}`, `localhost:${this.port}`].includes(name)) return send(res, 403);
+      if (!['/', '/index.html'].includes(req.url) || !['GET', 'HEAD'].includes(req.method)) return send(res, 404);
+      return send(res, 302, '', 'text/plain', 'no-store', { Location: `http://127.0.0.1:${this.to}/` });
+    });
+    server.keepAliveTimeout = 2000;
+    server.on('clientError', (e, socket) => { try { socket.destroy(); } catch (err) { /* gone */ } });
+    return new Promise(resolve => {
+      server.once('error', () => resolve(false));
+      server.listen(this.port, '127.0.0.1', () => {
+        server.removeAllListeners('error');
+        server.on('error', () => {});
+        this.server = server;
+        resolve(true);
+      });
+    });
+  }
+
+  stop() {
+    if (this.server === null) return;
+    this.server.close();
+    if (this.server.closeAllConnections) this.server.closeAllConnections();
+    this.server = null;
+  }
+}
+
 const json = (res, value) => send(res, 200, JSON.stringify(value), 'application/json');
 
 function parseJson(data) {
@@ -618,4 +671,4 @@ function body(req, most) {
 function drain(req) { req.resume(); }
 
 module.exports = { WELCOME_PAGE, CSP, ART, HEAD_WAIT, BODY_WAIT, OPENABLE, SAVABLE, percentDecode, certificateLink, CERTIFICATE_PAGE,
-  Share, reply, sidestoreCertificateLink, switchIn, saveFile, action, Web };
+  Share, reply, sidestoreCertificateLink, switchIn, saveFile, action, Web, Door };

@@ -8,6 +8,10 @@ const doctor = require('../src/doctor');
 test('an issue hides what is private, and fits GitHub’s address', async () => {
   const words = ['me@example.com', 'Dev'];
   assert.strictEqual(doctor.redact('Dev of me@example.com, Developer', words), '[hidden] of [hidden], Developer');
+  // Words in any script, without ICU (Node.js Lab's Node has no \\p{L}): a letter next to it keeps it.
+  assert.strictEqual(doctor.redact('éDev Devé Dev_ (Dev) Dev2 日本Dev 😀Dev😀 Dev', ['Dev']),
+    'éDev Devé Dev_ ([hidden]) Dev2 日本Dev 😀[hidden]😀 [hidden]');
+  assert.strictEqual(doctor.redact('Rossi Rossi', ['Rossi', '']), '[hidden] [hidden]');
   const log = 'siboot X log\n--- last log lines ---\n' + Array.from({ length: 2000 }, (_, n) => `line ${n} by me@example.com\n`).join('');
   const real = doctor.report;
   doctor.report = async () => log;

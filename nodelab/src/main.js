@@ -1,4 +1,5 @@
 'use strict';
+require('./compat');   // first: what Node.js Lab's vm2 sandbox lacks
 // siboot X in Node.js Lab: what runs when sibootx.js is run (through the
 // bootstrap, app.js, or by itself). Port of ashell/sibootx/main.py.
 //
@@ -111,8 +112,8 @@ async function freePort(saved) {
   }
 }
 
-function showPage(r) {
-  say(`Open siboot X in ${host.appName()}'s browser (🌐):`);
+function showPage(r, door = false) {
+  say(`Open siboot X in ${host.appName()}'s browser (🌐)${door ? ', which opens http://127.0.0.1/ by itself, or' : ''}:`);
   say('  ' + r.short());
   say('or, any time:');
   say('  ' + r.url());
@@ -150,7 +151,8 @@ async function main(argv = [], { restarted = false, kept = {} } = {}) {
   }
   if (there && !restarted) {
     say('siboot X is running already.');
-    showPage(there);
+    const welcomed = await there.ask('api/welcome', {});
+    showPage(there, !!(welcomed && welcomed.door));
     return 0;
   }
   return serve(running, restarted, kept);
@@ -276,8 +278,10 @@ function typedLines(kept) {
   if (kept.lines) return kept.lines;
   const listeners = new Set();
   kept.lines = { listeners, stop: () => {} };
-  const input = process.stdin;
-  if (!input || process.env.SIBOOTX_NO_STDIN) return kept.lines;
+  if (process.env.SIBOOTX_NO_STDIN) return kept.lines;
+  let input = null;
+  try { input = process.stdin; } catch (e) { /* none: Node throws for a stdin it doesn't know */ }
+  if (!input || typeof input.on !== 'function') return kept.lines;
   try {
     const readline = require('readline');
     const rl = readline.createInterface({ input, terminal: false });
@@ -311,6 +315,7 @@ async function serve(saved, restarted, kept) {
   const finished = new Promise(r => { finish = r; });
   app.onUpdated = () => finish(UPDATED);
   const server = new web.Web(app, port, running.key, () => finish('quit'));
+  server.welcomeFor = WELCOME;
   server.welcomeUntil = Date.now() + WELCOME;
   try { await server.start(); } catch (e) {
     say(`siboot X can't serve its page on port ${port}: ${e.message}`);
@@ -319,9 +324,11 @@ async function serve(saved, restarted, kept) {
   }
   running.save();
   server.watch();
+  const door = new web.Door(port);
+  if (await door.start()) server.door = door;
   log(`siboot X ${VERSION} ${restarted ? 'started again' : 'starting'} on port ${port}`);
   if (!restarted) {
-    showPage(running);
+    showPage(running, !!server.door);
     say();
     say(`▶ siboot X runs while ${host.appName()} runs this. quit closes it, log prints its log, refresh refreshes your apps.`);
   }
@@ -340,6 +347,7 @@ async function serve(saved, restarted, kept) {
   lines.listeners.add(onLine);
   const event = await finished;
   lines.listeners.delete(onLine);
+  door.stop();
   server.stop();
   await app.dropSession();
   held.stop();
@@ -353,5 +361,11 @@ async function serve(saved, restarted, kept) {
   return 0;
 }
 
-module.exports = { write: t => process.stdout.write(t), UPDATED, WELCOME, PREFERRED_PORT, USAGE, say, checklist, Running, free, freePort, main, ended, followHere,
+/** The console's text: console.log, the one Node.js Lab shows (it runs siboot X in vm2, whose process.stdout writes
+ *  nowhere). `t` ends with its line's \n. */
+function write(t) {
+  console.log(t.endsWith('\n') ? t.slice(0, -1) : t);
+}
+
+module.exports = { write, UPDATED, WELCOME, PREFERRED_PORT, USAGE, say, checklist, Running, free, freePort, main, ended, followHere,
   followThere, refresh, refreshThere, openJit, update, serve };

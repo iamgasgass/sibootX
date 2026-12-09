@@ -39,7 +39,9 @@ async function report(app, checks) {
   const add = (k, v) => out.push(pad(k, 11) + ' ' + v);
   add('app', host.isNodeLab() ? host.appName() : `no (${os.platform()})`);
   add('device', `${os.platform()} ${os.arch()}, ${Math.round(os.totalmem() / 1e6)} MB`);
-  add('Node', `${process.version}; OpenSSL ${process.versions.openssl}; V8 ${process.versions.v8}${process.execArgv.includes('--jitless') ? ' jitless' : ''}`);
+  const versions = process.versions || {}, flags = process.execArgv || [];
+  add('Node', `${process.version}; OpenSSL ${versions.openssl}; V8 ${versions.v8}${flags.includes('--jitless') ? ' jitless' : ''}`
+    + `${versions.icu ? '' : '; no ICU'}${require('./compat').sandboxed() ? '; vm2' : ''}`);
   add('home', state.home());
   const info = await netinfo.discover();
   const wifi = info.wifi;
@@ -111,9 +113,32 @@ function privateWords() {
 
 const escapeRe = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
+/** Whether `c` (one character) is part of a word: a digit, `_`, or a letter, any script's (a letter with case,
+ *  or one past Latin; Node.js Lab's Node has no ICU, so no \\p{L} in a regular expression). */
+function wordChar(c) {
+  if (c === undefined) return false;
+  if (/[0-9A-Za-z_]/.test(c)) return true;
+  const code = c.codePointAt(0);
+  if (code < 0xc0) return false;
+  if (c.toLowerCase() !== c.toUpperCase()) return true;
+  return !(code >= 0x2000 && code <= 0x2bff) && !(code >= 0x3000 && code <= 0x303f) && !(code >= 0xfe30 && code <= 0xfe6f)
+    && !(code >= 0xff00 && code <= 0xff0f) && !(code >= 0x1f000 && code <= 0x1faff) && code !== 0xd7 && code !== 0xf7;
+}
+
 /** `words` taken out where they stand as words ("Dev" stays in "Developer"). */
 function redact(text, words) {
-  for (const w of words) text = text.replace(new RegExp(`(?<![\\p{L}\\p{N}_])${escapeRe(w)}(?![\\p{L}\\p{N}_])`, 'gu'), '[hidden]');
+  for (const w of words) {
+    if (!w) continue;
+    let out = '', from = 0, at;
+    while ((at = text.indexOf(w, from)) !== -1) {
+      const low = at > 1 && /[\udc00-\udfff]/.test(text[at - 1]);
+      const before = at > 0 ? text.slice(at - (low ? 2 : 1), at) : undefined;
+      const after = at + w.length < text.length ? String.fromCodePoint(text.codePointAt(at + w.length)) : undefined;
+      if (!wordChar(before) && !wordChar(after)) { out += text.slice(from, at) + '[hidden]'; from = at + w.length; }
+      else { out += text.slice(from, at + 1); from = at + 1; }
+    }
+    text = out + text.slice(from);
+  }
   return text;
 }
 

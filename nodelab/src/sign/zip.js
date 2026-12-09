@@ -217,7 +217,7 @@ class ZipReader {
       } else pass.end();
       out = pass;
     }
-    const conn = new sock.Conn(Object.assign(out, { destroy: out.destroy.bind(out) }));
+    const conn = new sock.Conn(out);   // out as it is: vm2 (Node.js Lab) makes a stream from new read-only
     return new EntryStream(conn, out);
   }
 

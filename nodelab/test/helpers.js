@@ -6,6 +6,7 @@ const os = require('os');
 const path = require('path');
 const httpMod = require('http');
 
+if (process.env.SIBOOTX_DOOR === undefined) process.env.SIBOOTX_DOOR = '0';   // no port 80 from the tests
 if (!process.env.SIBOOTX_HOME) process.env.SIBOOTX_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'sibootx-test-home-'));
 
 const cs = require('../src/sign/codesign');

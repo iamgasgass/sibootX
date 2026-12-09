@@ -29,7 +29,7 @@ function start() {
       for (const f of listeners) { try { f(last); } catch (e) { /* a listener's own */ } }
     }
   }, 1000);
-  timer.unref();
+  if (timer.unref) timer.unref();   // vm2 (Node.js Lab) gives timers without unref
 }
 
 /** Ends the ticker (siboot X stops, or starts again into a new build). */

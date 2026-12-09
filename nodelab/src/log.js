@@ -33,7 +33,7 @@ function stamp() {
 /** One line, written whole. */
 function line(text) {
   const entry = stamp() + ' ' + text;
-  if (process.env.SIBOOTX_ECHO) process.stderr.write(entry + '\n');
+  if (process.env.SIBOOTX_ECHO && process.stderr) process.stderr.write(entry + '\n');
   const file = state.path('sibootx.log');
   if (written % 1000 === 0) trim(file);
   written++;

@@ -5,6 +5,7 @@
 // are kept as they are, Apple's CgBI icons are made plain, and the user's
 // icons are read and sized by png.js. Port of ashell/sibootx/icons.py.
 
+const { URL } = require('url');   // not a global in Node.js Lab's vm2 sandbox
 const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
@@ -23,7 +24,7 @@ const BUSY = 'is busy (HTTP 429)';
 const making = new Map(); // path -> Promise of the picture being made
 const failed = new Map(); // path -> [time to try again (ms), why]
 const busyHosts = new Map(); // host -> time to ask it again (ms)
-const now = () => performance.now();
+const now = () => require('perf_hooks').performance.now();
 
 class PictureError extends Error {
   constructor(message, again = AGAIN_MISSING) { super(message); this.again = again; }

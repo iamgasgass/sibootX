@@ -24,10 +24,14 @@ function home() {
 function rootFolder() {
   if (process.env.SIBOOTX_ROOT) return process.env.SIBOOTX_ROOT;
   const main = require.main && require.main.filename ? path.dirname(require.main.filename) : '';
-  for (const d of [main, process.cwd()]) {
+  // __dirname is the one-file build's own folder (Documents/root); Node.js Lab runs it in vm2, where require.main
+  // may not be app.js.
+  let cwd = '';
+  try { cwd = process.cwd(); } catch (e) { /* none */ }
+  for (const d of [main, __dirname, cwd]) {
     if (d && /\/Documents\/root(\/|$)/.test(d)) return d.slice(0, d.indexOf('/Documents/root') + 15);
   }
-  return main || process.cwd() || os.homedir();
+  return main || cwd || os.homedir();
 }
 
 function p(name) { return path.join(home(), name); }

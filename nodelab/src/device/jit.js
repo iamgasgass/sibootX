@@ -573,9 +573,18 @@ const RELAUNCH_STATUS = 45;
 const LARGEST_RELAUNCHES = 8;
 const timing = { RELAUNCH_WAIT: 4.0, MULTITASK_INTERVAL: 0.25, ATTACH_RETRY: 500 };
 
+// Accented Latin letters as their plain ones: Node.js Lab's Node has no ICU (no \\p{…} in a regular expression,
+// and normalize() may leave a string as it is), so the letters NFKD takes apart are folded here too.
+const FOLDS = [['àáâãäåāăąǎ', 'a'], ['çćĉċč', 'c'], ['ď', 'd'], ['èéêëēĕėęě', 'e'], ['ĝğġģ', 'g'], ['ĥ', 'h'],
+  ['ìíîïĩīĭįǐ', 'i'], ['ĵ', 'j'], ['ķ', 'k'], ['ĺļľ', 'l'], ['ñńņň', 'n'], ['òóôõöōŏőǒ', 'o'], ['ŕŗř', 'r'],
+  ['śŝşšș', 's'], ['ţťț', 't'], ['ùúûüũūŭůűųǔ', 'u'], ['ŵ', 'w'], ['ýÿŷ', 'y'], ['źżž', 'z']];
+const FOLD = new Map(FOLDS.flatMap(([from, to]) => [...from].map(c => [c, to])));
+const MARKS = /[\u0300-\u036f\u1ab0-\u1aff\u1dc0-\u1dff\u20d0-\u20ff\ufe20-\ufe2f]/g;
+const decompose = s => { try { return s.normalize('NFKD'); } catch (e) { return s; } };
+
 /** A name compared without case and accents ("MeloCafé" is "melocafe"). */
-const plain = name => name.normalize('NFKD').replace(/\p{Mn}/gu, '')
-  .toLowerCase().trim();
+const plain = name => [...decompose(String(name)).toLowerCase().replace(MARKS, '')].map(c => FOLD.get(c) || c).join('')
+  .trim();
 
 /** Whether the device has TXM (StikDebug's rule, ProcessInfo+TXM.swift). */
 function hasTxm(facts) {

@@ -226,7 +226,7 @@ class Afc {
  * package. progress(status, percent). */
 async function install(session, ipa, progress) {
   const remote = '/PublicStaging/sibootx-' + crypto.randomBytes(6).toString('hex') + '.ipa';
-  const started = process.hrtime.bigint();
+  const started = Date.now();
   const size = fs.statSync(ipa).size;
   let afc = await Afc.open(session);
   try {
@@ -239,7 +239,7 @@ async function install(session, ipa, progress) {
   } finally {
     afc.close();
   }
-  const secs = Math.max(Number(process.hrtime.bigint() - started) / 1e9, 0.001);
+  const secs = Math.max((Date.now() - started) / 1000, 0.001);
   log('install: sent ' + Math.floor(size / 1e6) + ' MB in ' + secs.toFixed(1) + ' s (' + (size / 1e6 / secs).toFixed(1) + ' MB/s)');
   try {
     await using(session, INSTALL, async s => {

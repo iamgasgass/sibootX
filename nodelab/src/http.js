@@ -9,6 +9,7 @@
 // developer services present certificates under it). Errors name their cause
 // (DNS, refused, reset, TLS, time), not only "request failed".
 
+const { URL } = require('url');   // not a global in Node.js Lab's vm2 sandbox
 const http = require('http');
 const https = require('https');
 const tls = require('tls');
