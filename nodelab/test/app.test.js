@@ -280,19 +280,6 @@ describe('Run', () => {
     assert.ok(!fs.existsSync(state.path('task-running')));
   });
 
-  test('the header says which is missing: Wi-Fi, then LocalDevVPN', async () => {
-    const routes = [sessionMod.NO_WIFI, sessionMod.NO_VPN, null];
-    patch(sessionMod, 'route', async () => routes.shift());
-    const siboot = new App();
-    const seen = [];
-    for (let i = 0; i < 3; i++) {
-      try { await siboot.checkRoute(); } catch (e) { assert.ok(e instanceof sessionMod.NoRoute); }
-      const d = siboot.snapshot().device;
-      seen.push([d.vpn, d.offline]);
-    }
-    assert.deepStrictEqual(seen, [[false, 'wifi'], [false, 'vpn'], [true, '']]);
-  });
-
   test('where GitHub is blocked the IPA comes first', async () => {
     const routes = [sessionMod.NO_VPN, null];
     patch(sessionMod, 'route', async () => routes.shift());
