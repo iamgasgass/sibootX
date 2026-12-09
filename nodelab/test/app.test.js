@@ -825,6 +825,43 @@ let n = 0; module.exports.main = async (argv, o) => { console.log(o.restarted ? 
     } finally { door.stop(); }
   });
 
+  test("an update keeps the build siboot X runs from until the next one, and the bootstrap goes on without it", () => {
+    const update = require('../src/update');
+    const dir = update.appDir();
+    fs.rmSync(dir, { recursive: true, force: true });
+    const put = (version, hash) => {
+      const f = path.join(h.scratch('build'), 'sibootx.js');
+      fs.writeFileSync(f, `// siboot X ${version} for Node.js Lab\n`);
+      return update.place(f, hash.repeat(64).slice(0, 64));
+    };
+    put('2.6.1-nodelab.1', 'a');
+    put('2.6.1-nodelab.2', 'b');
+    const names = () => fs.readdirSync(dir).filter(n => n.endsWith('.js')).sort();
+    assert.deepStrictEqual(names(), ['sibootx-aaaaaaaaaaaaaaaa.js', 'sibootx-bbbbbbbbbbbbbbbb.js'], 'the one running stays');
+    put('2.6.1-nodelab.3', 'c');
+    assert.deepStrictEqual(names(), ['sibootx-bbbbbbbbbbbbbbbb.js', 'sibootx-cccccccccccccccc.js']);
+    assert.strictEqual(update.current().version, '2.6.1-nodelab.3');
+
+    // A build that's gone by the time siboot X starts again (an update before this one removed it): no error.
+    const d = h.scratch('boot');
+    const home = path.join(d, '.sibootx');
+    fs.mkdirSync(path.join(home, 'app'), { recursive: true });
+    fs.copyFileSync(path.join(__dirname, '..', 'bin', 'app.js'), path.join(d, 'app.js'));
+    const app = path.join(home, 'app');
+    fs.writeFileSync(path.join(app, 'sibootx-1111111111111111.js'), `// siboot X 2.6.1-nodelab.4 for Node.js Lab
+const fs = require('fs'), path = require('path');
+module.exports.main = async () => {
+  fs.writeFileSync(path.join(__dirname, 'sibootx-2222222222222222.js'), '// siboot X 2.6.1-nodelab.5 for Node.js Lab\\nmodule.exports.main = async () => { console.log("restarted"); return 0; };');
+  fs.writeFileSync(path.join(__dirname, 'current'), JSON.stringify({ name: 'sibootx-2222222222222222.js', version: '2.6.1-nodelab.5' }));
+  fs.unlinkSync(__filename);
+  console.log('first');
+  return 'updated';
+};`);
+    fs.writeFileSync(path.join(app, 'current'), JSON.stringify({ name: 'sibootx-1111111111111111.js', version: '2.6.1-nodelab.4' }));
+    const r = spawnSync(process.execPath, [path.join(d, 'app.js')], { encoding: 'utf8', env: { ...process.env, SIBOOTX_HOME: home } });
+    assert.strictEqual(r.stdout, 'first\nrestarted\n', r.stdout + r.stderr);
+  });
+
   test('siboot X quits without ending the process, and starts again after an update', async () => {
     process.env.SIBOOTX_DEVICE = '127.0.0.1:1';
     try {

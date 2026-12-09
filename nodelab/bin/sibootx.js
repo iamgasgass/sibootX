@@ -1,4 +1,4 @@
-// siboot X 2.6.1-nodelab.5 for Node.js Lab
+// siboot X 2.6.1-nodelab.6 for Node.js Lab
 // One file, built by nodelab/build.js from iamgasgass/sibootX (main): edit the sources, not this.
 // Run it in Node.js Lab (or through app.js, which keeps it up to date). MIT licensed.
 'use strict';
@@ -8356,7 +8356,7 @@ MODULES["src/index.js"] = function (module, exports, require, __filename, __dirn
 // module for module, with nothing from npm.
 
 module.exports = {
-  VERSION: '2.6.1-nodelab.5',
+  VERSION: '2.6.1-nodelab.6',
   // Where siboot X is published: the bootstrap and Check for updates read
   // nodelab/bin/sibootx.js and nodelab/bin/latest.json from this branch.
   REPOSITORY: 'iamgasgass/sibootX',
@@ -13842,7 +13842,9 @@ async function newerAvailable() {
   return null;
 }
 
-/** A checked build put in place: kept as app/sibootx-<SHA-256>.js, `current` naming it, older builds removed. Its version. */
+/** A checked build put in place: kept as app/sibootx-<SHA-256>.js, `current` naming it, older builds removed but
+ *  the one `current` named until now: siboot X runs from it until it starts again into this one, and an app.js
+ *  from before 2.6.1-nodelab.6 looks it up then. Its version. */
 function place(file, sha256) {
   const text = fs.readFileSync(file, 'utf8');
   const version = versionIn(text);
@@ -13850,10 +13852,11 @@ function place(file, sha256) {
   fs.mkdirSync(appDir(), { recursive: true });
   const name = `sibootx-${sha256.slice(0, 16)}.js`;
   const target = path.join(appDir(), name);
+  const before = current();
   if (path.resolve(file) !== path.resolve(target)) state.writePrivate(target, text);
   state.writePrivate(path.join(appDir(), 'current'), JSON.stringify({ name, version }));
   for (const other of fs.readdirSync(appDir())) {
-    if (BUILD.test(other) && other !== name) { try { fs.unlinkSync(path.join(appDir(), other)); } catch (e) { /* in use */ } }
+    if (BUILD.test(other) && other !== name && !(before && other === before.name)) { try { fs.unlinkSync(path.join(appDir(), other)); } catch (e) { /* in use */ } }
   }
   return version;
 }

@@ -76,7 +76,9 @@ async function newerAvailable() {
   return null;
 }
 
-/** A checked build put in place: kept as app/sibootx-<SHA-256>.js, `current` naming it, older builds removed. Its version. */
+/** A checked build put in place: kept as app/sibootx-<SHA-256>.js, `current` naming it, older builds removed but
+ *  the one `current` named until now: siboot X runs from it until it starts again into this one, and an app.js
+ *  from before 2.6.1-nodelab.6 looks it up then. Its version. */
 function place(file, sha256) {
   const text = fs.readFileSync(file, 'utf8');
   const version = versionIn(text);
@@ -84,10 +86,11 @@ function place(file, sha256) {
   fs.mkdirSync(appDir(), { recursive: true });
   const name = `sibootx-${sha256.slice(0, 16)}.js`;
   const target = path.join(appDir(), name);
+  const before = current();
   if (path.resolve(file) !== path.resolve(target)) state.writePrivate(target, text);
   state.writePrivate(path.join(appDir(), 'current'), JSON.stringify({ name, version }));
   for (const other of fs.readdirSync(appDir())) {
-    if (BUILD.test(other) && other !== name) { try { fs.unlinkSync(path.join(appDir(), other)); } catch (e) { /* in use */ } }
+    if (BUILD.test(other) && other !== name && !(before && other === before.name)) { try { fs.unlinkSync(path.join(appDir(), other)); } catch (e) { /* in use */ } }
   }
   return version;
 }

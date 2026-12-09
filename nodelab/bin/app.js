@@ -105,7 +105,9 @@ async function run() {
     const sibootx = require(build[0]);
     const code = await sibootx.main(process.argv.slice(2), { restarted, kept });
     if (code !== 'updated') return;
-    delete require.cache[require.resolve(build[0])];
+    // The next build is another file; this one may be gone already (an update removes older builds). vm2 (Node.js
+    // Lab) may have no require.cache.
+    try { if (require.cache) delete require.cache[require.resolve(build[0])]; } catch (e) { /* gone */ }
     restarted = true;
   }
 }
