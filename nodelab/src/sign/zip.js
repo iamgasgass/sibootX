@@ -278,6 +278,7 @@ class NewEntry {
 
 class ZipWriter {
   constructor(path) {
+    this.path = path;
     this.fd = fs.openSync(path, 'w');
     this.records = []; this.openEntry = null;
     this.buf = Buffer.allocUnsafe(1 << 20); this.used = 0; this.flushed = 0;
@@ -431,8 +432,12 @@ class ZipWriter {
     return total;
   }
 
+  /** Drops an unfinished archive: closed and removed (a finished one stays). */
   abort() {
-    if (this.fd !== null) { try { fs.closeSync(this.fd); } catch (e) { /* closed */ } this.fd = null; }
+    if (this.fd === null) return;
+    try { fs.closeSync(this.fd); } catch (e) { /* closed */ }
+    this.fd = null;
+    try { fs.unlinkSync(this.path); } catch (e) { /* gone */ }
   }
 }
 
