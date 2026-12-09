@@ -11,26 +11,40 @@ class ConnError extends Error {
   constructor(message, code) { super(message); this.code = code; }
 }
 
+const HIGH = 4 << 20;
+
 class Conn {
   constructor(socket) {
     this.socket = socket;
+    this.paused = false;
     this.chunks = [];
     this.size = 0;
     this.ended = false;
     this.error = null;
     this.waiter = null;
-    socket.on('data', d => { this.chunks.push(d); this.size += d.length; this._wake(); });
+    // Backpressure: past HIGH bytes not yet read, the stream is paused until a read takes them.
+    socket.on('data', d => {
+      this.chunks.push(d); this.size += d.length;
+      if (this.size > HIGH && typeof socket.pause === 'function' && !this.paused) { this.paused = true; socket.pause(); }
+      this._wake();
+    });
     socket.on('end', () => { this.ended = true; this._wake(); });
     socket.on('close', () => { this.ended = true; this._wake(); });
     socket.on('error', e => { this.error = e; this._wake(); });
   }
   _wake() { const w = this.waiter; this.waiter = null; if (w) w(); }
+  /** The first n bytes, taking only the chunks they are in (a small read never copies a big backlog). */
   _take(n) {
-    const all = this.chunks.length === 1 ? this.chunks[0] : Buffer.concat(this.chunks);
-    const out = all.subarray(0, n), rest = all.subarray(n);
-    this.chunks = rest.length ? [rest] : [];
-    this.size = rest.length;
-    return Buffer.from(out);
+    const parts = [];
+    let need = n;
+    while (need > 0) {
+      const head = this.chunks[0];
+      if (head.length <= need) { parts.push(head); this.chunks.shift(); need -= head.length; }
+      else { parts.push(head.subarray(0, need)); this.chunks[0] = head.subarray(need); need = 0; }
+    }
+    this.size -= n;
+    if (this.paused && this.size <= HIGH / 2) { this.paused = false; this.socket.resume(); }
+    return parts.length === 1 ? Buffer.from(parts[0]) : Buffer.concat(parts, n);
   }
   _wait(ms) {
     return new Promise((resolve, reject) => {
