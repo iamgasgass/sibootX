@@ -177,7 +177,8 @@ async function action(app, r, web) {
   const a = str(r, 'action');
   if (!QUIET.has(a)) log('page: ' + a);
   const ok = { ok: true };
-  const task = (tool, title, job) => reply(app.spawnTask(tool, title, job));
+  // `auto`: the page's own load as a tool's page opens, not a tap.
+  const task = (tool, title, job) => reply(app.spawnTask(tool, title, job, r.auto === true));
   const failureOf = async f => {
     try { return { ok: true, message: await f() }; } catch (e) {
       if (e instanceof appMod.Failure) return { ok: false, message: e.message };
@@ -259,6 +260,7 @@ async function action(app, r, web) {
         return task('settings', 'Developer Mode', x => x.developerMode(on));
       }
       case 'check': app.checkNetwork(); return ok;
+      case 'mobile_note': app.mobile.closeNote(); return ok;
       case 'update': return task('about', 'Checking for updates', x => x.updateSiboot());
       case 'open_url': {
         const url = str(r, 'url');

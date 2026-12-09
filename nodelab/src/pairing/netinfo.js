@@ -2,10 +2,11 @@
 // What this device's network looks like from inside Node.js Lab: its
 // interfaces and addresses (os.networkInterfaces, where the a-Shell build
 // runs `ifconfig`), the Wi-Fi IPv4 address the announcement's A record needs,
-// and LocalDevVPN's tunnel.
+// LocalDevVPN's tunnel, and whether Wi-Fi or mobile data is on (`links`).
 
 const os = require('os');
 const dgram = require('dgram');
+const net = require('net');
 
 const VPN_PEER = '10.7.0.1';
 
@@ -95,11 +96,71 @@ async function discover() {
   return info;
 }
 
-/** Whether Wi-Fi has an IPv4 address now: true, false, or null when nothing could be read. */
-function wifiJoined() {
-  const ifaces = interfaces();
-  if (!ifaces.length) return null;
-  return lan(ifaces, null) !== null;
+/** Wi-Fi and mobile data now, as iLoader X's (SideInstaller's)
+ *  `NetworkStatus.Links` reads them (siboot 2.2.0). `known` is false when no
+ *  interface could be read. */
+class Links {
+  constructor(wifi, mobile, known = true) {
+    this.wifi = wifi; this.mobile = mobile; this.known = known;
+    this.probed = false;   // mobile data told by the internet answering (`links`)
+  }
+  /** On mobile data and not on Wi-Fi. iOS keeps this iPhone's remote pairing
+   *  listener closed then, so every new connection LocalDevVPN carries to it
+   *  is refused, on every port; a tunnel opened in Airplane Mode keeps working
+   *  once mobile data is back (SideInstaller's notes: iPhone 16, iOS 27.2.1,
+   *  2026-11-26). */
+  get mobileOnly() { return this.known && this.mobile && !this.wifi; }
+  /** Neither Wi-Fi nor mobile data: Airplane Mode, as a rule. */
+  get offline() { return this.known && !this.mobile && !this.wifi; }
+  summary() {
+    if (!this.known) return 'no interface could be read';
+    return 'Wi-Fi ' + (this.wifi ? 'on' : 'off') + ', mobile data ' + (this.mobile ? 'on' : 'off') +
+      (this.probed ? (this.mobile ? ' (the internet answers)' : ' (the internet does not answer)') : '');
+  }
 }
 
-module.exports = { VPN_PEER, interfaces, lan, discover, wifiJoined, routeAddress, broadcast, isVpn };
+/** Links from the interfaces. Wi-Fi is what `lan` finds: an `en` interface
+ *  with an IPv4 address that isn't link-local, en0 or not (BariStore 1.3.4).
+ *  Mobile data is a pdp_ip interface with an IPv4 address, or an IPv6 one
+ *  that isn't link-local (an IPv6-only carrier gives it no IPv4). The a-Shell
+ *  build also asks for UP in ifconfig's flags; os.networkInterfaces has no
+ *  flags, and lists an address only on an interface that has one. */
+function linksOf(ifaces) {
+  if (!ifaces.length) return new Links(false, false, false);
+  const wifi = lan(ifaces, null) !== null;
+  const mobile = ifaces.some(i => i.name.startsWith('pdp_ip') &&
+    (i.inet.length > 0 || i.inet6.some(a => !a.toLowerCase().startsWith('fe80'))));
+  return new Links(wifi, mobile);
+}
+
+// Where the internet is tried: the host the sign-in goes to first.
+const INTERNET = ['gsa.apple.com', 443];
+
+/** Whether a TCP connection to host:port opens within `ms`. */
+function reachable(host, port, ms) {
+  return new Promise(resolve => {
+    let settled = false;
+    const s = net.connect({ host, port });
+    const done = v => { if (!settled) { settled = true; clearTimeout(t); s.destroy(); resolve(v); } };
+    const t = setTimeout(() => done(false), ms);
+    s.once('connect', () => done(true));
+    s.once('error', () => done(false));
+  });
+}
+
+/** Links now. Node lists only interfaces that are up and running (libuv's
+ *  uv_interface_addresses), and iOS shows pdp_ip0 up but not running
+ *  (`flags=8011<UP,POINTOPOINT,MULTICAST>`), so mobile data is often not
+ *  listed at all. Then, with no Wi-Fi, whether the internet answers tells
+ *  it: on mobile data it does, in Airplane Mode it doesn't (LocalDevVPN
+ *  carries only 10.7.0.0/24). */
+async function links() {
+  const ifaces = module.exports.interfaces();
+  const l = linksOf(ifaces);
+  if (!l.known || l.wifi || l.mobile || ifaces.some(i => i.name.startsWith('pdp_ip'))) return l;
+  l.mobile = await module.exports.reachable(INTERNET[0], INTERNET[1], 1500);
+  l.probed = true;
+  return l;
+}
+
+module.exports = { VPN_PEER, INTERNET, interfaces, lan, discover, Links, linksOf, links, reachable, routeAddress, broadcast, isVpn };

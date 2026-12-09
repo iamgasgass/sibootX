@@ -207,13 +207,15 @@ async function followThere(r, request, failing) {
   }
 }
 
-/** `refresh [bundle ID]` with no siboot X running: every app (or that one) refreshed, without the page. */
+/** `refresh [bundle ID]` with no siboot X running: every app (or that one) refreshed, without the page.
+ *  Mobile Data Mode isn't offered (`headless`): on mobile data alone, it says so. */
 async function refresh(only = null) {
   const { App } = require('./app');
   log(`siboot X ${VERSION} refreshing ${only || 'every app'}, without the page`);
   held.start();
   try {
     const app = new App();
+    app.headless = true;
     if (!app.spawnTask('apps', 'Refreshing', a => a.refresh(only))) { say("Can't refresh: siboot X is busy."); return 1; }
     const code = await followHere(app, "Can't refresh");
     await app.dropSession();
@@ -237,6 +239,7 @@ async function openJit(name, script, there) {
   held.start();
   try {
     const app = new appMod.App();
+    app.headless = true;            // no page: Mobile Data Mode isn't offered
     if (!app.spawnTask('jit', 'JIT for ' + shown, a => a.enableJit(bundleId, shown, script))) { say(`${failing}: siboot X is busy.`); return 1; }
     const code = await followHere(app, failing);
     await Promise.allSettled(jit.servingNow());

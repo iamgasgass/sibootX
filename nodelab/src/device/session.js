@@ -3,6 +3,12 @@
 // our TCP stack + RSD service map. LocalDevVPN loops 10.7.0.1 back to the
 // device's own RemotePairing service (port 49152, or another dynamic port).
 // The a-Shell build's session.py, in promises.
+//
+// Wi-Fi and mobile data are read at every check (netinfo.links): on mobile
+// data alone LocalDevVPN carries the connection but iOS refuses every new one,
+// so that is said at once, before any port is knocked on. In Airplane Mode
+// the device takes them again, which Mobile Data Mode (app.js, mobiledata.js;
+// siboot 2.2.0) has the user turn on.
 
 const fs = require('fs');
 const net = require('net');
@@ -22,17 +28,23 @@ const { sleep, TimeoutError, pyJson } = require('../util');
 const LOOPBACK = '10.7.0.1';
 const PAIRING_PORT = 49152;
 
-const NO_WIFI = 'Not on Wi-Fi. Join Wi-Fi and try again.';
 const NO_VPN = 'LocalDevVPN is not connected. Open it and tap Connect.';
 const NO_ROUTE = 'No connection to the device. Join Wi-Fi and connect LocalDevVPN.';
+const MOBILE_DATA = "This iPhone is on mobile data, not Wi-Fi, and iOS doesn't accept new connections from LocalDevVPN " +
+  "then. Join Wi-Fi, or try Mobile Data Mode (beta) from siboot X's page.";
+const REFUSED_ON_MOBILE_DATA = 'This iPhone is on mobile data, and iOS keeps its pairing port closed then, so %s:%d ' +
+  'refused the connection. Turn on Airplane Mode, keep LocalDevVPN connected, then try again.';
 const NO_ANSWER = 'The device stopped answering. Turn LocalDevVPN off and on, then try again.';
 const NOT_FOUND = "The device's pairing service does not answer. Restart the device, then try again.";
 const MOVED = "The device's pairing service moved. Try again.";
 const SEARCHING = "Looking for the device's pairing service (%d%%).";
 
 class OpenError extends Error {}
-/** Wi-Fi or LocalDevVPN is missing: the message says which. */
+/** LocalDevVPN is missing, or the iPhone is on mobile data alone: the message says which. */
 class NoRoute extends OpenError {}
+/** The pairing port refused the dial while this iPhone was on mobile data
+ *  alone: Airplane Mode, not another port, is what it takes. */
+class RefusedOnMobileData extends NoRoute {}
 /** The dynamic ports are being searched: the message says how far. */
 class Searching extends OpenError {}
 class NotPaired extends OpenError {
@@ -93,21 +105,32 @@ function udpEcho(host, data, waitSec) {
   });
 }
 
-/** null when Wi-Fi and LocalDevVPN are there, else which one is missing (NO_WIFI, NO_VPN). */
+/** Whether LocalDevVPN answers (its echo of a datagram to 10.7.0.1).
+ *  `quiet`: a miss isn't logged (a popup asks every second). */
+async function vpnUp(tries = 2, quiet = false) {
+  // Two tries: back in the foreground, the first can go nowhere while LocalDevVPN comes back.
+  for (let at = 0; at < tries; at++) {
+    if (at) await sleep(300);
+    const word = Buffer.from('siboot X ' + crypto.randomBytes(8).toString('hex'));
+    if (await udpEcho(LOOPBACK, word, 0.6)) return true;
+    if (!quiet) log('device: nothing came back from ' + LOOPBACK);
+  }
+  return false;
+}
+
+/** null when the device can be reached through LocalDevVPN, else why not:
+ *  NO_VPN, or MOBILE_DATA on mobile data without Wi-Fi (LocalDevVPN's echo
+ *  comes back then too, but iOS refuses the dial). With neither Wi-Fi nor
+ *  mobile data (Airplane Mode), LocalDevVPN alone decides (siboot 2.2.0). */
 async function route() {
   if (overrideEndpoint()) return null;
-  if (netinfo.wifiJoined() === false) {
-    log('device: not on Wi-Fi (no IPv4 address on an en interface)');
-    return NO_WIFI;
+  if (!await module.exports.vpnUp()) return NO_VPN;
+  const links = await netinfo.links();
+  if (links.mobileOnly) {
+    log('device: on mobile data, not Wi-Fi (' + links.summary() + ')');
+    return MOBILE_DATA;
   }
-  // Two tries: back in the foreground, the first can go nowhere while LocalDevVPN comes back.
-  for (let i = 0; i < 2; i++) {
-    const word = Buffer.from('siboot X ' + crypto.randomBytes(8).toString('hex'));
-    if (await udpEcho(LOOPBACK, word, 0.6)) return null;
-    log('device: nothing came back from ' + LOOPBACK);
-    await sleep(300);
-  }
-  return NO_VPN;
+  return null;
 }
 
 const ANSWERED = 'answered', CLOSED = 'closed', SILENT = 'silent';
@@ -217,6 +240,14 @@ class Search {
       }
       if (k === SILENT) throw new NoRoute(NO_ROUTE);
       log('device: port ' + port + ' refused');
+      // On mobile data alone every port refuses (`route` says so first, but
+      // mobile data can come back while the dial waits): Airplane Mode, not
+      // the other ports, is what it takes (siboot 2.2.0).
+      const links = await netinfo.links();
+      if (links.mobileOnly) {
+        log('device: on mobile data, not Wi-Fi (' + links.summary() + '): not searching the other ports');
+        throw new RefusedOnMobileData(REFUSED_ON_MOBILE_DATA.replace('%s', LOOPBACK).replace('%d', port));
+      }
       tried.push(port);
     }
     for (const port of await advertisedPorts()) {
@@ -243,7 +274,9 @@ class Search {
 
 let search = null;
 
-/** Where the RemotePairing service answers: [host, port]. `progress(pct)`
+/** Where the RemotePairing service answers: [host, port]. A closed port
+ *  refuses at once; on mobile data alone every port does, so then nothing
+ *  more is searched (RefusedOnMobileData). `progress(pct)`
  *  while the ports are searched; with `wait` false, Searching is thrown
  *  rather than waiting for that search. */
 async function endpoint(progress = () => {}, wait = true) {
@@ -469,18 +502,23 @@ class Session {
   static async open(record, where) {
     const s = new Session();
     s.tunnel = await Tunnel.open(record, where);
+    try { await s.discover(); } catch (e) { s.close(); throw e; }
+    const udid = s.properties.UniqueDeviceID;
+    s.udid = typeof udid === 'string' && udid ? udid : record.peer.udid;
+    return s;
+  }
+  /** Asks RSD for the device's services, through this tunnel. Asked again
+   *  after the developer disk image went on, the list has its services too:
+   *  tunnels kept open (pymobiledevice3's tunneld) do so (siboot 2.2.0). */
+  async discover() {
     try {
-      const rsd = await s.tunnel.stack.connect(s.tunnel.rsdPort);
-      try { [s.services, s.properties] = await xpc.rsdHandshake(rsd, hostUuid()); } finally { rsd.close(); }
+      const rsd = await this.tunnel.stack.connect(this.tunnel.rsdPort);
+      try { [this.services, this.properties] = await xpc.rsdHandshake(rsd, hostUuid()); } finally { rsd.close(); }
     } catch (e) {
-      s.close();
       if (e instanceof TcpError || e instanceof xpc.XpcError || e instanceof TimeoutError) throw new OpenError('RSD: ' + e.message);
       throw e;
     }
-    const udid = s.properties.UniqueDeviceID;
-    s.udid = typeof udid === 'string' && udid ? udid : record.peer.udid;
-    log('device: RSD lists ' + Object.keys(s.services).length + ' services');
-    return s;
+    log('device: RSD lists ' + Object.keys(this.services).length + ' services');
   }
   close() { this.tunnel.close(); }
   port(names) {
@@ -495,6 +533,7 @@ class Session {
   }
 }
 
-module.exports = { LOOPBACK, PAIRING_PORT, NO_WIFI, NO_VPN, NO_ROUTE, NO_ANSWER, NOT_FOUND, MOVED, SEARCHING,
-  OpenError, NoRoute, Searching, NotPaired, hostUuid, overrideEndpoint, udpEcho, route, knock, ANSWERED, CLOSED,
+module.exports = { LOOPBACK, PAIRING_PORT, NO_VPN, NO_ROUTE, MOBILE_DATA, REFUSED_ON_MOBILE_DATA, NO_ANSWER, NOT_FOUND,
+  MOVED, SEARCHING, OpenError, NoRoute, RefusedOnMobileData, Searching, NotPaired, hostUuid, overrideEndpoint, udpEcho,
+  vpnUp, route, knock, ANSWERED, CLOSED,
   SILENT, advertisedPorts, endpoint, searching, sweep, Tunnel, Session, savedPort, savePort, forgetPort };

@@ -22,6 +22,7 @@ const enterprise = require('./enterprise');
 const handoff = require('./handoff');
 const held = require('./held');
 const install = require('./install');
+const mobiledata = require('./mobiledata');
 const sources = require('./sources');
 const state = require('./state');
 const switchMod = require('./switch');
@@ -36,6 +37,7 @@ const tlsPsk = require('./device/tls_psk');
 const xpc = require('./device/xpc');
 const http = require('./http');
 const flow = require('./pairing/flow');
+const netinfo = require('./pairing/netinfo');
 const bundle = require('./sign/bundle');
 const codesign = require('./sign/codesign');
 const p12 = require('./sign/p12');
@@ -50,6 +52,8 @@ const PENDING = 'pending', ACTIVE = 'active', WAITING = 'waiting', DONE = 'done'
 const DEVMODE_OFF = 'Developer Mode is off.';
 const NO_DEVICE = "This iPhone isn't paired yet. Pair it in Tools › Pairing.";
 const BUSY = 'siboot X is busy. Try again when it’s done.';
+const PAIRING_NEEDS_WIFI = 'Pairing needs Wi-Fi: siboot X shows itself to Settings over Wi-Fi. Join Wi-Fi and pair once; ' +
+  'after that, Mobile Data Mode (beta) works on mobile data.';
 
 /** A task's end, in words for the page, with iLoader X's guide for it when
  *  there's one ({title, steps, action: [label, what] or null}). */
@@ -224,6 +228,8 @@ class App {
     this.current = null;        // its Cancel
     this.hiddenAt = 0;          // when the page last went hidden (seconds, wall time): another app came in front
     this.onUpdated = null;      // set by main: siboot X starts again into a new build
+    this.headless = false;      // `sibootx refresh` / `openjit` with no page to answer on (main)
+    this.mobile = new mobiledata.Mode(this, Cancelled);
     this.opens = 0;
     this.i = this.freshInner();
     remove(install.signedPath());
@@ -242,7 +248,8 @@ class App {
   /** What the page shows at the start (and after a reset), from what's kept. */
   freshInner() {
     const i = {
-      device: { paired: false, name: '', udid: '', model: '', ios: '', devmode: null, vpn: null },
+      device: { paired: false, name: '', udid: '', model: '', ios: '', devmode: null, vpn: null, mobile: null },
+      mobile: { on: false, connecting: false, note: false },
       account: { email: '', team: '', team_name: '', free: null },
       choice: null, custom: null, custom_source: null, options: {},
       enterprise: null, self_update: null,
@@ -294,23 +301,52 @@ class App {
       installed: entries.map(e => e.json()), downloads, settings: state.settings(), options: this.installOptions().json(),
       anisette: anisette.chosen() || '', anisette_servers: anisette.SERVERS, anisette_added: anisette.added(),
       enterprise: i.enterprise, self_update: i.self_update, keep_awake: require('./awake').held(),
+      mobile: { ...i.mobile },
     };
   }
 
   // ------------------------------------------------------------ popups
 
-  /** Shows a popup and waits for its answer (null: closed or cancelled). */
-  async ask(kind, title, { message = '', options = [], steps = [], notes = [], button = '', email = '' } = {}) {
+  /** Shows a popup and waits for its answer (null: closed or cancelled).
+   *  `extra`: more for the page to draw it with. */
+  async ask(kind, title, { message = '', options = [], steps = [], notes = [], button = '', email = '', ...extra } = {}) {
     if (this.stopped()) return null;
     this.i.next_id += 1;
     const qid = this.i.next_id;
     const slot = { ev: new Event(), value: null };
     this.answers.set(qid, slot);
-    this.i.question = { id: qid, kind, title, message, options: [...options], steps: [...steps], notes: [...notes], button, email };
+    this.i.question = { id: qid, kind, title, message, options: [...options], steps: [...steps], notes: [...notes], button,
+      email, ...extra };
     await slot.ev.wait();
     this.answers.delete(qid);
     if (this.i.question && this.i.question.id === qid) this.i.question = null;
     return slot.value;
+  }
+
+  /** Shows Mobile Data Mode's popup `fields` (a question of kind "mobile")
+   *  until `poll()` says true: it closes by itself, as the user does what it
+   *  says. A string `poll()` says is what it still waits for, shown under it.
+   *  Its Cancel (or the run's or the task's) throws Cancelled(`cancelled`). */
+  async hold(fields, poll, cancelled, every = 400) {
+    if (this.stopped()) throw new Cancelled(cancelled);
+    this.i.next_id += 1;
+    const qid = this.i.next_id;
+    const slot = { ev: new Event(), value: null };
+    this.answers.set(qid, slot);
+    this.i.question = { id: qid, kind: 'mobile', title: '', message: '', options: [], steps: [], notes: [], button: '',
+      email: '', waiting: null, ...fields };
+    try {
+      for (;;) {
+        const now = await poll();
+        if (now === true) return;
+        const q = this.i.question;
+        if (q && q.id === qid) q.waiting = now;
+        if (slot.ev.isSet() || await slot.ev.wait(every) || this.stopped()) throw new Cancelled(cancelled);
+      }
+    } finally {
+      this.answers.delete(qid);
+      if (this.i.question && this.i.question.id === qid) this.i.question = null;
+    }
   }
 
   answer(qid, value) {
@@ -382,8 +418,11 @@ class App {
     return [this.job, this.current];
   }
 
-  /** Runs `job(app)` as the one tool task; its message or error ends it. False when siboot X is busy. */
-  spawnTask(tool, title, job) {
+  /** Runs `job(app)` as the one tool task; its message or error ends it.
+   *  False when siboot X is busy. `quiet`: the page's own load as a tool's
+   *  page opens, which never asks for Mobile Data Mode, and on mobile data
+   *  alone ends without a word. */
+  spawnTask(tool, title, job, quiet = false) {
     const started = this.start();
     if (started === null) return false;
     const [number, cancel] = started;
@@ -391,15 +430,22 @@ class App {
     const run = async () => {
       const startedAt = Date.now() / 1000;
       markTask(title, tool);
+      const mobile = this.mobile.begin(title, quiet);
       try {
         log('task: ' + title);
         let result = null, error = null;
         try { result = await job(this); } catch (e) { error = words(e); }
+        await this.mobile.finish(mobile);
         const hold = held.last();
         if (error && hold && hold.at > startedAt) {
           error = `${error} iOS stopped ${host.appName()} for ${hold.secs} s meanwhile. ${held.WHY}`;
         }
         if (this.job !== number || cancel.isSet()) { log('task: ended after its cancel: ' + title); return; }
+        if (error && mobile.skipped) {
+          log('task: not run on mobile data: ' + title);
+          if (this.i.task && this.i.task.title === title) this.i.task = null;
+          return;
+        }
         const t = this.i.task || {};
         Object.assign(t, { running: false, progress: null });
         if (error === null) {
@@ -446,18 +492,25 @@ class App {
    *  unless an install or a task is using them. */
   checkNetwork() {
     if (this.busy()) return;
-    sessionMod.route().then(why => { this.i.device.vpn = why === null; }, () => {});
+    sessionMod.route().then(why => this.noteRoute(why), () => {});
+  }
+
+  /** What a route check found, for the header: LocalDevVPN answers on mobile
+   *  data too, where only Mobile Data Mode opens a tunnel. */
+  noteRoute(why) {
+    Object.assign(this.i.device, { vpn: why === null || why === sessionMod.MOBILE_DATA, mobile: why === sessionMod.MOBILE_DATA });
+    return why;
   }
 
   async checkRoute() {
-    const why = await sessionMod.route();
-    this.i.device.vpn = why === null;
+    const why = this.noteRoute(await sessionMod.route());
     if (why) throw new sessionMod.NoRoute(why);
   }
 
   /** A live session (reused while it answers), or why there's none. `wait`
    *  false: while the iPhone's pairing service is being looked for, says how
-   *  far rather than waiting (BariStore 1.3.3's). */
+   *  far rather than waiting (BariStore 1.3.3's). On mobile data alone, a new
+   *  one asks for Mobile Data Mode first (siboot 2.2.0). */
   async device(wait = true) {
     if (!wait && this.sessionLock.locked) {
       const pct = sessionMod.searching();
@@ -465,6 +518,7 @@ class App {
     }
     return this.sessionLock.run(async () => {
       let s = this.session;
+      let kept = false;
       if (s !== null) {
         try {
           this.i.device.devmode = await bounded(() => services.developerMode(s), 10, sessionMod.NO_ROUTE);
@@ -473,12 +527,12 @@ class App {
           log("device: the kept tunnel doesn't answer; opening a new one");
           s.close();
           this.session = null;
+          kept = true;
         }
       }
-      await this.checkRoute();
       const record = flow.loadRecord();
       if (record === null) throw new NotPairedYet(NO_DEVICE);
-      s = await this.openSession(record, wait);
+      s = await this.dial(record, wait, kept);
       let values = {}, dm = null;
       try { values = await services.deviceValues(s); } catch (e) { values = {}; }
       try { dm = await services.developerMode(s); } catch (e) { dm = null; }
@@ -495,6 +549,32 @@ class App {
       this.session = s;
       return s;
     });
+  }
+
+  /** A new tunnel, through Mobile Data Mode on mobile data alone: it asks for
+   *  Airplane Mode first (`mobile.prepare`), and once more when mobile data
+   *  came back between the route check and the dial. `kept`: the tunnel kept
+   *  from Airplane Mode has closed. */
+  async dial(record, wait = true, kept = false) {
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      await this.mobile.prepare(kept && attempt === 1 && this.mobile.on);
+      let s;
+      try {
+        await this.checkRoute();
+        s = await this.openSession(record, wait);
+      } catch (e) {
+        await this.mobile.dialEnded(false);
+        if (e instanceof sessionMod.RefusedOnMobileData) {
+          // Mobile data came back between the check and the dial.
+          if (attempt === 2 || !this.mobile.on || !this.mobile.canAsk()) throw e;
+          log('Mobile Data Mode: the dial was refused on mobile data; asking for Airplane Mode again');
+          continue;
+        }
+        throw e;
+      }
+      await this.mobile.dialEnded(true);
+      return s;
+    }
   }
 
   /** A new tunnel to the iPhone. Looking for its pairing service can take a
@@ -526,7 +606,22 @@ class App {
   /** A new pairing: announced to Settings, the code shown when it asks (on the
    *  page, and in the Picture in Picture that keeps Node.js Lab running
    *  behind Settings). */
+  /** Pairing needs Wi-Fi, mobile data or not: siboot X announces itself to
+   *  Settings at the Wi-Fi address. A stand-in iPhone (SIBOOTX_DEVICE)
+   *  passes, as it passes the route check (siboot 2.2.0). */
+  async pairingNetwork() {
+    if (sessionMod.overrideEndpoint()) return;
+    const links = await netinfo.links();
+    if (links.known && !links.wifi) {
+      log(`pairing: not on Wi-Fi (${links.summary()})`);
+      throw new Failure(PAIRING_NEEDS_WIFI, { title: 'Pairing needs Wi-Fi', action: null, steps: [
+        'Join Wi-Fi and keep LocalDevVPN connected.', 'Try again. siboot X pairs this iPhone once; after ' +
+        'that, Mobile Data Mode (beta) works on mobile data.'] });
+    }
+  }
+
   async pairNow() {
+    await this.pairingNetwork();
     const go = (await this.ask('pairing', 'Pair this iPhone', { button: 'Start pairing', steps: [
       'Tap Start pairing, then open Settings › Privacy & Security › Developer Mode.',
       'Tap Pair with siboot X at the bottom.',
@@ -576,7 +671,8 @@ class App {
 
   /** The signed-in Apple ID: kept while its token lasts, the saved one renewed
    *  without a password, else a sign-in popup. */
-  apple() {
+  async apple() {
+    await this.mobile.requireInternet('apple');
     return this.appleLock.run(async () => {
       if (this.applePair && this.applePair[1].tokenFresh()) return this.applePair;
       const saved = gsa.Account.load();
@@ -736,6 +832,7 @@ class App {
   /** `url` downloaded as downloads/Custom.ipa, checked to be an IPA (and
    *  against `sha256` when given), and kept as Custom. */
   async downloadedCustom(url, sha256 = '') {
+    await this.mobile.requireInternet('download');
     const d = catalog.downloadsDir();
     fs.mkdirSync(d, { recursive: true });
     const dest = path.join(d, 'Custom.ipa'), part = path.join(d, 'Custom.part');
@@ -794,11 +891,13 @@ class App {
     this.i.task = null;
     const run = async () => {
       markTask(name, 'install', c.build);
+      const mobile = this.mobile.begin('Install', false, 'Install cancelled.');
       try {
         let done = null, error = null, guide = null;
         try { done = await this.installRun(c, custom); } catch (e) {
           if (e instanceof Failure) { error = e.message; guide = e.guide; } else error = words(e);
         }
+        await this.mobile.finish(mobile);
         if (this.job !== number || cancel.isSet()) { log('install: ended after its cancel'); return; }
         const r = this.i.run;
         Object.assign(r, { running: false, progress: null });
@@ -839,6 +938,7 @@ class App {
    *  can't be asked for (GitHub blocked, or no internet), the copy kept from
    *  an earlier install is installed. [path, Release or null] */
   async getBuild(build, c, ios) {
+    await this.mobile.requireInternet('download');
     ios = ios || '27.0';
     this.status('Finding the newest ' + catalog.NAMES[build]);
     let release = c.version;
@@ -872,9 +972,9 @@ class App {
     this.status('Checking Wi-Fi and LocalDevVPN');
     let asked = false, early = null;
     for (;;) {
-      const why = await sessionMod.route();
-      this.i.device.vpn = why === null;
-      if (why === null) break;
+      const why = this.noteRoute(await sessionMod.route());
+      // On mobile data alone, step 3 asks whether to use Mobile Data Mode.
+      if (why === null || why === sessionMod.MOBILE_DATA) break;
       if (why === sessionMod.NO_VPN && !asked) {
         asked = true;
         if (build !== catalog.CUSTOM) {
@@ -951,6 +1051,8 @@ class App {
       team = new portalMod.Team(ent.team, ent.teamName, 'enterprise', false);
       log('install: signing with the enterprise certificate ' + ent.name);
     } else {
+      // Mobile Data Mode: Airplane Mode off before the sign-in (siboot 2.2.0).
+      await this.mobile.requireInternet('install');
       apple = await this.apple();
       team = await this.team(apple);
     }
@@ -1105,6 +1207,7 @@ class App {
         : "siboot X hasn't installed an app yet: there's nothing to refresh.");
     }
     const session = await this.deviceForTool();
+    if (enterprise.load() === null) await this.mobile.requireInternet('refresh');
     const [sign, team, ent] = await this.signer();
     let onDevice = [];
     try { onDevice = (await services.installedApps(session)).map(a => text(a, 'CFBundleIdentifier')); } catch (e) { onDevice = []; }
@@ -1312,6 +1415,7 @@ class App {
     const o = offer([...this.i.catalog], e);
     if (o === null) throw new Failure(`Its source no longer offers ${e.name}.`);
     const [a, , v] = o;
+    await this.mobile.requireInternet('download');
     const d = catalog.downloadsDir();
     fs.mkdirSync(d, { recursive: true });
     const dest = path.join(d, `Custom (${e.original_id.replace(/\//g, '-')}).ipa`);
@@ -1629,6 +1733,7 @@ class App {
   }
 
   async pairAgain() {
+    await this.pairingNetwork();
     await this.checkRoute();
     const record = await this.pairNow();
     return `Paired with ${record.peer.name}.`;
@@ -1691,18 +1796,21 @@ class App {
   async enableJit(bundleId, name, script = null) {
     const chosen = script || state.settings().jit_scripts[bundleId] || null;
     let s = await this.deviceForTool();
-    if (!(await jit.ddiInstalled(s)) && !isFile(path.join(state.path('ddi'), 'BuildManifest.plist'))) {
-      let size = 0;
-      try { size = await jit.ddiDownloadSize(sources.client()); } catch (e) { size = 0; }
-      const mb = size > 0 ? ` (${MB(size)} MB)` : '';
-      if (!(await this.confirm('Download the Developer Disk Image?', `JIT needs it on this iPhone. siboot X downloads it once${mb}.`, 'Download'))) {
-        throw new Cancelled('JIT cancelled.');
+    if (!(await jit.ddiInstalled(s))) {
+      if (!isFile(path.join(state.path('ddi'), 'BuildManifest.plist'))) {
+        let size = 0;
+        try { size = await jit.ddiDownloadSize(sources.client()); } catch (e) { size = 0; }
+        const mb = size > 0 ? ` (${MB(size)} MB)` : '';
+        if (!(await this.confirm('Download the Developer Disk Image?', `JIT needs it on this iPhone. siboot X downloads it once${mb}.`, 'Download'))) {
+          throw new Cancelled('JIT cancelled.');
+        }
       }
+      // Downloaded or not, Apple signs it for this iPhone (siboot 2.2.0).
+      await this.mobile.requireInternet('disk image');
     }
     if (await jit.ensureDdi(s, sources.client(), t => this.status(t))) {
       // debugserver appears with the image: RSD is asked again.
-      await this.dropSession();
-      s = await this.deviceForTool();
+      s = await this.servicesAgain(s);
     }
     const e = install.installed().find(x => x.bundle_id === bundleId);
     if (e && !e.jit_read && !chosen && isFile(e.ipa)) {
@@ -1721,7 +1829,31 @@ class App {
     }
     const chosenScript = jit.choose(name, bundleId, jitRequestsOf(bundleId), this.facts, chosen);
     const record = flow.loadRecord();
-    return jit.enable(s, () => this.openSession(record), bundleId, name, t => this.status(t), chosenScript);
+    // A served app's own tunnel goes through Mobile Data Mode too: on mobile
+    // data alone, Airplane Mode is asked for again before it opens.
+    return jit.enable(s, () => this.dial(record), bundleId, name, t => this.status(t), chosenScript);
+  }
+
+  /** The device's services once the disk image is on. In Mobile Data Mode RSD
+   *  is asked through the tunnel open, since a new tunnel needs Airplane Mode
+   *  again; otherwise, or when that doesn't list debugserver, a new session
+   *  is opened (siboot 2.2.0). */
+  async servicesAgain(s) {
+    if (this.mobile.on) {
+      try {
+        await s.discover();
+        if (s.services[jit.DEBUG_PROXY] !== undefined) {
+          log('jit: RSD asked again through the open tunnel');
+          return s;
+        }
+        log('jit: RSD asked again lists no debugserver; opening a new tunnel');
+      } catch (e) {
+        if (!(e instanceof sessionMod.OpenError)) throw e;
+        log(`jit: RSD asked again through the open tunnel: ${e.message}; opening a new tunnel`);
+      }
+    }
+    await this.dropSession();
+    return this.deviceForTool();
   }
 
   refreshCatalog() {
@@ -1908,7 +2040,7 @@ class App {
   async forgetPairing() {
     await this.dropSession();
     for (const f of [flow.recordPath(), state.path('device-port')]) remove(f);
-    this.i.device = { paired: false, name: '', udid: '', model: '', ios: '', devmode: null, vpn: null };
+    this.i.device = { paired: false, name: '', udid: '', model: '', ios: '', devmode: null, vpn: null, mobile: null };
     this.i.targets = this.i.apps = this.i.jit_apps = null;
   }
 
@@ -2153,7 +2285,7 @@ function labelAppIds(ids, apps, entries) {
   return out;
 }
 
-module.exports = { STEPS, PENDING, ACTIVE, WAITING, DONE, FAILED, DEVMODE_OFF, NO_DEVICE, BUSY, Failure, Cancelled,
+module.exports = { STEPS, PENDING, ACTIVE, WAITING, DONE, FAILED, DEVMODE_OFF, NO_DEVICE, BUSY, PAIRING_NEEDS_WIFI, Failure, Cancelled,
   NotPairedYet, bounded, words, bootId, displayName, stepsFor, signFailure, day, savedTeam, offer, tracks, sourcesUpdates,
   percentEncode, livecontainerCertificateUrl, App, certificateOnly, jitRequestsOf, forgetMissing, SIGNING_WORDS, resigned,
   markTask, stoppedTask, ipaFiles, storedIpas, removeIpas, jitTarget, labelAppIds };
