@@ -92,3 +92,22 @@ class Lock {
 function uuid4() { return require('crypto').randomUUID().toUpperCase(); }
 
 module.exports = { crc32, sleep, withTimeout, TimeoutError, Event, Queue, Lock, uuid4 };
+
+/** Python's json.dumps(v, separators=(",", ":"), sort_keys=True): keys in
+ *  order, non-ASCII as \uXXXX (ensure_ascii). */
+function pyJson(v, sortKeys = true) {
+  const enc = x => {
+    if (x === null || x === undefined) return 'null';
+    if (x === true) return 'true';
+    if (x === false) return 'false';
+    if (typeof x === 'number') return Number.isInteger(x) ? String(x) : JSON.stringify(x);
+    if (typeof x === 'bigint') return x.toString();
+    if (typeof x === 'string') return JSON.stringify(x).replace(/[\u007f-￿]/g, ch => '\\u' + ch.charCodeAt(0).toString(16).padStart(4, '0'));
+    if (Array.isArray(x)) return '[' + x.map(enc).join(',') + ']';
+    const keys = Object.keys(x).filter(k => x[k] !== undefined);
+    if (sortKeys) keys.sort();
+    return '{' + keys.map(k => enc(k) + ':' + enc(x[k])).join(',') + '}';
+  };
+  return enc(v);
+}
+module.exports.pyJson = pyJson;

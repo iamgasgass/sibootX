@@ -1,0 +1,500 @@
+'use strict';
+// One live connection to this device: control channel + TLS-PSK CDTunnel +
+// our TCP stack + RSD service map. LocalDevVPN loops 10.7.0.1 back to the
+// device's own RemotePairing service (port 49152, or another dynamic port).
+// The a-Shell build's session.py, in promises.
+
+const fs = require('fs');
+const net = require('net');
+const dgram = require('dgram');
+const crypto = require('crypto');
+const state = require('../state');
+const { line: log } = require('../log');
+const mdns = require('../pairing/mdns');
+const netinfo = require('../pairing/netinfo');
+const rppairing = require('./rppairing');
+const tlsPsk = require('./tls_psk');
+const xpc = require('./xpc');
+const sock = require('../sock');
+const { Reassembler, Stack, TcpError } = require('./tcp');
+const { sleep, TimeoutError, pyJson } = require('../util');
+
+const LOOPBACK = '10.7.0.1';
+const PAIRING_PORT = 49152;
+
+const NO_WIFI = 'Not on Wi-Fi. Join Wi-Fi and try again.';
+const NO_VPN = 'LocalDevVPN is not connected. Open it and tap Connect.';
+const NO_ROUTE = 'No connection to the device. Join Wi-Fi and connect LocalDevVPN.';
+const NO_ANSWER = 'The device stopped answering. Turn LocalDevVPN off and on, then try again.';
+const NOT_FOUND = "The device's pairing service does not answer. Restart the device, then try again.";
+const MOVED = "The device's pairing service moved. Try again.";
+const SEARCHING = "Looking for the device's pairing service (%d%%).";
+
+class OpenError extends Error {}
+/** Wi-Fi or LocalDevVPN is missing: the message says which. */
+class NoRoute extends OpenError {}
+/** The dynamic ports are being searched: the message says how far. */
+class Searching extends OpenError {}
+class NotPaired extends OpenError {
+  constructor() { super("this device no longer accepts siboot X's pairing; pair again"); }
+}
+
+/** The host UUID every RemoteXPC handshake presents (fixed per install). */
+function hostUuid() {
+  const text = state.readText('host-uuid').trim();
+  if (/^[0-9a-fA-F]{8}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{12}$/.test(text)) {
+    return Buffer.from(text.replace(/-/g, ''), 'hex');
+  }
+  const u = crypto.randomUUID();
+  try { state.writePrivate(state.path('host-uuid'), u); } catch (e) { /* next time */ }
+  return Buffer.from(u.replace(/-/g, ''), 'hex');
+}
+
+/** SIBOOTX_DEVICE=host:port points at a mock device in tests. */
+function overrideEndpoint() {
+  const v = process.env.SIBOOTX_DEVICE || '';
+  const at = v.lastIndexOf(':');
+  if (at <= 0 || !/^\d+$/.test(v.slice(at + 1))) return null;
+  return [v.slice(0, at), parseInt(v.slice(at + 1), 10)];
+}
+
+/** Whether a datagram from a port P to host:P comes back to the socket that
+ *  sent it: LocalDevVPN hands every IPv4 packet for 10.7.0.1 back to the
+ *  device with source and destination address swapped, ports unchanged. */
+function udpEcho(host, data, waitSec) {
+  return new Promise(resolve => {
+    const s = dgram.createSocket('udp4');
+    let done = false, timer = null;
+    const finish = (v, err) => {
+      if (done) return;
+      done = true;
+      if (timer) clearTimeout(timer);
+      try { s.close(); } catch (e) { /* closed */ }
+      if (err) log('device: ' + host + ': ' + err);
+      resolve(v);
+    };
+    s.on('error', e => finish(false, e.code || e.message));
+    s.on('message', m => { if (m.includes(data)) finish(true); });
+    let tries = 0;
+    const bindOne = () => {
+      let port;
+      do { port = 49152 + crypto.randomInt(16383); } while (port === 62078);
+      tries++;
+      s.once('listening', () => {
+        s.connect(port, host, err => {
+          if (err) { finish(false, err.code || err.message); return; }
+          s.send(data, e => { if (e) finish(false, e.code || e.message); });
+          timer = setTimeout(() => finish(false), waitSec * 1000);
+        });
+      });
+      try { s.bind(port, '0.0.0.0'); } catch (e) { if (tries < 8) bindOne(); else finish(false, 'no free UDP port'); }
+    };
+    bindOne();
+  });
+}
+
+/** null when Wi-Fi and LocalDevVPN are there, else which one is missing (NO_WIFI, NO_VPN). */
+async function route() {
+  if (overrideEndpoint()) return null;
+  if (netinfo.wifiJoined() === false) {
+    log('device: not on Wi-Fi (no IPv4 address on an en interface)');
+    return NO_WIFI;
+  }
+  // Two tries: back in the foreground, the first can go nowhere while LocalDevVPN comes back.
+  for (let i = 0; i < 2; i++) {
+    const word = Buffer.from('siboot X ' + crypto.randomBytes(8).toString('hex'));
+    if (await udpEcho(LOOPBACK, word, 0.6)) return null;
+    log('device: nothing came back from ' + LOOPBACK);
+    await sleep(300);
+  }
+  return NO_VPN;
+}
+
+const ANSWERED = 'answered', CLOSED = 'closed', SILENT = 'silent';
+
+/** Does `port` answer an RPPairing handshake as the device's RemotePairing service does? */
+async function knock(host, port, answerSec) {
+  let conn;
+  try { conn = await sock.connect(host, port, 3000); } catch (e) {
+    return e.code === 'ECONNREFUSED' || e.code === 'ECONNRESET' ? CLOSED : SILENT;
+  }
+  try {
+    if (conn.localPort === port) return CLOSED;
+    await conn.write(rppairing.frame({ message: { plain: { _0: rppairing.handshake() } }, originatedBy: 'host',
+      sequenceNumber: 0 }));
+    const head = await conn.readExact(11, answerSec * 1000);
+    if (head.toString('latin1', 0, 9) !== 'RPPairing') return CLOSED;
+    const reply = JSON.parse((await conn.readExact(head.readUInt16BE(9), answerSec * 1000)).toString('utf8'));
+    return rppairing.answersHandshake(reply) ? ANSWERED : CLOSED;
+  } catch (e) {
+    return CLOSED;
+  } finally {
+    conn.close();
+  }
+}
+
+function savedPort() {
+  const p = parseInt(state.readText('device-port').trim(), 10);
+  return p !== PAIRING_PORT && p > 0 && p < 65536 ? p : null;
+}
+function savePort(port) { try { state.writePrivate(state.path('device-port'), String(port)); } catch (e) { /* next time */ } }
+function forgetPort() { try { fs.unlinkSync(state.path('device-port')); } catch (e) { /* none */ } }
+
+const SERVICE = '_remotepairing._tcp.local';
+
+/** The ports this device's mDNSResponder gives for its RemotePairing service:
+ *  a legacy unicast question to this device's own Wi-Fi address. [] when nothing answers. */
+async function advertisedPorts(waitSec = 1.0) {
+  const wifi = (await netinfo.discover()).wifi;
+  if (!wifi) return [];
+  const ports = [], instances = new Set();
+  const s = dgram.createSocket('udp4');
+  try {
+    await new Promise((resolve, reject) => { s.once('error', reject); s.bind(0, '0.0.0.0', resolve); });
+    const ask = (n, kind) => {
+      const q = Buffer.alloc(4); q.writeUInt16BE(kind, 0); q.writeUInt16BE(1, 2);
+      s.send(Buffer.concat([mdns.header(0, 0, 0, 1), mdns.name(n), q]), mdns.PORT, wifi.addr);
+    };
+    const packets = [];
+    let wake = null;
+    s.on('message', p => { packets.push(p); if (wake) wake(); });
+    s.on('error', () => {});
+    ask(SERVICE, mdns.PTR);
+    let end = Date.now() + waitSec * 1000, asked = false;
+    for (;;) {
+      if (!packets.length) {
+        const left = end - Date.now();
+        if (left <= 0) {
+          if (asked || !instances.size) break;
+          for (const i of instances) ask(i, mdns.SRV);
+          end = Date.now() + waitSec * 1000; asked = true;
+          continue;
+        }
+        await new Promise(r => { const t = setTimeout(r, left); wake = () => { clearTimeout(t); r(); }; });
+        wake = null;
+        continue;
+      }
+      let records;
+      try { [, , records] = mdns.parse(packets.shift()); } catch (e) { continue; }
+      for (const [, ownerRaw, kind, , , rdata, target] of records) {
+        const owner = ownerRaw.toLowerCase();
+        if (kind === mdns.PTR && owner === SERVICE && target) instances.add(target.toLowerCase());
+        else if (kind === mdns.SRV && owner.endsWith('.' + SERVICE) && rdata.length >= 6) {
+          const port = rdata.readUInt16BE(4);
+          if (port && !ports.includes(port)) ports.push(port);
+        }
+      }
+      if (ports.length) break;
+    }
+  } catch (e) {
+    log('device: mDNS question: ' + (e.code || e.message));
+  } finally {
+    try { s.close(); } catch (e) { /* closed */ }
+  }
+  return ports;
+}
+
+/** Where the RemotePairing service answers, looked for once for everyone who asks meanwhile. */
+class Search {
+  constructor() {
+    this.pct = null;
+    this.result = this.error = null;
+    this.promise = this.run();
+    this.done = false;
+  }
+  async run() {
+    try { this.result = await this.find(); } catch (e) {
+      this.error = e instanceof OpenError ? e : new OpenError('looking for the pairing service: ' + e.message);
+    } finally { this.done = true; }
+  }
+  async find() {
+    const tried = [], saved = savedPort();
+    for (const port of [saved, PAIRING_PORT].filter(Boolean)) {
+      const k = await knock(LOOPBACK, port, 5);
+      if (k === ANSWERED) {
+        if (port === PAIRING_PORT && saved) forgetPort();
+        return [LOOPBACK, port];
+      }
+      if (k === SILENT) throw new NoRoute(NO_ROUTE);
+      log('device: port ' + port + ' refused');
+      tried.push(port);
+    }
+    for (const port of await advertisedPorts()) {
+      if (!tried.includes(port) && await knock(LOOPBACK, port, 5) === ANSWERED) {
+        log('device: the pairing service answers on ' + port + ' (mDNS)');
+        savePort(port);
+        return [LOOPBACK, port];
+      }
+      tried.push(port);
+    }
+    log('device: ' + PAIRING_PORT + ' is not the pairing service; searching the other dynamic ports');
+    const started = Date.now();
+    const ports = [];
+    for (let p = PAIRING_PORT + 1; p < 65536; p++) if (p !== 62078 && !tried.includes(p)) ports.push(p);
+    this.pct = 0;
+    const found = await sweep(ports, pct => { this.pct = pct; });
+    log('device: searched ' + ports.length + ' ports in ' + Math.round((Date.now() - started) / 1000) + ' s');
+    if (found === null) throw new OpenError(NOT_FOUND);
+    log('device: the pairing service answers on ' + found);
+    savePort(found);
+    return [LOOPBACK, found];
+  }
+}
+
+let search = null;
+
+/** Where the RemotePairing service answers: [host, port]. `progress(pct)`
+ *  while the ports are searched; with `wait` false, Searching is thrown
+ *  rather than waiting for that search. */
+async function endpoint(progress = () => {}, wait = true) {
+  const e = overrideEndpoint();
+  if (e) return e;
+  if (!search || search.done) search = new Search();
+  const s = search;
+  let shown = null;
+  while (!s.done) {
+    await Promise.race([s.promise, sleep(250)]);
+    if (s.done) break;
+    if (s.pct !== null) {
+      if (!wait) throw new Searching(SEARCHING.replace('%d%%', s.pct + '%'));
+      if (s.pct !== shown) { shown = s.pct; progress(s.pct); }
+    }
+  }
+  if (s.error) throw s.error;
+  return s.result;
+}
+
+/** How far the search of the dynamic ports is (0-100), or null when none runs. */
+function searching() { return search && !search.done ? search.pct : null; }
+
+/** The first of `ports` (on 10.7.0.1) that answers as the RemotePairing
+ *  service, or null: connections opened `window` at a time and at most
+ *  `rate` a second; one that accepts is asked the handshake. Those that got
+ *  no answer in `wait` seconds are tried again at the end, slower. Throws
+ *  NoRoute when no port answered at all. */
+async function sweep(ports, progress, window = 64, rate = 250, waitSec = 2.0) {
+  const total = ports.length, answered = [false];
+  const accepted = async (batch, win, r, offset) => {
+    const silent = [];
+    const found = await connects(batch, win, r, waitSec, silent, answered,
+      n => progress(Math.min(99, Math.floor((offset + n) * 100 / Math.max(total, 1)))));
+    return [found, silent];
+  };
+  let [found, silent] = await accepted(ports, window, rate, 0);
+  if (found === null && silent.length) {
+    log('device: ' + silent.length + " ports did not answer; trying them again");
+    [found, silent] = await accepted(silent, 16, 50, total - silent.length);
+  }
+  if (found === null && !answered[0]) throw new NoRoute(NO_ROUTE);
+  return found;
+}
+
+/** Opens connections to `ports`; the first that accepts and answers the
+ *  handshake is returned (null when none does). `silent` gets those that did
+ *  not answer, answered[0] turns true when any did. */
+function connects(ports, window, rate, waitSec, silent, answered, done) {
+  return new Promise(resolve => {
+    let next = 0, active = 0, finished = 0, settled = false, knocking = 0;
+    const accepted = [];
+    const begun = Date.now();
+    const finish = v => { if (!settled) { settled = true; clearInterval(timer); resolve(v); } };
+    const tryKnocks = () => {
+      while (accepted.length && !settled) {
+        const port = accepted.shift();
+        knocking++;
+        knock(LOOPBACK, port, 3).then(k => {
+          knocking--;
+          if (k === ANSWERED) finish(port);
+          else check();
+        });
+      }
+    };
+    const check = () => {
+      if (settled) return;
+      done(finished);
+      if (next >= ports.length && active === 0 && knocking === 0 && !accepted.length) finish(null);
+    };
+    const start = port => {
+      active++;
+      const s = net.connect({ host: LOOPBACK, port });
+      let over = false;
+      const end = kind => {
+        if (over) return;
+        over = true; active--; finished++;
+        let itself = false;
+        if (kind === 'accepted') { try { itself = s.localPort === port; } catch (e) { itself = true; } }
+        s.destroy();
+        if (kind === 'accepted' || kind === 'refused') answered[0] = true;
+        if (kind === 'silent') silent.push(port);
+        if (kind === 'accepted' && !itself) { accepted.push(port); tryKnocks(); }
+        check();
+      };
+      s.setTimeout(waitSec * 1000, () => end('silent'));
+      s.once('connect', () => end('accepted'));
+      s.once('error', e => end(e.code === 'ECONNREFUSED' ? 'refused' : 'silent'));
+    };
+    const pump = () => {
+      if (settled) return;
+      const allowed = (Date.now() - begun) / 1000 * rate + window;
+      while (active < window && next < ports.length && next < allowed) start(ports[next++]);
+      check();
+    };
+    const timer = setInterval(pump, 50);
+    pump();
+  });
+}
+
+/** Pair-verify, createListener, TLS-PSK, CDTunnel, and our TCP stack on it. */
+class Tunnel {
+  static async open(record, where) {
+    const t = new Tunnel();
+    const [host, pairingPort] = where;
+    try {
+      t.control = await rppairing.Control.open(host, pairingPort, record);
+    } catch (e) {
+      if (e instanceof rppairing.NotPaired) throw new NotPaired();
+      if (e instanceof rppairing.Refused) {
+        log('device: ' + e.message);
+        forgetPort();
+        throw new OpenError(MOVED);
+      }
+      if (e instanceof rppairing.VerifyError || e instanceof TimeoutError) {
+        if (/LocalDevVPN/.test(e.message)) { log('device: ' + e.message); throw new NoRoute(NO_ROUTE); }
+        throw new OpenError('pair-verify: ' + e.message);
+      }
+      throw e;
+    }
+    log('device: pair-verify ok');
+    let port;
+    try { port = await t.control.createTcpListener(); } catch (e) {
+      t.control.close();
+      throw new OpenError('tunnel listener: ' + e.message);
+    }
+    let reader, writer;
+    try {
+      t.conn = await sock.connect(host, port, 15000);
+      [reader, writer] = await tlsPsk.connect(t.conn, t.control.psk);
+    } catch (e) {
+      t.close();
+      throw new OpenError('tunnel port ' + port + ': ' + e.message);
+    }
+    log('device: TLS-PSK tunnel up on port ' + port);
+    let info, rest;
+    try {
+      const request = Buffer.from(pyJson({ mtu: 16000, type: 'clientHandshakeRequest' }, false));
+      const len = Buffer.alloc(2); len.writeUInt16BE(request.length, 0);
+      await writer.write(Buffer.concat([Buffer.from('CDTunnel'), len, request]));
+      let got = Buffer.alloc(0);
+      for (;;) {
+        got = Buffer.concat([got, await reader.read(30000)]);
+        if (got.length >= 10) {
+          if (got.toString('latin1', 0, 8) !== 'CDTunnel') throw new OpenError('CDTunnel answer without its magic');
+          const n = got.readUInt16BE(8);
+          if (got.length >= 10 + n) { info = JSON.parse(got.subarray(10, 10 + n).toString('utf8')); rest = got.subarray(10 + n); break; }
+        }
+      }
+    } catch (e) {
+      t.close();
+      throw e instanceof OpenError ? e : new OpenError('CDTunnel: ' + e.message);
+    }
+    const addr = v => {
+      try { const a = String(v).split('/')[0]; return net.isIPv6(a) ? mdns.ipv6Bytes(a) : null; } catch (e) { return null; }
+    };
+    const params = info.clientParameters || {};
+    const client = addr(params.address), server = addr(info.serverAddress);
+    const rsdPort = parseInt(info.serverRSDPort, 10);
+    if (!client || !server || !rsdPort) {
+      t.close();
+      throw new OpenError('incomplete CDTunnel answer: ' + JSON.stringify(info).slice(0, 300));
+    }
+    const mtu = parseInt(params.mtu, 10) || 1280;
+    log('device: tunnel ' + mdns.ipv6Text(client) + ' -> ' + mdns.ipv6Text(server) + ', RSD port ' + rsdPort + ', MTU ' + mtu);
+    t.rsdPort = rsdPort;
+    t.closed = false;
+    // Packets go out in batches: what the stack sends while one write is on
+    // its way goes with the next (up to 256 KiB), as the a-Shell build's writer thread does.
+    t.outgoing = [];
+    t.writing = false;
+    t.writer = writer;
+    t.stack = new Stack(client, server, mtu, p => t.enqueue(p));
+    t.readLoop(reader, rest);
+    return t;
+  }
+
+  enqueue(p) {
+    if (this.closed) return;
+    this.outgoing.push(p);
+    if (!this.writing) this.flush();
+  }
+
+  async flush() {
+    this.writing = true;
+    try {
+      while (this.outgoing.length && !this.closed) {
+        const batch = [];
+        let size = 0;
+        while (this.outgoing.length && size < 256 * 1024) { const p = this.outgoing.shift(); batch.push(p); size += p.length; }
+        await this.writer.write(Buffer.concat(batch));
+      }
+    } catch (e) {
+      this.outgoing = [];
+    } finally {
+      this.writing = false;
+    }
+  }
+
+  async readLoop(reader, rest) {
+    const assembler = new Reassembler();
+    for (const p of assembler.push(rest)) this.stack.deliver(p);
+    for (;;) {
+      let data;
+      try { data = await reader.read(); } catch (e) {
+        if (!this.closed) log('device: tunnel closed: ' + e.message);
+        this.stack.linkDown('the tunnel closed: ' + e.message);
+        this.closed = true;
+        return;
+      }
+      for (const p of assembler.push(data)) this.stack.deliver(p);
+    }
+  }
+
+  close() {
+    this.closed = true;
+    if (this.stack) this.stack.linkDown('the tunnel closed');
+    for (const c of [this.conn, this.control]) if (c) { try { c.close(); } catch (e) { /* gone */ } }
+  }
+}
+
+class Session {
+  static async open(record, where) {
+    const s = new Session();
+    s.tunnel = await Tunnel.open(record, where);
+    try {
+      const rsd = await s.tunnel.stack.connect(s.tunnel.rsdPort);
+      try { [s.services, s.properties] = await xpc.rsdHandshake(rsd, hostUuid()); } finally { rsd.close(); }
+    } catch (e) {
+      s.close();
+      if (e instanceof TcpError || e instanceof xpc.XpcError || e instanceof TimeoutError) throw new OpenError('RSD: ' + e.message);
+      throw e;
+    }
+    const udid = s.properties.UniqueDeviceID;
+    s.udid = typeof udid === 'string' && udid ? udid : record.peer.udid;
+    log('device: RSD lists ' + Object.keys(s.services).length + ' services');
+    return s;
+  }
+  close() { this.tunnel.close(); }
+  port(names) {
+    for (const n of names) if (this.services[n] !== undefined) return this.services[n];
+    throw new OpenError('the device does not offer ' + names[0] + ' (Developer Mode off?)');
+  }
+  async connect(names) {
+    try { return await this.tunnel.stack.connect(this.port(names)); } catch (e) {
+      if (e instanceof TcpError) throw new OpenError(e.message);
+      throw e;
+    }
+  }
+}
+
+module.exports = { LOOPBACK, PAIRING_PORT, NO_WIFI, NO_VPN, NO_ROUTE, NO_ANSWER, NOT_FOUND, MOVED, SEARCHING,
+  OpenError, NoRoute, Searching, NotPaired, hostUuid, overrideEndpoint, udpEcho, route, knock, ANSWERED, CLOSED,
+  SILENT, advertisedPorts, endpoint, searching, sweep, Tunnel, Session, savedPort, savePort, forgetPort };
