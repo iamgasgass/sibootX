@@ -37,6 +37,16 @@ runs Alpine Linux for x86 by emulating it.
 | TLS (Apple, GitHub, anisette) | rootshell's (Network.framework) | siboot X's own (rustls, Mozilla's and Apple's roots) |
 | Speed | WebAssembly | emulated x86: signing and the upload take longer |
 
+### Mobile Data Mode
+
+siboot 2.2.0's Mobile Data Mode (beta), in siboot X 2.7.0 for a-Shell and Node.js Lab
+([how](../ashell/README.md#mobile-data-mode-beta)), isn't in iSH. It hangs on telling Wi-Fi from
+mobile data before each new tunnel, and iSH has no interface list to tell them by: it runs no
+`ifconfig`, and siboot X finds its Wi-Fi address only from the route iOS takes, which on mobile data
+is the mobile one. So in iSH, as before, install and refresh on Wi-Fi. On mobile data alone, iOS
+refuses LocalDevVPN's new connections, and siboot X ends up saying the pairing service doesn't
+answer (after searching the other ports).
+
 ### Pairing in iSH
 
 Settings › Privacy & Security › Developer Mode lists "Pair with …" for a

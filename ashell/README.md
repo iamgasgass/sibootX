@@ -28,7 +28,8 @@ and the same source also builds siboot X for iSH ([`../ish`](../ish#readme)).
 
 ## Running it
 
-Needs iOS 27 or later, Wi-Fi, and, from the App Store, a-Shell (or a-Shell
+Needs iOS 27 or later, Wi-Fi (mobile data too, once paired: [Mobile Data
+Mode](#mobile-data-mode-beta)), and, from the App Store, a-Shell (or a-Shell
 mini, much smaller) and
 [LocalDevVPN](https://apps.apple.com/app/id6755608044). Before the first run:
 
@@ -104,7 +105,8 @@ app:
 
 a-Shell comes to the front and siboot X answers in one line, "Refreshed
 SideStore, LiveContainer.", or why not: keep a-Shell in front until then. A
-refresh needs what an install needs (Wi-Fi, LocalDevVPN, the pairing). Most
+refresh needs what an install needs (Wi-Fi, LocalDevVPN, the pairing; Mobile
+Data Mode needs the page, so on mobile data alone it says to join Wi-Fi). Most
 apps get a new profile in seconds; one signed with another certificate is
 signed and installed again. What only you can answer (a sign-in Apple asks for
 again, which team signs) stops it, and it says so: open siboot X and refresh
@@ -238,6 +240,39 @@ uses, and LiveContainer2/3 copies from it).
 - An answer goes to the question that asked for it and no further: the password
   is never sent back to the page, and the log never holds an email, a password,
   a code or the page's key.
+
+## What's new in 2.7.0
+
+[siboot 2.2.0](https://github.com/FrizzleM/siboot/commit/c4c475c)'s **Mobile Data Mode (beta)**
+(SideInstaller 2.3.0's), in siboot X; Node.js Lab's siboot X 2.7.0 has it too.
+
+### Mobile Data Mode (beta)
+
+On mobile data without Wi-Fi, iOS refuses every new connection LocalDevVPN carries to the iPhone's
+pairing service, on every port; in Airplane Mode it takes them, and a tunnel opened then keeps working
+once mobile data is back (SideInstaller's notes: iPhone 16, iOS 27.2.1). a-Shell's `ifconfig` tells
+Wi-Fi (an `en` interface with an IPv4 address, en0 or not, as since 2.6.0) from mobile data (a `pdp_ip`
+interface that is up with an IPv4 address or a global IPv6 one).
+
+So when what you start (an install, a refresh, a tool) needs a new tunnel on mobile data alone,
+siboot X asks whether to try Mobile Data Mode or use Wi-Fi, the stable way. Tried, a popup walks you
+through Control Center to turn Airplane Mode on (it carries on by itself once mobile data is gone and
+LocalDevVPN still answers, and says so when LocalDevVPN dropped), siboot X opens the tunnel, and
+another popup has Airplane Mode turned off before the sign-in, the download, Apple's signing or JIT's
+disk image. Every device service goes through that one tunnel on siboot X's own TCP stack, and siboot X
+keeps it while it answers, as it does on Wi-Fi; JIT asks RSD for debugserver through it once the disk
+image is on, instead of opening another. siboot X's own JIT for the apps it serves (iLoader X 1.6's)
+opens a second tunnel: in Mobile Data Mode that one has Airplane Mode turned on first too. A task that
+ends in Airplane Mode says it can go off. A refused dial on mobile data no longer searches the other
+ports (the saved one, mDNS, then all of them, which took up to 90 seconds): it says to turn on
+Airplane Mode. The header says "On mobile data", and Settings has a Mobile Data Mode row.
+
+What it doesn't cover: pairing (siboot X shows itself to Settings at the Wi-Fi address, so pairing
+needs Wi-Fi once, and says so), a tool's list read as its page opens (skipped on mobile data alone
+until you tap), and `sibootx refresh` or `sibootx openjit` with no siboot X running (no page to answer
+on: they say to join Wi-Fi). Every step is logged under "Mobile Data Mode:". Like SideInstaller's, it
+hasn't been tried feature by feature on an iPhone yet: whether a kept tunnel lasts through a sign-in
+with a code, and whether `pdp_ip`'s IPv6 addresses linger in Airplane Mode, are unknowns.
 
 ## What's new in 2.6.1
 
@@ -415,6 +450,16 @@ cd ashell && python3 -c "import sys; sys.path.insert(0, '.'); from sibootx impor
 ```
 
 ## What's been tested
+
+- **siboot X 2.7.0** (9 December 2026), siboot 2.2.0 merged (`c4c475c`): Mobile Data Mode (beta)
+  ([how](#mobile-data-mode-beta)). 217 tests, all passing (5 skipped: the Rust oracles and
+  smolpeer, not built here), among them siboot 2.2.0's: a stand-in network (ifconfig's text for Wi-Fi,
+  mobile data and Airplane Mode) and iPhone through whole installs and tasks and their popups,
+  declining, the kept tunnel, the page's own loads, `sibootx refresh` without the page, pairing on
+  mobile data, a dial refused as mobile data came back, and RSD asked again through the kept tunnel;
+  and siboot X's own: Wi-Fi at en2 with mobile data on, the served app's own tunnel through Airplane
+  Mode, and the refused dial with siboot X's port search. The page was clicked through in a browser
+  (the offer, Airplane Mode on, connecting, the note). Not yet run on an iPhone.
 
 - **siboot X 2.6.1 on an iPhone in a-Shell** (iOS 27, Wi-Fi, LocalDevVPN; owner, December 2026):
   **works**. The install line opens siboot X in a-Shell's browser, "Pair with siboot X" shows in

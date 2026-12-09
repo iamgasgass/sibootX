@@ -1,6 +1,6 @@
 # siboot X for Node.js Lab
 
-siboot X 2.6.1 (`2.6.1-nodelab.6`) for [Node.js Lab](https://apps.apple.com/app/id1550710789),
+siboot X 2.7.0 (`2.7.0-nodelab.1`) for [Node.js Lab](https://apps.apple.com/app/id1550710789),
 free on the App Store: siboot X for a-Shell ([`../ashell`](../ashell#readme)) written again in
 JavaScript for Node.js Lab's Node 18, module for module, with the same page (iLoader X's tabs) in
 Node.js Lab's browser. Nothing from npm: one file, `sibootx.js`, and Node's own modules.
@@ -8,7 +8,8 @@ Node.js Lab's browser. Nothing from npm: one file, `sibootx.js`, and Node's own 
 It does what the a-Shell build does, with the same words on its page: pairing, iLoader X, SideStore,
 LiveContainer + SideStore, Madeira, AltStore or any IPA, My Apps and its refresh, App IDs, JIT,
 certificates (SideStore's, imported, enterprise), sources, install options, anisette servers,
-switching from BariStore, storage, Reset, and the report for GitHub. What it hands iLoader X after the
+switching from BariStore, storage, Reset, the report for GitHub, and siboot 2.2.0's Mobile Data Mode
+(beta: on mobile data alone, the tunnel opened in Airplane Mode and kept; [how](../ashell/README.md#mobile-data-mode-beta)). What it hands iLoader X after the
 install (the pairing file and the certificate) is in the [main README](../README.md#what-it-is).
 
 ## How to use it
@@ -73,6 +74,13 @@ the same from Node.js Lab's terminal.
   siboot X takes what that sandbox lacks (`URL`, `TextDecoder`, `process.stdout`, a timer's
   `unref`) from Node's modules or does without, uses no `\p{…}` in a regular expression, and writes
   its console with `console.log`. Its console gets no typed input there.
+- Mobile Data Mode tells Wi-Fi from mobile data without `ifconfig`. Node lists only the interfaces
+  that are up and running (libuv), and iOS shows `pdp_ip0` up but not running, so mobile data
+  usually isn't listed at all: then, with no Wi-Fi (no `en` interface with an IPv4 address),
+  siboot X tries a connection to gsa.apple.com, the sign-in's first host. It opens on mobile data,
+  not in Airplane Mode (LocalDevVPN carries only its own 10.7.0.x addresses). Where `pdp_ip0` is
+  listed, its addresses tell it, as in a-Shell. `node sibootx.js refresh` and `openjit` with no
+  siboot X running don't offer it (no page to answer on).
 
 | Command, in Node.js Lab's terminal | |
 |---|---|
