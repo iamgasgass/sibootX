@@ -1,0 +1,154 @@
+'use strict';
+// Signing with a certificate of the user's own instead of an Apple ID: a .p12
+// and the .mobileprovision made for it, usually an enterprise profile for
+// every device and App ID of the team (`TEAM.*`). Nothing is asked of Apple.
+// Kept in .sibootx/enterprise/, readable by this app only. Port of
+// ashell/sibootx/enterprise.py.
+
+const fs = require('fs');
+const path = require('path');
+const crypto = require('./crypto');
+const der = require('./der');
+const state = require('./state');
+const { line: log } = require('./log');
+const bundle = require('./sign/bundle');
+const codesign = require('./sign/codesign');
+const p12 = require('./sign/p12');
+
+const DIR = 'enterprise';
+
+class EnterpriseError extends Error {}
+
+const unix = v => (v instanceof Date && !isNaN(v.getTime()) ? Math.floor(v.getTime() / 1000) : 0);
+
+class Enterprise {
+  constructor(certDer, key, profile) {
+    this.certDer = certDer; this.key = key; this.profile = profile;
+    this.plist = bundle.profilePlist(profile);
+    const teams = this.plist.TeamIdentifier;
+    this.team = Array.isArray(teams) && teams.length && typeof teams[0] === 'string' ? teams[0] : '';
+    this.teamName = typeof this.plist.TeamName === 'string' ? this.plist.TeamName : this.team;
+    this.expires = unix(this.plist.ExpirationDate);
+    const ents = this.plist.Entitlements;
+    this.entitlements = ents && typeof ents === 'object' && !Array.isArray(ents) && !Buffer.isBuffer(ents) ? { ...ents } : {};
+    const appId = this.entitlements['application-identifier'];
+    const prefix = this.team + '.';
+    this.appId = typeof appId === 'string' && appId.startsWith(prefix) ? appId.slice(prefix.length) : '*';
+    this.info = der.certInfo(certDer);
+    this.name = der.nameValue(this.info.subject, '2.5.4.3') || 'certificate';
+    this.serial = this.info.serial.toString('hex');
+  }
+
+  /** A profile for one App ID (not `TEAM.*` or `TEAM.prefix.*`). */
+  oneApp() { return !this.appId.endsWith('*'); }
+
+  /** When the apps it signs stop opening: the profile's end, or the certificate's when that comes first. */
+  until() { return this.expires ? Math.min(...[this.expires, this.info.notAfter].filter(Boolean)) : 0; }
+
+  json() { return { name: this.name, team: this.team, team_name: this.teamName, app_id: this.appId, expires: this.until(), one_app: this.oneApp() }; }
+}
+
+const fileOf = name => path.join(state.path(DIR), name);
+
+/** The certificate and profile in use, or null (an Apple ID signs). */
+function load() {
+  try {
+    return new Enterprise(fs.readFileSync(fileOf('cert.der')), crypto.rsaFromDer(fs.readFileSync(fileOf('key.der'))),
+      fs.readFileSync(fileOf('profile.mobileprovision')));
+  } catch (e) { return null; }
+}
+
+/** Checks the .p12 and the profile belong together, aren't expired and cover this iPhone, then keeps them. */
+function save(p12Data, password, profile, udid) {
+  let cert, key;
+  try { [cert, key] = p12.openP12(p12Data, password); } catch (e) {
+    if (e instanceof p12.P12Error) throw new EnterpriseError(e.message);
+    throw e;
+  }
+  let ent;
+  try { ent = new Enterprise(cert, key, profile); } catch (e) { throw new EnterpriseError(`That isn't a provisioning profile (${e.message}).`); }
+  const listed = ent.plist.DeveloperCertificates;
+  if (!Array.isArray(listed) || !listed.some(c => Buffer.isBuffer(c) && c.equals(cert))) throw new EnterpriseError("The profile wasn't made for this certificate.");
+  const now = Date.now() / 1000;
+  if (ent.expires && ent.expires < now) throw new EnterpriseError('The profile has expired.');
+  if (ent.info.notAfter && ent.info.notAfter < now) throw new EnterpriseError('The certificate has expired.');
+  const devices = ent.plist.ProvisionedDevices;
+  if (ent.plist.ProvisionsAllDevices !== true && !(Array.isArray(devices) && devices.includes(udid))) throw new EnterpriseError("The profile doesn't include this iPhone.");
+  if (!ent.team) throw new EnterpriseError('The profile names no team.');
+  fs.mkdirSync(state.path(DIR), { recursive: true });
+  state.writePrivate(fileOf('cert.der'), cert);
+  state.writePrivate(fileOf('key.der'), crypto.rsaToDer(key));
+  state.writePrivate(fileOf('profile.mobileprovision'), profile);
+  log(`enterprise: ${ent.name} (team ${ent.team}, App ID ${ent.appId}) in use`);
+  return ent;
+}
+
+function forget() { state.removeTree(state.path(DIR)); }
+
+/** install.sign for the enterprise certificate: every bundle with the one profile and its entitlements. */
+async function sign(ent, ipaPath, build, opts, status, progress) {
+  const catalog = require('./catalog');
+  const icons = require('./icons');
+  const install = require('./install');
+  status('Reading the app');
+  let shown = -1;
+  const ipa = await bundle.Ipa.open(ipaPath, (done, total) => {
+    const pct = Math.floor(done * 100 / Math.max(total, 1));
+    if (pct !== shown) { shown = pct; progress('Reading the app', pct); }
+  });
+  if (opts.copy) {
+    if (!ipa.mainApp().id.startsWith('com.kdt.livecontainer')) throw new install.InstallError(`Only LiveContainer can be made into ${opts.copy}.`);
+    bundle.livecontainerCopy(ipa, opts.copy, ent.team);
+  }
+  if (opts.removeExtensions) log(`install: ${ipa.dropExtensions()} extension files left out`);
+  const main = ipa.mainApp();
+  if (ipa.watchApps.length) log(`install: ${main.name}'s Apple Watch app left out (${ipa.watchApps.join(', ')})`);
+  if (ipa.leftovers) log(`install: ${ipa.leftovers} file(s) macOS added to the IPA left out (__MACOSX, ._ files)`);
+  if (opts.icon) {
+    const picture = icons.customIcon(opts.icon);
+    if (picture === null) throw new install.InstallError(`The icon chosen for ${main.name} is gone: choose it again.`);
+    try { bundle.replaceIcon(ipa, main, picture); } catch (e) {
+      throw new install.InstallError(`That picture can't be an icon (${e.message}): choose a PNG or JPEG.`);
+    }
+  }
+  const bundles = ipa.bundles();
+  const special = install.specialOf(main, bundles);
+  build = build || catalog.recognize(main.id, special === install.SIDESTORE_LC);
+  const prefix = ent.oneApp() ? '' : ent.appId.slice(0, -1); // "prefix." for TEAM.prefix.*
+  let mainNew;
+  if (opts.appId) {
+    install.customIdentifier(opts.appId, ent.team); // reads as an identifier
+    const wanted = opts.appId.trim();
+    mainNew = wanted.startsWith(prefix) ? wanted : prefix + install.newIdentifier(wanted, ent.team);
+  } else mainNew = prefix + install.newIdentifier(main.id, ent.team);
+  const planned = {};
+  for (const b of bundles) {
+    if (b.kind === bundle.FRAMEWORK) continue;
+    const newId = b.dir === main.dir ? mainNew : install.extensionIdentifier(b.id, main.id, mainNew);
+    const entitlements = { ...ent.entitlements };
+    entitlements['application-identifier'] = `${ent.team}.${ent.oneApp() ? ent.appId : newId}`;
+    entitlements['com.apple.developer.team-identifier'] = ent.team;
+    planned[b.dir] = new bundle.Signing(newId, ent.profile, entitlements);
+  }
+  let chain;
+  try { chain = install.chain(ent.certDer); } catch (e) {
+    if (!(e instanceof install.InstallError)) throw e;
+    log("enterprise: the certificate's issuer is no Apple CA siboot X knows; signing without a chain");
+    chain = [];
+  }
+  const plan = new bundle.Plan(new codesign.Identity(ent.certDer, chain, ent.key, ent.team, ent.name), planned, {}, []);
+  status('Signing');
+  const started = Date.now();
+  const out = install.signedPath();
+  const packing = await bundle.sign(ipa, plan, out, (n, t) => progress(`Signing ${n} of ${t}`, Math.floor(n * 100 / Math.max(t, 1))));
+  status('Packing the app');
+  const size = await ipa.write(packing);
+  log(`install: signed with the enterprise certificate and packed in ${((Date.now() - started) / 1000).toFixed(1)} s (${(size / 1e6).toFixed(1)} MB)`);
+  const framework = bundles.find(b => b.kind === bundle.FRAMEWORK && b.id === 'com.SideStore.SideStore');
+  return new install.Prepared({ ipa: out, source: ipaPath, bundleId: mainNew, originalId: main.id, name: main.name, version: main.version,
+    build, expires: ent.until(), certSerial: ent.serial, increasedMemory: ent.entitlements[install.INCREASED_MEMORY_ENTITLEMENT] === true,
+    special, info: { ...main.info }, executable: `${main.dir}/${main.executable}`,
+    sidestoreExecutable: framework ? `${framework.dir}/${framework.executable}` : null, requests: [...packing.requests], watchApps: [...ipa.watchApps] });
+}
+
+module.exports = { DIR, EnterpriseError, Enterprise, load, save, forget, sign };
