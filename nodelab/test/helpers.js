@@ -65,3 +65,31 @@ async function server(routes) {
 }
 
 module.exports = { scratch, macho, info, makeIpa, ipaBytes, server };
+
+/** A self-signed identity from openssl ("Apple Development: Test", team TEAMID1234): {leaf, key}; null without openssl. */
+function selfSigned() {
+  const { spawnSync } = require('child_process');
+  const nodeCrypto = require('crypto');
+  const d = scratch('id');
+  const key = path.join(d, 'k.pem'), cert = path.join(d, 'c.der');
+  const r = spawnSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-subj', '/CN=Apple Development: Test/OU=TEAMID1234',
+    '-days', '1', '-outform', 'DER', '-keyout', key, '-out', cert]);
+  if (r.status !== 0) return null;
+  return { leaf: fs.readFileSync(cert), key: nodeCrypto.createPrivateKey(fs.readFileSync(key)) };
+}
+
+/** A pairing record of a test iPhone. */
+function record() {
+  const id = require('../src/pairing/identity');
+  return new id.PairingRecord(id.HostIdentity.generate(), new id.Peer('00008140-TEST', '11111111-2222-3333-4444-555555555555',
+    'Test iPhone', 'iPhone17,1', Buffer.alloc(16), Buffer.alloc(32)));
+}
+
+/** Every entry of a zip: {name: bytes}. */
+function unzip(p) {
+  const { ZipReader } = require('../src/sign/zip');
+  const z = new ZipReader(p);
+  try { const out = {}; for (const n of z.namelist()) out[n] = z.read(n); return out; } finally { z.close(); }
+}
+
+Object.assign(module.exports, { selfSigned, record, unzip });

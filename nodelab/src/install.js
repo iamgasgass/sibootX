@@ -1,0 +1,466 @@
+'use strict';
+// From an IPA to an app on the iPhone, signed the way iLoader X signs: one
+// App ID per app (extensions under it with the app's profile, unless the user
+// chose otherwise), Increased Memory Limit where it's safe, an app group, what
+// AltServer gives AltStore-family apps; then the install (AFC to
+// /PublicStaging, installation_proxy) and the record Tools › Sideloaded apps
+// refreshes from. Port of ashell/sibootx/install.py.
+
+const fs = require('fs');
+const nodeCrypto = require('crypto');
+const catalog = require('./catalog');
+const der = require('./der');
+const state = require('./state');
+const resources = require('./resources');
+const portalMod = require('./apple/portal');
+const services = require('./device/services');
+const { line: log } = require('./log');
+const bundle = require('./sign/bundle');
+const codesign = require('./sign/codesign');
+const p12 = require('./sign/p12');
+
+const INCREASED_MEMORY = 'INCREASED_MEMORY_LIMIT';
+const INCREASED_MEMORY_ENTITLEMENT = 'com.apple.developer.kernel.increased-memory-limit';
+const OFF = 'off', REQUIRED = 'required', PREFERRED = 'preferred';
+const SIDESTORE = 'sidestore', SIDESTORE_LC = 'sidestore-lc', LIVECONTAINER = 'livecontainer', ALTSTORE = 'altstore',
+  STIKSTORE = 'stikstore';
+const STORES = [SIDESTORE, SIDESTORE_LC, ALTSTORE, STIKSTORE];
+const KEEP_IT = "Don't revoke anything";
+const LIVECONTAINER_COPIES = ['LiveContainer2', 'LiveContainer3'];
+
+class InstallError extends Error {}
+
+/** What the user chose for an install, kept with the app so every later signing applies them. */
+class Options {
+  constructor(removeExtensions = false, increasedMemory = true, icon = '', appId = '', copy = '', mainProfile = true) {
+    this.removeExtensions = removeExtensions; this.increasedMemory = increasedMemory; this.icon = icon;
+    this.appId = appId; this.copy = LIVECONTAINER_COPIES.includes(copy) ? copy : ''; this.mainProfile = mainProfile;
+  }
+  json() {
+    return { remove_extensions: this.removeExtensions, increased_memory: this.increasedMemory, icon: this.icon,
+      app_id: this.appId, copy: this.copy, main_profile: this.mainProfile };
+  }
+  /** From what the page or installed.json has; what's missing from `defaults` (Settings), else siboot X's. */
+  static of(d, defaults = null) {
+    d = d && typeof d === 'object' && !Array.isArray(d) ? d : {};
+    const base = defaults && typeof defaults === 'object' ? defaults : {};
+    const flag = (k, dflt) => (typeof d[k] === 'boolean' ? d[k] : typeof base[k] === 'boolean' ? base[k] : dflt);
+    const text = k => (typeof d[k] === 'string' ? d[k] : '');
+    return new Options(flag('remove_extensions', false), flag('increased_memory', true), text('icon'), text('app_id'),
+      text('copy'), flag('main_profile', true));
+  }
+  static defaults() { return Options.of({}, state.settings()); }
+}
+
+/** The identifier the app gets: its own with the team after it. */
+const newIdentifier = (original, team) => (original.endsWith('.' + team) ? original : `${original}.${team}`);
+
+/** An identifier typed for a custom App ID: letters, digits, '-' and '.', with the team appended. */
+function customIdentifier(typed, team) {
+  const i = typed.trim();
+  const ok = i.includes('.') && !i.startsWith('.') && !i.endsWith('.') && !i.includes('..') && /^[A-Za-z0-9.-]+$/.test(i);
+  if (!ok) throw new InstallError("A custom App ID looks like com.example.app: letters, digits, '-' and dots.");
+  const full = i.endsWith('.' + team) ? i : newIdentifier(i, team);
+  if (full.length > 155) throw new InstallError('That App ID is too long.');
+  return full;
+}
+
+function specialOf(main, bundles) {
+  if (main.id === 'com.rileytestut.AltStore') return ALTSTORE;
+  if (main.id === 'com.SideStore.SideStore') return SIDESTORE;
+  if (main.id === 'app.stik.store') return STIKSTORE;
+  if (bundles.some(b => b.kind === bundle.FRAMEWORK && b.id === 'com.SideStore.SideStore')) return SIDESTORE_LC;
+  return main.id === 'com.kdt.livecontainer' ? LIVECONTAINER : null;
+}
+
+/** What one install, or one refresh pass, asks Apple once for every app. */
+class Shared { constructor(cert, appIds) { this.cert = cert; this.appIds = appIds; } }
+
+/** `ask(title, message, options)` → the user's pick (null cancels); `status(text)`, `progress(text, pct)`. */
+class Context {
+  constructor(portal, team, udid, deviceName, ask, status, progress) {
+    Object.assign(this, { portal, team, udid, deviceName, ask, status, progress });
+  }
+}
+
+const date = unix => new Date(unix * 1000).toISOString().slice(0, 10);
+
+/** The certificate siboot X signs with. When the account has no room for a
+ * new one, the user picks one to revoke: none is revoked without asking. */
+async function certificate(ctx) {
+  const team = ctx.team.id;
+  try { return await ctx.portal.certificate(team); } catch (e) {
+    if (!(e instanceof portalMod.PortalError)) throw e;
+    if (e.code !== portalMod.CERTS_FULL) throw new InstallError(e.message);
+  }
+  const certs = await ctx.portal.certificateList(team);
+  const labels = certs.map(c => `Revoke ${c.name}${c.expires ? ', until ' + date(c.expires) : ''} (…${c.serial.slice(-6)})`);
+  const pick = await ctx.ask('No room for another certificate',
+    "Revoke one so siboot X can make its own? Apps signed with it stop opening until they're signed again.", labels.concat([KEEP_IT]));
+  if (!labels.includes(pick)) throw new InstallError('Stopped. Nothing was revoked.');
+  const c = certs[labels.indexOf(pick)];
+  ctx.status('Revoking the certificate');
+  log(`install: revoking certificate ${c.serial} (${c.name})`);
+  await ctx.portal.revoke(team, c.serial);
+  return ctx.portal.certificate(team);
+}
+
+/** The certificate, this iPhone registered with the team, and the team's App IDs, at the same time. */
+async function shared(ctx) {
+  ctx.status('Registering this iPhone and getting the certificate');
+  const team = ctx.team.id;
+  const cert = certificate(ctx), device = ctx.portal.ensureDevice(team, ctx.udid, ctx.deviceName), appIds = ctx.portal.appIds(team);
+  // Every one settles before an error is reported (none left running unseen).
+  const [c, d, a] = await Promise.allSettled([cert, device, appIds]);
+  if (d.status === 'rejected') {
+    if (d.reason instanceof portalMod.PortalError) throw new InstallError(`Apple wouldn't register this iPhone (${d.reason.message}).`);
+    throw d.reason;
+  }
+  if (c.status === 'rejected') throw c.reason;
+  if (a.status === 'rejected') throw a.reason;
+  return new Shared(c.value, a.value);
+}
+
+/** A signed IPA ready to install, and what it is. */
+class Prepared {
+  constructor(kw) {
+    this.increasedMemory = true; this.special = null; this.requests = []; this.watchApps = []; this.extIds = []; this.extensions = 0;
+    Object.assign(this, kw);
+    this.requests = [...this.requests].sort();
+  }
+}
+
+/** Each extension's identifier under the app's new one. */
+function extensionIdentifier(ext, mainOld, mainNew) {
+  if (ext.startsWith(mainOld + '.')) return `${mainNew}.${ext.slice(mainOld.length + 1)}`;
+  return `${mainNew}.${ext.split('.').pop() || 'extension'}`;
+}
+
+/** The name an App ID is registered with: the bundle's name under the app's
+ * own identifier, else the identifier as Xcode names its App IDs. */
+function appIdName(original, mainIdentifier, identifier, name, team) {
+  const plain = i => i.split('.').filter(p => p !== team).join('.');
+  const base = plain(mainIdentifier), own = plain(original);
+  if (base === own || (base.startsWith(own) && /^\d+$/.test(base.slice(own.length)))) return name;
+  return 'XC ' + plain(identifier).replace(/\./g, ' ');
+}
+
+const fewer = own => (own.length > 1 ? ' Use main profile needs only one.' : '');
+
+const INTERMEDIATES = ['AppleWWDRCAG3.cer', 'AppleWWDRCAG4.cer', 'AppleWWDRCAG5.cer', 'AppleWWDRCAG6.cer', 'AppleWWDRCAG2.cer'];
+const ROOTS = ['AppleRootCA.cer', 'AppleRootCAG3.cer'];
+const certFile = name => resources.get('certs/' + name);
+
+/** Apple's intermediate and root for the certificate Apple issued. */
+function chain(leaf) {
+  const info = der.certInfo(leaf);
+  for (const name of INTERMEDIATES) {
+    const cert = certFile(name);
+    let i;
+    try { i = der.certInfo(cert); } catch (e) { continue; }
+    if (!i.subject.equals(info.issuer)) continue;
+    const out = [cert];
+    for (const root of ROOTS) {
+      const r = certFile(root);
+      if (der.certInfo(r).subject.equals(i.issuer)) { out.push(r); break; }
+    }
+    return out;
+  }
+  throw new InstallError("the certificate Apple issued chains to an Apple CA siboot X doesn't know");
+}
+
+/** AltServer's seal of the pairing for AltStore 2.3: AES-256-GCM under SHA-256
+ * of the certificate's machine id, as CryptoKit's combined box (nonce, ciphertext, tag). */
+function sealPairing(pairing, machineId) {
+  const nonce = nodeCrypto.randomBytes(12);
+  const c = nodeCrypto.createCipheriv('aes-256-gcm', nodeCrypto.createHash('sha256').update(machineId, 'utf8').digest(), nonce);
+  const body = Buffer.concat([c.update(pairing), c.final()]);
+  return Buffer.concat([nonce, body, c.getAuthTag()]);
+}
+
+/** What the App IDs signing makes would leave a free team with: [new, left, next expiry], or null. */
+function appIdCost(sh, originalId, team) {
+  const i = newIdentifier(originalId, team.id);
+  if (!team.free || sh.appIds.some(a => a.identifier === i)) return null;
+  const times = sh.appIds.map(a => a.expires).filter(e => e > 0);
+  return [1, Math.max(portalMod.FREE_APP_IDS - sh.appIds.length, 0), times.length ? Math.min(...times) : null];
+}
+
+const unix = v => (v instanceof Date && !isNaN(v.getTime()) ? Math.floor(v.getTime() / 1000) : 0);
+const soonest = (a, b) => (a && b ? Math.min(a, b) : a || b);
+
+/** Signs the IPA at `ipaPath` for this iPhone, with the user's `opts`. `record`
+ * is the pairing, which AltStore 2.3 takes sealed in its bundle. */
+async function sign(ctx, sh, ipaPath, build, record, opts = null) {
+  opts = opts || new Options();
+  const team = ctx.team.id;
+  ctx.status('Reading the app');
+  let shown = -1;
+  const ipa = await bundle.Ipa.open(ipaPath, (done, total) => {
+    const pct = Math.floor(done * 100 / Math.max(total, 1));
+    if (pct !== shown) { shown = pct; ctx.progress('Reading the app', pct); }
+  });
+  if (opts.copy) {
+    if (!ipa.mainApp().id.startsWith('com.kdt.livecontainer')) throw new InstallError(`Only LiveContainer can be made into ${opts.copy}.`);
+    ctx.status('Making ' + opts.copy);
+    bundle.livecontainerCopy(ipa, opts.copy, team);
+  }
+  if (opts.removeExtensions) log(`install: ${ipa.dropExtensions()} extension files left out`);
+  const main = ipa.mainApp();
+  const bundles = ipa.bundles();
+  if (ipa.watchApps.length) log(`install: ${main.name}'s Apple Watch app left out (${ipa.watchApps.join(', ')})`);
+  if (ipa.leftovers) log(`install: ${ipa.leftovers} file(s) macOS added to the IPA left out (__MACOSX, ._ files)`);
+  const special = specialOf(main, bundles);
+  build = build || catalog.recognize(main.id, special === SIDESTORE_LC);
+  const madeira = build === catalog.MADEIRA;
+  let memory;
+  if (madeira) memory = REQUIRED;
+  else if (!opts.increasedMemory) memory = OFF;
+  else if (STORES.includes(special)) memory = OFF; // stores that register their App ID again each week without it
+  else memory = PREFERRED;
+  const mainNew = opts.appId ? customIdentifier(opts.appId, team) : newIdentifier(main.id, team);
+  const apps = bundles.filter(b => b.kind !== bundle.FRAMEWORK);
+  const ids = {};
+  for (const b of apps) ids[b.dir] = b.dir === main.dir ? mainNew : extensionIdentifier(b.id, main.id, mainNew);
+  const own = apps.filter(b => b.dir === main.dir || !opts.mainProfile);
+
+  // The App IDs: the team's, new ones only for what is missing.
+  const known = i => sh.appIds.find(a => a.identifier === i) || null;
+  const missing = own.filter(b => known(ids[b.dir]) === null);
+  const left = ctx.team.free ? Math.max(portalMod.FREE_APP_IDS - sh.appIds.length, 0) : 1 << 30;
+  if (missing.length > left) {
+    const times = sh.appIds.map(a => a.expires).filter(e => e > 0);
+    const when = times.length ? ` Another frees up on ${date(Math.min(...times))}.` : '';
+    if (left === 0) throw new InstallError(`This Apple Account has used all ${portalMod.FREE_APP_IDS} App IDs for this week.${when}${fewer(own)}`);
+    throw new InstallError(`Not enough App IDs: this app needs ${missing.length}, ${left} of ${portalMod.FREE_APP_IDS} are left this week.${when}${fewer(own)}`);
+  }
+  const appIds = {};
+  for (const b of own) {
+    let found = known(ids[b.dir]);
+    if (found === null) {
+      ctx.status('Registering an App ID for ' + b.name);
+      try {
+        found = await ctx.portal.addAppId(team, ids[b.dir], appIdName(main.id, mainNew, ids[b.dir], b.name, team));
+      } catch (e) {
+        if (!(e instanceof portalMod.PortalError)) throw e;
+        if (e.code === 9120 || e.code === 9401 || e.message.toLowerCase().includes('maximum')) {
+          throw new InstallError(`Apple has no App ID left for ${b.name} this week (${e.message}). Wait for one to expire.${fewer(own)}`);
+        }
+        throw new InstallError(`Apple refused the App ID ${ids[b.dir]} (${e.message}).`);
+      }
+      log('install: new App ID ' + found.identifier);
+      sh.appIds.push(found);
+    }
+    appIds[b.dir] = found;
+  }
+  const appId = appIds[main.dir];
+
+  // Increased Memory Limit (the app's), then the app group, then the profiles.
+  if (memory !== OFF) {
+    ctx.status('Turning on Increased Memory Limit');
+    try {
+      await ctx.portal.addCapability(team, appId, INCREASED_MEMORY);
+      log('install: Increased Memory Limit on ' + appId.identifier);
+    } catch (e) {
+      if (!(e instanceof portalMod.PortalError)) throw e;
+      if (memory === REQUIRED) throw new InstallError(`Apple refused Increased Memory Limit, which ${main.name} needs (${e.message}).`);
+      log('install: Increased Memory Limit left out: ' + e.message);
+    }
+  }
+  const group = madeira ? null : special === SIDESTORE_LC ? `group.com.SideStore.SideStore.${team}` : `group.${mainNew}`;
+  let grouped = false;
+  if (group) {
+    ctx.status('Setting up the app group');
+    try {
+      const groupId = await ctx.portal.groupId(team, group);
+      if (groupId) {
+        grouped = await ctx.portal.assignGroup(team, appId, groupId);
+        for (const b of own.slice(1)) {
+          try { await ctx.portal.assignGroup(team, appIds[b.dir], groupId); } catch (e) {
+            if (!(e instanceof portalMod.PortalError)) throw e;
+            log(`install: app group for ${b.name}: ${e.message}`);
+          }
+        }
+      } else log('install: the team refuses app groups');
+    } catch (e) {
+      if (!(e instanceof portalMod.PortalError)) throw e;
+      log(`install: app group ${group}: ${e.message}`);
+    }
+  }
+  const profiles = {};
+  let expires = 0;
+  for (const b of own) {
+    ctx.status('Getting the profile for ' + b.name);
+    let profile;
+    try { profile = await ctx.portal.profile(team, appIds[b.dir]); } catch (e) {
+      if (!(e instanceof portalMod.PortalError)) throw e;
+      throw new InstallError(`Apple wouldn't issue a provisioning profile for ${b.name} (${e.message}).`);
+    }
+    const p = bundle.profilePlist(profile);
+    expires = soonest(expires, unix(p.ExpirationDate));
+    const entitlements = p.Entitlements;
+    if (!entitlements || typeof entitlements !== 'object' || Array.isArray(entitlements) || Buffer.isBuffer(entitlements)) {
+      throw new InstallError("Apple's provisioning profile has no entitlements");
+    }
+    profiles[b.dir] = [profile, entitlements, ids[b.dir]];
+  }
+  const increasedMemory = profiles[main.dir][1][INCREASED_MEMORY_ENTITLEMENT] === true;
+  if (own.length < apps.length) log(`install: ${apps.length - own.length} extension(s) signed with the profile of ${mainNew}`);
+  else if (own.length > 1) log(`install: ${own.length - 1} extension(s) signed with App IDs of their own`);
+
+  // Every app and extension bundle: its profile and entitlements.
+  const planned = {};
+  for (const b of apps) {
+    const [profile, ent, signedAs] = profiles[b.dir] || profiles[main.dir];
+    const entitlements = { ...ent };
+    if (b.dir !== main.dir) delete entitlements[INCREASED_MEMORY_ENTITLEMENT]; // the app's
+    entitlements['application-identifier'] = `${team}.${signedAs}`;
+    entitlements['com.apple.developer.team-identifier'] = team;
+    if (special === SIDESTORE_LC || special === LIVECONTAINER) {
+      entitlements['keychain-access-groups'] = [`${team}.com.kdt.livecontainer.shared`];
+      for (let n = 1; n < 128; n++) entitlements['keychain-access-groups'].push(`${team}.com.kdt.livecontainer.shared.${n}`);
+    }
+    planned[b.dir] = new bundle.Signing(ids[b.dir], profile, entitlements);
+  }
+
+  // What AltServer gives AltStore-family apps.
+  const cert = sh.cert;
+  const infoEdits = {}, addFiles = [];
+  const edit = d => (infoEdits[d] = infoEdits[d] || {});
+  if (grouped && group && [SIDESTORE, SIDESTORE_LC, ALTSTORE].includes(special)) {
+    for (const b of bundles) if (b.kind !== bundle.FRAMEWORK) edit(b.dir).ALTAppGroups = [group];
+  }
+  if (special === ALTSTORE) edit(main.dir).ALTDeviceID = ctx.udid;
+  if (STORES.includes(special)) {
+    let target = main;
+    if (special === SIDESTORE_LC) target = bundles.find(b => b.kind === bundle.FRAMEWORK && b.id === 'com.SideStore.SideStore') || null;
+    if (target && cert.machineId && cert.serial) {
+      const [key, name] = special === STIKSTORE ? ['MachineID', 'Certificate.p12'] : ['ALTCertificateID', 'ALTCertificate.p12'];
+      edit(target.dir)[key] = cert.serial;
+      addFiles.push([`${target.dir}/${name}`, p12.pkcs12(cert.der, cert.key, cert.machineId, 'siboot X')]);
+    }
+    if (special === ALTSTORE && cert.machineId && record) {
+      addFiles.push([`${main.dir}/ALTPairingFile.dat`, sealPairing(record.remoteOnlyXml(), cert.machineId)]);
+    }
+  }
+
+  if (opts.icon) {
+    const icons = require('./icons');
+    const picture = icons.customIcon(opts.icon);
+    if (picture === null) throw new InstallError(`The icon chosen for ${main.name} is gone: choose it again.`);
+    ctx.status('Putting in its new icon');
+    try { bundle.replaceIcon(ipa, main, picture); } catch (e) {
+      if (e instanceof bundle.BundleError) throw e;
+      throw new InstallError(`That picture can't be an icon (${e.message}): choose a PNG or JPEG.`);
+    }
+  }
+
+  const commonName = der.nameValue(der.certInfo(cert.der).subject, '2.5.4.3') || '';
+  const plan = new bundle.Plan(new codesign.Identity(cert.der, module.exports.chain(cert.der), cert.key, team, commonName), planned, infoEdits, addFiles);
+  ctx.status('Signing');
+  const started = Date.now();
+  const out = signedPath();
+  const packing = await bundle.sign(ipa, plan, out, (n, t) => ctx.progress(`Signing ${n} of ${t}`, Math.floor(n * 100 / Math.max(t, 1))));
+  ctx.status('Packing the app');
+  const size = await ipa.write(packing);
+  log(`install: signed and packed in ${((Date.now() - started) / 1000).toFixed(1)} s (${(size / 1e6).toFixed(1)} MB${increasedMemory ? ', Increased Memory Limit' : ''})`);
+  const framework = bundles.find(b => b.kind === bundle.FRAMEWORK && b.id === 'com.SideStore.SideStore');
+  return new Prepared({ ipa: out, source: ipaPath, bundleId: mainNew, originalId: main.id, name: main.name, version: main.version,
+    build, expires, certSerial: cert.serial, increasedMemory, special, info: { ...main.info }, executable: `${main.dir}/${main.executable}`,
+    sidestoreExecutable: framework ? `${framework.dir}/${framework.executable}` : null, requests: [...packing.requests],
+    watchApps: [...ipa.watchApps], extIds: own.filter(b => b.dir !== main.dir).map(b => ids[b.dir]), extensions: apps.length - 1 });
+}
+
+/** Where a task's signed IPA is written (one task at a time), removed once it's installed. */
+const signedPath = () => state.path('signed.ipa');
+
+/** Installs the signed IPA, and removes it. */
+async function install(session, prepared, status) {
+  try {
+    await services.install(session, prepared.ipa, status);
+  } catch (e) {
+    const m = String(e.message).toLowerCase();
+    if (m.includes('maximum number of installed apps') || m.includes('maximum number of apps for free')) {
+      throw new InstallError('A free Apple Account can have 3 apps at once. Delete one, then try again.');
+    }
+    if (m.includes('applicationverificationfailed')) throw new InstallError(`iOS refused the app's signature (${e.message}). Try again.`);
+    throw new InstallError(`iOS wouldn't install the app (${e.message}).`);
+  } finally {
+    try { fs.unlinkSync(prepared.ipa); } catch (e) { /* gone */ }
+  }
+}
+
+// What siboot X remembers about an app it installed (installed.json).
+const FIELDS = { bundle_id: '', original_id: '', name: '', version: '', build: '', channel: '', ipa: '', team: '', cert_serial: '',
+  expires: 0, installed_at: 0, source_url: '', origin: '', store_key: '' };
+
+class Installed {
+  constructor(kw = {}) {
+    for (const [k, dflt] of Object.entries(FIELDS)) {
+      const v = kw[k];
+      const ok = typeof dflt === 'number' ? Number.isInteger(v) : typeof v === 'string';
+      this[k] = ok ? v : dflt;
+    }
+    const r = kw.jit_requests;
+    this.jit_requests = Array.isArray(r) ? r.filter(x => typeof x === 'string').sort() : [];
+    this.jit_read = kw.jit_read === true;
+    const x = kw.ext_ids;
+    this.ext_ids = Array.isArray(x) ? x.filter(i => typeof i === 'string') : [];
+    const o = kw.options;
+    this.options = o instanceof Options ? o : Options.of(o);
+  }
+  json() {
+    const d = {};
+    for (const k of Object.keys(FIELDS)) d[k] = this[k];
+    d.options = this.options.json();
+    d.jit_requests = this.jit_requests; d.jit_read = this.jit_read;
+    d.ext_ids = this.ext_ids;
+    return d;
+  }
+}
+
+const registry = () => state.path('installed.json');
+
+function installed() {
+  let raw;
+  try { raw = JSON.parse(fs.readFileSync(registry(), 'utf8')); } catch (e) { return []; }
+  return Array.isArray(raw) ? raw.filter(d => d && typeof d === 'object' && !Array.isArray(d)).map(d => new Installed(d)) : [];
+}
+
+function save(entries) {
+  try { state.writePrivate(registry(), JSON.stringify(entries.map(e => e.json()), null, 2)); } catch (e) { /* best effort */ }
+}
+
+function remember(entry) { save(installed().filter(e => e.bundle_id !== entry.bundle_id).concat([entry])); }
+
+const now = () => Math.floor(Date.now() / 1000);
+
+/** The quick refresh AltStore and SideStore do: new profiles for its App IDs,
+ * installed by misagent; nothing is signed or sent. The soonest expiry. */
+async function refreshProfile(ctx, session, sh, entry) {
+  if (entry.cert_serial !== sh.cert.serial) throw new InstallError("it's signed with another certificate");
+  let expires = 0;
+  for (const identifier of [entry.bundle_id].concat(entry.ext_ids)) {
+    const appId = sh.appIds.find(a => a.identifier === identifier);
+    if (!appId) throw new InstallError(identifier !== entry.bundle_id ? `its App ID ${identifier} expired` : 'its App ID expired');
+    let profile;
+    try { profile = await ctx.portal.profile(ctx.team.id, appId); } catch (e) {
+      if (e instanceof portalMod.PortalError) throw new InstallError(e.message);
+      throw e;
+    }
+    const p = bundle.profilePlist(profile);
+    const listed = Array.isArray(p.DeveloperCertificates) ? p.DeveloperCertificates : [];
+    if (!listed.some(c => Buffer.isBuffer(c) && c.equals(sh.cert.der))) throw new InstallError("the new profile doesn't list its certificate");
+    try { await services.installProfile(session, profile); } catch (e) {
+      if (e instanceof services.ServiceError) throw new InstallError(e.message);
+      throw e;
+    }
+    expires = soonest(expires, unix(p.ExpirationDate));
+  }
+  return expires;
+}
+
+module.exports = { INCREASED_MEMORY, INCREASED_MEMORY_ENTITLEMENT, OFF, REQUIRED, PREFERRED, SIDESTORE, SIDESTORE_LC, LIVECONTAINER,
+  ALTSTORE, STIKSTORE, STORES, KEEP_IT, LIVECONTAINER_COPIES, InstallError, Options, customIdentifier, specialOf, Shared, Context,
+  date, certificate, shared, Prepared, newIdentifier, extensionIdentifier, appIdName, fewer, INTERMEDIATES, ROOTS, chain, sealPairing,
+  appIdCost, sign, signedPath, install, FIELDS, Installed, installed, remember, save, now, refreshProfile };
