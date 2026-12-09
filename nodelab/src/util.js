@@ -102,7 +102,7 @@ function pyJson(v, sortKeys = true) {
     if (x === false) return 'false';
     if (typeof x === 'number') return Number.isInteger(x) ? String(x) : JSON.stringify(x);
     if (typeof x === 'bigint') return x.toString();
-    if (typeof x === 'string') return JSON.stringify(x).replace(/[\u007f-￿]/g, ch => '\\u' + ch.charCodeAt(0).toString(16).padStart(4, '0'));
+    if (typeof x === 'string') return JSON.stringify(x).replace(/[\u007f-\uffff]/g, ch => '\\u' + ch.charCodeAt(0).toString(16).padStart(4, '0'));
     if (Array.isArray(x)) return '[' + x.map(enc).join(',') + ']';
     const keys = Object.keys(x).filter(k => x[k] !== undefined);
     if (sortKeys) keys.sort();

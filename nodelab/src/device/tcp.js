@@ -157,11 +157,16 @@ class TcpConn {
   async readExact(n, timeout = 60) {
     const c = this.c;
     while (c.incomingLen < n) await this.more(c.incomingLen, timeout);
-    const all = c.incoming.length === 1 ? c.incoming[0] : Buffer.concat(c.incoming);
-    const out = Buffer.from(all.subarray(0, n)), rest = all.subarray(n);
-    c.incoming = rest.length ? [rest] : [];
-    c.incomingLen = rest.length;
-    return out;
+    // Takes only the chunks it needs: a 4-byte header must not copy a whole megabyte behind it.
+    const parts = [];
+    let need = n;
+    while (need > 0) {
+      const head = c.incoming[0];
+      if (head.length <= need) { parts.push(head); c.incoming.shift(); need -= head.length; }
+      else { parts.push(head.subarray(0, need)); c.incoming[0] = head.subarray(need); need = 0; }
+    }
+    c.incomingLen -= n;
+    return parts.length === 1 ? Buffer.from(parts[0]) : Buffer.concat(parts, n);
   }
 
   /** What has come in (waits for at least one byte); empty once the device closed it. */
