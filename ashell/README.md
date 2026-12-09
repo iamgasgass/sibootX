@@ -1,9 +1,10 @@
 # siboot X for a-Shell
 
 > [!TIP]
-> **The recommended siboot X**, in a-Shell or a-Shell mini. Its JavaScript port for Node.js Lab
-> ([`../nodelab`](../nodelab#readme)), module for module the same, is confirmed working on an iPhone;
-> siboot X for iSH ([`../ish`](../ish#readme)) runs too.
+> **The recommended siboot X**, in a-Shell or a-Shell mini. Pairing with Settings ("Pair with
+> siboot X") and installing are confirmed on an iPhone in a-Shell (siboot X 2.6.1, December 2026).
+> siboot X for iSH ([`../ish`](../ish#readme)) and for Node.js Lab ([`../nodelab`](../nodelab#readme))
+> are confirmed too.
 
 iLoader X, from a terminal. siboot X is a fork of
 [siboot by FrizzleM](https://github.com/FrizzleM/siboot) that installs
@@ -415,11 +416,16 @@ cd ashell && python3 -c "import sys; sys.path.insert(0, '.'); from sibootx impor
 
 ## What's been tested
 
+- **siboot X 2.6.1 on an iPhone in a-Shell** (iOS 27, Wi-Fi, LocalDevVPN; owner, December 2026):
+  **works**. The install line opens siboot X in a-Shell's browser, "Pair with siboot X" shows in
+  Settings › Developer Mode and pairs, and installing (sideloading) through the page works, with its
+  tools. This is the build the install line carries, and the recommended way to run siboot X.
+
 - **siboot X 2.6.1** (7 December 2026), siboot 2.1.1 merged (`585b32a`): 206 tests, all passing (5
   skipped: the Rust oracles and smolpeer, not built here), among them siboot 2.1.1's p12 fixtures
   (AltSign's, OpenSSL 1.x's Triple DES and RC2, SideStore 0.6.4's unencrypted one), SideStore's
   certificate opened with the empty password and with another certificate's ID, and a stand-in
-  GitHub answering 504 with jsDelivr giving the disk image. Not yet run on an iPhone.
+  GitHub answering 504 with jsDelivr giving the disk image. Then run on an iPhone: works (above).
 - **siboot X 2.6.0** (5 December 2026): BariStore 1.3.4's changes (the same as iSH 1.5.0). Off an
   iPhone: 195 tests, all passing, among them the older .p12 encryptions written by OpenSSL, RC2's
   vectors, Wi-Fi on en2, sources under several addresses, the main profile refused
@@ -550,7 +556,8 @@ The entries below are siboot's, which siboot X is built from:
 - **On an iPhone** (the test line, 1 December 2026): the install line, after
   its heredoc was taken out (a-Shell's `cat` read the terminal and the line
   hung), and siboot X running after it.
-- **Not yet run in a-Shell on an iPhone**: the install line opening siboot X,
+- **Not yet run in a-Shell on an iPhone** then (2.6.1 has been since: [above](#whats-been-tested)):
+  the install line opening siboot X,
   `internalbrowser`,
   `openurl`, the Picture in Picture during pairing, signing and installing,
   the hand-overs, refreshes, JIT, and SideStore's certificate through Safari.

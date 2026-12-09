@@ -80,6 +80,8 @@ tools:
 
 ### In a-Shell or a-Shell mini (recommended)
 
+Pairing and installing are confirmed on an iPhone in a-Shell (siboot X 2.6.1, December 2026).
+
 1. **Turn on Developer Mode.** Settings › Privacy & Security › Developer Mode, then restart. Not
    there yet? It appears once siboot X is waiting to pair, so turn it on then.
 2. **Connect LocalDevVPN.** On Wi-Fi, open it and tap **Connect**.
@@ -224,7 +226,7 @@ image falls back to jsDelivr's copy too (siboot 2.1.1).
 
 | | Is it compatible? |
 | --- | --- |
-| iOS 27+ in a-Shell or a-Shell mini | ✅ Yes, recommended ([`ashell/`](ashell#readme)) |
+| iOS 27+ in a-Shell or a-Shell mini | ✅ Yes, recommended: pairing and installing confirmed on an iPhone ([`ashell/`](ashell#readme)) |
 | iOS 27+ in iSH | ✅ Yes: pairing and installing confirmed on an iPhone ([`ish/`](ish#readme)) |
 | iOS 27+ in Node.js Lab | ✅ Yes: confirmed on an iPhone ([`nodelab/`](nodelab#readme)) |
 | iOS 27+ in Open Minis 1.16+ | ⚠️ Discontinued (Open Minis left the App Store): still works where it is installed ([`minis/`](minis#readme)) |
