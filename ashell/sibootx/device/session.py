@@ -2,11 +2,12 @@
 our TCP stack + RSD service map. LocalDevVPN loops 10.7.0.1 back to the
 device's own RemotePairing service (port 49152, or another dynamic port).
 
-a-Shell can run `ifconfig` whenever it likes, so Wi-Fi is read at every
-check (rootshell could only note it at the start; Open Minis could not read
-it at all): on mobile data LocalDevVPN carries the connection but the
-device's services refuse it, so installing and refreshing need Wi-Fi, and
-that is said at once, before any port is knocked on."""
+a-Shell can run `ifconfig` whenever it likes, so Wi-Fi and mobile data are
+read at every check (rootshell could only note them at the start; Open Minis
+could not read them at all): on mobile data alone LocalDevVPN carries the
+connection but iOS refuses every new one, so that is said at once, before any
+port is knocked on. In Airplane Mode the device takes them again, which
+Mobile Data Mode (app.py, mobiledata.py; siboot 2.2.0) has the user turn on."""
 
 import errno
 import json
@@ -28,9 +29,12 @@ from .tcp import Reassembler, Stack, TcpError
 LOOPBACK = "10.7.0.1"
 PAIRING_PORT = 49152
 
-NO_WIFI = "Not on Wi-Fi. Join Wi-Fi and try again."
 NO_VPN = "LocalDevVPN is not connected. Open it and tap Connect."
 NO_ROUTE = "No connection to the device. Join Wi-Fi and connect LocalDevVPN."
+MOBILE_DATA = ("This iPhone is on mobile data, not Wi-Fi, and iOS doesn't accept new connections from LocalDevVPN "
+               "then. Join Wi-Fi, or try Mobile Data Mode (beta) from siboot X's page.")
+REFUSED_ON_MOBILE_DATA = ("This iPhone is on mobile data, and iOS keeps its pairing port closed then, so %s:%d "
+                          "refused the connection. Turn on Airplane Mode, keep LocalDevVPN connected, then try again.")
 NO_ANSWER = "The device stopped answering. Turn LocalDevVPN off and on, then try again."
 NOT_FOUND = "The device's pairing service does not answer. Restart the device, then try again."
 MOVED = "The device's pairing service moved. Try again."
@@ -42,7 +46,13 @@ class OpenError(Exception):
 
 
 class NoRoute(OpenError):
-    """Wi-Fi or LocalDevVPN is missing: the message says which."""
+    """LocalDevVPN is missing, or the iPhone is on mobile data alone: the
+    message says which."""
+
+
+class RefusedOnMobileData(NoRoute):
+    """The pairing port refused the dial while this iPhone was on mobile data
+    alone: Airplane Mode, not another port, is what it takes."""
 
 
 class Searching(OpenError):
@@ -115,27 +125,40 @@ def udp_echo(host, data, wait):
         s.close()
 
 
-def route():
-    """None when Wi-Fi and LocalDevVPN are there, else which one is missing
-    (NO_WIFI, NO_VPN). LocalDevVPN's echo comes back on mobile data too, so
-    Wi-Fi is asked first (`ifconfig`: en0 with an IPv4 address)."""
-    if override_endpoint():
-        return None
-    if netinfo.wifi_joined() is False:
-        log("device: not on Wi-Fi (no IPv4 address on en0)")
-        return NO_WIFI
+def vpn_up(tries=2, quiet=False):
+    """Whether LocalDevVPN answers (its echo of a datagram to 10.7.0.1).
+    `quiet`: a miss isn't logged (a popup asks every second)."""
     # Two tries: back in the foreground, the first can go nowhere while
     # LocalDevVPN comes back (the owner's log, 1.1.0).
-    for _ in range(2):
+    for at in range(tries):
+        if at:
+            time.sleep(0.3)
         word = ("siboot X %s" % os.urandom(8).hex()).encode()
         try:
             if udp_echo(LOOPBACK, word, 0.6):
-                return None
-            log("device: nothing came back from %s" % LOOPBACK)
+                return True
+            if not quiet:
+                log("device: nothing came back from %s" % LOOPBACK)
         except OSError as e:
-            log("device: %s: %s" % (LOOPBACK, e))
-        time.sleep(0.3)
-    return NO_VPN
+            if not quiet:
+                log("device: %s: %s" % (LOOPBACK, e))
+    return False
+
+
+def route():
+    """None when the device can be reached through LocalDevVPN, else why
+    not: NO_VPN, or MOBILE_DATA on mobile data without Wi-Fi (LocalDevVPN's
+    echo comes back then too, but iOS refuses the dial). With neither Wi-Fi
+    nor mobile data (Airplane Mode), LocalDevVPN alone decides (siboot 2.2.0)."""
+    if override_endpoint():
+        return None
+    if not vpn_up():
+        return NO_VPN
+    links = netinfo.links()
+    if links.mobile_only:
+        log("device: on mobile data, not Wi-Fi (%s)" % links.summary())
+        return MOBILE_DATA
+    return None
 
 
 ANSWERED, CLOSED, SILENT = "answered", "closed", "silent"
@@ -285,6 +308,13 @@ class _Search:
             if k == SILENT:
                 raise NoRoute(NO_ROUTE)
             log("device: port %d refused" % port)
+            # On mobile data alone every port refuses (`route` says so first,
+            # but mobile data can come back while the dial waits): Airplane
+            # Mode, not the other ports, is what it takes (siboot 2.2.0).
+            links = netinfo.links()
+            if links.mobile_only:
+                log("device: on mobile data, not Wi-Fi (%s): not searching the other ports" % links.summary())
+                raise RefusedOnMobileData(REFUSED_ON_MOBILE_DATA % (LOOPBACK, port))
             tried.append(port)
         for port in advertised_ports():
             if port not in tried and knock(LOOPBACK, port, 5) == ANSWERED:
@@ -316,8 +346,9 @@ def endpoint(progress=lambda pct: None, wait=True):
     """Where the RemotePairing service answers. Usually 49152, but iOS takes
     the first free dynamic port at boot: then mDNSResponder is asked, then
     every other dynamic port is tried (_sweep), and the port found is
-    remembered; restarting the device gives it 49152 again. This runs only on
-    Wi-Fi (`route`), where a closed port refuses at once. `progress(pct)`
+    remembered; restarting the device gives it 49152 again. A closed port
+    refuses at once; on mobile data alone every port does, so then nothing
+    more is searched (RefusedOnMobileData). `progress(pct)`
     while the ports are searched; with `wait` False, Searching is raised
     rather than waiting for that search."""
     e = override_endpoint()
@@ -567,16 +598,26 @@ class Session:
     def __init__(self, record, where):
         self.tunnel = Tunnel(record, where)
         try:
+            self.discover()
+        except OpenError:
+            self.close()
+            raise
+        udid = self.properties.get("UniqueDeviceID")
+        self.udid = udid if isinstance(udid, str) and udid else record.peer.udid
+
+    def discover(self):
+        """Asks RSD for the device's services, through this tunnel. Asked
+        again after the developer disk image went on, the list has its
+        services too: tunnels kept open (pymobiledevice3's tunneld) do so
+        (siboot 2.2.0)."""
+        try:
             rsd = self.tunnel.stack.connect(self.tunnel.rsd_port)
             try:
                 self.services, self.properties = xpc.rsd_handshake(rsd, host_uuid())
             finally:
                 rsd.close()
         except (TcpError, xpc.XpcError, TimeoutError) as e:
-            self.close()
             raise OpenError("RSD: %s" % e)
-        udid = self.properties.get("UniqueDeviceID")
-        self.udid = udid if isinstance(udid, str) and udid else record.peer.udid
         log("device: RSD lists %d services" % len(self.services))
 
     def close(self):

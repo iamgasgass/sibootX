@@ -345,11 +345,13 @@ def follow_there(r, request, failing):
 def refresh(only=None):
     """`sibootx refresh [bundle ID]` with no siboot X running: every app (or
     that one) refreshed, without the page (the Refresh all Shortcut; in the
-    background too, where a-Shell gives the output to Shortcuts)."""
+    background too, where a-Shell gives the output to Shortcuts). Mobile
+    Data Mode isn't offered (`headless`): on mobile data alone, it says so."""
     from . import app as app_mod
     log("siboot X %s refreshing %s, without the page" % (VERSION, only or "every app"))
     held.start()
     app = app_mod.App()
+    app.headless = True
     if not app.spawn_task("apps", "Refreshing", lambda a: a.refresh(only)):
         say("Can't refresh: siboot X is busy.")
         return 1
@@ -379,6 +381,7 @@ def open_jit(name, script, there):
                             failing)
     held.start()
     app = app_mod.App()
+    app.headless = True               # no page: Mobile Data Mode isn't offered
     if not app.spawn_task("jit", "JIT for %s" % shown, lambda a: a.enable_jit(bundle_id, shown, script)):
         say("%s: siboot X is busy." % failing)
         return 1

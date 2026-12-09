@@ -354,6 +354,12 @@ ol.guide li::before { content: counter(g); flex: none; width: 24px; height: 24px
                       background: var(--control); border: 1px solid var(--hairline); display: grid; place-items: center;
                       font-size: 13px; font-weight: 600; color: var(--accent); }
 ul.notes { margin: 0; padding-left: 18px; color: var(--secondary); font-size: 13px; display: flex; flex-direction: column; gap: 6px; }
+.popup .lead { font-size: 15px; overflow-wrap: anywhere; }
+.popup .tip { display: flex; gap: 10px; align-items: flex-start; font-size: 15px; }
+.popup .tip .icon { margin-top: 1px; }
+.popup .wait { display: flex; gap: 10px; align-items: center; font-size: 13px; color: var(--secondary); }
+.popup .wait.warning { color: var(--warning); }
+.popup h2 .badge { vertical-align: 3px; }
 .bigcode { font: 600 40px/1 var(--mono); letter-spacing: 6px; text-align: center; padding: 16px 0;
            border-radius: var(--r-control); background: var(--control); border: 1px solid var(--hairline); }
 .otp-wrap { position: relative; display: block; }
@@ -491,6 +497,11 @@ const ICONS = {
   sun: 'M12 16.5a4.5 4.5 0 1 0 0-9 4.5 4.5 0 0 0 0 9zM12 2.5v2M12 19.5v2M4.6 4.6l1.4 1.4M18 18l1.4 1.4M2.5 12h2M19.5 12h2M4.6 19.4 6 18M18 6l1.4-1.4',
   help: 'M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM9.6 9.5a2.5 2.5 0 1 1 3.4 2.3c-.6.3-1 .8-1 1.5v.7M12 16.9v.01',
   heart: 'M12 20s-7.5-4.6-7.5-10A4.3 4.3 0 0 1 12 7.4 4.3 4.3 0 0 1 19.5 10c0 5.4-7.5 10-7.5 10z',
+  airplane: 'M12 3c.8 0 1.4.7 1.4 1.6v4.6l7.1 4.2v1.9l-7.1-2.1v4.1l2 1.5v1.6L12 19.5l-3.4.9v-1.6l2-1.5v-4.1l-7.1 2.1v-1.9' +
+            'l7.1-4.2V4.6C10.6 3.7 11.2 3 12 3z',
+  antenna: 'M12 10.4V21M12 10.4a1.4 1.4 0 1 0 0-2.8 1.4 1.4 0 0 0 0 2.8zM9 6a4.2 4.2 0 0 0 0 6M15 6a4.2 4.2 0 0 1 0 6' +
+           'M6.2 3.5a7.8 7.8 0 0 0 0 11M17.8 3.5a7.8 7.8 0 0 1 0 11',
+  wifi: 'M3.8 9.6a11.6 11.6 0 0 1 16.4 0M6.8 12.8a7.4 7.4 0 0 1 10.4 0M9.8 15.9a3.1 3.1 0 0 1 4.4 0M12 19.2v.01',
 };
 
 /** Four app tiles, for My apps (iLoader X's square.grid.2x2). */
@@ -783,7 +794,7 @@ const ui = {
 };
 
 const busy = () => !!(S && (S.run.running || (S.task && S.task.running)));
-/** The app siboot runs in, as the iPhone names it (Files, Settings): a-Shell or a-Shell mini. */
+/** The app siboot X runs in, as the iPhone names it (Files, Settings): a-Shell or a-Shell mini. */
 const APP = () => (S && S.app_name) || 'a-Shell';
 /** A stop the user asked for (Cancel, a popup closed): no error to show. */
 const cancelled = error => /cancelled\.$/i.test(error || '');
@@ -1177,7 +1188,8 @@ const dataOf = id => ({apps: 'apps', certs: 'certs', pairing: 'targets', jit: 'j
 function autoload(r) {
   if (ui.loaded[r] || busy()) return;
   const d = S.device, a = S.account;
-  const load = (action, when) => { if (when) { ui.loaded[r] = true; act(action, null, true); } };
+  // `auto`: not a tap, so on mobile data alone it doesn't ask for Mobile Data Mode (and isn't run).
+  const load = (action, when) => { if (when) { ui.loaded[r] = true; act(action, {auto: true}, true); } };
   if (r === 'myapps' || r === 'tools/apps') load('apps', S.apps == null && d.paired);
   // Whether a newer siboot X is published, once a run (BariStore's).
   if (r === 'myapps' && !ui.selfChecked) { ui.selfChecked = true; act('check_self_update', null, true); }
@@ -1185,7 +1197,7 @@ function autoload(r) {
   if (r === 'tools/pairing') load('targets', S.targets == null && d.paired);
   if (r === 'tools/certs') load('certs', S.certs == null && a.email);
   if (r === 'tools/entitlements') load('app_ids', S.app_ids == null && a.email);
-  if (r === 'myapps' && ui.myTab === 'ids' && !ui.loaded.ids) { ui.loaded.ids = true; if (S.app_ids == null && a.email) act('app_ids', null, true); }
+  if (r === 'myapps' && ui.myTab === 'ids' && !ui.loaded.ids) { ui.loaded.ids = true; if (S.app_ids == null && a.email) act('app_ids', {auto: true}, true); }
 }
 
 function topBar(backLabel, backRoute) {
@@ -1289,7 +1301,8 @@ function switchTab(t) {
 function installHeader() {
   const d = S.device;
   let dot;
-  if (d.vpn === true) dot = dotLine(d.paired && d.name ? d.name + (d.ios ? ' · iOS ' + d.ios : '') : 'Tunnel connected', 'positive');
+  if (d.vpn === true && d.mobile) dot = dotLine('On mobile data', 'warning');
+  else if (d.vpn === true) dot = dotLine(d.paired && d.name ? d.name + (d.ios ? ' · iOS ' + d.ios : '') : 'Tunnel connected', 'positive');
   else if (d.vpn === false) dot = dotLine('Tunnel off', 'negative');
   else dot = dotLine(d.paired ? 'Paired with ' + (d.name || 'this iPhone') : 'Not paired yet', 'muted');
   return brand('SibootLogo', 'siboot X', dot);
@@ -2195,6 +2208,7 @@ function settingsBody() {
       h('div', {class: 'rows'},
         kv('Paired', d.paired ? d.name || 'Yes' : 'No'),
         kv('LocalDevVPN', d.vpn == null ? 'Not checked' : d.vpn ? 'Connected' : 'Off'),
+        (d.mobile || S.mobile.on) && kv('Mobile Data Mode', S.mobile.on ? 'On (beta)' : 'Offered when you start something'),
         kv('Developer Mode', d.devmode == null ? 'Not checked' : d.devmode ? 'On' : 'Off')),
       taskBox('settings'),
       h('div', {class: 'btns'},
@@ -2453,12 +2467,18 @@ function drawOverlay() {
     sig = JSON.stringify([S.pairing, S.run.running, S.run.status, S.task && S.task.status]);
     shape = 'pairing';
     build = pairingPopup;
+  } else if (S.mobile.connecting && busy()) {
+    sig = shape = 'mobile-connecting';
+    build = connectingPopup;
   } else if (ui.local) {
     sig = shape = 'local' + ui.local.id;
     build = () => localBuild(ui.local);
   } else if (ui.runPopup && !S.run.running && (S.run.done || S.run.error)) {
     sig = shape = 'run' + JSON.stringify([S.run.done, S.run.error, S.run.guide]);
     build = runPopup;
+  } else if (S.mobile.note && !busy()) {
+    sig = shape = 'mobile-note';
+    build = notePopup;
   } else {
     sig = shape = 'none';
     build = () => null;
@@ -2524,6 +2544,7 @@ function questionPopup(q) {
                   actions: [q.options.map(o => secondary(o, () => answer(q.id, o), {danger: o.startsWith('Revoke ')})),
                             secondary('Cancel', cancel)]});
   }
+  if (q.kind === 'mobile') return mobilePopup(q);
   if (q.kind === 'pairing' || q.kind === 'guide') {
     // Pairing goes on behind Settings: its Picture in Picture starts in this tap (only a tap may start one).
     const go = () => { if (q.kind === 'pairing') startPip('pair'); answer(q.id, true); };
@@ -2556,6 +2577,43 @@ function pairingPopup() {
                          'Wi-Fi on, and ' + APP() + ' on in Settings › Privacy & Security › Local Network.',
                          'Still nothing: restart the iPhone, then pair again.'])],
     actions: [show, secondary('Cancel', () => { stopPip(); act(S.run.running ? 'cancel' : 'cancel_task'); })]});
+}
+
+// --------------------------------------------------- Mobile Data Mode (beta)
+// SideInstaller's popups: the offer, Airplane Mode on for a new tunnel, off
+// for the internet. siboot X closes the last two by itself once Control Center
+// did what they say.
+
+const beta = () => h('span', {class: 'badge'}, 'Beta');
+
+function mobilePopup(q) {
+  const cancel = () => answer(q.id, null);
+  const para = (text, cls) => text && h('p', {class: cls || 'msg'}, text);
+  if (q.stage === 'offer') {
+    return popup({icon: 'antenna', title: [q.title, ' ', beta()],
+      body: [para(q.message, 'lead'), q.notes.map(n => para(n)),
+             h('div', {class: 'tip'}, icon('wifi', 'positive'), h('span', null, q.tip))],
+      actions: [primary(q.button, () => answer(q.id, true), {icon: 'airplane'}),
+                secondary('Use Wi-Fi Instead', () => answer(q.id, false), {icon: 'wifi'})]});
+  }
+  const wait = q.waiting && h('div', {class: 'wait' + (q.waiting.startsWith('Airplane Mode is on') ? ' warning' : '')},
+                              spinner(), h('span', null, q.waiting));
+  return popup({icon: q.stage === 'airplane_on' ? 'airplane' : 'antenna', tone: 'warning', title: q.title,
+    body: [para(q.message, 'lead'), q.notes.map(n => para(n)), steps(q.steps), wait],
+    actions: secondary('Cancel', cancel)});
+}
+
+function connectingPopup() {
+  return popup({icon: 'airplane', title: 'Connecting in Airplane Mode',
+    body: h('div', {class: 'wait'}, spinner(), h('span', null, 'Keep Airplane Mode on until siboot X asks you to turn it off.')),
+    actions: secondary('Cancel', () => act(S.run.running ? 'cancel' : 'cancel_task'))});
+}
+
+function notePopup() {
+  return popup({icon: 'check', tone: 'positive', title: 'You can turn off Airplane Mode',
+    body: h('p', {class: 'msg'}, 'siboot X is done with Airplane Mode for now, and keeps its connection for what you do next. ' +
+                                 'Turn Airplane Mode off whenever you like.'),
+    actions: secondary('OK', () => { S.mobile.note = false; render(); act('mobile_note'); })});
 }
 
 function localBuild(l) {

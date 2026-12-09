@@ -497,7 +497,7 @@ class WifiInterface(unittest.TestCase):
 
     def test_wifi_on_en2(self):
         netinfo.run_ifconfig = lambda: (EN2, "subprocess")
-        self.assertTrue(netinfo.wifi_joined())
+        self.assertTrue(netinfo.links().wifi)
         info = netinfo.discover()
         self.assertEqual((info["wifi"]["iface"], info["wifi"]["addr"], info["wifi"]["broadcast"]),
                          ("en2", "192.168.1.7", "192.168.1.255"))
@@ -507,7 +507,7 @@ class WifiInterface(unittest.TestCase):
     def test_mobile_data_and_hotspot_are_not_wifi(self):
         text = EN2.replace("\tinet 192.168.1.7 netmask 0xffffff00 broadcast 192.168.1.255\n", "")
         netinfo.run_ifconfig = lambda: (text, "subprocess")
-        self.assertFalse(netinfo.wifi_joined())
+        self.assertFalse(netinfo.links().wifi)
         self.assertIsNone(netinfo.discover()["wifi"])
 
     def test_the_routed_address_first_then_en0(self):
