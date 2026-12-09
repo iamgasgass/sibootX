@@ -1,6 +1,6 @@
 # siboot X for Node.js Lab
 
-siboot X 2.6.1 (`2.6.1-nodelab.2`) for Node.js Lab on
+siboot X 2.6.1 (`2.6.1-nodelab.3`) for Node.js Lab on
 iOS: the a-Shell build ([`../ashell`](../ashell#readme)) written again in
 JavaScript for Node.js Lab's Node 18, with the same page (iLoader X's tabs) in
 Node.js Lab's browser. Nothing to install from npm: one file, Node's own modules.

@@ -1345,7 +1345,7 @@ function installHeader() {
   const d = S.device;
   let dot;
   if (d.vpn === true) dot = dotLine(d.paired && d.name ? d.name + (d.ios ? ' · iOS ' + d.ios : '') : 'Tunnel connected', 'positive');
-  else if (d.vpn === false) dot = dotLine('Tunnel off', 'negative');
+  else if (d.vpn === false) dot = dotLine(d.offline === 'wifi' ? 'Not on Wi-Fi' : 'Tunnel off', 'negative');
   else dot = dotLine(d.paired ? 'Paired with ' + (d.name || 'this iPhone') : 'Not paired yet', 'muted');
   return brand('SibootLogo', 'siboot X', dot);
 }
@@ -1434,9 +1434,11 @@ function upload(file) {
 
 function requirement() {
   if (S.run.running || S.device.vpn !== false) return null;
+  const wifi = S.device.offline === 'wifi';
   return card(h('div', {class: 'req'}, icon('warn', 'negative'), h('div', {class: 'text'},
-    h('div', {class: 'strong'}, 'Connect LocalDevVPN'),
-    meta('Open LocalDevVPN and tap Connect.'),
+    h('div', {class: 'strong'}, wifi ? 'Join Wi-Fi' : 'Connect LocalDevVPN'),
+    meta(wifi ? 'siboot X reaches this iPhone over Wi-Fi, with LocalDevVPN connected: join a Wi-Fi network (the status bar shows the Wi-Fi fan, not 5G or 4G).'
+      : 'Open LocalDevVPN and tap Connect. Connected already? Disconnect and connect it again, on Wi-Fi.'),
     h('button', {class: 'linkish', type: 'button', onclick: () => act('check', null, true)}, icon('refresh'), 'Check again'))));
 }
 
@@ -2233,7 +2235,7 @@ function settingsBody() {
     card(sectionTitle('phone', 'iPhone'),
       h('div', {class: 'rows'},
         kv('Paired', d.paired ? d.name || 'Yes' : 'No'),
-        kv('LocalDevVPN', d.vpn == null ? 'Not checked' : d.vpn ? 'Connected' : 'Off'),
+        kv('LocalDevVPN', d.vpn == null ? 'Not checked' : d.vpn ? 'Connected' : d.offline === 'wifi' ? 'Not on Wi-Fi' : 'Off'),
         kv('Developer Mode', d.devmode == null ? 'Not checked' : d.devmode ? 'On' : 'Off')),
       taskBox('settings'),
       h('div', {class: 'btns'},

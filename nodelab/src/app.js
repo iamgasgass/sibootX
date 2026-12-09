@@ -242,7 +242,7 @@ class App {
   /** What the page shows at the start (and after a reset), from what's kept. */
   freshInner() {
     const i = {
-      device: { paired: false, name: '', udid: '', model: '', ios: '', devmode: null, vpn: null },
+      device: { paired: false, name: '', udid: '', model: '', ios: '', devmode: null, vpn: null, offline: '' },
       account: { email: '', team: '', team_name: '', free: null },
       choice: null, custom: null, custom_source: null, options: {},
       enterprise: null, self_update: null,
@@ -446,12 +446,18 @@ class App {
    *  unless an install or a task is using them. */
   checkNetwork() {
     if (this.busy()) return;
-    sessionMod.route().then(why => { this.i.device.vpn = why === null; }, () => {});
+    sessionMod.route().then(why => this.noteRoute(why), () => {});
+  }
+
+  /** What route() found: the header's dot, and what the page asks for (Wi-Fi first, then LocalDevVPN). */
+  noteRoute(why) {
+    this.i.device.vpn = why === null;
+    this.i.device.offline = why === null ? '' : why === sessionMod.NO_WIFI ? 'wifi' : 'vpn';
   }
 
   async checkRoute() {
     const why = await sessionMod.route();
-    this.i.device.vpn = why === null;
+    this.noteRoute(why);
     if (why) throw new sessionMod.NoRoute(why);
   }
 
@@ -873,7 +879,7 @@ class App {
     let asked = false, early = null;
     for (;;) {
       const why = await sessionMod.route();
-      this.i.device.vpn = why === null;
+      this.noteRoute(why);
       if (why === null) break;
       if (why === sessionMod.NO_VPN && !asked) {
         asked = true;
@@ -1908,7 +1914,7 @@ class App {
   async forgetPairing() {
     await this.dropSession();
     for (const f of [flow.recordPath(), state.path('device-port')]) remove(f);
-    this.i.device = { paired: false, name: '', udid: '', model: '', ios: '', devmode: null, vpn: null };
+    this.i.device = { paired: false, name: '', udid: '', model: '', ios: '', devmode: null, vpn: null, offline: '' };
     this.i.targets = this.i.apps = this.i.jit_apps = null;
   }
 
