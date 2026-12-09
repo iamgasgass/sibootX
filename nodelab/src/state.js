@@ -1,0 +1,97 @@
+'use strict';
+// Where siboot X keeps its files, its settings, and how secrets are written.
+//
+// Node.js Lab runs Node in its Documents/root folder (its Local tab, and the
+// Files app's On My iPhone › Node.js Lab). Everything lives in
+// Documents/root/.sibootx; what the user should see (exports) goes to
+// Documents/root/sibootx.
+
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+
+let homeCache = null;
+
+/** `$SIBOOTX_HOME`, else <Node.js Lab's root folder>/.sibootx, else ~/.sibootx. */
+function home() {
+  if (process.env.SIBOOTX_HOME) return process.env.SIBOOTX_HOME;
+  if (homeCache) return homeCache;
+  homeCache = path.join(rootFolder(), '.sibootx');
+  return homeCache;
+}
+
+/** Node.js Lab's root folder (Documents/root), where the bootstrap runs from. */
+function rootFolder() {
+  if (process.env.SIBOOTX_ROOT) return process.env.SIBOOTX_ROOT;
+  const main = require.main && require.main.filename ? path.dirname(require.main.filename) : '';
+  for (const d of [main, process.cwd()]) {
+    if (d && /\/Documents\/root(\/|$)/.test(d)) return d.slice(0, d.indexOf('/Documents/root') + 15);
+  }
+  return main || process.cwd() || os.homedir();
+}
+
+function p(name) { return path.join(home(), name); }
+
+/** A folder Node.js Lab's Local tab and the Files app show: what the user saves. */
+function exports_() {
+  const d = path.join(path.dirname(home()), 'sibootx');
+  fs.mkdirSync(d, { recursive: true });
+  return d;
+}
+
+function removeTree(target) {
+  try { fs.rmSync(target, { recursive: true, force: true }); } catch (e) { /* best effort */ }
+}
+
+/** Writes `data` whole or not at all (pairing records, sessions, keys):
+ *  to a file beside it, then in its place, readable by this user only. */
+function writePrivate(target, data) {
+  fs.mkdirSync(path.dirname(target) || '.', { recursive: true });
+  const tmp = target + '.tmp';
+  const fd = fs.openSync(tmp, 'w', 0o600);
+  try {
+    fs.writeSync(fd, Buffer.isBuffer(data) ? data : Buffer.from(String(data)));
+    fs.fsyncSync(fd);
+  } catch (e) {
+    try { fs.closeSync(fd); } catch (e2) { /* closed */ }
+    try { fs.unlinkSync(tmp); } catch (e2) { /* gone */ }
+    throw e;
+  }
+  fs.closeSync(fd);
+  fs.renameSync(tmp, target);
+}
+
+function readText(name, dflt = '') {
+  try { return fs.readFileSync(p(name), 'utf8'); } catch (e) { return dflt; }
+}
+
+// What settings.json may hold, with the defaults (as the a-Shell build's).
+const DEFAULTS = { theme: 'system', oled: false, increased_memory: true, remove_extensions: false,
+  main_profile: true, anisette: '', anisette_servers: [], jit_scripts: {} };
+
+function typeOf(v) { return Array.isArray(v) ? 'array' : v === null ? 'null' : typeof v; }
+
+function merge(into, patch) {
+  if (patch && typeOf(patch) === 'object') {
+    for (const k of Object.keys(patch)) {
+      if (Object.prototype.hasOwnProperty.call(into, k) && typeOf(into[k]) === typeOf(patch[k])) into[k] = patch[k];
+    }
+  }
+}
+
+function settings() {
+  const s = JSON.parse(JSON.stringify(DEFAULTS));
+  try { merge(s, JSON.parse(fs.readFileSync(p('settings.json'), 'utf8'))); } catch (e) { /* defaults */ }
+  if (!['system', 'light', 'dark'].includes(s.theme)) s.theme = 'system';
+  return s;
+}
+
+function saveSettings(patch) {
+  const s = settings();
+  merge(s, patch);
+  writePrivate(p('settings.json'), JSON.stringify(s));
+  return s;
+}
+
+module.exports = { home, rootFolder, path: p, exports: exports_, removeTree, writePrivate, readText,
+  DEFAULTS, settings, saveSettings };
