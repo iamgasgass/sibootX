@@ -75,7 +75,7 @@ class Headers {
     this.pairs = this.pairs.filter(([k]) => k.toLowerCase() !== low).concat([[name, value]]);
   }
   update(other) {
-    const list = other instanceof Headers ? other.pairs : Object.entries(other);
+    const list = other instanceof Headers ? other.pairs : Array.isArray(other) ? other : Object.entries(other);
     for (const [k, v] of list) this.set(k, v);
   }
   copy() { return new Headers(this.pairs); }
