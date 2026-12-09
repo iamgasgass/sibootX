@@ -1,0 +1,2159 @@
+'use strict';
+// siboot X while it runs: iLoader X's app, served as a page. The state the
+// page shows, the install run with iLoader X's eight steps, the one tool task
+// at a time, the popups it asks through, and the device and Apple sessions it
+// keeps between them (BariStore's app is the model). Port of
+// ashell/sibootx/app.py.
+//
+// Each install or tool task is an async job. Cancel ends the run on the page
+// at once and the job stops at its next status line, question or download
+// piece: its Cancel (a util.Event) travels with it in an AsyncLocalStorage, as
+// the Python build keeps it in a thread-local.
+
+const fs = require('fs');
+const path = require('path');
+const nodeCrypto = require('crypto');
+const { AsyncLocalStorage } = require('async_hooks');
+
+const { VERSION } = require('./index');
+const host = require('./host');
+const catalog = require('./catalog');
+const enterprise = require('./enterprise');
+const handoff = require('./handoff');
+const held = require('./held');
+const install = require('./install');
+const sources = require('./sources');
+const state = require('./state');
+const switchMod = require('./switch');
+const anisette = require('./apple/anisette');
+const gsa = require('./apple/gsa');
+const portalMod = require('./apple/portal');
+const jit = require('./device/jit');
+const services = require('./device/services');
+const sessionMod = require('./device/session');
+const tcp = require('./device/tcp');
+const tlsPsk = require('./device/tls_psk');
+const xpc = require('./device/xpc');
+const http = require('./http');
+const flow = require('./pairing/flow');
+const bundle = require('./sign/bundle');
+const codesign = require('./sign/codesign');
+const p12 = require('./sign/p12');
+const plist = require('./plist');
+const { Event, Lock, sleep, withTimeout, TimeoutError } = require('./util');
+const { line: log } = require('./log');
+
+// iLoader X's eight steps, as its Install tab names them.
+const STEPS = ['network', 'pair', 'connect', 'signin', 'download', 'sign', 'install', 'finish'];
+const PENDING = 'pending', ACTIVE = 'active', WAITING = 'waiting', DONE = 'done', FAILED = 'failed';
+
+const DEVMODE_OFF = 'Developer Mode is off.';
+const NO_DEVICE = "This iPhone isn't paired yet. Pair it in Tools › Pairing.";
+const BUSY = 'siboot X is busy. Try again when it’s done.';
+
+/** A task's end, in words for the page, with iLoader X's guide for it when
+ *  there's one ({title, steps, action: [label, what] or null}). */
+class Failure extends Error {
+  constructor(message, guide = null) { super(message); this.guide = guide; }
+}
+class Cancelled extends Failure {}
+class NotPairedYet extends Error {}
+
+const MB = n => Math.floor(n / 1000000);
+
+/** `f()` at most `secs` seconds: after Node.js Lab was in the background, a
+ *  tunnel iOS took away may never answer. */
+async function bounded(f, secs, why) {
+  try { return await withTimeout(Promise.resolve().then(f), secs * 1000, why); } catch (e) {
+    if (e instanceof TimeoutError) throw new sessionMod.NoRoute(why);
+    throw e;
+  }
+}
+
+// Errors whose message is meant for the page; any other is a bug, logged with its stack.
+const KNOWN = [Failure, NotPairedYet, gsa.LoginError, portalMod.PortalError, install.InstallError, catalog.CatalogError,
+  sessionMod.OpenError, bundle.BundleError, p12.P12Error, jit.JitError, services.ServiceError, tcp.TcpError,
+  xpc.XpcError, tlsPsk.TlsError, TimeoutError, http.HttpError, codesign.SignError, enterprise.EnterpriseError,
+  switchMod.SwitchError, flow.Failed, plist.PlistError];
+const BUGS = [TypeError, ReferenceError, RangeError, SyntaxError];
+
+/** An error in words for the page; one siboot X didn't expect is logged with where it happened. */
+function words(e) {
+  if (!(e instanceof Error)) return String(e);
+  const bug = BUGS.some(c => e instanceof c) && !KNOWN.some(c => e instanceof c);
+  if (!bug) return e.message || e.constructor.name;
+  log('crashed:\n' + (e.stack || e.message));
+  return `siboot X failed: ${e.constructor.name}: ${e.message}`;
+}
+
+const BOOT = nodeCrypto.randomBytes(6).toString('hex');
+/** This run's id: the page reloads when it changes (a new siboot X). */
+const bootId = () => BOOT;
+
+const text = (d, k) => {
+  const v = d && typeof d === 'object' ? d[k] : undefined;
+  return typeof v === 'string' ? v : '';
+};
+
+/** An installed app's name as its Home Screen shows it. */
+const displayName = d => text(d, 'CFBundleDisplayName') || text(d, 'CFBundleName') || text(d, 'CFBundleIdentifier');
+
+function stepsFor(build) {
+  const name = catalog.SHORT[build];
+  const titles = { network: 'Connect the VPN', pair: 'Get pairing file', connect: 'Open the device link',
+    signin: 'Sign in to Apple ID', download: build === catalog.CUSTOM ? 'Use your imported IPA' : `Download ${name}`,
+    sign: 'Sign the app', install: build === catalog.CUSTOM ? 'Install it' : `Install ${name}`, finish: 'Finish setup' };
+  return STEPS.map(k => ({ key: k, title: titles[k], state: PENDING }));
+}
+
+/** A signing failure, with iLoader X's guide for it when there's one. */
+function signFailure(e) {
+  const m = String(e.message).toLowerCase();
+  let guide = null;
+  if (m.includes('app id') && (m.includes('all 10') || m.includes('no app id left'))) {
+    guide = { title: 'Out of App IDs', action: null, steps: [
+      'A free Apple ID gets 10 App IDs a week, one per app.', 'Wait for one to expire, or use another Apple ID.'] };
+  } else if (m.includes('1102')) {
+    guide = { title: "Apple won't sign for this Apple ID", action: null, steps: [
+      "Apple's developer services aren't available to this Apple ID.", 'Use another Apple ID.'] };
+  } else if (m.includes('2160')) {
+    guide = { title: "Verify the Apple ID's email", action: null, steps: [
+      'Verify your email at account.apple.com.', 'Then install again.'] };
+  } else if (m.includes('register this iphone') || m.includes('8220')) {
+    guide = { title: "Apple wouldn't register this iPhone", action: null, steps: [
+      'A team can register 100 devices a year.', 'Try again later, or use another Apple ID.'] };
+  }
+  return new Failure(e.message, guide);
+}
+
+const SIGNING_ERRORS = [install.InstallError, portalMod.PortalError, bundle.BundleError, p12.P12Error];
+const signingError = e => SIGNING_ERRORS.some(c => e instanceof c);
+
+const day = unix => new Date(unix * 1000).toISOString().slice(0, 10);
+
+/** The team saved for the signed-in Apple ID: [id, name, free or null]. */
+function savedTeam() {
+  const lines = state.readText('team').split(/\r?\n/).map(l => l.trim());
+  if (!lines.length || !lines[0]) return null;
+  const kind = lines.length > 2 ? lines[2] : '';
+  return [lines[0], lines.length > 1 ? lines[1] : '', kind === 'free' ? true : kind === 'paid' ? false : null];
+}
+
+/** The sources' offer for an app siboot X installed (BariStore's): the same app
+ *  from the same source and track; for an app installed before siboot X kept
+ *  those, or from Files, the same app's stable version from any source.
+ *  [catalog app, version index, version] or null. */
+function offer(listed, e) {
+  for (const a of listed) {
+    if (a.bundle_id !== e.original_id && a.key !== (e.store_key || null)) continue;
+    let at = -1;
+    if (e.origin) at = a.versions.findIndex(v => v.source_url === e.origin && (v.channel || '') === (e.channel || ''));
+    if (at < 0 && !e.origin) at = a.versions.findIndex(v => !v.channel);
+    if (at >= 0) return [a, at, a.versions[at]];
+  }
+  return null;
+}
+
+/** The tracks the app's source offers it on ("" is the stable one), for My
+ *  Apps › an app › Updates (BariStore's beta updates). */
+function tracks(listed, e) {
+  const out = [];
+  for (const a of listed) {
+    if (a.bundle_id === e.original_id || a.key === (e.store_key || null)) {
+      for (const v of a.versions) {
+        if ((!e.origin || v.source_url === e.origin) && !out.includes(v.channel || '')) out.push(v.channel || '');
+      }
+    }
+  }
+  return out;
+}
+
+function compareNumbers(a, b) {
+  for (let i = 0; i < Math.min(a.length, b.length); i++) if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
+  return a.length - b.length;
+}
+
+/** Apps siboot X installed whose source offers another version (on the app's track). */
+function sourcesUpdates(listed, entries) {
+  const out = [];
+  for (const e of entries) {
+    if (e.build && e.build !== catalog.CUSTOM) continue;     // iLoader X's builds update from the Install tab
+    const o = offer(listed, e);
+    if (o === null) continue;
+    const [a, index, v] = o;
+    if (!v.version || v.version === e.version) continue;
+    const have = catalog.versionNumbers(e.version), offered = catalog.versionNumbers(v.version);
+    if (!e.origin && offered && have && offered.length && have.length && compareNumbers(offered, have) <= 0) continue;
+    out.push({ bundle_id: e.bundle_id, key: a.key, index, name: a.name, from: e.version, version: v.version,
+      channel: v.channel || '', icon: a.icon || '' });
+  }
+  return out;
+}
+
+const SAFE = /[A-Za-z0-9\-._~]/;
+function percentEncode(s) {
+  let out = '';
+  for (const b of Buffer.from(String(s), 'utf8')) {
+    const c = String.fromCharCode(b);
+    out += b < 0x80 && SAFE.test(c) ? c : '%' + b.toString(16).toUpperCase().padStart(2, '0');
+  }
+  return out;
+}
+
+/** LiveContainer's certificate import (its `livecontainer://certificate` link,
+ *  SideStore's export callback): the .p12 and its password, which it keeps
+ *  for its JIT-less mode. */
+const livecontainerCertificateUrl = (data, password) =>
+  `livecontainer://certificate?cert=${percentEncode(Buffer.from(data).toString('base64'))}&password=${percentEncode(password)}`;
+
+const isFile = p => { try { return !!p && fs.statSync(p).isFile(); } catch (e) { return false; } };
+const remove = p => { try { fs.unlinkSync(p); return true; } catch (e) { return false; } };
+
+class App {
+  constructor() {
+    this.local = new AsyncLocalStorage();
+    this.sessionLock = new Lock();
+    this.appleLock = new Lock();
+    this.working = false;       // an install or task runs (Python's busy_lock)
+    this.running = null;        // its promise (tests wait for it)
+    this.session = null;
+    this.facts = null;          // the iPhone's model and iOS (RSD's ProductType, OSVersion), once connected
+    this.applePair = null;      // [GrandSlam, Account]
+    this.answers = new Map();   // question id -> {ev, value}
+    this.job = 0;               // which install or task runs: a cancelled one ends without a word
+    this.current = null;        // its Cancel
+    this.hiddenAt = 0;          // when the page last went hidden (seconds, wall time): another app came in front
+    this.onUpdated = null;      // set by main: siboot X starts again into a new build
+    this.opens = 0;
+    this.i = this.freshInner();
+    remove(install.signedPath());
+    const stopped = stoppedTask();
+    if (stopped !== null) {
+      if (stopped.tool === 'install') {
+        this.i.run = Object.assign(App.run(catalog.fromKey(stopped.build) || catalog.ILOADERX),
+          { build: stopped.build, name: stopped.title, error: stopped.error });
+      } else {
+        this.i.task = { tool: stopped.tool || 'about', title: stopped.title, status: '', progress: null, running: false,
+          error: stopped.error, result: '' };
+      }
+    }
+  }
+
+  /** What the page shows at the start (and after a reset), from what's kept. */
+  freshInner() {
+    const i = {
+      device: { paired: false, name: '', udid: '', model: '', ios: '', devmode: null, vpn: null },
+      account: { email: '', team: '', team_name: '', free: null },
+      choice: null, custom: null, custom_source: null, options: {},
+      enterprise: null, self_update: null,
+      run: App.run(catalog.ILOADERX), task: null,
+      question: null, next_id: 0, pairing: null, open: null, versions: null, madeira_stable: null,
+      apps: null, certs: null, targets: null, app_ids: null, app_ids_info: null, jit_apps: null, jit_txm: false,
+      catalog: sources.cachedCatalog(), sources: sources.sources(), refreshing: false,
+    };
+    const record = flow.loadRecord();
+    if (record !== null) Object.assign(i.device, { paired: true, udid: record.peer.udid, name: record.peer.name, model: record.peer.model });
+    const ent = enterprise.load();
+    i.enterprise = ent ? ent.json() : null;
+    const account = gsa.Account.load();
+    if (account !== null) i.account.email = account.email;
+    const team = savedTeam();
+    if (team) Object.assign(i.account, { team: team[0], team_name: team[1], free: team[2] });
+    return i;
+  }
+
+  static run(build) {
+    return { build: '', name: '', running: false, steps: stepsFor(build), status: '', progress: null, error: '',
+      guide: null, done: null };
+  }
+
+  // ------------------------------------------------------------ the page
+
+  snapshot() {
+    const entries = install.installed();
+    const downloads = catalog.allKept().map(([p, k]) => ({ file: path.basename(p), name: k.name || catalog.NAMES[k.build],
+      channel: k.channel, version: k.version, size: k.size }));
+    const i = this.i;
+    const choice = i.choice || { build: catalog.ILOADERX, channel: catalog.STABLE, version: null };
+    const builds = catalog.ALL.map(b => ({ key: b, name: catalog.NAMES[b], short: catalog.SHORT[b],
+      channels: catalog.channels(b, i.madeira_stable === true) }));
+    let versions = null;
+    if (i.versions !== null) {
+      const [key, listed] = i.versions;
+      versions = Array.isArray(listed) ? { key, list: listed.map(r => r.json()) } : { key, error: listed };
+    }
+    const trackOf = {};
+    for (const e of entries) trackOf[e.bundle_id] = tracks(i.catalog, e);
+    return {
+      version: VERSION, app_name: host.appName(), boot: bootId(), device: { ...i.device }, account: { ...i.account },
+      choice: { ...choice, version: choice.version ? choice.version.json() : null },
+      builds, custom: i.custom, run: i.run, task: i.task, question: i.question, pairing: i.pairing, open: i.open,
+      versions, apps: i.apps, certs: i.certs, targets: i.targets, app_ids: i.app_ids, app_ids_info: i.app_ids_info,
+      jit_apps: i.jit_apps, jit_txm: i.jit_txm, sources: i.sources, suggested: sources.suggested(i.sources),
+      catalog: i.catalog, refreshing: i.refreshing, updates: sourcesUpdates(i.catalog, entries), tracks: trackOf,
+      installed: entries.map(e => e.json()), downloads, settings: state.settings(), options: this.installOptions().json(),
+      anisette: anisette.chosen() || '', anisette_servers: anisette.SERVERS, anisette_added: anisette.added(),
+      enterprise: i.enterprise, self_update: i.self_update, keep_awake: require('./awake').held(),
+    };
+  }
+
+  // ------------------------------------------------------------ popups
+
+  /** Shows a popup and waits for its answer (null: closed or cancelled). */
+  async ask(kind, title, { message = '', options = [], steps = [], notes = [], button = '', email = '' } = {}) {
+    if (this.stopped()) return null;
+    this.i.next_id += 1;
+    const qid = this.i.next_id;
+    const slot = { ev: new Event(), value: null };
+    this.answers.set(qid, slot);
+    this.i.question = { id: qid, kind, title, message, options: [...options], steps: [...steps], notes: [...notes], button, email };
+    await slot.ev.wait();
+    this.answers.delete(qid);
+    if (this.i.question && this.i.question.id === qid) this.i.question = null;
+    return slot.value;
+  }
+
+  answer(qid, value) {
+    const slot = this.answers.get(qid);
+    if (!slot) return false;
+    slot.value = value === undefined ? null : value;
+    slot.ev.set();
+    return true;
+  }
+
+  /** Every waiting popup answered with null (a cancel). */
+  closeQuestions() {
+    for (const slot of this.answers.values()) { slot.value = null; slot.ev.set(); }
+    this.i.question = null;
+  }
+
+  async choose(title, message, options) {
+    const v = await this.ask('choice', title, { message, options });
+    return typeof v === 'string' ? v : null;
+  }
+
+  async confirm(title, message, button) { return (await this.ask('confirm', title, { message, button })) === true; }
+
+  async guide(title, steps, notes, button) { return (await this.ask('guide', title, { steps, notes, button })) === true; }
+
+  // ------------------------------------------------------------ tasks
+
+  busy() { return this.working; }
+
+  /** A tool's failure that came without a task to show it in (SideStore's
+   *  answer while siboot X was busy): shown unless a task is running. */
+  noteFailure(tool, title, error) {
+    log(`${tool}: ${error}`);
+    if (!(this.i.task && this.i.task.running)) {
+      this.i.task = { tool, title, status: '', progress: null, running: false, error, result: '' };
+    }
+  }
+
+  /** Whether the install or task this code runs for was cancelled. */
+  stopped() {
+    const store = this.local.getStore();
+    return !!(store && store.cancel && store.cancel.isSet());
+  }
+
+  checkCancel() { if (this.stopped()) throw new Cancelled('Cancelled.'); }
+
+  /** The run's or task's status line, whatever happened to it. */
+  show(textLine) {
+    if (this.i.run.running) Object.assign(this.i.run, { status: textLine, progress: null });
+    else if (this.i.task !== null) Object.assign(this.i.task, { status: textLine, progress: null });
+  }
+
+  /** The status line; a cancelled run's or task's job stops here. */
+  status(textLine) { this.checkCancel(); this.show(textLine); }
+
+  progress(textLine, pct) {
+    this.checkCancel();
+    const p = Math.min(Math.trunc(pct), 100);
+    if (this.i.run.running) Object.assign(this.i.run, { status: textLine, progress: p });
+    else if (this.i.task !== null) Object.assign(this.i.task, { status: textLine, progress: p });
+  }
+
+  /** Takes siboot X for a new install or task: [its number, its Cancel], or null while another runs. */
+  start() {
+    if (this.working) return null;
+    this.working = true;
+    this.job += 1;
+    this.current = new Event();
+    return [this.job, this.current];
+  }
+
+  /** Runs `job(app)` as the one tool task; its message or error ends it. False when siboot X is busy. */
+  spawnTask(tool, title, job) {
+    const started = this.start();
+    if (started === null) return false;
+    const [number, cancel] = started;
+    this.i.task = { tool, title, status: '', progress: null, running: true, error: '', result: '' };
+    const run = async () => {
+      const startedAt = Date.now() / 1000;
+      markTask(title, tool);
+      try {
+        log('task: ' + title);
+        let result = null, error = null;
+        try { result = await job(this); } catch (e) { error = words(e); }
+        const hold = held.last();
+        if (error && hold && hold.at > startedAt) {
+          error = `${error} iOS stopped ${host.appName()} for ${hold.secs} s meanwhile. ${held.WHY}`;
+        }
+        if (this.job !== number || cancel.isSet()) { log('task: ended after its cancel: ' + title); return; }
+        const t = this.i.task || {};
+        Object.assign(t, { running: false, progress: null });
+        if (error === null) {
+          log('task: done: ' + (typeof result === 'string' ? result : ''));
+          t.result = result || '';
+        } else {
+          log('task: failed: ' + error);
+          t.error = error;
+        }
+        this.i.task = t;
+      } finally {
+        markTask(null, null);
+        this.working = false;
+      }
+    };
+    this.running = this.local.run({ cancel }, run).catch(e => log('task: ' + words(e)));
+    return true;
+  }
+
+  /** Stops the tool task that runs (a pairing waiting for Settings, JIT
+   *  serving an app, a download), as Cancel stops an install. */
+  cancelTask() {
+    const t = this.i.task;
+    if (t && t.running) {
+      log('task: cancelled: ' + t.title);
+      Object.assign(t, { running: false, progress: null, error: 'Cancelled.' });
+      if (this.current !== null) this.current.set();
+    }
+    if (!this.i.run.running) {
+      this.i.pairing = null;
+      this.closeQuestions();
+    }
+  }
+
+  dismiss() {
+    if (this.i.task && !this.i.task.running) this.i.task = null;
+    const r = this.i.run;
+    if (!r.running && (r.done || r.error)) this.i.run = App.run(catalog.fromKey(r.build) || catalog.ILOADERX);
+  }
+
+  // ------------------------------------------------------------ the device
+
+  /** The header's tunnel dot: Wi-Fi and LocalDevVPN checked in the background,
+   *  unless an install or a task is using them. */
+  checkNetwork() {
+    if (this.busy()) return;
+    sessionMod.route().then(why => { this.i.device.vpn = why === null; }, () => {});
+  }
+
+  async checkRoute() {
+    const why = await sessionMod.route();
+    this.i.device.vpn = why === null;
+    if (why) throw new sessionMod.NoRoute(why);
+  }
+
+  /** A live session (reused while it answers), or why there's none. `wait`
+   *  false: while the iPhone's pairing service is being looked for, says how
+   *  far rather than waiting (BariStore 1.3.3's). */
+  async device(wait = true) {
+    if (!wait && this.sessionLock.locked) {
+      const pct = sessionMod.searching();
+      if (pct !== null) throw new sessionMod.Searching(sessionMod.SEARCHING.replace('%d%%', pct + '%'));
+    }
+    return this.sessionLock.run(async () => {
+      let s = this.session;
+      if (s !== null) {
+        try {
+          this.i.device.devmode = await bounded(() => services.developerMode(s), 10, sessionMod.NO_ROUTE);
+          return s;
+        } catch (e) {
+          log("device: the kept tunnel doesn't answer; opening a new one");
+          s.close();
+          this.session = null;
+        }
+      }
+      await this.checkRoute();
+      const record = flow.loadRecord();
+      if (record === null) throw new NotPairedYet(NO_DEVICE);
+      s = await this.openSession(record, wait);
+      let values = {}, dm = null;
+      try { values = await services.deviceValues(s); } catch (e) { values = {}; }
+      try { dm = await services.developerMode(s); } catch (e) { dm = null; }
+      const props = s.properties || {};
+      const field = (k, rsd) => {
+        for (const v of [values[k], props[rsd]]) if (typeof v === 'string' && v) return v;
+        return '';
+      };
+      Object.assign(this.i.device, { devmode: dm, paired: true, udid: field('UniqueDeviceID', 'UniqueDeviceID') || s.udid,
+        name: field('DeviceName', 'DeviceName') || record.peer.name, model: field('ProductType', 'ProductType') || record.peer.model,
+        ios: field('ProductVersion', 'OSVersion') });
+      // What JIT's choice needs (TXM or not): the model and iOS, as RSD says them.
+      this.facts = { ProductType: props.ProductType, OSVersion: props.OSVersion };
+      this.session = s;
+      return s;
+    });
+  }
+
+  /** A new tunnel to the iPhone. Looking for its pairing service can take a
+   *  minute or more: the install or task shows how far, and it isn't bounded;
+   *  the tunnel then has 45 s. */
+  async openSession(record, wait = true) {
+    const where = await sessionMod.endpoint(pct => {
+      try { this.progress(sessionMod.SEARCHING.replace('%d%%', pct + '%'), pct); } catch (e) { /* cancelled: seen next */ }
+    }, wait);
+    this.checkCancel();
+    return bounded(() => sessionMod.Session.open(record, where), 45, sessionMod.NO_ANSWER);
+  }
+
+  async dropSession() {
+    await this.sessionLock.run(async () => {
+      if (this.session !== null) this.session.close();
+      this.session = null;
+    });
+  }
+
+  /** The device for a tool: a pairing is needed already. */
+  async deviceForTool() {
+    try { return await this.device(); } catch (e) {
+      if (e instanceof sessionMod.NotPaired || e instanceof NotPairedYet) throw new Failure(NO_DEVICE);
+      throw e;
+    }
+  }
+
+  /** A new pairing: announced to Settings, the code shown when it asks (on the
+   *  page, and in the Picture in Picture that keeps Node.js Lab running
+   *  behind Settings). */
+  async pairNow() {
+    const go = (await this.ask('pairing', 'Pair this iPhone', { button: 'Start pairing', steps: [
+      'Tap Start pairing, then open Settings › Privacy & Security › Developer Mode.',
+      'Tap Pair with siboot X at the bottom.',
+      "Enter your passcode, then siboot X's code.",
+      `Come back to ${host.appName()}.`], notes: [
+      'No Developer Mode in Settings? It appears once pairing starts.',
+      "A Picture in Picture keeps siboot X running while you're in Settings, and shows the code."] })) === true;
+    if (!go) throw new Cancelled('Pairing cancelled.');
+    const release = require('./awake').hold();
+    const onEvent = (kind, value) => {
+      // Shown, never thrown from.
+      if (kind === 'waiting') {
+        this.i.pairing = { code: null };
+        this.show('Waiting for Settings');
+      } else if (kind === 'code') {
+        const [code, attempt] = value;
+        this.i.pairing = { code };
+        this.show(attempt > 1 ? 'Enter the new code in Settings' : 'Enter the code in Settings');
+      } else if (kind === 'wrong') {
+        this.i.pairing = { code: null };
+        this.show(`Wrong code. Tap Pair with siboot X again for a new one (${value} tries left).`);
+      } else if (kind === 'suspended') {
+        // The Picture in Picture was closed (or never played): the page says why Settings showed nothing.
+        if (this.i.pairing !== null) this.i.pairing = { ...this.i.pairing, stopped: value };
+      } else if (kind === 'paired') {
+        this.show('Paired with ' + value);
+      }
+    };
+    let record;
+    try {
+      const store = this.local.getStore();
+      record = await flow.run(onEvent, store ? store.cancel : null);
+    } catch (e) {
+      if (e instanceof flow.Failed) throw e.message === flow.CANCELLED ? new Cancelled(e.message) : new Failure(e.message);
+      throw e;
+    } finally {
+      this.i.pairing = null;
+      release();
+    }
+    await this.dropSession();
+    Object.assign(this.i.device, { paired: true, udid: record.peer.udid, name: record.peer.name, model: record.peer.model });
+    this.i.targets = null;
+    return record;
+  }
+
+  // ------------------------------------------------------------ Apple
+
+  /** The signed-in Apple ID: kept while its token lasts, the saved one renewed
+   *  without a password, else a sign-in popup. */
+  apple() {
+    return this.appleLock.run(async () => {
+      if (this.applePair && this.applePair[1].tokenFresh()) return this.applePair;
+      const saved = gsa.Account.load();
+      if (saved !== null) {
+        this.status('Signing in with the saved sign-in');
+        try {
+          this.applePair = await gsa.resume();
+          return this.applePair;
+        } catch (e) {
+          log(`apple: the saved sign-in didn't work (${e.message}); asking for the password`);
+        }
+      }
+      const answer = await this.ask('signin', 'Sign in with your Apple ID', {
+        message: 'Your password goes only to Apple and is never saved.', email: saved ? saved.email : '' });
+      if (!answer || typeof answer !== 'object') throw new Cancelled('Sign-in cancelled.');
+      const email = String(answer.email || '').trim().toLowerCase();
+      const password = String(answer.password || '');
+      if (!email || !password) throw new Cancelled('Sign-in cancelled.');
+      const askCode = async prompt => {
+        const v = await this.ask('code', 'Verification code', { message: prompt.message,
+          options: prompt.options.map(([value, label]) => `${value}\t${label}`) });
+        return typeof v === 'string' ? v : null;
+      };
+      let pair;
+      try {
+        pair = await gsa.login(email, password, askCode, t => this.status(t), sources.client());
+      } catch (e) {
+        if (e instanceof gsa.Cancelled) throw new Cancelled('Sign-in cancelled.');
+        throw e;
+      }
+      try { pair[1].save(); } catch (e) { throw new Failure(`Signed in, but the sign-in couldn't be kept: ${e.message}`); }
+      this.i.account.email = pair[1].email;
+      this.applePair = pair;
+      return pair;
+    });
+  }
+
+  portal(apple) { return new portalMod.Portal(apple[0], apple[1]); }
+
+  /** The team that signs: saved, or asked once when Apple lists several. */
+  async team(apple) {
+    const saved = savedTeam();
+    if (saved && saved[2] !== null) return new portalMod.Team(saved[0], saved[1], '', saved[2]);
+    this.status('Reading your developer teams');
+    const teams = await this.portal(apple).teams();
+    if (!teams.length) throw new Failure('This Apple ID has no developer team.');
+    let team = teams[0];
+    if (teams.length > 1) {
+      const labels = teams.map(t => `${t.free ? 'Free' : 'Paid'} · ${t.name} (${t.id})`);
+      const pick = await this.choose('Which team signs?', "Free teams' apps last 7 days, paid teams' a year.", labels);
+      if (!labels.includes(pick)) throw new Cancelled('Cancelled.');
+      team = teams[labels.indexOf(pick)];
+    }
+    try { state.writePrivate(state.path('team'), `${team.id}\n${team.name}\n${team.free ? 'free' : 'paid'}`); } catch (e) { /* asked again */ }
+    Object.assign(this.i.account, { team: team.id, team_name: team.name, free: team.free });
+    return team;
+  }
+
+  /** What iLoader X, SideStore and Madeira take over with a sign-in. */
+  async signInHandoff(apple, team, cert) {
+    const [gs, account] = apple;
+    const [identifier, adiPb, server] = await gs.lock.run(async () => [gs.anisette.keychainId, gs.anisette.adiPb, gs.anisette.server]);
+    if (!adiPb) return null;
+    const servers = [server].concat(anisette.SERVERS.filter(s => s !== server && !s.includes('win.')));
+    let data;
+    try { data = p12.pkcs12(cert.der, cert.key, cert.machineId, 'siboot X'); } catch (e) {
+      log('handoff: no .p12 for the sign-in: ' + e.message);
+      return null;
+    }
+    return new handoff.SignIn(account.email, account.adsid, team.id, account.xcodeToken, Math.floor(account.xcodeExpiryMs / 1000),
+      data, cert.machineId, identifier, adiPb, servers);
+  }
+
+  /** How apps are signed now: [sign(ipa, build, opts) → Prepared, the team,
+   *  the enterprise certificate or null]. With an enterprise certificate
+   *  nothing is asked of Apple; else the Apple ID signs in and what Apple has
+   *  for it is read once, for every app the task signs. */
+  async signer() {
+    const ent = enterprise.load();
+    if (ent !== null) {
+      const sign = async (ipa, build, opts) => {
+        try { return await enterprise.sign(ent, ipa, build, opts, t => this.status(t), (t, p) => this.progress(t, p)); } catch (e) {
+          throw signingError(e) ? signFailure(e) : e;
+        }
+      };
+      Object.assign(sign, { team: ent.team, enterprise: ent });
+      return [sign, ent.team, ent];
+    }
+    const apple = await this.apple();
+    const team = await this.team(apple);
+    const ctx = this.context(apple, team);
+    let sh;
+    try { sh = await install.shared(ctx); } catch (e) { throw signingError(e) ? signFailure(e) : e; }
+    const record = flow.loadRecord();
+    const sign = async (ipa, build, opts) => {
+      try { return await install.sign(ctx, sh, ipa, build, record, opts); } catch (e) {
+        throw signingError(e) ? signFailure(e) : e;
+      }
+    };
+    Object.assign(sign, { ctx, sh, team: team.id, enterprise: null });
+    return [sign, team.id, null];
+  }
+
+  context(apple, team) {
+    const d = this.i.device;
+    return new install.Context(this.portal(apple), team, d.udid, d.name || 'iPhone', (t, m, o) => this.choose(t, m, o),
+      t => this.status(t), (t, p) => this.progress(t, p));
+  }
+
+  // ------------------------------------------------------------ Install
+
+  chooseBuild(build, channel) {
+    const offered = catalog.channels(build, this.i.madeira_stable === true);
+    channel = offered.includes(channel) ? channel : offered[0];
+    this.i.choice = { build, channel, version: null };
+    this.i.versions = null;
+    if (!this.i.run.running) this.i.run = App.run(build);
+    if (build === catalog.MADEIRA) {
+      catalog.madeiraStableReleased().then(released => { this.i.madeira_stable = released; }, () => {});
+    }
+  }
+
+  chooseVersion(index) {
+    let picked = null;
+    if (index !== null && this.i.versions && Array.isArray(this.i.versions[1])) {
+      const listed = this.i.versions[1];
+      picked = index >= 0 && index < listed.length ? listed[index] : null;
+    }
+    if (this.i.choice) this.i.choice.version = picked;
+  }
+
+  choiceNow() { return { ...(this.i.choice || { build: catalog.ILOADERX, channel: catalog.STABLE, version: null }) }; }
+
+  loadVersions() {
+    const c = this.choiceNow();
+    const ios = this.i.device.ios || '27.0';
+    this.i.versions = null;
+    const key = `${c.build}|${c.channel}`;
+    return catalog.versions(c.build, c.channel, ios).then(listed => listed, e => (e instanceof catalog.CatalogError ? e.message : words(e)))
+      .then(listed => { this.i.versions = [key, listed]; });
+  }
+
+  /** Keeps an IPA the page sent (downloads/Custom.ipa) as Custom. */
+  setCustom(p) {
+    const peek = bundle.peek(p);
+    const names = bundle.names(p);
+    const sidestoreInside = names.some(n => n.includes('/Frameworks/SideStoreApp.framework/') || n.includes('/Frameworks/SideStore.framework/'));
+    const [extensions, removable] = bundle.extensionCounts(names);
+    const custom = { path: p, name: peek.name, bundle_id: peek.id, version: peek.version, size: fs.statSync(p).size,
+      recognized: catalog.recognize(peek.id, sidestoreInside), extensions, removable };
+    this.i.custom = custom;
+    this.i.custom_source = null;
+    this.i.choice = { build: catalog.CUSTOM, channel: catalog.STABLE, version: null };
+    return custom;
+  }
+
+  /** `url` downloaded as downloads/Custom.ipa, checked to be an IPA (and
+   *  against `sha256` when given), and kept as Custom. */
+  async downloadedCustom(url, sha256 = '') {
+    const d = catalog.downloadsDir();
+    fs.mkdirSync(d, { recursive: true });
+    const dest = path.join(d, 'Custom.ipa'), part = path.join(d, 'Custom.part');
+    const [, sha] = await catalog.fetch(url, part, (done, total) => this.progress(
+      `Downloading ${MB(done)} of ${MB(total)} MB`, Math.floor(done * 100 / Math.max(total, 1))));
+    if (sha256 && sha256.toLowerCase() !== sha) {
+      remove(part);
+      throw new Failure("The download doesn't match its source's checksum.");
+    }
+    if (!catalog.isZip(part)) {
+      remove(part);
+      throw new Failure("That link isn't an IPA.");
+    }
+    fs.renameSync(part, dest);
+    return this.setCustom(dest);
+  }
+
+  async customFromLink(url) {
+    if (!/^https?:\/\//.test(url)) throw new Failure("Paste the IPA's full https:// link.");
+    const custom = await this.downloadedCustom(url);
+    return `${custom.name || 'The IPA'} is ready to install.`;
+  }
+
+  /** A custom IPA once installed, kept under a name of its own: the next one
+   *  picked would take downloads/Custom.ipa's place, and a refresh that signs
+   *  the app again needs this one. Listed with the other downloads. */
+  keepCustom(prepared) {
+    const src = this.i.custom ? this.i.custom.path : '';
+    const dest = path.join(catalog.downloadsDir(), `Custom (${prepared.originalId.replace(/\//g, '-')}).ipa`);
+    if (!src || !isFile(src)) return src;
+    if (path.resolve(src) !== path.resolve(dest)) {
+      try { fs.renameSync(src, dest); } catch (e) {
+        log(`install: ${prepared.name} stays at ${src} (${e.message})`);
+        return src;
+      }
+      if (this.i.custom && this.i.custom.path === src) this.i.custom.path = dest;
+    }
+    catalog.keepInfo(dest, { build: catalog.CUSTOM, channel: catalog.STABLE, version: prepared.version, key: '',
+      size: fs.statSync(dest).size, sha256: '', name: prepared.name });
+    return dest;
+  }
+
+  setStep(key, st) {
+    for (const s of this.i.run.steps) if (s.key === key) s.state = st;
+  }
+
+  startInstall() {
+    const c = this.choiceNow();
+    const custom = this.i.custom;
+    if (c.build === catalog.CUSTOM && custom === null) throw new Failure('Choose an IPA first.');
+    const started = this.start();
+    if (started === null) throw new Failure(BUSY);
+    const [number, cancel] = started;
+    const name = c.build === catalog.CUSTOM ? custom.name : catalog.SHORT[c.build];
+    this.i.run = Object.assign(App.run(c.build), { build: c.build, name, running: true });
+    this.i.task = null;
+    const run = async () => {
+      markTask(name, 'install', c.build);
+      try {
+        let done = null, error = null, guide = null;
+        try { done = await this.installRun(c, custom); } catch (e) {
+          if (e instanceof Failure) { error = e.message; guide = e.guide; } else error = words(e);
+        }
+        if (this.job !== number || cancel.isSet()) { log('install: ended after its cancel'); return; }
+        const r = this.i.run;
+        Object.assign(r, { running: false, progress: null });
+        if (error === null) {
+          log('install: done: ' + done.title);
+          r.done = done;
+        } else {
+          log('install: stopped: ' + error);
+          // A cancel (a popup closed) isn't a failure: the step is left undone.
+          const st = error.endsWith('cancelled.') ? PENDING : FAILED;
+          const s = r.steps.find(x => x.state === ACTIVE || x.state === WAITING);
+          if (s) s.state = st;
+          r.error = error; r.guide = guide;
+        }
+        this.i.question = null; this.i.pairing = null;
+      } finally {
+        markTask(null, null);
+        this.working = false;
+      }
+    };
+    this.running = this.local.run({ cancel }, run).catch(e => log('install: ' + words(e)));
+  }
+
+  cancelInstall() {
+    const r = this.i.run;
+    if (r.running) {
+      Object.assign(r, { running: false, progress: null, error: 'Install cancelled.' });
+      for (const s of r.steps) if (s.state === ACTIVE || s.state === WAITING) s.state = PENDING;
+      if (this.current !== null) this.current.set();
+    }
+    this.i.pairing = null;
+    this.closeQuestions();
+    log('install: cancelled');
+  }
+
+  /** The IPA of one of iLoader X's builds: the newest (or the version picked
+   *  under Advanced), downloaded unless it's kept already. When the newest
+   *  can't be asked for (GitHub blocked, or no internet), the copy kept from
+   *  an earlier install is installed. [path, Release or null] */
+  async getBuild(build, c, ios) {
+    ios = ios || '27.0';
+    this.status('Finding the newest ' + catalog.NAMES[build]);
+    let release = c.version;
+    if (release === null || release === undefined) {
+      try { release = await catalog.latest(build, c.channel, ios); } catch (e) {
+        if (!(e instanceof catalog.CatalogError)) throw e;
+        const keptAt = catalog.keptPath(build, c.channel);
+        const k = catalog.kept(keptAt);
+        if (k) {
+          log(`install: ${e.message}; installing the kept ${catalog.NAMES[build]} ${k.version}`);
+          return [keptAt, null];
+        }
+        throw new Failure(`${e.message} Where GitHub is blocked: turn LocalDevVPN off, connect the VPN that reaches ` +
+          `GitHub, and tap Install. siboot X gets ${catalog.SHORT[build]} first, then asks for LocalDevVPN.`);
+      }
+    }
+    const dest = catalog.keptPath(build, c.channel, c.version ? c.version.version : null);
+    const name = catalog.SHORT[build];
+    const p = await catalog.download(build, c.channel, release, dest, (done, total) => this.progress(
+      `Downloading ${name} · ${MB(done)} of ${MB(total)} MB`, Math.floor(done * 100 / Math.max(total, 1))));
+    return [p, release];
+  }
+
+  async installRun(c, custom) {
+    const build = c.build;
+
+    // 1 · Connect the VPN. Where GitHub is blocked it's reached only through
+    // another VPN, and iOS runs one VPN at a time: while LocalDevVPN isn't
+    // on, the IPA is got first (step 5, early), then LocalDevVPN is asked for.
+    this.setStep('network', ACTIVE);
+    this.status('Checking Wi-Fi and LocalDevVPN');
+    let asked = false, early = null;
+    for (;;) {
+      const why = await sessionMod.route();
+      this.i.device.vpn = why === null;
+      if (why === null) break;
+      if (why === sessionMod.NO_VPN && !asked) {
+        asked = true;
+        if (build !== catalog.CUSTOM) {
+          this.setStep('download', ACTIVE);
+          try {
+            early = await this.getBuild(build, c, this.i.device.ios);
+            this.setStep('download', DONE);
+          } catch (e) {
+            if (e instanceof Cancelled) throw e;
+            // Tried again at step 5, once LocalDevVPN is on.
+            log('install: no download before LocalDevVPN: ' + words(e));
+            this.setStep('download', PENDING);
+          }
+        }
+        this.setStep('network', WAITING);
+        if (!(await this.guide('Connect LocalDevVPN', ['Open LocalDevVPN and tap Connect.', 'Come back and tap Continue.'], [], 'Continue'))) {
+          throw new Cancelled('Install cancelled.');
+        }
+        this.setStep('network', ACTIVE);
+        continue;
+      }
+      throw new Failure(why, { title: 'Connect LocalDevVPN', action: null, steps: [
+        'Join Wi-Fi.', 'Open LocalDevVPN and tap Connect.', 'Tap Install again.'] });
+    }
+    this.setStep('network', DONE);
+
+    // 2 · Get pairing file, 3 · Open the device link.
+    let pairedNow = false, session;
+    for (;;) {
+      if (flow.loadRecord() === null) {
+        this.setStep('pair', WAITING);
+        await this.pairNow();
+        pairedNow = true;
+      }
+      this.setStep('pair', DONE);
+      this.setStep('connect', ACTIVE);
+      this.status('Opening the device link');
+      // An iPhone paired just now starts its pairing service then: looked for again a few times.
+      let last = null, s = null;
+      for (let attempt = 0; attempt < (pairedNow ? 3 : 1); attempt++) {
+        if (attempt) { await sleep(3000); this.checkCancel(); }
+        try { s = await this.device(); last = null; break; } catch (e) {
+          if (e instanceof sessionMod.OpenError || e instanceof NotPairedYet) last = e; else throw e;
+        }
+      }
+      if (last === null) { session = s; break; }
+      if (last instanceof sessionMod.NotPaired && !pairedNow) {
+        log('install: the iPhone no longer takes the saved pairing; pairing again');
+        remove(flow.recordPath());
+        this.setStep('connect', PENDING);
+        continue;
+      }
+      if (last instanceof sessionMod.NoRoute) throw new Failure(last.message);
+      throw new Failure(`Couldn't reach this iPhone (${last.message}). Check LocalDevVPN and try again.`);
+    }
+    const { devmode, ios } = this.i.device;
+    if (devmode === false) {
+      throw new Failure(DEVMODE_OFF, { title: 'Turn on Developer Mode', action: ['Show Developer Mode in Settings', 'devmode_show'], steps: [
+        'Turn on Settings › Privacy & Security › Developer Mode.',
+        'The iPhone restarts. Unlock it and tap Turn On.',
+        `Open siboot X in ${host.appName()} and install again.`] });
+    }
+    const need = catalog.minimumIos(build);
+    const have = catalog.versionNumbers(ios);
+    if (need && have && have.length && have[0] < need) throw new Failure(`${catalog.NAMES[build]} needs iOS ${need} or later.`);
+    this.setStep('connect', DONE);
+
+    // 4 · Sign in to Apple ID (not with an enterprise certificate: it and its
+    // profile sign without Apple).
+    this.setStep('signin', ACTIVE);
+    const ent = enterprise.load();
+    let apple = null, sh = null, team;
+    if (ent !== null) {
+      team = new portalMod.Team(ent.team, ent.teamName, 'enterprise', false);
+      log('install: signing with the enterprise certificate ' + ent.name);
+    } else {
+      apple = await this.apple();
+      team = await this.team(apple);
+    }
+    this.setStep('signin', DONE);
+
+    // 5 · Download (done already when it came before LocalDevVPN).
+    this.setStep('download', ACTIVE);
+    let ipa, release;
+    if (build === catalog.CUSTOM) [ipa, release] = [custom.path, null];
+    else if (early !== null) [ipa, release] = early;
+    else [ipa, release] = await this.getBuild(build, c, ios);
+    this.setStep('download', DONE);
+
+    // 6 · Sign the app.
+    this.setStep('sign', ACTIVE);
+    const record = flow.loadRecord();
+    const known = build === catalog.CUSTOM ? (custom || {}).recognized || null : build;
+    let ctx = null;
+    if (ent === null) {
+      ctx = this.context(apple, team);
+      try { sh = await install.shared(ctx); } catch (e) { throw signingError(e) ? signFailure(e) : e; }
+    }
+    if (build === catalog.CUSTOM && ent === null) {
+      const cost = install.appIdCost(sh, custom.bundle_id, team);
+      if (cost) {
+        const [n, left, next] = cost;
+        this.setStep('sign', WAITING);
+        const when = next ? ` Another frees up on ${day(next)}.` : '';
+        if (!(await this.confirm('Use an App ID?', `${custom.name} uses ${n} of your ${left} App IDs left this week.${when}`, 'Install'))) {
+          throw new Cancelled('Install cancelled.');
+        }
+        this.setStep('sign', ACTIVE);
+      }
+    }
+    let opts = this.installOptions();
+    const signed = async o => {
+      try {
+        return ent ? await enterprise.sign(ent, ipa, known, o, t => this.status(t), (t, p) => this.progress(t, p))
+          : await install.sign(ctx, sh, ipa, known, record, o);
+      } catch (e) { throw signingError(e) ? signFailure(e) : e; }
+    };
+    let prepared = await signed(opts);
+    this.setStep('sign', DONE);
+
+    // 7 · Install.
+    this.setStep('install', ACTIVE);
+    this.checkCancel();
+    try {
+      [prepared, opts] = await this.installOrAsk(session, prepared, opts, ent, signed);
+    } catch (e) {
+      if (e instanceof install.InstallError) throw new Failure(e.message);
+      throw e;
+    }
+    this.setStep('install', DONE);
+
+    // 8 · Finish setup.
+    this.setStep('finish', ACTIVE);
+    this.status('Handing over the pairing');
+    const notes = [];
+    if (prepared.build && record !== null) {
+      let signIn = null;
+      if (!ent && [catalog.ILOADERX, catalog.SIDESTORE, catalog.LIVECONTAINER, catalog.MADEIRA].includes(prepared.build)) {
+        signIn = await this.signInHandoff(apple, team, sh.cert);
+      }
+      if (signIn === null && prepared.build === catalog.ILOADERX && ent === null) {
+        // iLoader X takes only the certificate, which needs no anisette identity.
+        signIn = certificateOnly(team.id, sh.cert);
+      }
+      const what = new handoff.Signed(prepared.info, prepared.source, prepared.sidestoreExecutable || prepared.executable);
+      try {
+        notes.push(...(await handoff.handOver(session, prepared.build, prepared.bundleId, record, what, signIn)).notes);
+      } catch (e) {
+        if ([catalog.SIDESTORE, catalog.LIVECONTAINER].includes(prepared.build)) {
+          throw new Failure(`${prepared.name} is installed, but couldn't be given the pairing file (${e.message}). Write it from Tools › Pairing.`);
+        }
+        notes.push(`Couldn't give ${prepared.name} the pairing file (${e.message}).`);
+      }
+    }
+    if (prepared.watchApps && prepared.watchApps.length) notes.push("Its Apple Watch app was left out: a sideloaded app can't put one on the Watch.");
+    if (build === catalog.CUSTOM) ipa = this.keepCustom(prepared);
+    const first = install.installed().every(e => e.team !== team.id);
+    const source = build === catalog.CUSTOM ? (this.i.custom_source || {}) : {};
+    install.remember(new install.Installed({ bundle_id: prepared.bundleId, original_id: prepared.originalId, name: prepared.name,
+      version: prepared.version, build: prepared.build || '', channel: source.channel !== undefined ? source.channel : c.channel,
+      ipa, team: team.id, cert_serial: prepared.certSerial, expires: prepared.expires, installed_at: install.now(),
+      source_url: source.url || '', origin: source.origin || '', store_key: source.key || '', options: opts,
+      jit_requests: prepared.requests, jit_read: true, ext_ids: prepared.extIds }));
+    if (opts.increasedMemory && !prepared.increasedMemory && prepared.build !== catalog.MADEIRA && !install.STORES.includes(prepared.special)) {
+      notes.push("Apple didn't add Increased Memory Limit to its profile.");
+    }
+    // New App IDs, maybe: My Apps › App IDs reads them again.
+    this.i.apps = this.i.targets = this.i.jit_apps = this.i.app_ids = null;
+    this.setStep('finish', DONE);
+    if (release !== null) log(`install: ${catalog.NAMES[build]} ${release.version} installed as ${prepared.bundleId}`);
+    let lcCertificate = null;
+    if (prepared.build === catalog.LIVECONTAINER || prepared.originalId === 'com.kdt.livecontainer') {
+      try {
+        if (ent !== null) {
+          const password = nodeCrypto.randomBytes(8).toString('hex');
+          lcCertificate = livecontainerCertificateUrl(p12.pkcs12(ent.certDer, ent.key, password, 'siboot X'), password);
+        } else {
+          lcCertificate = livecontainerCertificateUrl(p12.pkcs12(sh.cert.der, sh.cert.key, sh.cert.machineId, 'siboot X'), sh.cert.machineId);
+        }
+      } catch (e) { log('install: no certificate link for LiveContainer: ' + e.message); }
+    }
+    return { title: `${prepared.name} is installed`, notes, trust: first,
+      open: prepared.build ? catalog.URL_SCHEMES[prepared.build] || null : null, lc_certificate: lcCertificate };
+  }
+
+  // ------------------------------------------------------------ Tools
+
+  /** Tools › Sideloaded apps: apps installed with a profile, each with the
+   *  profile that expires last. */
+  async loadApps() {
+    const s = await this.deviceForTool();
+    this.status("Reading the iPhone's apps and profiles");
+    const apps = await services.installedApps(s);
+    let profiles = [];
+    try { profiles = (await services.profiles(s)).map(p => bundle.profilePlist(p)); } catch (e) {
+      log(`apps: no profiles (${e.message})`);
+      profiles = [];
+    }
+    const kept = forgetMissing(install.installed(), apps.map(a => text(a, 'CFBundleIdentifier')));
+    const listed = [];
+    for (const a of apps) {
+      if (a.ProfileValidated !== true || text(a, 'SignerIdentity') === 'Apple iPhone OS Application Signing') continue;
+      const bid = text(a, 'CFBundleIdentifier');
+      const appId = text(a.Entitlements, 'application-identifier');
+      let expires = 0;
+      for (const p of profiles) {
+        const pid = text(p.Entitlements, 'application-identifier');
+        if (pid && (pid === appId || pid.endsWith('.' + bid) || (pid.endsWith('*') && appId.startsWith(pid.slice(0, -1))))) {
+          expires = Math.max(expires, unixOf(p.ExpirationDate));
+        }
+      }
+      const rec = kept.find(e => e.bundle_id === bid) || null;
+      listed.push({ bundle_id: bid, name: displayName(a), version: text(a, 'CFBundleShortVersionString'), app_id: appId,
+        expires, refreshable: rec !== null, by_siboot: rec !== null, build: rec ? rec.build : '', original_id: rec ? rec.original_id : '' });
+    }
+    listed.sort((x, y) => x.expires - y.expires || (x.name < y.name ? -1 : x.name > y.name ? 1 : 0));
+    this.i.apps = listed;
+    return '';
+  }
+
+  /** Refreshes apps siboot X installed: a new profile when it's signed with the
+   *  certificate siboot X signs with, else signed and installed again from
+   *  the IPA it was installed from. */
+  async refresh(only = null) {
+    const entries = install.installed().filter(e => only === null || e.bundle_id === only);
+    if (!entries.length) {
+      throw new Failure(only ? "siboot X didn't install this app, so it has no IPA to sign it again from."
+        : "siboot X hasn't installed an app yet: there's nothing to refresh.");
+    }
+    const session = await this.deviceForTool();
+    const [sign, team, ent] = await this.signer();
+    let onDevice = [];
+    try { onDevice = (await services.installedApps(session)).map(a => text(a, 'CFBundleIdentifier')); } catch (e) { onDevice = []; }
+    const done = [], failed = [], moved = [];
+    for (const entry of entries) {
+      if (onDevice.length && !onDevice.includes(entry.bundle_id)) {
+        log(`refresh: ${entry.bundle_id} is gone from the iPhone; forgetting it`);
+        install.save(install.installed().filter(e => e.bundle_id !== entry.bundle_id));
+        continue;
+      }
+      if (ent !== null && entry.cert_serial === ent.serial) continue;   // signed with it already
+      this.status('Refreshing ' + entry.name);
+      try {
+        let expires;
+        try {
+          if (ent !== null) throw new install.InstallError('signed before the enterprise certificate');
+          expires = await install.refreshProfile(sign.ctx, session, sign.sh, entry);
+        } catch (why) {
+          if (!(why instanceof install.InstallError)) throw why;
+          log(`refresh: ${entry.name} needs signing again: ${why.message}`);
+          if (!isFile(entry.ipa)) throw new Failure(`${entry.name}: its IPA is gone; install it again from the Install tab`);
+          let opts = install.Options.of(entry.options.json());
+          if (ent !== null && entry.team === ent.team) opts.appId = entry.bundle_id;
+          else if (ent !== null) {
+            // Signed by another team (an Apple ID's): iOS refuses it under the same identifier with another
+            // application-identifier, so it's installed anew beside that copy (BariStore 1.3.3).
+            moved.push(entry.name);
+          }
+          let prepared = await sign(entry.ipa, catalog.fromKey(entry.build), opts);
+          [prepared, opts] = await this.installOrAsk(session, prepared, opts, ent, o => sign(entry.ipa, catalog.fromKey(entry.build), o));
+          entry.options = opts;
+          resigned(entry, prepared, team);
+          expires = prepared.expires;
+        }
+        entry.expires = expires;
+        done.push(entry.name);
+        install.remember(entry);
+      } catch (e) {
+        if (e instanceof Cancelled) throw e;
+        failed.push(`${entry.name}: ${words(e)}`);
+      }
+    }
+    // Read again, so the list shows the new days.
+    try { await this.loadApps(); } catch (e) { this.i.apps = null; }
+    if (!failed.length) {
+      const old = moved.length ? ` Delete the old ${moved.length === 1 ? 'copy' : 'copies'} of ${moved.join(', ')}.` : '';
+      if (ent !== null && !done.length) {
+        return ent.until() ? `Every app is signed with the enterprise certificate, until ${day(ent.until())}.`
+          : 'Every app is signed with the enterprise certificate.';
+      }
+      return `Refreshed ${done.length ? done.join(', ') : 'nothing'}.${old}`;
+    }
+    throw new Failure(`Refreshed ${done.length} of ${done.length + failed.length}. ${failed.join(' ')}`);
+  }
+
+  // --- Install to LiveContainer (BariStore's) ------------------------------------------------------
+
+  /** My Apps › LiveContainer › Give it the certificate (BariStore's). */
+  async lcCertificate() {
+    const ent = enterprise.load();
+    let der, key, password;
+    if (ent !== null) [der, key, password] = [ent.certDer, ent.key, nodeCrypto.randomBytes(8).toString('hex')];
+    else {
+      const apple = await this.apple();
+      const team = await this.team(apple);
+      let sh;
+      try { sh = await install.shared(this.context(apple, team)); } catch (e) { throw signingError(e) ? signFailure(e) : e; }
+      [der, key, password] = [sh.cert.der, sh.cert.key, sh.cert.machineId];
+    }
+    const url = livecontainerCertificateUrl(p12.pkcs12(der, key, password, 'siboot X'), password);
+    this.status('Opening LiveContainer');
+    await this.openLivecontainer(url);
+    log('livecontainer: given the certificate');
+    return 'Sent to LiveContainer: its Settings tab shows the certificate.';
+  }
+
+  async openLivecontainer(url) {
+    if (!(await this.openApp(url, 'Open LiveContainer'))) {
+      throw new Failure("LiveContainer didn't open. Is it installed and trusted (Settings › General › VPN & Device Management)?");
+    }
+  }
+
+  /** The AltSources LiveContainer lists (LCAltStoreSourceURLs in its
+   *  preferences, read through house_arrest). */
+  async lcSources() {
+    const s = await this.deviceForTool();
+    const ids = (await services.installedApps(s)).map(a => text(a, 'CFBundleIdentifier'));
+    const lc = ids.find(i => i.startsWith('com.kdt.livecontainer')) || (install.installed().find(e => e.build === catalog.LIVECONTAINER
+      || e.original_id.startsWith('com.kdt.livecontainer')) || {}).bundle_id;
+    if (!lc) throw new Failure("LiveContainer isn't on this iPhone: install it from the Install tab first.");
+    const afc = await services.appContainer(s, lc, false);
+    let prefs;
+    try {
+      try { prefs = await afc.readFile(`/Library/Preferences/${lc}.plist`, 4 << 20); } catch (e) {
+        if (!(e instanceof services.ServiceError)) throw e;
+        prefs = Buffer.alloc(0);
+      }
+    } finally { afc.close(); }
+    if (!prefs || !prefs.length) return [];
+    const d = plist.loads(prefs);
+    const listed = d && typeof d === 'object' ? d.LCAltStoreSourceURLs : null;
+    return Array.isArray(listed) ? listed.filter(u => typeof u === 'string') : [];
+  }
+
+  catalogVersion(key, index) {
+    const app = this.i.catalog.find(a => a.key === key);
+    if (!app) throw new Failure('That app is no longer listed.');
+    if (!(index >= 0 && index < app.versions.length)) throw new Failure('That version is no longer listed.');
+    return [app, { ...app.versions[index] }];
+  }
+
+  /** Install to LiveContainer, for an app from a source (BariStore's). */
+  async lcInstall(key, index) {
+    const [app, v] = this.catalogVersion(key, index);
+    const source = sources.sources().find(x => x.url === v.source_url);
+    if (source) {
+      this.status("Checking LiveContainer's sources");
+      try {
+        const listed = await this.lcSources();
+        if (!listed.some(u => u.replace(/\/+$/, '') === source.url.replace(/\/+$/, ''))) {
+          this.status('Opening LiveContainer');
+          await this.openLivecontainer('livecontainer://source?url=' + percentEncode(source.url));
+          return `LiveContainer has ${source.name} in its Sources now and shows its apps: tap ${app.name} there to install it.`;
+        }
+      } catch (e) {
+        if (e instanceof Failure) throw e;
+        log(`livecontainer: its sources can't be read (${e.message}); installing ${app.name} directly`);
+      }
+    }
+    this.status('Opening LiveContainer');
+    await this.openLivecontainer('livecontainer://install?url=' + percentEncode(v.url));
+    return `LiveContainer downloads and installs ${app.name}.`;
+  }
+
+  /** Install to LiveContainer, for the IPA picked on the Install tab
+   *  (BariStore's): siboot X hands the file to LiveContainer from its own
+   *  address and stays until it was all sent; the page's Picture in Picture
+   *  keeps Node.js Lab running behind LiveContainer meanwhile. */
+  async lcInstallLocal() {
+    const web = require('./web');
+    const custom = this.i.custom ? { ...this.i.custom } : null;
+    if (custom === null || !isFile(custom.path)) throw new Failure('Choose an IPA first.');
+    const share = new web.Share(custom.path);
+    const name = custom.name || 'the app';
+    const release = require('./awake').hold();
+    try {
+      this.status('Opening LiveContainer');
+      await this.openLivecontainer('livecontainer://install?url=' + percentEncode(share.url()));
+      this.status(`Waiting for LiveContainer to ask for ${name}`);
+      let lastSent = 0, lastAt = Date.now();
+      while (!share.done()) {
+        await sleep(500);
+        this.checkCancel();
+        const sent = share.sent(), size = share.size;
+        if (sent !== lastSent) {
+          lastSent = sent; lastAt = Date.now();
+          this.progress(`LiveContainer is receiving ${name}: ${MB(sent)} of ${MB(size)} MB`, Math.floor(sent * 100 / Math.max(size, 1)));
+        } else if (Date.now() - lastAt > (sent === 0 ? 120000 : 60000)) {
+          throw new Failure(sent === 0 ? "LiveContainer didn't ask for the app. Open LiveContainer, then try again."
+            : 'LiveContainer stopped receiving the app. Try again.');
+        }
+      }
+    } finally {
+      share.close();
+      release();
+    }
+    log(`livecontainer: ${name} sent (${MB(share.size)} MB)`);
+    return `LiveContainer received ${name} and installs it now.`;
+  }
+
+  // --- Updates (BariStore's My Apps › Updates) ------------------------------------------------------
+
+  updates() { return sourcesUpdates([...this.i.catalog], install.installed()); }
+
+  /** Installs the version its source offers over the app, keeping its App ID,
+   *  its data and its options. */
+  async updateApp(bundleId) {
+    const session = await this.deviceForTool();
+    return this.updateOne(session, (await this.signer())[0], bundleId);
+  }
+
+  /** Every update in one task: the iPhone, the Apple ID and what Apple says
+   *  for all of them are asked for once. */
+  async updateAll() {
+    const listed = this.updates();
+    if (!listed.length) return 'No updates.';
+    const session = await this.deviceForTool();
+    const sign = (await this.signer())[0];
+    const failed = [];
+    for (const [n, u] of listed.entries()) {
+      if (this.i.task) this.i.task.title = `Updating ${n + 1} of ${listed.length}`;
+      try { await this.updateOne(session, sign, u.bundle_id); } catch (e) {
+        if (e instanceof Cancelled) throw e;
+        log(`update: ${u.name}: ${e.message}`);
+        failed.push(`${u.name}: ${words(e)}`);
+      }
+    }
+    if (failed.length) throw new Failure(`Updated ${listed.length - failed.length} of ${listed.length}. ${failed.join(' ')}`);
+    return `${listed.length} app${listed.length === 1 ? '' : 's'} updated.`;
+  }
+
+  async updateOne(session, sign, bundleId) {
+    const e = install.installed().find(x => x.bundle_id === bundleId);
+    if (!e) throw new Failure("siboot X didn't install this app.");
+    const o = offer([...this.i.catalog], e);
+    if (o === null) throw new Failure(`Its source no longer offers ${e.name}.`);
+    const [a, , v] = o;
+    const d = catalog.downloadsDir();
+    fs.mkdirSync(d, { recursive: true });
+    const dest = path.join(d, `Custom (${e.original_id.replace(/\//g, '-')}).ipa`);
+    const part = dest.slice(0, -'.ipa'.length) + '.part';
+    this.status(`Downloading ${e.name} ${v.version}`);
+    const [, sha] = await catalog.fetch(v.url, part, (done, total) => this.progress(
+      `Downloading ${MB(done)} of ${MB(Math.max(total, done))} MB`, Math.floor(done * 100 / Math.max(total, 1))));
+    if (v.sha256 && v.sha256.toLowerCase() !== sha) {
+      remove(part);
+      throw new Failure(`The download of ${e.name} doesn't match its source's checksum.`);
+    }
+    if (!catalog.isZip(part)) {
+      remove(part);
+      throw new Failure(`What ${e.name}'s source sent isn't an IPA.`);
+    }
+    fs.renameSync(part, dest);
+    catalog.keepInfo(dest, { build: catalog.CUSTOM, channel: catalog.STABLE, version: v.version, key: '',
+      size: fs.statSync(dest).size, sha256: sha, name: e.name });
+    const old = e.ipa;
+    let opts = install.Options.of(e.options.json());
+    // Over itself: its App ID and data stay (with an enterprise certificate, beside the copy another team signed).
+    const moved = !!sign.enterprise && e.team !== sign.team;
+    opts.appId = moved ? '' : e.bundle_id;
+    let prepared = await sign(dest, catalog.fromKey(e.build), opts);
+    [prepared, opts] = await this.installOrAsk(session, prepared, opts, sign.enterprise || null, o2 => sign(dest, catalog.fromKey(e.build), o2));
+    e.options = opts;
+    e.ipa = dest; e.version = prepared.version || v.version; e.source_url = v.url;
+    e.origin = e.origin || v.source_url || '';
+    e.store_key = e.store_key || a.key;
+    resigned(e, prepared, sign.team);
+    if (old && path.resolve(old) !== path.resolve(dest) && !install.installed().some(x => x.bundle_id !== e.bundle_id && x.ipa === old)) {
+      remove(old);
+      if (old.endsWith('.ipa')) remove(old.slice(0, -4) + '.json');
+    }
+    this.i.apps = null;
+    return `${e.name} is updated to ${v.version}.${moved ? ' Delete its old copy.' : ''}`;
+  }
+
+  /** My Apps › an app › Updates: which of its source's tracks it follows ("" is the stable one). */
+  setChannel(bundleId, channel) {
+    const entries = install.installed();
+    const e = entries.find(x => x.bundle_id === bundleId);
+    if (!e) throw new Failure("siboot X didn't install this app.");
+    const listed = [...this.i.catalog];
+    if (!tracks(listed, e).includes(channel)) throw new Failure("Its source doesn't offer that track.");
+    e.channel = channel;
+    if (!e.origin) {
+      const a = listed.find(x => x.bundle_id === e.original_id);
+      const v = a ? a.versions.find(x => (x.channel || '') === channel) : null;
+      if (v) { e.origin = v.source_url; e.store_key = a.key; }
+    }
+    install.save(entries);
+  }
+
+  // --- Install options and an app's own (BariStore's) ---------------------------------------------
+
+  /** Installs `prepared`. When iOS refuses an app whose extensions were signed
+   *  with its profile (Use main profile), the user picks another way
+   *  (BariStore 1.3.4). [what was installed, the options it was signed with] */
+  async installOrAsk(session, prepared, opts, ent, again) {
+    for (;;) {
+      try {
+        await install.install(session, prepared, (stage, pct) => this.progress(`${stage} ${pct}%`, pct));
+        return [prepared, opts];
+      } catch (e) {
+        if (!(e instanceof install.InstallError)) throw e;
+        const other = await this.mainProfileRefused(e, opts, prepared, ent);
+        if (other === null) throw e;
+        opts = other;
+        this.status(`Signing ${prepared.name} again`);
+        prepared = await again(opts);
+      }
+    }
+  }
+
+  /** How to install an app iOS refused with its extensions on its profile:
+   *  Options for an App ID for each extension, or without them; null: the
+   *  refusal stands. */
+  async mainProfileRefused(error, opts, prepared, ent) {
+    const why = error.message;
+    if (ent || !opts.mainProfile || !prepared.extensions || opts.removeExtensions || !SIGNING_WORDS.some(w => why.toLowerCase().includes(w))) return null;
+    log(`install: iOS refused ${prepared.name} with its extensions on the main profile: ${why}`);
+    const each = `An App ID for each extension (${prepared.extensions} more)`;
+    const without = 'Install without extensions';
+    const pick = await this.choose('Main profile refused', `iOS refused ${prepared.name} with its extensions on the main profile (${why}).`,
+      [each, without, 'Cancel']);
+    const o = install.Options.of(opts.json());
+    if (pick === each) { o.mainProfile = false; return o; }
+    if (pick === without) { o.removeExtensions = true; return o; }
+    return null;
+  }
+
+  /** What the Install tab's Install options say for the next install, over
+   *  Settings › Install options (the defaults). */
+  installOptions() { return install.Options.of({ ...(this.i.options || {}) }, state.settings()); }
+
+  /** The Install tab's Install options for the next install. */
+  setInstallOptions(patch) {
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch)) return;
+    const o = { ...(this.i.options || {}) };
+    for (const k of ['remove_extensions', 'increased_memory', 'main_profile']) if (typeof patch[k] === 'boolean') o[k] = patch[k];
+    for (const k of ['icon', 'app_id', 'copy']) if (typeof patch[k] === 'string') o[k] = patch[k];
+    if (o.app_id) {
+      const team = this.i.account.team;
+      if (team) {
+        try { install.customIdentifier(o.app_id, team); } catch (e) {
+          if (e instanceof install.InstallError) throw new Failure(e.message);
+          throw e;
+        }
+      }
+    }
+    this.i.options = o;
+  }
+
+  /** My Apps › an app › Increased Memory Limit or Change icon, kept in its
+   *  options. Whether siboot X still has its IPA to sign it again now. */
+  setAppOptions(bundleId, memory, icon) {
+    const icons = require('./icons');
+    const entries = install.installed();
+    const e = entries.find(x => x.bundle_id === bundleId);
+    if (!e) throw new Failure("siboot X didn't install this app.");
+    if (icon !== null && icon !== undefined) {
+      if (icon && icons.customIcon(icon) === null) throw new Failure('The icon you chose is gone: choose it again.');
+      e.options.icon = icon;
+    }
+    if (memory !== null && memory !== undefined) e.options.increasedMemory = memory;
+    install.save(entries);
+    return isFile(e.ipa);
+  }
+
+  /** My Apps › an app › Sign again: signed from the IPA siboot X still has,
+   *  with its options, and installed over itself. */
+  async signAgain(bundleId) {
+    const e = install.installed().find(x => x.bundle_id === bundleId);
+    if (!e) throw new Failure("siboot X didn't install this app.");
+    if (!isFile(e.ipa)) throw new Failure('siboot X no longer has this app\'s IPA. The change is kept for its next update.');
+    const session = await this.deviceForTool();
+    const [sign, , ent] = await this.signer();
+    let opts = install.Options.of(e.options.json());
+    const moved = ent !== null && e.team !== ent.team;
+    opts.appId = moved ? '' : e.bundle_id;
+    let prepared = await sign(e.ipa, catalog.fromKey(e.build), opts);
+    [prepared, opts] = await this.installOrAsk(session, prepared, opts, ent, o => sign(e.ipa, catalog.fromKey(e.build), o));
+    e.options = opts;
+    resigned(e, prepared, sign.team);
+    try { await this.loadApps(); } catch (err) { this.i.apps = null; }
+    const memory = e.options.increasedMemory && !prepared.increasedMemory && !install.STORES.includes(prepared.special)
+      && prepared.build !== catalog.MADEIRA ? " Apple didn't add Increased Memory Limit to its profile." : '';
+    return `${e.name} is signed again.${moved ? ' Delete its old copy.' : ''}${memory}`;
+  }
+
+  /** A picture the page sent as an app's icon: its name in app-icons/. */
+  saveIcon(dataBase64) {
+    const icons = require('./icons');
+    const data = b64(dataBase64);
+    if (data === null) throw new Failure("The picture wasn't received whole.");
+    try { return icons.saveCustomIcon(data); } catch (e) { throw new Failure(e.message); }
+  }
+
+  async deleteApp(bundleId) {
+    const s = await this.deviceForTool();
+    this.status('Deleting the app');
+    await services.uninstall(s, bundleId);
+    install.save(install.installed().filter(e => e.bundle_id !== bundleId));
+    this.i.apps = this.i.app_ids = null;
+    return 'Deleted.';
+  }
+
+  /** Tools › Certificates. */
+  async loadCerts() {
+    const apple = await this.apple();
+    const team = await this.team(apple);
+    this.status('Reading the certificates');
+    this.i.certs = (await this.portal(apple).certificateList(team.id)).map(c => c.json());
+    return '';
+  }
+
+  /** Tools › Certificates › Use SideStore's certificate: SideStore's answer
+   *  checked against the team's certificates, then signed with from now on
+   *  once the user says yes. The password sent, the empty one, then the
+   *  team's certificate IDs are tried. */
+  async useCertificate(data, password) {
+    let key = null, refused = null;
+    try { key = p12.openP12Trying(data, [...new Set([password, ''])])[1]; } catch (e) {
+      if (!(e instanceof p12.WrongPassword)) throw e;
+      refused = e;
+    }
+    const apple = await this.apple();
+    const team = await this.team(apple);
+    if (key === null) key = await this.sidestoreKey(data, new Set([password, '']), apple, team, refused);
+    this.status('Checking the certificate');
+    const cert = await this.portal(apple).certificateWithKey(team.id, key);
+    if (cert === null) throw new Failure("That certificate isn't on this Apple ID. It may be revoked, or SideStore may use another Apple ID.");
+    if (portalMod.signsWith(key)) return `siboot X already uses “${cert.name}”.`;
+    if (!(await this.confirm("Use SideStore's certificate?", `siboot X will sign with “${cert.name}” (…${cert.serial.slice(-6)}). Nothing is revoked.`, 'Use it'))) {
+      throw new Failure('Nothing changed.');
+    }
+    portalMod.useKey(key);
+    log(`certs: signing with ${cert.name} (${cert.serial}) from now on`);
+    try { await this.loadCerts(); } catch (e) { /* listed next time */ }
+    return `siboot X now signs with “${cert.name}”.`;
+  }
+
+  /** The key in SideStore's .p12 when neither the password SideStore sent nor
+   *  the empty one opens it: each of the team's certificates' IDs is tried.
+   *  The passwords never reach the log. */
+  async sidestoreKey(data, tried, apple, team, refused) {
+    this.status("Opening SideStore's certificate");
+    const more = [];
+    for (const c of await this.portal(apple).certificates(team.id)) {
+      for (const k of ['machineId', 'serialNumber', 'serialNum']) {
+        const v = c && typeof c === 'object' ? c[k] : null;
+        if (typeof v === 'string' && v && !tried.has(v)) { tried.add(v); more.push(v); }
+      }
+    }
+    let key;
+    try { key = p12.openP12Trying(data, more)[1]; } catch (e) {
+      if (!(e instanceof p12.WrongPassword)) throw e;
+      log(`certs: SideStore's .p12 opened with none of ${tried.size} passwords (${refused ? refused.message : ''})`);
+      throw new Failure("SideStore's certificate didn't open: neither the password SideStore sent, nor the empty one, nor any of this Apple ID's certificate IDs is its password.");
+    }
+    log("certs: SideStore's .p12 opened with one of the team's certificate IDs");
+    return key;
+  }
+
+  /** Tools › Certificates › Import a certificate (BariStore's). */
+  async importCertificate(dataBase64, password) {
+    const data = b64(String(dataBase64).trim());
+    if (data === null) throw new Failure("That file isn't a .p12.");
+    const [, key] = p12.openP12(data, password);
+    const apple = await this.apple();
+    const team = await this.team(apple);
+    this.status('Checking the certificate with Apple');
+    const cert = await this.portal(apple).certificateWithKey(team.id, key);
+    if (cert === null) {
+      throw new Failure("This Apple ID doesn't list that certificate: it belongs to another Apple ID, or it was revoked. Export it again where it signs.");
+    }
+    if (portalMod.signsWith(key)) return `siboot X already signs with “${cert.name}”.`;
+    if (!(await this.confirm('Sign with this certificate?', `siboot X will sign with “${cert.name}” (…${cert.serial.slice(-6)}), as the app it came ` +
+      'from does, so neither revokes the other\'s. Nothing is revoked.', 'Use it'))) throw new Failure('Nothing changed.');
+    portalMod.useKey(key);
+    log(`certs: imported ${cert.serial}; signing with it from now on`);
+    try { await this.loadCerts(); } catch (e) { /* listed next time */ }
+    return `siboot X signs with “${cert.name}” now. Apps installed here with another certificate are signed again at their next refresh.`;
+  }
+
+  /** Settings › Signing › Use an enterprise certificate (BariStore's). */
+  useEnterprise(p12Base64, password, profileBase64) {
+    const udid = this.i.device.udid;
+    if (!udid) throw new Failure('Pair this iPhone first: the profile has to include it.');
+    const data = b64(p12Base64), profile = b64(profileBase64);
+    if (data === null || profile === null) throw new Failure("The files weren't received whole.");
+    let ent;
+    try { ent = enterprise.save(data, password, profile, udid); } catch (e) {
+      if (e instanceof enterprise.EnterpriseError) throw new Failure(e.message);
+      throw e;
+    }
+    this.i.enterprise = ent.json();
+    return `${ent.teamName} signs your apps until ${ent.until() ? day(ent.until()) : 'its profile ends'}.`;
+  }
+
+  /** Back to the Apple ID. */
+  stopEnterprise() {
+    enterprise.forget();
+    this.i.enterprise = null;
+    log('enterprise: no longer in use');
+  }
+
+  async revoke(serial) {
+    const apple = await this.apple();
+    const team = await this.team(apple);
+    this.status('Revoking');
+    await this.portal(apple).revoke(team.id, serial);
+    await this.loadCerts();
+    return 'Revoked.';
+  }
+
+  /** The certificate siboot X signs with, as a .p12 for another signer. */
+  async exportCertificate(password) {
+    const apple = await this.apple();
+    const team = await this.team(apple);
+    const cert = await this.portal(apple).ownCertificate(team.id);
+    if (cert === null) throw new Failure('siboot X has no certificate on this Apple ID yet: install an app first, which makes it.');
+    const data = p12.pkcs12(cert.der, cert.key, password, 'siboot X');
+    return { name: `siboot X ${team.id}.p12`, data: data.toString('base64'), type: 'application/x-pkcs12' };
+  }
+
+  /** Tools › Pairing: the installed apps that read a pairing file. */
+  async loadTargets() {
+    const s = await this.deviceForTool();
+    this.status('Scanning the apps');
+    this.i.targets = handoff.matchTargets(await services.installedApps(s)).map(([t, bid, shown]) => ({ target: t.name, bundle_id: bid, name: shown }));
+    return '';
+  }
+
+  async writePairing(only = null) {
+    const s = await this.deviceForTool();
+    const record = flow.loadRecord();
+    if (record === null) throw new Failure(NO_DEVICE);
+    const written = [];
+    for (const [target, bid, shown] of handoff.matchTargets(await services.installedApps(s))) {
+      if (only !== null && bid !== only) continue;
+      this.status(`Writing the pairing into ${shown}`);
+      try { await handoff.writeInto(s, target, bid, record); } catch (e) { throw new Failure(`${shown}: ${words(e)}`); }
+      written.push(shown);
+    }
+    if (!written.length) throw new Failure('None of your apps uses a pairing file.');
+    return `Written to ${written.join(', ')}. Reopen it to use it.`;
+  }
+
+  exportPairing() {
+    const record = flow.loadRecord();
+    if (record === null) throw new Failure(NO_DEVICE);
+    return { name: 'rp_pairing_file.plist', type: 'application/x-plist', data: Buffer.from(record.remoteOnlyXml()).toString('base64') };
+  }
+
+  async pairAgain() {
+    await this.checkRoute();
+    const record = await this.pairNow();
+    return `Paired with ${record.peer.name}.`;
+  }
+
+  /** The team's App IDs, for Tools › Entitlements and My Apps › App IDs. */
+  async loadAppIds() {
+    const apple = await this.apple();
+    const team = await this.team(apple);
+    this.status('Reading the App IDs');
+    const ids = await this.portal(apple).appIds(team.id);
+    const read = this.i.apps;
+    const entries = install.installed();
+    const apps = read ? read.filter(a => a.name).map(a => [a.bundle_id, a.name]) : entries.map(e => [e.bundle_id, e.name]);
+    const labels = {};
+    for (const x of labelAppIds(ids, apps, entries)) labels[x.identifier] = x;
+    this.i.app_ids = ids.map(a => ({ id: a.id, identifier: a.identifier, name: a.name, expires: a.expires,
+      title: labels[a.identifier].title, note: labels[a.identifier].note, app: labels[a.identifier].app }));
+    this.i.app_ids_info = { free: !!team.free, max: portalMod.FREE_APP_IDS, left: Math.max(portalMod.FREE_APP_IDS - ids.length, 0) };
+    return '';
+  }
+
+  async addCapabilities(appId, capabilities) {
+    const apple = await this.apple();
+    const team = await this.team(apple);
+    const p = this.portal(apple);
+    const app = (await p.appIds(team.id)).find(a => a.id === appId);
+    if (!app) throw new Failure('That App ID is gone.');
+    const ok = [], refused = [];
+    for (const cap of capabilities) {
+      this.status('Asking Apple for ' + cap);
+      try { await p.addCapability(team.id, app, cap); ok.push(cap); } catch (e) {
+        if (!(e instanceof portalMod.PortalError)) throw e;
+        refused.push(e.message);
+      }
+    }
+    let msg = ok.length ? `${ok.join(', ')} on for ${app.identifier}. The app gets it once it's signed and installed again (My apps › Refresh, or install it again).` : '';
+    if (refused.length) msg = (msg + ' ' + refused.join(' ')).trim();
+    if (!ok.length) throw new Failure(msg);
+    return msg;
+  }
+
+  /** Tools › JIT: the apps that can be debugged (get-task-allow). */
+  async loadJitApps() {
+    const s = await this.deviceForTool();
+    this.status('Reading the apps');
+    const listed = (await services.installedApps(s))
+      .filter(a => a.Entitlements && typeof a.Entitlements === 'object' && a.Entitlements['get-task-allow'] === true)
+      .map(a => ({ bundle_id: text(a, 'CFBundleIdentifier'), name: displayName(a),
+        jit_auto: jit.choose(displayName(a), text(a, 'CFBundleIdentifier'), jitRequestsOf(text(a, 'CFBundleIdentifier')), this.facts) }))
+      .sort((x, y) => (x.name < y.name ? -1 : x.name > y.name ? 1 : 0));
+    this.i.jit_apps = listed;
+    this.i.jit_txm = jit.hasTxm(this.facts || {});
+    return '';
+  }
+
+  /** JIT for an app: the developer disk image (once), then the app started
+   *  under the debugger. `script`: the user's choice, else the one saved for
+   *  the app (Tools › JIT), else from StikDebug's lists (BariStore's). */
+  async enableJit(bundleId, name, script = null) {
+    const chosen = script || state.settings().jit_scripts[bundleId] || null;
+    let s = await this.deviceForTool();
+    if (!(await jit.ddiInstalled(s)) && !isFile(path.join(state.path('ddi'), 'BuildManifest.plist'))) {
+      let size = 0;
+      try { size = await jit.ddiDownloadSize(sources.client()); } catch (e) { size = 0; }
+      const mb = size > 0 ? ` (${MB(size)} MB)` : '';
+      if (!(await this.confirm('Download the Developer Disk Image?', `JIT needs it on this iPhone. siboot X downloads it once${mb}.`, 'Download'))) {
+        throw new Cancelled('JIT cancelled.');
+      }
+    }
+    if (await jit.ensureDdi(s, sources.client(), t => this.status(t))) {
+      // debugserver appears with the image: RSD is asked again.
+      await this.dropSession();
+      s = await this.deviceForTool();
+    }
+    const e = install.installed().find(x => x.bundle_id === bundleId);
+    if (e && !e.jit_read && !chosen && isFile(e.ipa)) {
+      // Signed before siboot X looked: its code is read once now.
+      this.status('Reading ' + name);
+      try {
+        const found = [...(await bundle.jitRequestsOf(e.ipa))].sort();
+        log(`jit: ${name} asks for JIT as ${found.join(' and ') || 'no script'}`);
+        const saved = install.installed();
+        for (const x of saved) if (x.bundle_id === bundleId) { x.jit_requests = found; x.jit_read = true; }
+        install.save(saved);
+      } catch (err) {
+        if (!(err instanceof bundle.BundleError)) throw err;
+        log(`jit: ${name}'s code not read: ${err.message}`);
+      }
+    }
+    const chosenScript = jit.choose(name, bundleId, jitRequestsOf(bundleId), this.facts, chosen);
+    const record = flow.loadRecord();
+    return jit.enable(s, () => this.openSession(record), bundleId, name, t => this.status(t), chosenScript);
+  }
+
+  refreshCatalog() {
+    if (this.i.refreshing) return this.catalogRefresh;
+    this.i.refreshing = true;
+    this.catalogRefresh = sources.refresh().then(([listed, kept]) => [listed, kept], e => {
+      log('sources: the refresh failed: ' + e.message);
+      return [this.i.catalog, sources.sources()];
+    }).then(([listed, kept]) => {
+      this.i.catalog = listed; this.i.sources = kept; this.i.refreshing = false;
+    });
+    return this.catalogRefresh;
+  }
+
+  addSource(url) {
+    url = url.trim().replace(/\/+$/, '');
+    if (!/^https?:\/\//.test(url)) throw new Failure("Paste the source's full https:// link.");
+    const listed = sources.sources();
+    const have = sources.listedAs(listed, url);
+    if (have !== null && have !== undefined) throw new Failure(`You have this source already: ${have.name}.`);
+    listed.push({ url, name: catalog.hostOf(url), error: '', identifier: '', also: [] });
+    sources.saveSources(listed);
+    this.i.sources = sources.sources();
+    return this.refreshCatalog();
+  }
+
+  removeSource(url) {
+    sources.saveSources(sources.sources().filter(s => s.url !== url));
+    this.i.sources = sources.sources();
+    return this.refreshCatalog();
+  }
+
+  /** Downloads a source's version, then sets it up as Custom for the Install tab. */
+  async sourceDownload(key, index) {
+    const [app, v] = this.catalogVersion(key, index);
+    await this.downloadedCustom(v.url, v.sha256 || '');
+    // Where it came from: its updates follow this source and track (My Apps › Updates).
+    this.i.custom_source = { key, url: v.url, origin: v.source_url || '', channel: v.channel || '' };
+    return `${app.name} ${v.version} is ready to install.`;
+  }
+
+  // ------------------------------------------------------------ Settings
+
+  signOut() {
+    this.applePair = null;
+    for (const f of ['account.plist', 'team', 'anisette-server']) remove(state.path(f));
+    this.i.account = { email: '', team: '', team_name: '', free: null };
+    this.i.certs = this.i.app_ids = null;
+  }
+
+  /** [cache, stored IPAs] in bytes. */
+  cacheSizes() {
+    const stored = storedIpas();
+    let cache = 0, ipas = 0;
+    for (const p of ipaFiles()) {
+      let size;
+      try { size = fs.statSync(p).size; } catch (e) { continue; }
+      if (stored.has(path.resolve(p))) ipas += size; else cache += size;
+    }
+    for (const name of ['catalog.json', 'signed.ipa']) {
+      try { cache += fs.statSync(state.path(name)).size; } catch (e) { /* none */ }
+    }
+    return [cache, ipas];
+  }
+
+  /** Settings › Clear cache: the sources' copy and every download no installed app is signed from. */
+  clearCache() {
+    const stored = storedIpas();
+    let freed = removeIpas(p => !stored.has(p), this.busy());
+    try {
+      freed += fs.statSync(state.path('catalog.json')).size;
+      fs.unlinkSync(state.path('catalog.json'));
+    } catch (e) { /* none */ }
+    this.i.catalog = [];
+    log(`cache: cleared ${MB(freed)} MB`);
+    return `Freed ${MB(freed + 500000)} MB.`;
+  }
+
+  /** Settings › Clear stored IPAs: the IPA each installed app was signed from. */
+  clearIpas() {
+    const stored = storedIpas();
+    const freed = removeIpas(p => stored.has(p), this.busy());
+    log(`cache: stored IPAs cleared, ${MB(freed)} MB`);
+    return `Freed ${MB(freed + 500000)} MB.`;
+  }
+
+  /** Settings › Reset siboot X: forgets the Apple ID session, the pairing,
+   *  sources, settings, downloads and its app list. Apps stay on the iPhone. */
+  async reset() {
+    await this.appleLock.run(async () => { this.applePair = null; });
+    await this.dropSession();
+    for (const name of ['account.plist', 'team', 'pairing.plist', 'installed.json', 'catalog.json', 'sources.json',
+      'settings.json', 'signing-key.der', 'signing-key.previous.der', 'anisette-server', 'anisette-choice', 'host-uuid',
+      'device-port', 'welcomed', 'live.json', 'task-running', 'signed.ipa', 'host.plist']) remove(state.path(name));
+    remove(flow.recordPath());
+    state.removeTree(catalog.downloadsDir());
+    enterprise.forget();
+    state.removeTree(require('./icons').customDir());
+    try {
+      for (const name of fs.readdirSync(state.home())) if (name.startsWith('anisette-')) remove(state.path(name));
+    } catch (e) { /* none */ }
+    this.i = this.freshInner();
+    log('reset: siboot X forgot everything; apps stay on the iPhone');
+  }
+
+  /** Settings › Switching from another version? (BariStore's): the file
+   *  another siboot X or BariStore made, opened with its password and put in
+   *  place of what siboot X keeps. A file found in Node.js Lab's folder is
+   *  deleted once it worked. */
+  async switchIn(textIn, password, filePath = '') {
+    let payload, kind, files;
+    try {
+      if (filePath) textIn = switchMod.readFound(filePath);
+      [payload, kind] = await switchMod.openFile(textIn, password);
+      files = switchMod.checked(payload, kind);
+    } catch (e) {
+      if (e instanceof switchMod.SwitchError) throw new Failure(e.message);
+      throw e;
+    }
+    if (this.start() === null) throw new Failure(BUSY);
+    try {
+      await this.appleLock.run(async () => { this.applePair = null; });
+      await this.dropSession();
+      switchMod.forgetCurrent();
+      switchMod.putInPlace(files);
+      this.i = this.freshInner();
+    } finally {
+      this.working = false;
+    }
+    const [origin, what, when] = switchMod.summary(payload, kind, files);
+    log(`switch: took over ${files.length} files from ${origin} ${payload.version || ''}${when}: ${what}`);
+    const deleted = filePath ? remove(filePath) : false;
+    return { origin, what, deleted };
+  }
+
+  /** Settings › Log (BariStore's doctor): the recent log as one block of text,
+   *  and with `checks` the network, tunnel and sign-in tried too. */
+  report(checks) { return require('./doctor').report(this, checks); }
+
+  // --- Settings › Anisette server (BariStore's Options › Anisette server) --------------------
+
+  /** "" for Auto, else one of siboot X's servers or one the user added. */
+  async setAnisette(url) {
+    url = url.trim().replace(/\/+$/, '');
+    if (!url) {
+      anisette.choose('');
+      return 'Auto: siboot X tries its servers in turn.';
+    }
+    if (!anisette.SERVERS.includes(url) && !anisette.added().includes(url)) throw new Failure('Add the server first.');
+    return this.chooseAnisette(url);
+  }
+
+  /** A server of the user's own: checked, kept in the list and chosen. */
+  async addAnisette(url) {
+    url = url.trim().replace(/\/+$/, '');
+    const hostPart = url.startsWith('https://') ? url.slice(8) : url.startsWith('http://') ? url.slice(7) : '';
+    if (!hostPart || /\s/.test(hostPart)) throw new Failure("Enter the server's address, starting with https://");
+    const message = await this.chooseAnisette(url);
+    // The saved list, not added(): that one counts the chosen server already.
+    const listed = (state.settings().anisette_servers || []).filter(u => typeof u === 'string');
+    if (!anisette.SERVERS.includes(url) && !listed.includes(url)) state.saveSettings({ anisette_servers: listed.concat([url]) });
+    return message;
+  }
+
+  removeAnisette(url) {
+    state.saveSettings({ anisette_servers: anisette.added().filter(s => s !== url) });
+    if (anisette.chosen() === url) anisette.choose('');
+  }
+
+  async chooseAnisette(url) {
+    let info;
+    try { info = await anisette.advertised(gsa.httpClient(), url); } catch (e) { throw new Failure(e.message); }
+    anisette.choose(url);
+    log(`anisette: chosen ${url} (${info.client_info})`);
+    const shown = info.client_info.split('>')[0].replace(/^</, '');
+    return `Saved. ${url.split('://').slice(1).join('://') || url} answers as ${shown}.`;
+  }
+
+  forgetTeam() {
+    remove(state.path('team'));
+    Object.assign(this.i.account, { team: '', team_name: '', free: null });
+  }
+
+  async forgetPairing() {
+    await this.dropSession();
+    for (const f of [flow.recordPath(), state.path('device-port')]) remove(f);
+    this.i.device = { paired: false, name: '', udid: '', model: '', ios: '', devmode: null, vpn: null };
+    this.i.targets = this.i.apps = this.i.jit_apps = null;
+  }
+
+  async developerMode(turnOn) {
+    const s = await this.deviceForTool();
+    if ((await services.developerMode(s)) === true) return 'Developer Mode is already on.';
+    try {
+      await services.developerModeRequest(s, turnOn ? services.TURN_ON_DEVELOPER_MODE : services.SHOW_DEVELOPER_MODE);
+    } catch (e) {
+      if (turnOn && e instanceof services.ServiceError) {
+        throw new Failure(`iOS only allows this without a passcode (${e.message}). Show it in Settings instead.`);
+      }
+      throw e;
+    }
+    return turnOn ? 'The iPhone is restarting. Unlock it and tap Turn On.' : 'Developer Mode is now in Settings › Privacy & Security.';
+  }
+
+  /** Whether the branch siboot X is published on holds a newer build. */
+  async checkSelfUpdate() {
+    const newer = await require('./update').newerAvailable();
+    this.i.self_update = newer;
+    return newer;
+  }
+
+  /** My Apps › Updates › Check for updates: every source again, and whether a newer siboot X is published. */
+  async checkUpdates() {
+    this.status('Reading your sources');
+    let listed, kept;
+    try { [listed, kept] = await sources.refresh(); } catch (e) { throw new Failure(`The sources couldn't be read (${words(e)}).`); }
+    this.i.catalog = listed; this.i.sources = kept;
+    this.status('Checking for a newer siboot X');
+    const newer = await this.checkSelfUpdate();
+    const n = sourcesUpdates(listed, install.installed()).length + (newer ? 1 : 0);
+    return n ? `${n} update${n === 1 ? '' : 's'}.` : 'Everything is up to date.';
+  }
+
+  /** About › Check for updates: the published build in place of this one,
+   *  then siboot X starts again into it at the same address (the page
+   *  reloads by itself). */
+  async updateSiboot() {
+    const version = await require('./update').run(t => this.status(t));
+    if (version === null) return `siboot X ${VERSION} is the newest.`;
+    setTimeout(() => {     // time for the page to see the task's end
+      log(`update: ${version} is in place; starting it`);
+      if (this.onUpdated) this.onUpdated();
+    }, 1500);
+    return `Updated to ${version}. siboot X starts again; this page reloads by itself.`;
+  }
+
+  /** Settings › Help › Report a problem or Request or suggestion: a new GitHub
+   *  issue with it, opened from the page. Node.js Lab's page copies the whole
+   *  report itself when the address holds less, or when GitHub didn't open
+   *  (`copy`: the text to put on the clipboard). */
+  async reportIssue(kind, title, body, logs) {
+    if (!(title.trim() || body.trim())) throw new Failure(kind === 'bug' ? 'Write what happened first.' : 'Write your request first.');
+    const [url, whole, cut] = await require('./doctor').issue(this, kind, title, body, logs);
+    const opened = await this.openApp(url, 'Open GitHub');
+    const copy = cut || !opened ? whole : '';
+    const message = !opened
+      ? "GitHub didn't open. Copy the report and paste it in a new issue at github.com/iamgasgass/sibootX/issues."
+      : 'GitHub shows your report: check it and submit it there.' + (cut ? " It was too long for GitHub's link: copy it and paste it there." : '');
+    return { opened, url, whole, cut, copied: false, copy, message };
+  }
+
+  /** Hands an app's URL to iOS through the page (Node.js Lab's Node has no
+   *  `openurl`): the page follows the link, and shows it as a button to tap
+   *  when its browser wants a tap for it. Whether the app opened: the page
+   *  went hidden meanwhile, or said so; it has 45 s (a tap). */
+  async openApp(url, title = 'Open') {
+    this.opens += 1;
+    const id = this.opens;
+    const sent = Date.now() / 1000;
+    const answered = new Event();
+    this.openAnswer = { id, answered, value: null };
+    this.i.open = { id, url, title };
+    try {
+      const until = Date.now() + 45000;
+      while (Date.now() < until) {
+        if (this.hiddenAt >= sent) return true;
+        if (await answered.wait(250)) {
+          if (this.openAnswer && this.openAnswer.id === id && this.openAnswer.value !== null) return this.openAnswer.value;
+          return this.hiddenAt >= sent;
+        }
+        if (this.stopped()) return false;
+      }
+      return this.hiddenAt >= sent;
+    } finally {
+      if (this.i.open && this.i.open.id === id) this.i.open = null;
+      log(`open: ${url.split('?')[0]} ${this.hiddenAt >= sent ? 'opened' : 'answered'}`);
+    }
+  }
+
+  /** The page's answer to an open (true: it went to the app; false: closed). */
+  opened(id, value) {
+    const a = this.openAnswer;
+    if (!a || a.id !== id) return false;
+    a.value = value === true ? true : value === false ? false : null;
+    a.answered.set();
+    return true;
+  }
+}
+
+const b64 = s => {
+  const t = String(s || '');
+  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(t) || t.length % 4) return null;
+  return Buffer.from(t, 'base64');
+};
+
+const unixOf = v => (v instanceof Date && !isNaN(v.getTime()) ? Math.floor(v.getTime() / 1000) : 0);
+
+/** The certificate alone, as a sign-in to hand over: what iLoader X reads. */
+function certificateOnly(team, cert) {
+  let data;
+  try { data = p12.pkcs12(cert.der, cert.key, cert.machineId, 'siboot X'); } catch (e) {
+    log('handoff: no .p12 for iLoader X: ' + e.message);
+    return null;
+  }
+  return new handoff.SignIn('', '', team, '', 0, data, cert.machineId, Buffer.alloc(16), Buffer.alloc(0), []);
+}
+
+/** The kinds of JIT request found in the code of an app siboot X signed, else none known. */
+function jitRequestsOf(bundleId) {
+  const e = install.installed().find(x => x.bundle_id === bundleId);
+  return e ? e.jit_requests : [];
+}
+
+/** Apps deleted on the Home Screen are forgotten when the iPhone's list is
+ *  read (BariStore's, as AltStore does). An empty list is no answer. */
+function forgetMissing(entries, onDevice) {
+  if (!onDevice.length) return entries;
+  const kept = entries.filter(e => onDevice.includes(e.bundle_id));
+  if (kept.length !== entries.length) {
+    for (const e of entries) if (!onDevice.includes(e.bundle_id)) log(`apps: ${e.name} (${e.bundle_id}) is no longer on the iPhone; siboot X forgets it`);
+    install.save(kept);
+  }
+  return kept;
+}
+
+// What installd says when it refuses an app for its signature, entitlements, identifiers, profile or extensions,
+// in lower case (BariStore 1.3.4).
+const SIGNING_WORDS = ['verif', 'entitlement', 'identifier', 'profile', 'signature', 'plugin', 'extension', 'appex'];
+
+/** Keeps what signing `entry` again gave, in place of the record it had. */
+function resigned(entry, prepared, team) {
+  const old = entry.bundle_id;
+  entry.cert_serial = prepared.certSerial; entry.expires = prepared.expires;
+  entry.bundle_id = prepared.bundleId; entry.team = team;
+  entry.jit_requests = [...prepared.requests]; entry.jit_read = true;
+  entry.ext_ids = [...(prepared.extIds || [])];
+  install.save(install.installed().filter(e => e.bundle_id !== old && e.bundle_id !== entry.bundle_id).concat([entry]));
+}
+
+/** The running install or task, kept in a file while it runs (BariStore's
+ *  mark_task): one that stops during it leaves the file, and the next start says so. */
+function markTask(title, tool, build = '') {
+  const p = state.path('task-running');
+  try {
+    if (title === null) fs.unlinkSync(p);
+    else state.writePrivate(p, JSON.stringify({ title, tool, build }));
+  } catch (e) { /* best effort */ }
+}
+
+/** What the last run stopped during, as a failed task, or null. */
+function stoppedTask() {
+  const p = state.path('task-running');
+  let saved;
+  try {
+    saved = JSON.parse(fs.readFileSync(p, 'utf8'));
+    fs.unlinkSync(p);
+  } catch (e) { return null; }
+  if (!saved || typeof saved !== 'object' || typeof saved.title !== 'string') return null;
+  log(`task: ${saved.title} did not finish: siboot X stopped during it`);
+  return { title: saved.title, tool: typeof saved.tool === 'string' ? saved.tool : '',
+    build: typeof saved.build === 'string' ? saved.build : '', error: `siboot X stopped before this was done. ${held.WHY}` };
+}
+
+/** Every IPA siboot X keeps (downloads/). */
+function ipaFiles() {
+  const d = catalog.downloadsDir();
+  try { return fs.readdirSync(d).filter(n => n.endsWith('.ipa')).map(n => path.join(d, n)); } catch (e) { return []; }
+}
+
+/** The IPAs installed apps are signed from. */
+const storedIpas = () => new Set(install.installed().filter(e => e.ipa).map(e => path.resolve(e.ipa)));
+
+/** Deletes the kept IPAs `which` picks (with what's kept beside each); while
+ *  a task runs, those of the last hour stay. The bytes freed. */
+function removeIpas(which, busy) {
+  const hourAgo = Date.now() - 3600 * 1000;
+  let freed = 0;
+  for (const p of ipaFiles()) {
+    try {
+      const st = fs.statSync(p);
+      if (!which(path.resolve(p)) || (busy && st.mtimeMs > hourAgo)) continue;
+      fs.unlinkSync(p);
+      freed += st.size;
+    } catch (e) { continue; }
+    remove(p.slice(0, -4) + '.json');
+  }
+  return freed;
+}
+
+/** `openjit APP`: the app named by its bundle id as installed or as
+ *  published, in any case; else the id as typed. [bundle id, name to show] */
+function jitTarget(name) {
+  const entries = install.installed();
+  const want = name.trim().toLowerCase();
+  const e = entries.find(x => x.bundle_id.toLowerCase() === want) || entries.find(x => x.original_id.toLowerCase() === want);
+  return e ? [e.bundle_id, e.name] : [name.trim(), name.trim()];
+}
+
+/** What My Apps › App IDs says about each App ID (BariStore's). `apps`:
+ *  [bundle id, name] of the apps on the iPhone. */
+function labelAppIds(ids, apps, entries) {
+  const holder = i => {
+    const matches = apps.filter(([b]) => i === b || i.startsWith(b + '.'));
+    return matches.length ? matches.reduce((m, x) => (x[0].length > m[0].length ? x : m)) : null;
+  };
+  const appIdName = i => { const a = ids.find(x => x.identifier === i); return a ? a.name : null; };
+  const reused = (b, appName) => {
+    const e = entries.find(x => x.bundle_id === b);
+    if (e) return !!e.original_id && !b.startsWith(e.original_id);
+    const n = appIdName(b);
+    return n !== null && n.toLowerCase() !== portalMod.cleanName(appName).toLowerCase();
+  };
+  const out = [];
+  for (const a of ids) {
+    const h = holder(a.identifier);
+    let title, note, app;
+    if (h && h[0] === a.identifier) {
+      [title, note, app] = reused(...h) ? [a.name, 'used by ' + h[1], h[1]] : [h[1], '', h[1]];
+    } else if (h) {
+      const parent = reused(...h) ? appIdName(h[0]) : null;
+      [title, note, app] = [h[1], parent ? `created under the ${parent} App ID` : 'extension', h[1]];
+    } else {
+      const parents = ids.filter(p => a.identifier.startsWith(p.identifier + '.'));
+      const parent = parents.length ? parents.reduce((m, x) => (x.identifier.length > m.identifier.length ? x : m)) : null;
+      [title, note, app] = [a.name, parent ? 'under ' + parent.name : '', ''];
+    }
+    out.push({ identifier: a.identifier, name: a.name, expires: a.expires, app, title, note });
+  }
+  return out;
+}
+
+module.exports = { STEPS, PENDING, ACTIVE, WAITING, DONE, FAILED, DEVMODE_OFF, NO_DEVICE, BUSY, Failure, Cancelled,
+  NotPairedYet, bounded, words, bootId, displayName, stepsFor, signFailure, day, savedTeam, offer, tracks, sourcesUpdates,
+  percentEncode, livecontainerCertificateUrl, App, certificateOnly, jitRequestsOf, forgetMissing, SIGNING_WORDS, resigned,
+  markTask, stoppedTask, ipaFiles, storedIpas, removeIpas, jitTarget, labelAppIds };

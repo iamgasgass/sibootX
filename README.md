@@ -221,6 +221,7 @@ against the SHA-256 they carry, and run nothing that doesn't match.
 | :-- | :-- |
 | `ish/` | siboot X 1.5.1 for iSH (recommended): the Rust source in `rootshell/` built as a 32-bit x86 Linux program (`bin/sibootx-i586`), and its `install.sh` |
 | `ashell/` | siboot X 2.6.1 for a-Shell and a-Shell mini: a Python package (`sibootx/`), built into `bin/sibootx.zip` by `build.py`, its page, tests and `install.sh` |
+| `nodelab/` | siboot X 2.6.1 for Node.js Lab, on the `nodelab` branch: the a-Shell build in JavaScript (`src/`), built into one file, `bin/sibootx.js`, by `build.js`, its page, tests and the `bin/app.js` that starts it ([nodelab/README.md](nodelab#readme)) |
 | `rootshell/` | siboot X's Rust source (the iSH build's too); for rootshell a WebAssembly program (`bin/sibootx.wasm`), discontinued there |
 | `minis/` | siboot X 0.23.0 for Open Minis (discontinued): its own Rust program on SideInstaller's vendored idevice and isideload, built for aarch64 Linux (`bin/sibootx-aarch64`), and its `install.sh` |
 
@@ -246,6 +247,12 @@ siboot X for a-Shell:
 ```sh
 python3 ashell/build.py          # ashell/bin/sibootx.zip, its SHA-256 into ashell/install.sh
 cd ashell && for t in tests/test_*.py; do python3 -I "$t"; done
+```
+
+siboot X for Node.js Lab:
+
+```sh
+cd nodelab && node build.js && node --test test/*.test.js   # bin/sibootx.js and bin/latest.json
 ```
 
 siboot X for Open Minis, from `minis/` (it builds on [SideInstaller](https://github.com/FrizzleM/SideInstaller)'s vendored crates at `58c5ea5`, cloned beside `minis/` first: [minis/README.md](minis#building)):

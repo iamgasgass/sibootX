@@ -1,0 +1,357 @@
+'use strict';
+// siboot X in Node.js Lab: what runs when sibootx.js is run (through the
+// bootstrap, app.js, or by itself). Port of ashell/sibootx/main.py.
+//
+//     node sibootx.js                 open siboot X
+//     node sibootx.js refresh [ID]    refresh the apps siboot X installed (or one)
+//     node sibootx.js openjit APP     open APP with JIT
+//     node sibootx.js update          update siboot X
+//     node sibootx.js log             print the log
+//     node sibootx.js --version
+//
+// Node.js Lab runs Node with no way to show a page or open a link itself:
+// siboot X serves its page on the loopback and says where, and the user opens
+// it in Node.js Lab's browser (🌐). The address without its key,
+// http://127.0.0.1:<port>/, leads to the page while this run waits for its
+// first visit (the first ten minutes): later, and to anyone else, it says
+// nothing. Node.js Lab keeps Node running only while it's in front or a
+// Picture in Picture plays: the page starts one when siboot X needs it.
+//
+// The process is never ended from here (Node.js Lab's Node is the app's own):
+// quitting closes what siboot X opened and lets Node's event loop end. After
+// an update, `main` resolves to UPDATED and the bootstrap starts the new
+// build in the same process, at the same address (the page reloads by itself).
+
+const fs = require('fs');
+const net = require('net');
+const nodeCrypto = require('crypto');
+
+const { VERSION } = require('./index');
+const host = require('./host');
+const held = require('./held');
+const state = require('./state');
+const { line: log } = require('./log');
+const { sleep } = require('./util');
+
+const UPDATED = 'updated';
+const WELCOME = 10 * 60 * 1000;      // how long the address without its key leads to the page
+const PREFERRED_PORT = 8790;         // easy to type in the browser; another when it's taken
+
+const USAGE = `node sibootx.js          open siboot X
+node sibootx.js refresh  refresh your apps
+node sibootx.js refresh BUNDLE-ID
+                         refresh one app
+node sibootx.js openjit APP [script]
+                         open APP with JIT
+                         (its bundle id)
+node sibootx.js update   update siboot X
+node sibootx.js log      print the log
+node sibootx.js --version`;
+
+/** A line for Node.js Lab's console; never fails. (`module.exports.write` takes it: tests read it there.) */
+function say(text = '') {
+  try { module.exports.write(text + '\n'); } catch (e) { /* no console */ }
+}
+
+/** What to set once, before the first start. */
+function checklist(app = host.appName()) {
+  return ['Before you start:', '',
+    '1. Developer Mode: On (Settings › Privacy & Security; not there? it shows once siboot X starts pairing)',
+    '2. LocalDevVPN: Connect, on Wi-Fi',
+    `3. Local Network: Allow (when ${app} asks)`,
+    `4. Keep ${app} open while siboot X works, or the Picture in Picture siboot X's page starts.`];
+}
+
+/** Where siboot X answers: "<port> <key>" in .sibootx/running, kept from one
+ *  run to the next (while the port is free), so a page left open finds the next run. */
+class Running {
+  constructor(port, key) { this.port = port; this.key = key; }
+  static load() {
+    const parts = state.readText('running').split(/\s+/).filter(Boolean);
+    if (parts.length !== 2 || !/^\d+$/.test(parts[0]) || !/^[0-9a-f]{32}$/.test(parts[1])) return null;
+    return new Running(parseInt(parts[0], 10), parts[1]);
+  }
+  save() { try { state.writePrivate(state.path('running'), `${this.port} ${this.key}`); } catch (e) { /* next time */ } }
+  url() { return `http://127.0.0.1:${this.port}/${this.key}/`; }
+  short() { return `http://127.0.0.1:${this.port}/`; }
+
+  /** The running siboot X's answer (JSON) to a GET, or to a POST of `body`; null when it doesn't answer. */
+  async ask(p, body = null, timeout = 8) {
+    const http = require('./http');
+    try {
+      const client = new http.Client({ timeout: timeout * 1000, fresh: true });
+      const r = body === null ? await client.get(this.url() + p)
+        : await client.request('POST', this.url() + p, { json: body, headers: { Origin: `http://127.0.0.1:${this.port}` } });
+      return r.status === 200 ? JSON.parse((await r.read()).toString('utf8')) : null;
+    } catch (e) { return null; }
+  }
+
+  /** Whether a siboot X answers here (one running already). */
+  async answers() {
+    const ping = await this.ask('api/ping', null, 4);
+    return !!(ping && ping.sibootx === true);
+  }
+}
+
+/** Whether nothing listens on 127.0.0.1:`p` (bound as the page's server binds). */
+function free(p) {
+  return new Promise(resolve => {
+    const s = net.createServer();
+    s.once('error', () => resolve(false));
+    s.listen(p, '127.0.0.1', () => s.close(() => resolve(true)));
+  });
+}
+
+/** A port nothing on the iPhone listens on: the last one while it's free, so a page left open finds siboot X again. */
+async function freePort(saved) {
+  for (const p of [saved, PREFERRED_PORT]) if (p && await free(p)) return p;
+  for (;;) {
+    const p = 49200 + nodeCrypto.randomBytes(2).readUInt16BE(0) % 12000;
+    if (p !== 62078 && await free(p)) return p;
+  }
+}
+
+function showPage(r) {
+  say(`Open siboot X in ${host.appName()}'s browser (🌐):`);
+  say('  ' + r.short());
+  say('or, any time:');
+  say('  ' + r.url());
+}
+
+/** `node sibootx.js …`: resolves to the exit status (a number, never used to end the process), or UPDATED. */
+async function main(argv = [], { restarted = false, kept = {} } = {}) {
+  fs.mkdirSync(state.home(), { recursive: true });
+  const command = argv.length ? argv[0] : null;
+  if (command === '--version' || command === '-V') { say('siboot X ' + VERSION); return 0; }
+  const known = { null: 1, update: 1, log: 1, refresh: 2, openjit: 3 };
+  if (['-h', '--help', 'help'].includes(command) || !(String(command) in known) || argv.length > known[String(command)]
+      || (command === 'openjit' && argv.length < 2)) {
+    say(USAGE);
+    return ['-h', '--help', 'help'].includes(command) ? 0 : 2;
+  }
+  if (command === 'log') {
+    say(state.readText('sibootx.log').trimEnd() || "siboot X hasn't run yet.");
+    return 0;
+  }
+  const running = Running.load();
+  const there = running && await running.answers() ? running : null;
+  if (command === 'refresh') {
+    const only = argv.length > 1 ? argv[1] : null;
+    return there ? refreshThere(there, only) : refresh(only);
+  }
+  if (command === 'openjit') return openJit(argv[1], argv.length > 2 ? argv[2] : null, there);
+  if (command === 'update') {
+    if (there) {
+      say('siboot X is running: update it from About › Check for updates.');
+      showPage(there);
+      return 0;
+    }
+    return update();
+  }
+  if (there && !restarted) {
+    say('siboot X is running already.');
+    showPage(there);
+    return 0;
+  }
+  return serve(running, restarted, kept);
+}
+
+const oneLine = t => String(t).split(/\s+/).filter(Boolean).join(' ');
+
+/** The answer of a task the command followed, in one plain line; whether it went well. */
+function ended(task, failing, asked = null) {
+  let error = task.error || '';
+  if (asked) say(`${failing}: ${asked} needs an answer on siboot X's page. Open siboot X and try there.`);
+  else if (error) {
+    error = oneLine(error);
+    say(`${failing}: ${error.slice(0, 1).toLowerCase()}${error.slice(1)}`);
+  } else say(oneLine(task.result || 'Done.'));
+  return !error && !asked;
+}
+
+/** A task of a siboot X without the page: its answer. A question it asks needs the page: answered with Cancel, and said. */
+async function followHere(app, failing) {
+  let asked = null;
+  for (;;) {
+    await sleep(300);
+    const snap = app.snapshot();
+    const q = snap.question;
+    if (q) {
+      asked = q.title || 'A question';
+      app.answer(q.id, null);
+    }
+    const task = snap.task;
+    if (task && !task.running) return ended(task, failing, asked) ? 0 : 1;
+  }
+}
+
+/** A task of the running siboot X: started there, its answer here; its page shows a question it asks. */
+async function followThere(r, request, failing) {
+  if (((await r.ask('api/ping')) || {}).busy) { say(`${failing}: siboot X is busy with something else.`); return 1; }
+  if (((await r.ask('api/action', request)) || {}).ok !== true) { say(`${failing}: siboot X didn't answer.`); return 1; }
+  let lost = 0, asked = false;
+  for (;;) {
+    await sleep(500);
+    const snap = await r.ask('api/state');
+    if (snap === null) {
+      lost += 1;
+      if (lost === 10) { say(`${failing}: siboot X stopped answering.`); return 1; }
+      continue;
+    }
+    lost = 0;
+    if (snap.question && !asked) { asked = true; showPage(r); }
+    const task = snap.task;
+    if (task && !task.running) return ended(task, failing) ? 0 : 1;
+  }
+}
+
+/** `refresh [bundle ID]` with no siboot X running: every app (or that one) refreshed, without the page. */
+async function refresh(only = null) {
+  const { App } = require('./app');
+  log(`siboot X ${VERSION} refreshing ${only || 'every app'}, without the page`);
+  held.start();
+  try {
+    const app = new App();
+    if (!app.spawnTask('apps', 'Refreshing', a => a.refresh(only))) { say("Can't refresh: siboot X is busy."); return 1; }
+    const code = await followHere(app, "Can't refresh");
+    await app.dropSession();
+    return code;
+  } finally { held.stop(); }
+}
+
+function refreshThere(r, only = null) {
+  return followThere(r, only ? { action: 'refresh', bundle_id: only } : { action: 'refresh' }, "Can't refresh");
+}
+
+/** `openjit APP [script]`: an app opened with JIT, through the running siboot X or here. Here, an app that is
+ *  served (an emulator's JIT requests) is served until it detaches or quits, before the command ends. */
+async function openJit(name, script, there) {
+  const appMod = require('./app');
+  const jit = require('./device/jit');
+  if (script !== null && !jit.SCRIPTS.includes(script)) { say(USAGE); return 2; }
+  const [bundleId, shown] = appMod.jitTarget(name);
+  const failing = `Can't open ${shown} with JIT`;
+  if (there) return followThere(there, { action: 'jit', bundle_id: bundleId, name: shown, script: script || '' }, failing);
+  held.start();
+  try {
+    const app = new appMod.App();
+    if (!app.spawnTask('jit', 'JIT for ' + shown, a => a.enableJit(bundleId, shown, script))) { say(`${failing}: siboot X is busy.`); return 1; }
+    const code = await followHere(app, failing);
+    await Promise.allSettled(jit.servingNow());
+    await app.dropSession();
+    return code;
+  } finally { held.stop(); }
+}
+
+async function update() {
+  const updater = require('./update');
+  let version;
+  try { version = await updater.run(step => say(step)); } catch (e) { say('! ' + e.message); return 1; }
+  if (version === null) say(`siboot X ${VERSION} is the newest.`);
+  else {
+    say(`✓ Updated to ${version}.`);
+    say(`Run app.js in ${host.appName()} to open it.`);
+  }
+  return 0;
+}
+
+/** `refresh` typed in siboot X's console: the page's refresh, its answer said here at its end. */
+function refreshTyped(app, running, parts) {
+  const args = parts[0] === 'sibootx' ? parts.slice(2) : parts.slice(1);
+  const only = args.length ? args[0] : null;
+  if (!app.spawnTask('apps', 'Refreshing', x => x.refresh(only))) { say("Can't refresh: " + require('./app').BUSY); return; }
+  (async () => {
+    for (;;) {
+      await sleep(500);
+      const snap = app.snapshot();
+      if (snap.question) showPage(running);
+      if (snap.task && !snap.task.running) { ended(snap.task, "Can't refresh"); return; }
+    }
+  })();
+}
+
+/** The console's lines, when Node.js Lab gives Node one (kept across builds: a reader of the build before would
+ *  take a line meant for this one). */
+function typedLines(kept) {
+  if (kept.lines) return kept.lines;
+  const listeners = new Set();
+  kept.lines = { listeners, stop: () => {} };
+  const input = process.stdin;
+  if (!input || process.env.SIBOOTX_NO_STDIN) return kept.lines;
+  try {
+    const readline = require('readline');
+    const rl = readline.createInterface({ input, terminal: false });
+    rl.on('line', l => { for (const f of listeners) f(l); });
+    rl.on('error', () => {});
+    kept.lines.stop = () => { try { rl.close(); input.pause(); if (input.unref) input.unref(); } catch (e) { /* gone */ } };
+  } catch (e) { /* no console input */ }
+  return kept.lines;
+}
+
+/** siboot X: serves its page until it's quit (Settings › Quit siboot X, or quit typed in the console) or updated
+ *  (then main() resolves to UPDATED). */
+async function serve(saved, restarted, kept) {
+  const appMod = require('./app');
+  const web = require('./web');
+  if (!restarted) {
+    say('siboot X ' + VERSION);
+    say('by iamgasgass');
+    say();
+    if (!fs.existsSync(state.path('welcomed'))) {
+      for (const l of checklist()) say(l);
+      say();
+      try { state.writePrivate(state.path('welcomed'), ''); } catch (e) { /* said again next time */ }
+    }
+  }
+  const port = await freePort(saved ? saved.port : null);
+  const running = new Running(port, saved ? saved.key : nodeCrypto.randomBytes(16).toString('hex'));
+  held.start();
+  const app = new appMod.App();
+  let finish;
+  const finished = new Promise(r => { finish = r; });
+  app.onUpdated = () => finish(UPDATED);
+  const server = new web.Web(app, port, running.key, () => finish('quit'));
+  server.welcomeUntil = Date.now() + WELCOME;
+  try { await server.start(); } catch (e) {
+    say(`siboot X can't serve its page on port ${port}: ${e.message}`);
+    held.stop();
+    return 1;
+  }
+  running.save();
+  server.watch();
+  log(`siboot X ${VERSION} ${restarted ? 'started again' : 'starting'} on port ${port}`);
+  if (!restarted) {
+    showPage(running);
+    say();
+    say(`▶ siboot X runs while ${host.appName()} runs this. quit closes it, log prints its log, refresh refreshes your apps.`);
+  }
+  app.refreshCatalog();
+
+  const lines = typedLines(kept);
+  const onLine = raw => {
+    const word = raw.trim();
+    if (!word) return;          // an empty line does nothing
+    const parts = word.split(/\s+/);
+    if (['q', 'quit', 'exit'].includes(word)) finish('quit');
+    else if (word === 'log' || word === 'sibootx log') say(state.readText('sibootx.log').trimEnd());
+    else if (parts[0] === 'refresh' || (parts[0] === 'sibootx' && parts[1] === 'refresh')) refreshTyped(app, running, parts);
+    else say('siboot X runs here: quit closes it, log prints its log, refresh refreshes your apps.');
+  };
+  lines.listeners.add(onLine);
+  const event = await finished;
+  lines.listeners.delete(onLine);
+  server.stop();
+  await app.dropSession();
+  held.stop();
+  if (event === UPDATED) {
+    say('✓ siboot X updated; starting it.');
+    return UPDATED;
+  }
+  lines.stop();
+  log('quit');
+  say(`siboot X closed. Run app.js in ${host.appName()} to open it again.`);
+  return 0;
+}
+
+module.exports = { write: t => process.stdout.write(t), UPDATED, WELCOME, PREFERRED_PORT, USAGE, say, checklist, Running, free, freePort, main, ended, followHere,
+  followThere, refresh, refreshThere, openJit, update, serve };

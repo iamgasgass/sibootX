@@ -1,0 +1,822 @@
+'use strict';
+// siboot X while it runs (ashell/tests/test_siboot.py: Page, Run, Tools,
+// Settings, Housekeeping, Commands, Switching, AppIdLabels,
+// MainProfileRefused), with the iPhone, Apple and the downloads stood in for.
+const h = require('./helpers');
+const { describe, test, beforeEach, afterEach } = require('node:test');
+const assert = require('node:assert');
+const fs = require('fs');
+const path = require('path');
+const nodeHttp = require('http');
+const nodeCrypto = require('crypto');
+const { spawnSync } = require('child_process');
+
+process.env.SIBOOTX_NO_STDIN = '1';
+const appMod = require('../src/app');
+const web = require('../src/web');
+const main = require('../src/main');
+const catalog = require('../src/catalog');
+const install = require('../src/install');
+const handoff = require('../src/handoff');
+const state = require('../src/state');
+const services = require('../src/device/services');
+const sessionMod = require('../src/device/session');
+const flow = require('../src/pairing/flow');
+const portal = require('../src/apple/portal');
+const anisette = require('../src/apple/anisette');
+const plist = require('../src/plist');
+const p12 = require('../src/sign/p12');
+const sw = require('../src/switch');
+const logMod = require('../src/log');
+const { sleep } = require('../src/util');
+
+const { App, Failure, Cancelled } = appMod;
+
+/** Patches for one test, put back after it. */
+function patcher() {
+  const saved = [];
+  const patch = (owner, name, value) => { saved.push([owner, name, Object.getOwnPropertyDescriptor(owner, name)]); owner[name] = value; };
+  patch.restore = () => {
+    for (const [owner, name, d] of saved.reverse()) {
+      if (d) Object.defineProperty(owner, name, d); else delete owner[name];
+    }
+    saved.length = 0;
+  };
+  return patch;
+}
+
+async function until(siboot, cond, what, ms = 10000) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    const s = siboot.snapshot();
+    if (cond(s)) return s;
+    await sleep(20);
+  }
+  throw new Error('timed out: ' + what);
+}
+
+/** A tool task to its end: its card. */
+async function task(siboot, tool, job) {
+  for (let i = 0; i < 100 && !siboot.spawnTask(tool, 't', job); i++) await sleep(20);
+  return (await until(siboot, s => s.task && !s.task.running, "the task's end")).task;
+}
+
+function request(port, method, p, body = null, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const r = nodeHttp.request({ host: '127.0.0.1', port, path: p, method, headers }, res => {
+      const parts = [];
+      res.on('data', d => parts.push(d));
+      res.on('end', () => resolve([res.statusCode, res.headers, Buffer.concat(parts)]));
+    });
+    r.on('error', reject);
+    if (body) r.write(body);
+    r.end();
+  });
+}
+
+const freePort = () => new Promise(resolve => {
+  const s = require('net').createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => resolve(p)); });
+});
+
+const fakeSession = { udid: '00008140-TEST', properties: {}, close() {} };
+
+// ---------------------------------------------------------------- the page
+
+describe('Page', () => {
+  let siboot, server, port, key;
+  const quits = [];
+  const action = async r => JSON.parse((await request(port, 'POST', `/${key}/api/action`, JSON.stringify(r),
+    { 'Content-Type': 'application/json', Origin: `http://127.0.0.1:${port}` }))[2]);
+
+  beforeEach(async () => {
+    process.env.SIBOOTX_DEVICE = '127.0.0.1:1';      // no iPhone, no network
+    siboot = new App();
+    key = nodeCrypto.randomBytes(16).toString('hex');
+    port = await freePort();
+    server = new web.Web(siboot, port, key, () => quits.push(1));
+    await server.start();
+  });
+  afterEach(async () => {
+    server.stop();
+    await siboot.running;
+    delete process.env.SIBOOTX_DEVICE;
+  });
+
+  test('the key, the host and the origin', async () => {
+    const [status, headers, page] = await request(port, 'GET', `/${key}/`);
+    assert.strictEqual(status, 200);
+    assert.ok(page.includes('sibootx'));
+    assert.ok(headers['content-security-policy'].includes("frame-ancestors 'none'"));
+    assert.strictEqual((await request(port, 'GET', `/${key}`))[0], 301);
+    assert.strictEqual((await request(port, 'GET', `/${'0'.repeat(32)}/`))[0], 404);
+    assert.strictEqual((await request(port, 'GET', `/${key}/`, null, { Host: `evil.example:${port}` }))[0], 403);
+    assert.strictEqual((await request(port, 'POST', `/${key}/api/action`, '{"action":"check"}',
+      { 'Content-Type': 'application/json', Origin: 'https://evil.example' }))[0], 403);
+    assert.strictEqual((await request(port, 'POST', `/${key}/api/action`, '{"action":"check"}', { 'Content-Type': 'text/plain' }))[0], 404);
+    assert.deepStrictEqual((await request(port, 'GET', `/${key}/assets/SibootLogo.png`))[2].subarray(0, 4), Buffer.from('\x89PNG', 'latin1'));
+    assert.strictEqual((await request(port, 'GET', `/${key}/assets/../web.js`))[0], 404);
+    const ping = JSON.parse((await request(port, 'GET', `/${key}/api/ping`))[2]);
+    assert.ok(ping.sibootx === true && ping.boot === appMod.bootId());
+  });
+
+  test('the address without its key leads to the page only while it waits for its first visit', async () => {
+    assert.strictEqual((await request(port, 'GET', '/'))[0], 200, 'no welcome: nothing said');
+    assert.ok(!(await request(port, 'GET', '/'))[2].includes(key));
+    server.welcomeUntil = Date.now() + 60000;
+    const [status, headers] = await request(port, 'GET', '/');
+    assert.deepStrictEqual([status, headers.location], [302, `/${key}/`]);
+    assert.strictEqual((await request(port, 'GET', '/', null, { Host: `evil.example:${port}` }))[0], 403);
+    await request(port, 'GET', `/${key}/api/state`);
+    assert.strictEqual((await request(port, 'GET', '/'))[0], 200, 'found: closed');
+  });
+
+  test('the state never carries a password', async () => {
+    const s = JSON.parse((await request(port, 'GET', `/${key}/api/state`))[2]);
+    for (const k of ['device', 'account', 'choice', 'builds', 'run', 'installed', 'downloads', 'anisette_servers', 'open', 'keep_awake']) {
+      assert.ok(k in s, k);
+    }
+    assert.deepStrictEqual(s.builds.map(b => b.key), catalog.ALL);
+    assert.strictEqual(s.run.steps.length, 8);
+    assert.strictEqual(s.app_name, 'Node.js Lab');
+  });
+
+  test('the page sets text, never markup, and uses all its art', () => {
+    const page = fs.readFileSync(path.join(__dirname, '..', 'src', 'web.html'), 'utf8');
+    for (const risky of ['innerHTML', 'outerHTML', 'insertAdjacentHTML', 'document.write', 'eval(', 'new Function']) {
+      assert.ok(!page.includes(risky), risky);
+    }
+    for (const name of web.ART) assert.ok(page.includes(name), name + ' is unused');
+    assert.ok(!/a-Shell's browser|Type sibootx/.test(page), 'nothing of a-Shell left');
+  });
+
+  test('actions', async () => {
+    assert.strictEqual((await action({ action: 'nope' })).ok, false);
+    assert.deepStrictEqual(await action({ action: 'open_url', url: 'file:///etc/passwd' }), { ok: false, message: "siboot X doesn't open that link." });
+    assert.deepStrictEqual(await action({ action: 'open_url', url: 'sidestore://x' }), { ok: true, url: 'sidestore://x' });
+    assert.deepStrictEqual(await action({ action: 'choose', build: 'sidestore', channel: 'nightly' }), { ok: true });
+    assert.strictEqual(siboot.snapshot().choice.channel, 'nightly');
+    assert.deepStrictEqual(await action({ action: 'choose', build: 'altstore', channel: 'nightly' }), { ok: true });
+    assert.deepStrictEqual(siboot.snapshot().choice, { build: 'altstore', channel: 'stable', version: null });
+    // The install waits at its start, so the second finds siboot X busy.
+    let go;
+    const gate = new Promise(r => { go = r; });
+    const first = App.prototype.installRun;
+    siboot.installRun = async function (c, custom) { await gate; return first.call(this, c, custom); };
+    assert.ok((await action({ action: 'install' })).ok);
+    assert.deepStrictEqual(await action({ action: 'install' }), { ok: false, message: appMod.BUSY });
+    await action({ action: 'cancel' });
+    assert.strictEqual(siboot.snapshot().run.error, 'Install cancelled.');
+    go();
+    await siboot.running;
+    assert.ok(!siboot.busy());
+    assert.strictEqual(siboot.snapshot().run.error, 'Install cancelled.', 'the cancelled run ends without a word');
+    assert.strictEqual((await action({ action: 'save_file', name: '../evil.sh', data: 'AAAA' })).ok, false);
+    const saved = await action({ action: 'save_file', name: 'rp_pairing_file.plist', data: Buffer.from('<plist/>').toString('base64') });
+    assert.ok(saved.ok);
+    assert.strictEqual(fs.readFileSync(path.join(state.exports(), 'rp_pairing_file.plist'), 'utf8'), '<plist/>');
+    const link = (await action({ action: 'sidestore_certificate' })).url;
+    assert.ok(link.startsWith('sidestore://certificate?callback_template=http%3A%2F%2F127.0.0.1%3A'));
+    assert.ok(link.includes('%24%28BASE64_CERT%29'));
+    assert.deepStrictEqual(await action({ action: 'quit' }), { ok: true });
+    await sleep(400);
+    assert.strictEqual(quits.length, 1);
+  });
+
+  test('an IPA from Files', async () => {
+    const url = `/${key}/api/upload`;
+    const o = { Origin: `http://127.0.0.1:${port}`, 'Content-Type': 'application/octet-stream' };
+    assert.deepStrictEqual(JSON.parse((await request(port, 'POST', url, 'not a zip at all', o))[2]), { ok: false, message: "That file isn't an IPA." });
+    const r = JSON.parse((await request(port, 'POST', url, await h.ipaBytes('com.SideStore.SideStore'), o))[2]);
+    assert.ok(r.ok, JSON.stringify(r));
+    assert.deepStrictEqual([r.custom.bundle_id, r.custom.recognized], ['com.SideStore.SideStore', 'sidestore']);
+    assert.strictEqual(siboot.snapshot().choice.build, 'custom');
+  });
+
+  test("SideStore's answer is read, and its link answers with a page", async () => {
+    const data = Buffer.from(Array.from({ length: 300 }, (_, i) => i * 7 % 256));
+    const b64 = data.toString('base64');
+    const encoded = b64.replace(/\+/g, '%2B').replace(/\//g, '%2F').replace(/=/g, '%3D');
+    assert.deepStrictEqual(web.certificateLink(`data=${encoded}&password=A1&B2`), [data, 'A1&B2']);
+    assert.deepStrictEqual(web.certificateLink('data=' + b64), [data, '']);
+    assert.strictEqual(web.certificateLink('password=x'), null);
+    assert.strictEqual(web.certificateLink('data=%%%'), null);
+    assert.deepStrictEqual(web.percentDecode('a%2Bb%zz%4'), Buffer.from('a+b%zz%4'));
+    const [status, , page] = await request(port, 'GET', `/${key}/certificate?data=nothing`);
+    assert.strictEqual(status, 200);
+    assert.ok(page.includes('Go back to Node.js Lab'));
+    const s = await until(siboot, x => x.task, 'the note');
+    assert.strictEqual(s.task.error, "SideStore's answer carried no certificate siboot X can read.");
+  });
+
+  test('a switch file over its own route', async () => {
+    const o = { 'Content-Type': 'application/json', Origin: `http://127.0.0.1:${port}` };
+    const [status, , data] = await request(port, 'POST', `/${key}/api/switch`, JSON.stringify({ text: 'x'.repeat(2 << 20), password: 'p' }), o);
+    assert.deepStrictEqual([status, JSON.parse(data).ok], [200, false]);
+    assert.ok(JSON.parse(data).message.includes("isn't a switch file"), JSON.parse(data).message);
+    assert.strictEqual((await request(port, 'POST', `/${key}/api/switch`, '{}', { ...o, Origin: 'http://evil.example' }))[0], 403);
+  });
+
+  test('an app siboot X opens goes through the page', async () => {
+    const opened = siboot.openApp('livecontainer://x', 'Open LiveContainer');
+    const s = await until(siboot, x => x.open, 'the open');
+    assert.deepStrictEqual([s.open.url, s.open.title], ['livecontainer://x', 'Open LiveContainer']);
+    await request(port, 'POST', `/${key}/api/hidden`, '', { Origin: `http://127.0.0.1:${port}` });
+    assert.strictEqual(await opened, true, 'the page went hidden: the app opened');
+    assert.strictEqual(siboot.snapshot().open, null);
+    const refused = siboot.openApp('livecontainer://y');
+    const t = await until(siboot, x => x.open && x.open.url === 'livecontainer://y', 'the second open');
+    assert.deepStrictEqual(await action({ action: 'opened', id: t.open.id, value: false }), { ok: true });
+    assert.strictEqual(await refused, false, 'closed on the page');
+  });
+});
+
+// ---------------------------------------------------------------- the install run
+
+describe('Run', () => {
+  const patch = patcher();
+  let rec, ipa, signed, handed;
+  beforeEach(async () => {
+    rec = h.record();
+    ipa = path.join(h.scratch('dl'), 'SideStore.ipa');
+    fs.writeFileSync(ipa, await h.ipaBytes('com.SideStore.SideStore'));
+    patch(sessionMod, 'route', async () => null);
+    patch(flow, 'loadRecord', () => rec);
+    patch(App.prototype, 'device', async () => fakeSession);
+    patch(App.prototype, 'apple', async () => [null, null]);
+    patch(App.prototype, 'team', async () => new portal.Team('TEAM123456', 'Test', '', true));
+    patch(App.prototype, 'signInHandoff', async () => null);
+    patch(catalog, 'latest', async () => new catalog.Release('0.6.2', 'https://x', 'v0.6.2'));
+    patch(catalog, 'download', async () => ipa);
+    const cert = new portal.DevCert(Buffer.from('der'), null, 'SERIAL', 'MID');
+    patch(install, 'shared', async () => new install.Shared(cert, []));
+    signed = [];
+    patch(install, 'sign', async (ctx, sh, p, build) => {
+      signed.push([p, build]);
+      return new install.Prepared({ ipa: p, source: p, bundleId: 'com.SideStore.SideStore.TEAM123456', originalId: 'com.SideStore.SideStore',
+        name: 'SideStore', version: '0.6.2', build: catalog.SIDESTORE, expires: 1900000000, certSerial: 'SERIAL', info: {},
+        executable: 'Payload/A.app/A', sidestoreExecutable: null });
+    });
+    patch(install, 'install', async (session, prepared, status) => status('Uploading', 50));
+    handed = [];
+    patch(handoff, 'handOver', async (...a) => { handed.push(a.slice(1, 3)); return new handoff.Handed(); });
+    install.save([]);
+  });
+  afterEach(() => patch.restore());
+
+  test('SideStore through eight steps', async () => {
+    const siboot = new App();
+    siboot.chooseBuild(catalog.SIDESTORE, catalog.STABLE);
+    siboot.startInstall();
+    await siboot.running;
+    const run = siboot.snapshot().run;
+    assert.strictEqual(run.error, '');
+    assert.deepStrictEqual(run.steps.map(s => s.state), Array(8).fill('done'));
+    assert.deepStrictEqual(run.done, { title: 'SideStore is installed', notes: [], trust: true, open: 'sidestore://', lc_certificate: null });
+    assert.deepStrictEqual(signed, [[ipa, catalog.SIDESTORE]]);
+    assert.deepStrictEqual(handed, [[catalog.SIDESTORE, 'com.SideStore.SideStore.TEAM123456']]);
+    assert.deepStrictEqual(install.installed().map(e => [e.bundle_id, e.build, e.ipa, e.cert_serial]),
+      [['com.SideStore.SideStore.TEAM123456', 'sidestore', ipa, 'SERIAL']]);
+    assert.ok(!siboot.busy());
+    assert.ok(!fs.existsSync(state.path('task-running')));
+  });
+
+  test('where GitHub is blocked the IPA comes first', async () => {
+    const routes = [sessionMod.NO_VPN, null];
+    patch(sessionMod, 'route', async () => routes.shift());
+    const siboot = new App();
+    siboot.chooseBuild(catalog.SIDESTORE, catalog.STABLE);
+    siboot.startInstall();
+    const s = await until(siboot, x => x.question, 'Connect LocalDevVPN');
+    assert.deepStrictEqual([s.question.kind, s.question.title], ['guide', 'Connect LocalDevVPN']);
+    const steps = Object.fromEntries(s.run.steps.map(x => [x.key, x.state]));
+    assert.deepStrictEqual([steps.network, steps.download], ['waiting', 'done']);
+    siboot.answer(s.question.id, true);
+    await siboot.running;
+    assert.strictEqual(siboot.snapshot().run.error, '');
+  });
+
+  test('a download that breaks before LocalDevVPN is tried again', async () => {
+    const routes = [sessionMod.NO_VPN, null];
+    patch(sessionMod, 'route', async () => routes.shift());
+    const tries = [];
+    patch(catalog, 'download', async (build, channel, release, dest) => {
+      tries.push(dest);
+      if (tries.length === 1) throw new catalog.CatalogError('The download broke off: reset');
+      return ipa;
+    });
+    const siboot = new App();
+    siboot.chooseBuild(catalog.SIDESTORE, catalog.STABLE);
+    siboot.startInstall();
+    const s = await until(siboot, x => x.question, 'Connect LocalDevVPN');
+    assert.strictEqual(s.run.steps.find(x => x.key === 'download').state, 'pending');
+    siboot.answer(s.question.id, true);
+    await siboot.running;
+    assert.deepStrictEqual([siboot.snapshot().run.error, tries.length], ['', 2]);
+  });
+
+  test('a custom IPA asks for an App ID and is kept by its name', async () => {
+    const siboot = new App();
+    const d = catalog.downloadsDir();
+    fs.mkdirSync(d, { recursive: true });
+    const custom = path.join(d, 'Custom.ipa');
+    fs.writeFileSync(custom, await h.ipaBytes('com.example.mine'));
+    siboot.setCustom(custom);
+    patch(install, 'sign', async (ctx, sh, p) => new install.Prepared({ ipa: p, source: p, bundleId: 'com.example.mine.TEAM123456',
+      originalId: 'com.example.mine', name: 'A', version: '1.0', build: null, expires: 0, certSerial: 'SERIAL', info: {}, executable: '' }));
+    siboot.startInstall();
+    const q = (await until(siboot, x => x.question, 'the App ID question')).question;
+    assert.deepStrictEqual([q.kind, q.title, q.button], ['confirm', 'Use an App ID?', 'Install']);
+    assert.ok(q.message.includes('uses 1 of your 10 App IDs left this week'), q.message);
+    siboot.answer(q.id, true);
+    await siboot.running;
+    const run = siboot.snapshot().run;
+    assert.deepStrictEqual([run.error, run.done.title, run.done.open], ['', 'A is installed', null]);
+    const kept = path.join(d, 'Custom (com.example.mine).ipa');
+    assert.ok(fs.existsSync(kept) && !fs.existsSync(custom));
+    assert.strictEqual(install.installed()[0].ipa, kept);
+    assert.strictEqual(siboot.snapshot().custom.path, kept);
+    assert.ok(siboot.snapshot().downloads.some(x => x.name === 'A'));
+    assert.deepStrictEqual(handed, []);
+  });
+
+  test('cancel while a popup waits', async () => {
+    patch(App.prototype, 'apple', async function () {
+      await this.ask('signin', 'Sign in');
+      throw new Cancelled('Sign-in cancelled.');
+    });
+    const siboot = new App();
+    siboot.chooseBuild(catalog.SIDESTORE, catalog.STABLE);
+    siboot.startInstall();
+    await until(siboot, x => x.question, 'the sign-in popup');
+    siboot.cancelInstall();
+    let run = siboot.snapshot().run;
+    assert.deepStrictEqual([run.running, run.error], [false, 'Install cancelled.']);
+    assert.strictEqual(run.steps.find(s => s.key === 'signin').state, 'pending');
+    await siboot.running;
+    assert.ok(!siboot.busy());
+    run = siboot.snapshot().run;
+    assert.strictEqual(run.error, 'Install cancelled.');
+    assert.deepStrictEqual(signed, []);
+  });
+
+  test('a failure says its step and guide', async () => {
+    patch(install, 'shared', async () => { throw new install.InstallError('Your Apple ID has used all 10 App IDs'); });
+    const siboot = new App();
+    siboot.chooseBuild(catalog.SIDESTORE, catalog.STABLE);
+    siboot.startInstall();
+    await siboot.running;
+    const run = siboot.snapshot().run;
+    assert.strictEqual(run.steps.find(s => s.key === 'sign').state, 'failed');
+    assert.strictEqual(run.guide.title, 'Out of App IDs');
+  });
+
+  test('steps and guides', () => {
+    const steps = appMod.stepsFor(catalog.SIDESTORE);
+    assert.deepStrictEqual([steps.length, steps[4].title, steps[6].title], [8, 'Download SideStore', 'Install SideStore']);
+    assert.strictEqual(appMod.stepsFor(catalog.CUSTOM)[4].title, 'Use your imported IPA');
+    assert.strictEqual(appMod.stepsFor(catalog.LIVECONTAINER)[4].title, 'Download SS + LiveContainer');
+    assert.strictEqual(appMod.signFailure(new Error('Your Apple ID has used all 10 App IDs')).guide.title, 'Out of App IDs');
+    assert.ok(appMod.signFailure(new Error('Apple refused: developer error 2160')).guide);
+    assert.strictEqual(appMod.signFailure(new Error('something else')).guide, null);
+    assert.strictEqual(appMod.livecontainerCertificateUrl(Buffer.from([0xfb, 0xff]), 'a b'),
+      'livecontainer://certificate?cert=%2B%2F8%3D&password=a%20b');
+  });
+
+  test('an error siboot X did not expect is said and logged with its stack', () => {
+    assert.strictEqual(appMod.words(new install.InstallError('refused')), 'refused');
+    assert.strictEqual(appMod.words(Object.assign(new Error('ENOENT: no such file'), { code: 'ENOENT' })), 'ENOENT: no such file');
+    assert.ok(appMod.words(new TypeError('x is undefined')).startsWith('siboot X failed: TypeError: x is undefined'));
+  });
+});
+
+// ---------------------------------------------------------------- the tools
+
+const ident = h.selfSigned();
+
+describe('Tools', { skip: !ident && 'openssl is needed for a certificate' }, () => {
+  const patch = patcher();
+  let cert, fake, profiles, signedIpas, options, onDevice;
+  beforeEach(() => {
+    cert = new portal.DevCert(ident.leaf, ident.key, 'SERIAL', 'MID');
+    fake = {
+      appIds: async () => [new portal.AppId('A1', 'com.example.quick.TEAM123456', 'Quick', {}, 0)],
+      teams: async () => [new portal.Team('TEAM123456', 'Test', '', true)],
+      profile: async (team, app) => Buffer.concat([Buffer.from('cms-head'), plist.dumps({ Entitlements: {
+        'application-identifier': `${team}.${app.identifier}`, 'get-task-allow': true }, ExpirationDate: new Date(Date.UTC(2030, 0, 2, 3, 4, 5)),
+      DeveloperCertificates: [cert.der] }, { binary: false }), Buffer.from('cms-tail')]),
+    };
+    patch(App.prototype, 'device', async () => fakeSession);
+    patch(App.prototype, 'apple', async () => [null, null]);
+    patch(App.prototype, 'portal', () => fake);
+    patch(App.prototype, 'team', async () => new portal.Team('TEAM123456', 'Test', '', true));
+    patch(install, 'shared', async ctx => new install.Shared(cert, await ctx.portal.appIds('TEAM123456')));
+    onDevice = ['com.example.quick.TEAM123456', 'com.example.slow.TEAM123456'];
+    patch(services, 'installedApps', async () => onDevice.map(b => ({ CFBundleIdentifier: b,
+      CFBundleDisplayName: b.split('.')[2][0].toUpperCase() + b.split('.')[2].slice(1), ProfileValidated: true,
+      SignerIdentity: 'Apple Development: Test', Entitlements: { 'application-identifier': 'TEAM123456.' + b, 'get-task-allow': true } }))
+      .concat([{ CFBundleIdentifier: 'com.apple.store', ProfileValidated: false }]));
+    profiles = [];
+    patch(services, 'installProfile', async (s, profile) => { profiles.push(profile); });
+    patch(services, 'profiles', async () => [await fake.profile('TEAM123456', new portal.AppId('A1', 'com.example.quick.TEAM123456', 'Q', {}, 0))]);
+    signedIpas = []; options = [];
+    patch(install, 'sign', async (ctx, sh, p, build, rec, opts) => {
+      options.push(opts ? opts.json() : null);
+      signedIpas.push(p);
+      return new install.Prepared({ ipa: p, source: p, bundleId: 'com.example.slow.TEAM123456', originalId: 'com.example.slow', name: 'Slow',
+        version: '1', build: null, expires: 1900000000, certSerial: 'SERIAL', info: {}, executable: '' });
+    });
+    patch(install, 'install', async () => {});
+    const ipa = path.join(h.scratch('kept'), 'slow.ipa');
+    fs.writeFileSync(ipa, 'PK');
+    const entry = (b, serial, p = '') => new install.Installed({ bundle_id: b, original_id: b.split('.').slice(0, -1).join('.'),
+      name: b.split('.')[2][0].toUpperCase() + b.split('.')[2].slice(1), ipa: p, team: 'TEAM123456', cert_serial: serial });
+    install.save([entry('com.example.quick.TEAM123456', 'SERIAL'), entry('com.example.slow.TEAM123456', 'OLD', ipa),
+      entry('com.example.gone.TEAM123456', 'SERIAL')]);
+    try { fs.unlinkSync(state.path('running')); } catch (e) { /* none */ }
+  });
+  afterEach(() => patch.restore());
+
+  test('refresh all', async () => {
+    const siboot = new App();
+    const t = await task(siboot, 'apps', a => a.refresh());
+    assert.deepStrictEqual([t.error, t.result], ['', 'Refreshed Quick, Slow.']);
+    assert.strictEqual(profiles.length, 1, 'the quick refresh: a new profile, nothing signed');
+    assert.strictEqual(signedIpas.length, 1, 'the other one signed again from its IPA');
+    const kept = Object.fromEntries(install.installed().map(e => [e.bundle_id, e]));
+    assert.ok(!('com.example.gone.TEAM123456' in kept), 'an app gone from the iPhone is forgotten');
+    assert.strictEqual(kept['com.example.quick.TEAM123456'].expires, 1893553445);
+    assert.strictEqual(kept['com.example.slow.TEAM123456'].cert_serial, 'SERIAL');
+    const apps = Object.fromEntries(siboot.snapshot().apps.map(a => [a.bundle_id, a]));
+    assert.deepStrictEqual(Object.keys(apps).sort(), ['com.example.quick.TEAM123456', 'com.example.slow.TEAM123456']);
+    assert.strictEqual(apps['com.example.quick.TEAM123456'].expires, 1893553445);
+    assert.ok(apps['com.example.quick.TEAM123456'].by_siboot);
+  });
+
+  const catalogWith = versions => [{ key: 'com.example.slow', bundle_id: 'com.example.slow', name: 'Slow', icon: '',
+    versions: versions.map(v => ({ source: 'S', source_url: 'https://s', channel: '', date: '', size: 0, sha256: '', min_os: '',
+      notes: '', warning: '', ...v })) }];
+
+  test('updates follow the source and track and go over the app', async () => {
+    const kept = install.installed();
+    const slow = kept.find(e => e.bundle_id === 'com.example.slow.TEAM123456');
+    Object.assign(slow, { version: '1.0', origin: 'https://s', channel: 'beta', options: new install.Options(true) });
+    install.save(kept);
+    const siboot = new App();
+    siboot.i.catalog = catalogWith([{ version: '1.1', url: 'https://s/1.1.ipa' }, { version: '2.0b', url: 'https://s/2.0b.ipa', channel: 'beta' }]);
+    assert.deepStrictEqual(siboot.snapshot().updates.map(x => [x.bundle_id, x.from, x.version, x.channel]),
+      [['com.example.slow.TEAM123456', '1.0', '2.0b', 'beta']], 'its own track');
+    assert.deepStrictEqual(siboot.snapshot().tracks['com.example.slow.TEAM123456'], ['', 'beta']);
+    const fetched = [];
+    patch(catalog, 'fetch', async (url, dest) => {
+      fetched.push(url);
+      await h.makeIpa(dest, [['Payload/S.app/Info.plist', h.info('com.example.slow', 'S'), 0o644]]);
+      return [10, nodeCrypto.createHash('sha256').update(fs.readFileSync(dest)).digest('hex')];
+    });
+    let t = await task(siboot, 'apps', a => a.updateApp('com.example.slow.TEAM123456'));
+    assert.deepStrictEqual([t.error, t.result], ['', 'Slow is updated to 2.0b.']);
+    assert.deepStrictEqual(fetched, ['https://s/2.0b.ipa']);
+    assert.strictEqual(options[options.length - 1].remove_extensions, true, 'its options');
+    assert.strictEqual(options[options.length - 1].app_id, 'com.example.slow.TEAM123456', 'over itself');
+    const e = install.installed().find(x => x.bundle_id === 'com.example.slow.TEAM123456');
+    assert.deepStrictEqual([e.version, e.source_url], ['1', 'https://s/2.0b.ipa']);
+    assert.ok(e.ipa.endsWith('Custom (com.example.slow).ipa') && fs.existsSync(e.ipa));
+    // Back to stable: what the stable track offers is the update now.
+    siboot.setChannel('com.example.slow.TEAM123456', '');
+    assert.deepStrictEqual(siboot.snapshot().updates.map(x => x.version), ['1.1']);
+    assert.throws(() => siboot.setChannel('com.example.slow.TEAM123456', 'nightly'), Failure);
+    t = await task(siboot, 'apps', a => a.updateAll());
+    assert.strictEqual(t.result, '1 app updated.');
+    assert.strictEqual(fetched[fetched.length - 1], 'https://s/1.1.ipa');
+  });
+
+  test('an app from before sources were kept takes only a newer stable', () => {
+    const kept = install.installed();
+    kept.find(e => e.bundle_id === 'com.example.slow.TEAM123456').version = '3.0';
+    install.save(kept);
+    const siboot = new App();
+    siboot.i.catalog = catalogWith([{ version: '2.0', url: 'https://s/2.ipa' }]);
+    assert.deepStrictEqual(siboot.snapshot().updates, []);
+    siboot.i.catalog = catalogWith([{ version: '3.1', url: 'https://s/3.1.ipa' }]);
+    assert.deepStrictEqual(siboot.snapshot().updates.map(x => x.version), ['3.1']);
+  });
+
+  test("an app's options and sign again", async () => {
+    const siboot = new App();
+    assert.ok(siboot.setAppOptions('com.example.slow.TEAM123456', false, null));
+    let t = await task(siboot, 'apps', a => a.signAgain('com.example.slow.TEAM123456'));
+    assert.deepStrictEqual([t.error, t.result], ['', 'Slow is signed again.']);
+    assert.strictEqual(options[options.length - 1].increased_memory, false);
+    assert.strictEqual(options[options.length - 1].app_id, 'com.example.slow.TEAM123456', 'over itself');
+    const kept = Object.fromEntries(install.installed().map(e => [e.bundle_id, e]));
+    assert.strictEqual(kept['com.example.slow.TEAM123456'].options.increasedMemory, false);
+    assert.strictEqual(kept['com.example.slow.TEAM123456'].expires, 1900000000);
+    assert.ok(!siboot.setAppOptions('com.example.quick.TEAM123456', null, ''));
+    t = await task(siboot, 'apps', a => a.signAgain('com.example.quick.TEAM123456'));
+    assert.ok(t.error.includes("no longer has this app's IPA"));
+    assert.throws(() => siboot.setAppOptions('com.example.quick.TEAM123456', null, '0'.repeat(24) + '.png'), Failure);
+    assert.throws(() => siboot.setAppOptions('com.not.mine', true, null), Failure);
+    await task(siboot, 'apps', a => a.refresh('com.example.slow.TEAM123456'));
+    assert.strictEqual(options[options.length - 1].increased_memory, false);
+  });
+
+  async function command(...argv) {
+    const lines = [];
+    const write = main.write;
+    main.write = t => lines.push(String(t));
+    try { return [await main.main(argv), lines.join('')]; } finally { main.write = write; }
+  }
+
+  test('refresh without siboot X running', async () => {
+    assert.deepStrictEqual(await command('refresh'), [0, 'Refreshed Quick, Slow.\n']);
+    assert.deepStrictEqual(await command('refresh', 'com.example.quick.TEAM123456'), [0, 'Refreshed Quick.\n']);
+    assert.strictEqual((await command('refresh', 'com.not.mine'))[0], 1);
+    assert.strictEqual((await command('refresh', 'a', 'b'))[0], 2);
+  });
+
+  test('refresh stops at a question', async () => {
+    patch(App.prototype, 'team', async function () {
+      await this.choose('Which team signs?', '', ['One', 'Two']);
+      throw new Cancelled('Cancelled.');
+    });
+    assert.deepStrictEqual(await command('refresh'),
+      [1, "Can't refresh: Which team signs? needs an answer on siboot X's page. Open siboot X and try there.\n"]);
+  });
+
+  test('refresh asks the running siboot X', async () => {
+    const siboot = new App();
+    const key = nodeCrypto.randomBytes(16).toString('hex');
+    const port = await freePort();
+    const server = new web.Web(siboot, port, key, () => {});
+    await server.start();
+    try {
+      new main.Running(port, key).save();
+      assert.deepStrictEqual(await command('refresh', 'com.example.quick.TEAM123456'), [0, 'Refreshed Quick.\n']);
+      assert.strictEqual(siboot.snapshot().task.result, 'Refreshed Quick.');
+    } finally {
+      server.stop();
+      fs.unlinkSync(state.path('running'));
+    }
+  });
+
+  test('one app without its IPA', async () => {
+    fs.unlinkSync(install.installed()[1].ipa);
+    const siboot = new App();
+    let t = await task(siboot, 'apps', a => a.refresh('com.example.slow.TEAM123456'));
+    assert.strictEqual(t.error, 'Refreshed 0 of 1. Slow: Slow: its IPA is gone; install it again from the Install tab');
+    t = await task(siboot, 'apps', a => a.refresh('com.not.mine'));
+    assert.ok(t.error.includes("siboot X didn't install this app"));
+  });
+
+  test("SideStore's certificate, with its password, the empty one or another certificate's ID", async () => {
+    fake.certificateList = async () => [new portal.CertSummary('SERIALX', 'SideStore', 0, true)];
+    fake.certificateWithKey = async () => new portal.CertSummary('SERIALX', 'SideStore', 0, true);
+    fake.certificates = async () => [{ machineId: 'THE-MACHINE-ID', serialNumber: 'SERIALX' }];
+    patch(portal, 'signsWith', () => false);
+    const used = [];
+    patch(portal, 'useKey', key => used.push(key));
+    for (const [password, sent] of [['pw', 'pw'], ['', 'whatever'], ['THE-MACHINE-ID', 'whatever']]) {
+      const data = p12.pkcs12(cert.der, cert.key, password, 'SideStore');
+      const siboot = new App();
+      siboot.spawnTask('certs', 'c', a => a.useCertificate(data, sent));
+      const q = (await until(siboot, s => s.question, 'the question')).question;
+      assert.deepStrictEqual([q.kind, q.title], ['confirm', "Use SideStore's certificate?"]);
+      siboot.answer(q.id, true);
+      await siboot.running;
+      assert.strictEqual(siboot.snapshot().task.result, 'siboot X now signs with “SideStore”.', password);
+    }
+    assert.strictEqual(used.length, 3);
+  });
+});
+
+// ---------------------------------------------------------------- settings and housekeeping
+
+describe('Settings', () => {
+  beforeEach(() => { for (const n of ['settings.json', 'anisette-choice']) { try { fs.unlinkSync(state.path(n)); } catch (e) { /* none */ } } });
+
+  test('anisette servers added, checked, chosen and removed', async () => {
+    const s = nodeHttp.createServer((req, res) => {
+      const body = JSON.stringify({ client_info: '<MacBookPro18,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>', user_agent: 'akd/1.0' });
+      res.writeHead(200, { 'Content-Length': Buffer.byteLength(body) });
+      res.end(body);
+    });
+    await new Promise(r => s.listen(0, '127.0.0.1', r));
+    const url = `http://127.0.0.1:${s.address().port}`;
+    try {
+      const a = new App();
+      assert.ok((await a.addAnisette(url + '/')).includes('answers as MacBookPro18,3'));
+      assert.strictEqual(anisette.chosen(), url);
+      assert.deepStrictEqual(anisette.added(), [url]);
+      await assert.rejects(a.setAnisette('https://not-added.example'), Failure);
+      await assert.rejects(a.addAnisette('ani.example.com'), Failure);
+      await a.setAnisette('');
+      assert.ok(!anisette.chosen());
+      await a.setAnisette(url);
+      a.removeAnisette(url);
+      assert.ok(!anisette.chosen());
+      assert.deepStrictEqual(anisette.added(), []);
+    } finally { s.close(); }
+  });
+
+  test('install options for the next install', () => {
+    const a = new App();
+    a.i.account.team = 'TEAM123456';
+    a.setInstallOptions({ remove_extensions: true, app_id: 'com.me.app', copy: 'nonsense', increased_memory: 'yes' });
+    const o = a.snapshot().options;
+    assert.deepStrictEqual([o.remove_extensions, o.app_id, o.copy, o.increased_memory], [true, 'com.me.app', '', true]);
+    assert.throws(() => a.setInstallOptions({ app_id: 'not an id' }), Failure);
+  });
+});
+
+describe('Housekeeping', () => {
+  beforeEach(() => {
+    state.removeTree(catalog.downloadsDir());
+    fs.mkdirSync(catalog.downloadsDir(), { recursive: true });
+    for (const n of ['installed.json', 'catalog.json', 'task-running']) { try { fs.unlinkSync(state.path(n)); } catch (e) { /* none */ } }
+  });
+  const put = (name, size) => {
+    const p = path.join(catalog.downloadsDir(), name);
+    fs.writeFileSync(p, Buffer.alloc(size, 0x78));
+    return p;
+  };
+
+  test('stored IPAs and cache are counted and cleared apart', () => {
+    const stored = put('SideStore.ipa', 3000000);
+    put('Madeira.ipa', 2000000);
+    fs.writeFileSync(state.path('catalog.json'), '[]');
+    install.save([new install.Installed({ bundle_id: 'com.SideStore.SideStore.T', name: 'SideStore', ipa: stored })]);
+    const a = new App();
+    assert.deepStrictEqual(a.cacheSizes(), [2000002, 3000000]);
+    assert.strictEqual(a.clearCache(), 'Freed 2 MB.');
+    assert.ok(fs.existsSync(stored));
+    assert.ok(!fs.existsSync(state.path('catalog.json')));
+    assert.strictEqual(a.clearIpas(), 'Freed 3 MB.');
+    assert.deepStrictEqual(a.cacheSizes(), [0, 0]);
+    assert.strictEqual(install.installed().length, 1, 'the apps stay');
+  });
+
+  test('reset forgets everything but the apps', async () => {
+    put('SideStore.ipa', 10);
+    install.save([new install.Installed({ bundle_id: 'a.b.T', name: 'A' })]);
+    state.saveSettings({ theme: 'light' });
+    const a = new App();
+    await a.reset();
+    assert.deepStrictEqual(install.installed(), []);
+    assert.strictEqual(state.settings().theme, 'system');
+    assert.deepStrictEqual(fs.existsSync(catalog.downloadsDir()) ? fs.readdirSync(catalog.downloadsDir()) : [], []);
+    assert.ok(!a.snapshot().device.paired);
+  });
+
+  test('a task siboot X stopped during is said at the next start', () => {
+    appMod.markTask('Refreshing apps', 'apps');
+    const t = new App().snapshot().task;
+    assert.deepStrictEqual([t.tool, t.title, t.running], ['apps', 'Refreshing apps', false]);
+    assert.ok(t.error.startsWith('siboot X stopped before this was done.'));
+    assert.strictEqual(new App().snapshot().task, null, 'said once');
+    appMod.markTask('SideStore', 'install', catalog.SIDESTORE);
+    const r = new App().snapshot().run;
+    assert.deepStrictEqual([r.build, r.name], [catalog.SIDESTORE, 'SideStore']);
+    assert.ok(r.error.startsWith('siboot X stopped'));
+  });
+
+  test('the report has no secrets', async () => {
+    fs.writeFileSync(state.path('sibootx.log'), '');
+    logMod.line('gsa: signing in as a@b.c');
+    const text = await new App().report(false);
+    assert.ok(text.startsWith(`siboot X ${require('../src/index').VERSION} log`), text.slice(0, 40));
+    for (const word of ['password', 'token=', 'BEGIN']) assert.ok(!text.includes(word), word);
+  });
+
+  test('openjit finds the app by either id', () => {
+    install.save([new install.Installed({ bundle_id: 'com.emu.app.TEAM1', original_id: 'com.emu.app', name: 'Emu' })]);
+    assert.deepStrictEqual(appMod.jitTarget('COM.EMU.APP'), ['com.emu.app.TEAM1', 'Emu']);
+    assert.deepStrictEqual(appMod.jitTarget('com.emu.app.team1'), ['com.emu.app.TEAM1', 'Emu']);
+    assert.deepStrictEqual(appMod.jitTarget(' com.other '), ['com.other', 'com.other']);
+  });
+});
+
+describe('Switching', () => {
+  afterEach(async () => { await new App().reset(); });
+
+  test("another siboot X's file, through the app", async () => {
+    const b = d => Buffer.from(d).toString('base64');
+    const installed = [{ bundle_id: 'com.SideStore.SideStore.TEAM123456', original_id: 'com.SideStore.SideStore', name: 'SideStore',
+      version: '0.6.2', build: 'sidestore', team: 'TEAM123456' }];
+    const files = { 'pairing.plist': b(h.record().toXml()), team: b('TEAM123456\nTest\nfree\n'), 'installed.json': b(JSON.stringify(installed)) };
+    const text = await sw.seal({ from: 'ashell', version: '2.6.1', made: 1764600000, files }, 'pw', 'sibootx_switch', 100000);
+    const a = new App();
+    await assert.rejects(a.switchIn(text, 'wrong'), Failure);
+    const done = await a.switchIn(text, 'pw');
+    assert.strictEqual(done.deleted, false);
+    const s = a.snapshot();
+    assert.ok(s.device.paired);
+    assert.deepStrictEqual([s.account.team, s.account.free], ['TEAM123456', true]);
+    assert.deepStrictEqual(install.installed().map(e => e.bundle_id), ['com.SideStore.SideStore.TEAM123456']);
+    assert.ok(!a.busy());
+  });
+});
+
+describe('My Apps › App IDs and a refused main profile', () => {
+  test('labels', () => {
+    const ids = [['com.a.app.T', 'App'], ['com.a.app.T.Widget', 'Widget'], ['com.old.thing.T', 'Old Thing'],
+      ['com.old.thing.T.Share', 'Share'], ['com.gone.T', 'Gone'], ['com.gone.T.Ext', 'Gone Ext']].map(([i, n]) => new portal.AppId('', i, n, {}, 0));
+    const apps = [['com.a.app.T', 'App'], ['com.old.thing.T', 'Delta']];
+    const entries = [new install.Installed({ bundle_id: 'com.old.thing.T', original_id: 'com.delta' })];
+    assert.deepStrictEqual(appMod.labelAppIds(ids, apps, entries).map(x => [x.title, x.note, x.app]), [
+      ['App', '', 'App'], ['App', 'extension', 'App'], ['Old Thing', 'used by Delta', 'Delta'],
+      ['Delta', 'created under the Old Thing App ID', 'Delta'], ['Gone', '', ''], ['Gone Ext', 'under Gone', '']]);
+  });
+
+  const patch = patcher();
+  afterEach(() => patch.restore());
+  async function runWith(pick, error = "iOS wouldn't install the app (ApplicationVerificationFailed)", ent = null) {
+    const a = new App();
+    const asked = [], signed = [];
+    a.choose = async (title, message, opts) => { asked.push(opts); return pick ? opts.find(o => o.startsWith(pick)) || null : null; };
+    const tries = [new install.InstallError(error)];
+    patch(install, 'install', async () => { if (tries.length) throw tries.pop(); });
+    const prepared = new install.Prepared({ name: 'Emu', extensions: 2 });
+    const again = async o => { signed.push(o.json()); return new install.Prepared({ name: 'Emu', extensions: o.removeExtensions ? 0 : 2 }); };
+    return [await a.installOrAsk(null, prepared, new install.Options(), ent, again), asked, signed];
+  }
+
+  test('an App ID for each extension', async () => {
+    const [[, opts], asked, signed] = await runWith('An App ID');
+    assert.deepStrictEqual(asked, [['An App ID for each extension (2 more)', 'Install without extensions', 'Cancel']]);
+    assert.strictEqual(opts.mainProfile, false);
+    assert.strictEqual(signed[0].main_profile, false);
+  });
+
+  test('without extensions', async () => {
+    const [[, opts]] = await runWith('Install without');
+    assert.strictEqual(opts.removeExtensions, true);
+  });
+
+  test('cancel and other refusals stand', async () => {
+    await assert.rejects(runWith(null), install.InstallError);
+    await assert.rejects(runWith('An App ID', 'A free Apple Account can have 3 apps at once.'), install.InstallError);
+    await assert.rejects(runWith('An App ID', undefined, {}), install.InstallError);
+  });
+});
+
+// ---------------------------------------------------------------- the one-file build and its bootstrap
+
+describe('Build', () => {
+  test('one file, the same from the same sources, that runs as the sources do', () => {
+    const build = require('../build');
+    const a = build.build(), b = build.build();
+    assert.strictEqual(a.sha256, b.sha256);
+    assert.ok(a.text.startsWith(`// siboot X ${require('../src/index').VERSION} for Node.js Lab\n`));
+    assert.strictEqual(require('../src/update').versionIn(a.text), require('../src/index').VERSION);
+    const d = h.scratch('build');
+    fs.writeFileSync(path.join(d, 'sibootx.js'), a.text);
+    const r = spawnSync(process.execPath, [path.join(d, 'sibootx.js'), '--version'], { encoding: 'utf8' });
+    assert.strictEqual(r.stdout.trim(), 'siboot X ' + require('../src/index').VERSION);
+    const built = require(path.join(d, 'sibootx.js'));
+    assert.strictEqual(typeof built.main, 'function');
+  });
+
+  test('the bootstrap runs the newest build it has, and the new one after an update', () => {
+    const d = h.scratch('boot');
+    const home = path.join(d, '.sibootx');
+    fs.mkdirSync(path.join(home, 'app'), { recursive: true });
+    fs.copyFileSync(path.join(__dirname, '..', 'bin', 'app.js'), path.join(d, 'app.js'));
+    const fakeBuild = (version, answer) => `// siboot X ${version} for Node.js Lab
+module.exports.main = async (argv, o) => { console.log('${version}', o.restarted ? 'restarted' : 'first'); return ${JSON.stringify(answer)}; };`;
+    fs.writeFileSync(path.join(d, 'sibootx.js'), fakeBuild('2.6.1-nodelab.1', 0));
+    let r = spawnSync(process.execPath, [path.join(d, 'app.js')], { encoding: 'utf8', env: { ...process.env, SIBOOTX_HOME: home } });
+    assert.strictEqual(r.stdout, '2.6.1-nodelab.1 first\n');
+    // A newer build Check for updates kept runs in place of the one beside.
+    fs.writeFileSync(path.join(home, 'app', 'sibootx-0123456789abcdef.js'), fakeBuild('2.6.1-nodelab.2', 0));
+    fs.writeFileSync(path.join(home, 'app', 'current'), JSON.stringify({ name: 'sibootx-0123456789abcdef.js', version: '2.6.1-nodelab.2' }));
+    fs.writeFileSync(path.join(d, 'sibootx.js'), fakeBuild('2.6.1-nodelab.1', 0));
+    r = spawnSync(process.execPath, [path.join(d, 'app.js')], { encoding: 'utf8', env: { ...process.env, SIBOOTX_HOME: home } });
+    assert.ok(r.stdout.startsWith('2.6.1-nodelab.2 first\n'), r.stdout);
+    // After an update siboot X answers "updated": the newest build is run again, in the same process.
+    fs.writeFileSync(path.join(home, 'app', 'sibootx-0123456789abcdef.js'),
+      `// siboot X 2.6.1-nodelab.2 for Node.js Lab
+let n = 0; module.exports.main = async (argv, o) => { console.log(o.restarted ? 'restarted' : 'first'); return o.restarted ? 0 : 'updated'; };`);
+    r = spawnSync(process.execPath, [path.join(d, 'app.js')], { encoding: 'utf8', env: { ...process.env, SIBOOTX_HOME: home } });
+    assert.strictEqual(r.stdout, 'first\nrestarted\n');
+  });
+
+  test('siboot X quits without ending the process, and starts again after an update', async () => {
+    process.env.SIBOOTX_DEVICE = '127.0.0.1:1';
+    try {
+      try { fs.unlinkSync(state.path('running')); } catch (e) { /* none */ }
+      const write = main.write;
+      main.write = () => true;
+      let done;
+      try {
+        done = main.main([]);
+        let running = null;
+        for (let i = 0; i < 100 && !(running = main.Running.load()); i++) await sleep(20);
+        assert.ok(running, 'it says where it runs');
+        assert.ok(await running.answers());
+        const ok = await running.ask('api/action', { action: 'quit' });
+        assert.deepStrictEqual(ok, { ok: true });
+        assert.strictEqual(await done, 0);
+        assert.ok(!(await running.answers()), 'closed');
+      } finally { main.write = write; }
+    } finally { delete process.env.SIBOOTX_DEVICE; }
+  });
+});
