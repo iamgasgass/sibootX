@@ -191,6 +191,18 @@ class Afc {
     await this.fclose(handle);
   }
 
+  /** `data` (a Buffer in memory: a pairing file, a plist) written as the file at `path`. */
+  async writeBytes(path, data) {
+    const handle = await this.fopen(path, WRITE_TRUNCATE);
+    try {
+      for (let at = 0; at < data.length; at += CHUNK) await this.op(OP_WRITE, u64(handle), data.subarray(at, at + CHUNK));
+    } catch (e) {
+      try { await this.fclose(handle); } catch (_) { /* the first error matters */ }
+      throw e;
+    }
+    await this.fclose(handle);
+  }
+
   async readFile(path, limit) {
     const handle = await this.fopen(path, READ);
     const parts = [];
