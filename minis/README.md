@@ -2,7 +2,7 @@
 
 > [!NOTE]
 > Apple removed Open Minis from the App Store, so new installs of siboot X go through
-> **iSH**, the recommended way ([`../ish`](../ish#readme)). This build keeps working where Open
+> **a-Shell** or a-Shell mini, the recommended way ([`../ashell`](../ashell#readme)). This build keeps working where Open
 > Minis is still installed.
 
 siboot X is a fork of [siboot by FrizzleM](https://github.com/FrizzleM/siboot) that installs

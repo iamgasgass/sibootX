@@ -2,9 +2,9 @@
 
 > [!NOTE]
 > **Discontinued in rootshell.** A current rootshell has WebAssembly turned off (below), which this
-> build runs on, so it no longer starts there. The same source builds siboot X for **iSH**, the
-> recommended way to run it ([`../ish`](../ish#readme)); siboot X also runs in a-Shell
-> ([`../ashell`](../ashell#readme)).
+> build runs on, so it no longer starts there. siboot X runs in **a-Shell** or a-Shell mini, the
+> recommended way ([`../ashell`](../ashell#readme)); the same source builds siboot X for iSH
+> ([`../ish`](../ish#readme)).
 
 iLoader X, from a terminal. siboot X is a fork of
 [siboot by FrizzleM](https://github.com/FrizzleM/siboot) that installs

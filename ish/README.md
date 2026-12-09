@@ -1,8 +1,9 @@
 # siboot X for iSH
 
 > [!TIP]
-> **The recommended siboot X.** Pairing with Settings ("Pair with siboot X") and installing iLoader X
-> are confirmed on an iPhone in iSH (siboot X 1.1.1, December 2026). siboot X 1.5.1 for iSH is the
+> **siboot X in a-Shell or a-Shell mini is the recommended one** ([`../ashell`](../ashell#readme)).
+> In iSH, pairing with Settings ("Pair with siboot X") and installing iLoader X
+> are confirmed on an iPhone (siboot X 1.1.1, December 2026). siboot X 1.5.1 for iSH is the
 > fastest yet and keeps the iPhone through an install (a tunnel that goes is opened again and the upload
 > goes on where it stopped), with iLoader X 1.6's JIT ([below](#whats-new-in-140)).
 
@@ -446,8 +447,7 @@ cd root && ../ish/build/ish -r . /bin/sh -c '/bin/siboot-tests --test-threads=1 
 - **siboot X 1.1.1 on an iPhone in iSH** (iOS 27, Wi-Fi, LocalDevVPN, Location
   for iSH: Always; owner, December 2026): **works**. "Pair with siboot X" shows
   in Settings › Developer Mode and pairs, and installing (sideloading) through
-  the page works. This is the build the install line carries, and the
-  recommended way to run siboot X.
+  the page works. This is the build the install line carries.
 
 - **siboot X 1.1.1 for iSH** (1 December 2026): 1.1.0 didn't show "Pair with
   siboot X" on an iPhone (owner, Wi-Fi 192.168.1.x). It announced every 20

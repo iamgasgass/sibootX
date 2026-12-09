@@ -1,8 +1,9 @@
 # siboot X for a-Shell
 
 > [!TIP]
-> **siboot X for iSH is the recommended one** ([`../ish`](../ish#readme)): its pairing and installing
-> are confirmed on an iPhone. This a-Shell build, siboot 2.0.0's converted, works the same way.
+> **The recommended siboot X**, in a-Shell or a-Shell mini. Its JavaScript port for Node.js Lab
+> ([`../nodelab`](../nodelab#readme)), module for module the same, is confirmed working on an iPhone;
+> siboot X for iSH ([`../ish`](../ish#readme)) runs too.
 
 iLoader X, from a terminal. siboot X is a fork of
 [siboot by FrizzleM](https://github.com/FrizzleM/siboot) that installs
