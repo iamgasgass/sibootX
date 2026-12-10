@@ -108,6 +108,11 @@ function x25519Pair() {
   const { privateKey } = c.generateKeyPairSync('x25519');
   return [privateKey, publicBytes(privateKey)];
 }
+/** [private key object, its 32-byte public key] for a 32-byte private key. */
+function x25519Private(raw) {
+  const k = rawPrivate('x25519', raw);
+  return [k, publicBytes(k)];
+}
 function x25519Shared(priv, peerPublic) {
   return c.diffieHellman({ privateKey: priv, publicKey: rawPublic('x25519', peerPublic) });
 }
@@ -135,5 +140,5 @@ function timingSafeEqual(a, b) { return a.length === b.length && c.timingSafeEqu
 
 module.exports = { hmac, hash, sha256, sha1, hkdf, hkdfSha512, aesCbc, des3CbcDecrypt, pkcs7Pad, pkcs7Unpad,
   aesGcmOpen, aesGcmSeal, chachaSeal, chachaOpen, ed25519Public, ed25519Sign, ed25519Verify, x25519Pair,
-  x25519Shared, rsaGenerate, rsaFromDer, rsaToDer, rsaPublicPkcs1, rsaSignSha256, randomBytes, pbkdf2,
+  x25519Private, x25519Shared, rsaGenerate, rsaFromDer, rsaToDer, rsaPublicPkcs1, rsaSignSha256, randomBytes, pbkdf2,
   timingSafeEqual };

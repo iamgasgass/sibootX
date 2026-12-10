@@ -2,13 +2,18 @@
 // What this device's network looks like from inside Node.js Lab: its
 // interfaces and addresses (os.networkInterfaces, where the a-Shell build
 // runs `ifconfig`), the Wi-Fi IPv4 address the announcement's A record needs,
-// LocalDevVPN's tunnel, and whether Wi-Fi or mobile data is on (`links`).
+// the loopback's tunnel (WireGuard or LocalDevVPN), and whether Wi-Fi or
+// mobile data is on (`links`).
 
 const os = require('os');
 const dgram = require('dgram');
 const net = require('net');
 
 const VPN_PEER = '10.7.0.1';
+// Which app the tunnel is, by the address it gives this device:
+// SideStore.conf (siboot X's Loopback.conf is the same) and LocalDevVPN's
+// default.
+const VPN_KINDS = { '10.7.0.10': 'WireGuard', '10.7.0.0': 'LocalDevVPN' };
 
 /** [{name, flags, inet: [{addr, peer, mask, broadcast}], inet6: [addr]}] */
 function interfaces() {
@@ -52,7 +57,8 @@ async function routeAddress() {
   return null;
 }
 
-/** LocalDevVPN's tunnel: a utun with a 10.7.x.x address. */
+/** The loopback's tunnel: a utun with a 10.7.x.x address (its own, or its
+ *  peer's: LocalDevVPN's peer is 10.7.0.1). */
 function isVpn(iface, entry) {
   return /^(utun|ipsec)/.test(iface) && (entry.addr.startsWith('10.7.') || (entry.peer || '').startsWith('10.7.'));
 }
@@ -69,7 +75,8 @@ function lan(ifaces, route) {
   return found.find(f => f[1].addr === route) || found.find(f => f[0].name === 'en0') || found[0] || null;
 }
 
-/** {how, interfaces, wifi {iface, addr, mask, broadcast, ifindex}, vpn {iface, addr, peer}, v6, route, inets, inet6s} */
+/** {how, interfaces, wifi {iface, addr, mask, broadcast, ifindex}, vpn {iface, addr, peer} (the loopback), v6, route,
+ *  inets, inet6s} */
 async function discover() {
   const ifaces = interfaces();
   const info = { how: 'os.networkInterfaces', interfaces: ifaces, wifi: null, vpn: null, v6: null,
@@ -105,7 +112,7 @@ class Links {
     this.probed = false;   // mobile data told by the internet answering (`links`)
   }
   /** On mobile data and not on Wi-Fi. iOS keeps this iPhone's remote pairing
-   *  listener closed then, so every new connection LocalDevVPN carries to it
+   *  listener closed then, so every new connection the loopback carries to it
    *  is refused, on every port; a tunnel opened in Airplane Mode keeps working
    *  once mobile data is back (SideInstaller's notes: iPhone 16, iOS 27.2.1,
    *  2026-11-26). */
@@ -152,8 +159,25 @@ function reachable(host, port, ms) {
  *  uv_interface_addresses), and iOS shows pdp_ip0 up but not running
  *  (`flags=8011<UP,POINTOPOINT,MULTICAST>`), so mobile data is often not
  *  listed at all. Then, with no Wi-Fi, whether the internet answers tells
- *  it: on mobile data it does, in Airplane Mode it doesn't (LocalDevVPN
+ *  it: on mobile data it does, in Airplane Mode it doesn't (the loopback
  *  carries only 10.7.0.0/24). */
+/** The loopback's tunnel among `ifaces`: {iface, addr, peer, kind} (kind:
+ *  VPN_KINDS's name, or null), or null. */
+function vpnOf(ifaces) {
+  for (const i of ifaces) {
+    for (const e of i.inet) {
+      if (!linkLocal(e.addr) && isVpn(i.name, e)) {
+        return { iface: i.name, addr: e.addr, peer: e.peer || VPN_PEER, kind: VPN_KINDS[e.addr] || null };
+      }
+    }
+  }
+  return null;
+}
+
+function discoverVpn() {
+  return vpnOf(module.exports.interfaces());
+}
+
 async function links() {
   const ifaces = module.exports.interfaces();
   const l = linksOf(ifaces);
@@ -163,4 +187,4 @@ async function links() {
   return l;
 }
 
-module.exports = { VPN_PEER, INTERNET, interfaces, lan, discover, Links, linksOf, links, reachable, routeAddress, broadcast, isVpn };
+module.exports = { VPN_PEER, VPN_KINDS, INTERNET, vpnOf, discoverVpn, interfaces, lan, discover, Links, linksOf, links, reachable, routeAddress, broadcast, isVpn };

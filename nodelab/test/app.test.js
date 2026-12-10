@@ -182,6 +182,20 @@ describe('Page', () => {
     assert.strictEqual(quits.length, 1);
   });
 
+  test('loopback actions', async () => {
+    // Turn on Loopback's buttons: WireGuard's App Store page opens (no other
+    // app's link does), Loopback.conf is saved in Files, and Check again
+    // answers (a stand-in iPhone here: on).
+    const link = siboot.snapshot().loopback.wireguard_store;
+    assert.deepStrictEqual(await action({ action: 'open_url', url: link }), { ok: true, url: link });
+    assert.strictEqual((await action({ action: 'open_url', url: 'sing-box://import-remote-profile?url=x' })).ok, false);
+    const saved = await action({ action: 'save_wireguard' });
+    assert.ok(saved.ok);
+    assert.ok(saved.message.endsWith('› sibootx › Loopback.conf'), saved.message);
+    assert.ok(fs.readFileSync(path.join(state.exports(), 'Loopback.conf'), 'utf8').includes('Endpoint = 127.0.0.1:51820'));
+    assert.deepStrictEqual(await action({ action: 'check', now: true }), { ok: true, on: true, message: '' });
+  });
+
   test('an IPA from Files', async () => {
     const url = `/${key}/api/upload`;
     const o = { Origin: `http://127.0.0.1:${port}`, 'Content-Type': 'application/octet-stream' };
@@ -280,24 +294,48 @@ describe('Run', () => {
     assert.ok(!fs.existsSync(state.path('task-running')));
   });
 
-  test('where GitHub is blocked the IPA comes first', async () => {
+  /** Loopback off until the stand-in user turns it on (`on`). */
+  function loopbackOff() {
     const routes = [sessionMod.NO_VPN, null];
     patch(sessionMod, 'route', async () => routes.shift());
+    const loopback = { on: false };
+    patch(sessionMod, 'vpnUp', async () => loopback.on);
+    return loopback;
+  }
+
+  test('where GitHub is blocked the IPA comes first', async () => {
+    // Loopback off: the IPA is got first, then Turn on Loopback shows until
+    // it answers, and closes by itself.
+    const loopback = loopbackOff();
     const siboot = new App();
     siboot.chooseBuild(catalog.SIDESTORE, catalog.STABLE);
     siboot.startInstall();
-    const s = await until(siboot, x => x.question, 'Connect LocalDevVPN');
-    assert.deepStrictEqual([s.question.kind, s.question.title], ['guide', 'Connect LocalDevVPN']);
+    const s = await until(siboot, x => x.question && x.question.waiting, 'Turn on Loopback');
+    assert.deepStrictEqual([s.question.kind, s.question.title, s.question.waiting],
+      ['loopback', 'Turn on Loopback', appMod.WAITING_LOOPBACK]);
     const steps = Object.fromEntries(s.run.steps.map(x => [x.key, x.state]));
     assert.deepStrictEqual([steps.network, steps.download], ['waiting', 'done']);
-    siboot.answer(s.question.id, true);
+    assert.strictEqual(s.loopback.wireguard_store, 'https://apps.apple.com/app/id1441195209');
+    assert.ok(!('import' in s.loopback));
+    assert.strictEqual(s.loopback.conf, 'Loopback.conf');
+    loopback.on = true;
     await siboot.running;
     assert.strictEqual(siboot.snapshot().run.error, '');
   });
 
-  test('a download that breaks before LocalDevVPN is tried again', async () => {
-    const routes = [sessionMod.NO_VPN, null];
-    patch(sessionMod, 'route', async () => routes.shift());
+  test('Turn on Loopback cancelled', async () => {
+    loopbackOff();
+    const siboot = new App();
+    siboot.chooseBuild(catalog.SIDESTORE, catalog.STABLE);
+    siboot.startInstall();
+    const s = await until(siboot, x => x.question, 'Turn on Loopback');
+    siboot.answer(s.question.id, null);
+    await siboot.running;
+    assert.strictEqual(siboot.snapshot().run.error, 'Install cancelled.');
+  });
+
+  test('a download that breaks before Loopback is tried again', async () => {
+    const loopback = loopbackOff();
     const tries = [];
     patch(catalog, 'download', async (build, channel, release, dest) => {
       tries.push(dest);
@@ -307,9 +345,9 @@ describe('Run', () => {
     const siboot = new App();
     siboot.chooseBuild(catalog.SIDESTORE, catalog.STABLE);
     siboot.startInstall();
-    const s = await until(siboot, x => x.question, 'Connect LocalDevVPN');
+    const s = await until(siboot, x => x.question, 'Turn on Loopback');
     assert.strictEqual(s.run.steps.find(x => x.key === 'download').state, 'pending');
-    siboot.answer(s.question.id, true);
+    loopback.on = true;
     await siboot.running;
     assert.deepStrictEqual([siboot.snapshot().run.error, tries.length], ['', 2]);
   });

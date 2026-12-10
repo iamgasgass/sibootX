@@ -10,6 +10,8 @@ const sock = require('../sock');
 const { pyJson } = require('../util');
 
 const WIRE_VERSION = 19;
+// What a dial that got nothing back says: the loopback isn't carrying it.
+const NO_ANSWER = 'is the loopback on?';
 
 class VerifyError extends Error {}
 /** The device no longer knows this host: pair again. */
@@ -97,9 +99,9 @@ class Control {
   static async open(host, port, record) {
     let conn;
     try { conn = await sock.connect(host, port, 8000); } catch (e) {
-      if (e.code === 'ETIMEDOUT') throw new VerifyError(host + ':' + port + ' did not answer (is LocalDevVPN connected?)');
+      if (e.code === 'ETIMEDOUT') throw new VerifyError(host + ':' + port + ' did not answer (' + NO_ANSWER + ')');
       if (e.code === 'ECONNREFUSED') throw new Refused(host + ':' + port + ' refused');
-      throw new VerifyError(host + ':' + port + ': ' + (e.code || e.message) + ' (is LocalDevVPN connected?)');
+      throw new VerifyError(host + ':' + port + ': ' + (e.code || e.message) + ' (' + NO_ANSWER + ')');
     }
     const c = new Control(conn);
     try {
@@ -167,5 +169,5 @@ class Control {
   }
 }
 
-module.exports = { WIRE_VERSION, VerifyError, NotPaired, Refused, frame, handshake, answersHandshake, at, readExact,
+module.exports = { WIRE_VERSION, NO_ANSWER, VerifyError, NotPaired, Refused, frame, handshake, answersHandshake, at, readExact,
   Control };

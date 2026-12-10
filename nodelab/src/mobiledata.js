@@ -4,8 +4,8 @@
 // ashell/sibootx/mobiledata.py.
 //
 // While this iPhone is on mobile data and not on Wi-Fi, iOS keeps its remote
-// pairing listener closed, so every new tunnel LocalDevVPN would carry to it
-// is refused, on every port (`netinfo.Links.mobileOnly`). In Airplane Mode the
+// pairing listener closed, so every new tunnel the loopback would carry to
+// it is refused, on every port (`netinfo.Links.mobileOnly`). In Airplane Mode the
 // listener is open, and a tunnel opened then keeps working once mobile data is
 // back (SideInstaller's notes: iPhone 16, iOS 27.2.1, 2026-11-26), as
 // StikDebug's Airplane Mode hint relies on.
@@ -27,7 +27,9 @@
 //
 // In Node.js Lab, mobile data is often told by the internet answering rather
 // than by pdp_ip0 (netinfo.links says why). Every step is logged under
-// "Mobile Data Mode:", to tell which features it works for.
+// "Mobile Data Mode:", to tell which features it works for. The loopback has
+// to keep running in Airplane Mode: LocalDevVPN does, WireGuard doesn't (it
+// pauses without a network), so through WireGuard it isn't offered.
 
 const host = require('./host');
 const sessionMod = require('./device/session');
@@ -50,8 +52,20 @@ const NEEDS = {
 
 // What a popup waits for, shown under its steps.
 const WAIT_AIRPLANE = 'Waiting for Airplane Mode…';
-const WAIT_VPN = "Airplane Mode is on, but LocalDevVPN isn't connected. Open it and connect it again.";
 const WAIT_MOBILE = 'Waiting for mobile data…';
+
+/** What the Airplane Mode popup waits for when the loopback stopped (`via`:
+ *  the app it went through, session.loopbackKind). */
+function waitVpn(via) {
+  if (via === sessionMod.LOCALDEVVPN) {
+    return "Airplane Mode is on, but LocalDevVPN isn't connected. Open it and connect it again.";
+  }
+  return "Airplane Mode is on, but Loopback isn't. Turn it on again.";
+}
+
+function keepOn(via) {
+  return via === sessionMod.LOCALDEVVPN ? 'LocalDevVPN connected' : 'Loopback on';
+}
 
 const secs = since => (Date.now() - since) / 1000;
 
@@ -154,7 +168,12 @@ class Mode {
       }
       return;
     }
-    if (!await sessionMod.vpnUp()) return;   // the route check says to connect LocalDevVPN
+    if (!await sessionMod.vpnUp()) return;   // the route check says to turn on Loopback
+    const via = sessionMod.loopbackKind();
+    if (via === sessionMod.WIREGUARD) {
+      this.log(`not offered for ${a.name}: WireGuard stops in Airplane Mode.`);
+      return;                                // the route check says to join Wi-Fi
+    }
     await this.accept(a, links);
     a.airplane += 1;
     const started = Date.now();
@@ -172,13 +191,13 @@ class Mode {
         this.log(`Airplane Mode is on after ${secs(started).toFixed(1)} s (${now.summary()}).`);
         return true;
       }
-      return WAIT_VPN;
+      return waitVpn(via);
     };
 
     await this.app.hold({ stage: 'airplane_on', title: 'Turn on Airplane Mode',
       message: again ? 'The connection siboot X kept has closed, so it needs a new one.' : '',
       steps: ['Open Control Center: swipe down from the top-right corner of the screen.',
-        'Tap Airplane Mode to turn it on. Leave Wi-Fi off and LocalDevVPN connected.',
+        `Tap Airplane Mode to turn it on. Leave Wi-Fi off and ${keepOn(via)}.`,
         `Come back to ${host.appName()}. siboot X carries on by itself.`] }, poll, a.cancelled);
     this.dialing = !(await netinfo.links()).wifi;
     if (this.dialing) this.set({ connecting: true });
@@ -247,7 +266,8 @@ class Mode {
     this.log(`offered for ${a.name} (${links.summary()}).`);
     this.set({ note: false });
     const answer = await this.app.ask('mobile', 'Try Mobile Data Mode?', {
-      message: "This iPhone is on mobile data, not Wi-Fi, and iOS doesn't accept new connections from LocalDevVPN then.",
+      message: "This iPhone is on mobile data, not Wi-Fi, and iOS doesn't accept new connections through the " +
+        'loopback then.',
       notes: ['Mobile Data Mode works around that with Airplane Mode: you turn it on while siboot X connects, and ' +
         'off again when siboot X needs the internet. siboot X tells you when.'],
       button: 'Try Mobile Data Mode', stage: 'offer',
@@ -292,4 +312,4 @@ class Mode {
 /** Whether a request gets through now: mobile data has an address a moment before it does. */
 function internet(ms = 2000) { return netinfo.reachable(netinfo.INTERNET[0], netinfo.INTERNET[1], ms); }
 
-module.exports = { NEEDS, WAIT_AIRPLANE, WAIT_VPN, WAIT_MOBILE, Action, Mode, internet, log: line };
+module.exports = { NEEDS, WAIT_AIRPLANE, WAIT_MOBILE, waitVpn, keepOn, Action, Mode, internet, log: line };

@@ -1,6 +1,6 @@
 'use strict';
 // JIT for apps signed with get-task-allow (every app siboot X installs), the
-// way StikDebug does it over the same pairing and LocalDevVPN. Port of
+// way StikDebug does it over the same pairing and loopback. Port of
 // ashell/sibootx/device/jit.py:
 //
 // 1. The Developer Disk Image: on iOS 26.4+ a cryptex, installed through

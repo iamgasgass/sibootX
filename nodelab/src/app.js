@@ -22,6 +22,7 @@ const enterprise = require('./enterprise');
 const handoff = require('./handoff');
 const held = require('./held');
 const install = require('./install');
+const loopback = require('./loopback');
 const mobiledata = require('./mobiledata');
 const sources = require('./sources');
 const state = require('./state');
@@ -54,6 +55,22 @@ const NO_DEVICE = "This iPhone isn't paired yet. Pair it in Tools › Pairing.";
 const BUSY = 'siboot X is busy. Try again when it’s done.';
 const PAIRING_NEEDS_WIFI = 'Pairing needs Wi-Fi: siboot X shows itself to Settings over Wi-Fi. Join Wi-Fi and pair once; ' +
   'after that, Mobile Data Mode (beta) works on mobile data.';
+// Under the Turn on Loopback popup while nothing answers.
+const WAITING_LOOPBACK = 'Waiting for Loopback…';
+
+/** An install's guide for a route check that failed (session.route). */
+function routeGuide(why) {
+  if (why === sessionMod.MOBILE_DATA_WIREGUARD) {
+    return { title: 'Join Wi-Fi', action: null, steps: [
+      "Join Wi-Fi: WireGuard stops in Airplane Mode, so Mobile Data Mode can't use it.", 'Tap Install again.'] };
+  }
+  if (why === sessionMod.WIREGUARD_TAKEN) {
+    return { title: 'Close the other app', action: null, steps: [
+      'Swipe SideStore and iLoader X away in the App Switcher.', 'Tap Install again.'] };
+  }
+  return { title: 'Turn on Loopback', action: ['Set up Loopback', 'loopback'], steps: [
+    'Join Wi-Fi.', 'Turn on Loopback in WireGuard.', 'Tap Install again.'] };
+}
 
 /** A task's end, in words for the page, with iLoader X's guide for it when
  *  there's one ({title, steps, action: [label, what] or null}). */
@@ -248,7 +265,7 @@ class App {
   /** What the page shows at the start (and after a reset), from what's kept. */
   freshInner() {
     const i = {
-      device: { paired: false, name: '', udid: '', model: '', ios: '', devmode: null, vpn: null, mobile: null },
+      device: { paired: false, name: '', udid: '', model: '', ios: '', devmode: null, vpn: null, via: null, mobile: null },
       mobile: { on: false, connecting: false, note: false },
       account: { email: '', team: '', team_name: '', free: null },
       choice: null, custom: null, custom_source: null, options: {},
@@ -301,7 +318,7 @@ class App {
       installed: entries.map(e => e.json()), downloads, settings: state.settings(), options: this.installOptions().json(),
       anisette: anisette.chosen() || '', anisette_servers: anisette.SERVERS, anisette_added: anisette.added(),
       enterprise: i.enterprise, self_update: i.self_update, keep_awake: require('./awake').held(),
-      mobile: { ...i.mobile },
+      mobile: { ...i.mobile }, loopback: loopback.info(),
     };
   }
 
@@ -488,23 +505,67 @@ class App {
 
   // ------------------------------------------------------------ the device
 
-  /** The header's tunnel dot: Wi-Fi and LocalDevVPN checked in the background,
+  /** The header's tunnel dot: Wi-Fi and Loopback checked in the background,
    *  unless an install or a task is using them. */
   checkNetwork() {
     if (this.busy()) return;
     sessionMod.route().then(why => this.noteRoute(why), () => {});
   }
 
-  /** What a route check found, for the header: LocalDevVPN answers on mobile
-   *  data too, where only Mobile Data Mode opens a tunnel. */
+  /** What a route check found, for the header and Tools: whether the
+   *  loopback answers, and through which app (`via`). It answers on mobile
+   *  data too, where only Mobile Data Mode opens a tunnel (not through
+   *  WireGuard, which stops in Airplane Mode). */
   noteRoute(why) {
-    Object.assign(this.i.device, { vpn: why === null || why === sessionMod.MOBILE_DATA, mobile: why === sessionMod.MOBILE_DATA });
+    const up = why === null || why === sessionMod.MOBILE_DATA || why === sessionMod.MOBILE_DATA_WIREGUARD;
+    const via = up && !sessionMod.overrideEndpoint() ? sessionMod.loopbackKind() : null;
+    Object.assign(this.i.device, { vpn: up, via, mobile: why === sessionMod.MOBILE_DATA });
     return why;
   }
 
   async checkRoute() {
     const why = this.noteRoute(await sessionMod.route());
     if (why) throw new sessionMod.NoRoute(why);
+  }
+
+  /** Turn on Loopback's Check again: one quick try, then the whole route
+   *  check when it answers. Why not, or null. */
+  async checkLoopback() {
+    if (!sessionMod.overrideEndpoint() && !(await sessionMod.vpnUp(1, true))) {
+      return this.noteRoute(sessionMod.notUpWhy());
+    }
+    return this.noteRoute(await sessionMod.route());
+  }
+
+  snapshotDevice() {
+    return { ...this.i.device };
+  }
+
+  /** The Turn on Loopback popup (WireGuard) until the loopback answers: it
+   *  closes by itself once the user turned it on and came back. Under it,
+   *  what it still waits for. Its Cancel throws Cancelled(`cancelled`). */
+  async waitForLoopback(cancelled) {
+    log("device: Loopback isn't on; showing how to turn it on");
+    const started = Date.now();
+    const poll = async () => {
+      if (await sessionMod.vpnUp(1, true)) {
+        log(`device: Loopback answers, after ${Math.round((Date.now() - started) / 1000)} s ` +
+          `(${sessionMod.loopbackKind() || "an app siboot X can't tell"})`);
+        return true;
+      }
+      const why = sessionMod.notUpWhy();
+      return why === sessionMod.NO_VPN ? WAITING_LOOPBACK : why;
+    };
+    await this.hold({ kind: 'loopback', title: 'Turn on Loopback' }, poll, cancelled);
+  }
+
+  /** Before a new tunnel, in what the user started: the Turn on Loopback
+   *  popup while the loopback doesn't answer. Elsewhere (a page's own load,
+   *  `sibootx refresh` without the page) the route check says so instead. */
+  async ensureLoopback() {
+    if (sessionMod.overrideEndpoint() || !this.mobile.canAsk()) return;
+    if (await sessionMod.vpnUp()) return;
+    await this.waitForLoopback(this.mobile.action().cancelled);
   }
 
   /** A live session (reused while it answers), or why there's none. `wait`
@@ -551,12 +612,14 @@ class App {
     });
   }
 
-  /** A new tunnel, through Mobile Data Mode on mobile data alone: it asks for
-   *  Airplane Mode first (`mobile.prepare`), and once more when mobile data
-   *  came back between the route check and the dial. `kept`: the tunnel kept
-   *  from Airplane Mode has closed. */
+  /** A new tunnel, with the loopback on (`ensureLoopback`) and through
+   *  Mobile Data Mode on mobile data alone: it asks for Airplane Mode first
+   *  (`mobile.prepare`), and once more when mobile data came back between the
+   *  route check and the dial. `kept`: the tunnel kept from Airplane Mode has
+   *  closed. */
   async dial(record, wait = true, kept = false) {
     for (let attempt = 1; attempt <= 2; attempt++) {
+      await this.ensureLoopback();
       await this.mobile.prepare(kept && attempt === 1 && this.mobile.on);
       let s;
       try {
@@ -615,7 +678,7 @@ class App {
     if (links.known && !links.wifi) {
       log(`pairing: not on Wi-Fi (${links.summary()})`);
       throw new Failure(PAIRING_NEEDS_WIFI, { title: 'Pairing needs Wi-Fi', action: null, steps: [
-        'Join Wi-Fi and keep LocalDevVPN connected.', 'Try again. siboot X pairs this iPhone once; after ' +
+        'Join Wi-Fi and keep Loopback on.', 'Try again. siboot X pairs this iPhone once; after ' +
         'that, Mobile Data Mode (beta) works on mobile data.'] });
     }
   }
@@ -951,8 +1014,8 @@ class App {
           log(`install: ${e.message}; installing the kept ${catalog.NAMES[build]} ${k.version}`);
           return [keptAt, null];
         }
-        throw new Failure(`${e.message} Where GitHub is blocked: turn LocalDevVPN off, connect the VPN that reaches ` +
-          `GitHub, and tap Install. siboot X gets ${catalog.SHORT[build]} first, then asks for LocalDevVPN.`);
+        throw new Failure(`${e.message} Where GitHub is blocked: turn Loopback off, connect the VPN that reaches ` +
+          `GitHub, and tap Install. siboot X gets ${catalog.SHORT[build]} first, then asks for Loopback.`);
       }
     }
     const dest = catalog.keptPath(build, c.channel, c.version ? c.version.version : null);
@@ -965,17 +1028,18 @@ class App {
   async installRun(c, custom) {
     const build = c.build;
 
-    // 1 · Connect the VPN. Where GitHub is blocked it's reached only through
-    // another VPN, and iOS runs one VPN at a time: while LocalDevVPN isn't
-    // on, the IPA is got first (step 5, early), then LocalDevVPN is asked for.
+    // 1 · Turn on Loopback (WireGuard, or LocalDevVPN where it's still
+    // installed). Where GitHub is blocked it's reached only through another
+    // VPN, and iOS runs one VPN at a time: while Loopback isn't on, the IPA is
+    // got first (step 5, early), then Loopback is asked for.
     this.setStep('network', ACTIVE);
-    this.status('Checking Wi-Fi and LocalDevVPN');
+    this.status('Checking Wi-Fi and Loopback');
     let asked = false, early = null;
     for (;;) {
       const why = this.noteRoute(await sessionMod.route());
       // On mobile data alone, step 3 asks whether to use Mobile Data Mode.
       if (why === null || why === sessionMod.MOBILE_DATA) break;
-      if (why === sessionMod.NO_VPN && !asked) {
+      if ((why === sessionMod.NO_VPN || why === sessionMod.WIREGUARD_TAKEN) && !asked) {
         asked = true;
         if (build !== catalog.CUSTOM) {
           this.setStep('download', ACTIVE);
@@ -984,20 +1048,17 @@ class App {
             this.setStep('download', DONE);
           } catch (e) {
             if (e instanceof Cancelled) throw e;
-            // Tried again at step 5, once LocalDevVPN is on.
-            log('install: no download before LocalDevVPN: ' + words(e));
+            // Tried again at step 5, once Loopback is on.
+            log('install: no download before Loopback: ' + words(e));
             this.setStep('download', PENDING);
           }
         }
         this.setStep('network', WAITING);
-        if (!(await this.guide('Connect LocalDevVPN', ['Open LocalDevVPN and tap Connect.', 'Come back and tap Continue.'], [], 'Continue'))) {
-          throw new Cancelled('Install cancelled.');
-        }
+        await this.waitForLoopback('Install cancelled.');
         this.setStep('network', ACTIVE);
         continue;
       }
-      throw new Failure(why, { title: 'Connect LocalDevVPN', action: null, steps: [
-        'Join Wi-Fi.', 'Open LocalDevVPN and tap Connect.', 'Tap Install again.'] });
+      throw new Failure(why, routeGuide(why));
     }
     this.setStep('network', DONE);
 
@@ -1028,7 +1089,7 @@ class App {
         continue;
       }
       if (last instanceof sessionMod.NoRoute) throw new Failure(last.message);
-      throw new Failure(`Couldn't reach this iPhone (${last.message}). Check LocalDevVPN and try again.`);
+      throw new Failure(`Couldn't reach this iPhone (${last.message}). Check Loopback and try again.`);
     }
     const { devmode, ios } = this.i.device;
     if (devmode === false) {
@@ -1058,7 +1119,7 @@ class App {
     }
     this.setStep('signin', DONE);
 
-    // 5 · Download (done already when it came before LocalDevVPN).
+    // 5 · Download (done already when it came before Loopback).
     this.setStep('download', ACTIVE);
     let ipa, release;
     if (build === catalog.CUSTOM) [ipa, release] = [custom.path, null];
@@ -2040,7 +2101,7 @@ class App {
   async forgetPairing() {
     await this.dropSession();
     for (const f of [flow.recordPath(), state.path('device-port')]) remove(f);
-    this.i.device = { paired: false, name: '', udid: '', model: '', ios: '', devmode: null, vpn: null, mobile: null };
+    this.i.device = { paired: false, name: '', udid: '', model: '', ios: '', devmode: null, vpn: null, via: null, mobile: null };
     this.i.targets = this.i.apps = this.i.jit_apps = null;
   }
 
@@ -2285,7 +2346,8 @@ function labelAppIds(ids, apps, entries) {
   return out;
 }
 
-module.exports = { STEPS, PENDING, ACTIVE, WAITING, DONE, FAILED, DEVMODE_OFF, NO_DEVICE, BUSY, PAIRING_NEEDS_WIFI, Failure, Cancelled,
+module.exports = { STEPS, PENDING, ACTIVE, WAITING, DONE, FAILED, DEVMODE_OFF, NO_DEVICE, BUSY, PAIRING_NEEDS_WIFI,
+  WAITING_LOOPBACK, routeGuide, Failure, Cancelled,
   NotPairedYet, bounded, words, bootId, displayName, stepsFor, signFailure, day, savedTeam, offer, tracks, sourcesUpdates,
   percentEncode, livecontainerCertificateUrl, App, certificateOnly, jitRequestsOf, forgetMissing, SIGNING_WORDS, resigned,
   markTask, stoppedTask, ipaFiles, storedIpas, removeIpas, jitTarget, labelAppIds };

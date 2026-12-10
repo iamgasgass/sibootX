@@ -45,7 +45,10 @@ function patcher() {
 // Interfaces as os.networkInterfaces gives them (netinfo.interfaces' shape).
 const iface = (name, inet = [], inet6 = []) => ({ name, flags: [], inet: inet.map(addr => ({ addr, peer: null, mask: '255.255.255.0', broadcast: null })), inet6 });
 const LO = iface('lo0', ['127.0.0.1'], ['::1']);
+// The loopback's tunnel: LocalDevVPN's, another loopback app's, WireGuard's with Loopback.conf.
 const VPN = iface('utun4', ['10.7.0.0']);
+const OTHER = iface('utun5', ['10.7.0.2']);
+const WIREGUARD = iface('utun5', ['10.7.0.10']);
 const NETWORKS = {
   wifi: [LO, iface('en0', ['192.168.1.127'], ['fe80::1%en0']), VPN],
   // Wi-Fi at another en interface (BariStore 1.3.4).
@@ -102,7 +105,7 @@ describe('Links', () => {
       net.now = 'wifi';
       assert.strictEqual(await sessionMod.route(), null);
       net.now = 'airplane';
-      assert.strictEqual(await sessionMod.route(), null, 'in Airplane Mode LocalDevVPN alone decides');
+      assert.strictEqual(await sessionMod.route(), null, 'in Airplane Mode the loopback alone decides');
       net.vpn = false;
       assert.strictEqual(await sessionMod.route(), sessionMod.NO_VPN);
     } finally { if (env !== undefined) process.env.SIBOOTX_DEVICE = env; }
@@ -135,10 +138,10 @@ describe('MobileDataMode', () => {
   beforeEach(async () => {
     env = process.env.SIBOOTX_DEVICE;
     delete process.env.SIBOOTX_DEVICE;
-    net = { now: 'mobile' };
-    patch(netinfo, 'interfaces', () => NETWORKS[net.now]);
+    net = { now: 'mobile', vpn: VPN, up: true };
+    patch(netinfo, 'interfaces', () => NETWORKS[net.now].map(i => (i === VPN ? net.vpn : i)));
     patch(netinfo, 'reachable', async () => ONLINE(net.now));
-    patch(sessionMod, 'vpnUp', async () => true);
+    patch(sessionMod, 'vpnUp', async () => net.up);
     patch(sessionMod, 'endpoint', async () => ['10.7.0.1', 49152]);
     patch(mobiledata, 'internet', async () => true);
     logged = [];
@@ -195,7 +198,7 @@ describe('MobileDataMode', () => {
       const s = siboot.snapshot();
       const q = s.question;
       if (q && q.kind === 'mobile' && (!seen.length || seen[seen.length - 1][0] !== q.id)) {
-        seen.push([q.id, q.stage, q.message]);
+        seen.push([q.id, q.stage, q.message, q.steps]);
         if (q.stage === 'offer') siboot.answer(q.id, offer);
         else if (q.stage === 'airplane_on') net.now = 'airplane';
         else if (q.stage === 'airplane_off') net.now = 'mobile';
@@ -233,6 +236,51 @@ describe('MobileDataMode', () => {
     assert.ok(logged.includes('Mobile Data Mode: asking for Airplane Mode off, for sign-in, download and signing.'), logged);
     assert.ok(logged.some(l => l.startsWith('Mobile Data Mode: Install ended after ') &&
       l.includes('1 tunnel(s) opened in Airplane Mode, Airplane Mode asked for 2 time(s).')), logged);
+  });
+
+  test('through another loopback', async () => {
+    // A loopback app siboot X can't name may keep running in Airplane Mode:
+    // the popup says to keep Loopback on.
+    net.vpn = OTHER;
+    const [siboot, stages] = await installOn();
+    assert.strictEqual(siboot.snapshot().run.error, '');
+    assert.deepStrictEqual(stages, ['offer', 'airplane_on', 'airplane_off']);
+    assert.ok(seen[1][3].includes('Tap Airplane Mode to turn it on. Leave Wi-Fi off and Loopback on.'), seen[1][3]);
+    assert.strictEqual(siboot.snapshot().device.via, null);
+  });
+
+  test('not through WireGuard', async () => {
+    // WireGuard stops in Airplane Mode: Mobile Data Mode isn't offered, and
+    // the install says to join Wi-Fi.
+    net.vpn = WIREGUARD;
+    const [siboot, stages] = await installOn();
+    const run = siboot.snapshot().run;
+    assert.deepStrictEqual(stages, []);
+    assert.strictEqual(run.error, sessionMod.MOBILE_DATA_WIREGUARD);
+    assert.strictEqual(run.guide.title, 'Join Wi-Fi');
+    assert.deepStrictEqual(dials, []);
+    // A tool started by a tap: not offered either; the route check says why.
+    await task(siboot, a => a.deviceForTool());
+    assert.strictEqual(siboot.snapshot().task.error, sessionMod.MOBILE_DATA_WIREGUARD);
+    assert.ok(logged.includes('Mobile Data Mode: not offered for Reading the iPhone: WireGuard stops in Airplane Mode.'), logged);
+  });
+
+  test('what you start asks for Loopback', async () => {
+    // Loopback off: a tool started by a tap shows Turn on Loopback, and goes
+    // on once it's on; a page's own load doesn't ask.
+    Object.assign(net, { now: 'wifi', up: false });
+    const siboot = new App();
+    assert.ok(siboot.spawnTask('apps', 'Reading the iPhone', a => a.deviceForTool(), true));
+    for (let i = 0; i < 200 && siboot.busy(); i++) await sleep(50);
+    assert.strictEqual(siboot.snapshot().task.error, sessionMod.NO_VPN);
+    assert.ok(siboot.spawnTask('apps', 'Reading the iPhone', a => a.deviceForTool()));
+    let q = null;
+    for (let i = 0; i < 200 && !(q = siboot.snapshot().question); i++) await sleep(50);
+    assert.deepStrictEqual([q.kind, q.title], ['loopback', 'Turn on Loopback']);
+    net.up = true;
+    for (let i = 0; i < 200 && siboot.busy(); i++) await sleep(50);
+    assert.strictEqual(siboot.snapshot().task.error, '');
+    assert.deepStrictEqual(dials, ['wifi']);
   });
 
   test('use Wi-Fi instead', async () => {

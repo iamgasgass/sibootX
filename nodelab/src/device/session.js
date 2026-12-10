@@ -1,14 +1,20 @@
 'use strict';
 // One live connection to this device: control channel + TLS-PSK CDTunnel +
-// our TCP stack + RSD service map. LocalDevVPN loops 10.7.0.1 back to the
-// device's own RemotePairing service (port 49152, or another dynamic port).
+// our TCP stack + RSD service map. The loopback hands every connection for
+// 10.7.0.1 back to the device with source and destination swapped, so it
+// reaches the device's own RemotePairing service (port 49152, or another
+// dynamic port) from outside, as a computer's would. WireGuard does that
+// through siboot X's own WireGuard server (wireguard.js), and LocalDevVPN,
+// gone from the App Store in December 2026, still does where it's installed.
 // The a-Shell build's session.py, in promises.
 //
 // Wi-Fi and mobile data are read at every check (netinfo.links): on mobile
-// data alone LocalDevVPN carries the connection but iOS refuses every new one,
-// so that is said at once, before any port is knocked on. In Airplane Mode
-// the device takes them again, which Mobile Data Mode (app.js, mobiledata.js;
-// siboot 2.2.0) has the user turn on.
+// data alone the loopback carries the connection but iOS refuses every new
+// one, so that is said at once, before any port is knocked on. In Airplane
+// Mode the device takes them again, which Mobile Data Mode (app.js,
+// mobiledata.js; siboot 2.2.0) has the user turn on. WireGuard stops in
+// Airplane Mode (the app pauses with no network), so Mobile Data Mode works
+// only through LocalDevVPN.
 
 const fs = require('fs');
 const net = require('net');
@@ -20,6 +26,7 @@ const mdns = require('../pairing/mdns');
 const netinfo = require('../pairing/netinfo');
 const rppairing = require('./rppairing');
 const tlsPsk = require('./tls_psk');
+const wireguard = require('./wireguard');
 const xpc = require('./xpc');
 const sock = require('../sock');
 const { Reassembler, Stack, TcpError } = require('./tcp');
@@ -28,19 +35,26 @@ const { sleep, TimeoutError, pyJson } = require('../util');
 const LOOPBACK = '10.7.0.1';
 const PAIRING_PORT = 49152;
 
-const NO_VPN = 'LocalDevVPN is not connected. Open it and tap Connect.';
-const NO_ROUTE = 'No connection to the device. Join Wi-Fi and connect LocalDevVPN.';
-const MOBILE_DATA = "This iPhone is on mobile data, not Wi-Fi, and iOS doesn't accept new connections from LocalDevVPN " +
-  "then. Join Wi-Fi, or try Mobile Data Mode (beta) from siboot X's page.";
+// The apps that loop 10.7.0.1 back to this iPhone.
+const WIREGUARD = 'WireGuard', LOCALDEVVPN = 'LocalDevVPN';
+
+const NO_VPN = "Loopback isn't on. Turn it on in WireGuard, then try again.";
+const NO_ROUTE = 'No connection to the device. Join Wi-Fi and turn on Loopback in WireGuard.';
+const WIREGUARD_TAKEN = "WireGuard is on, but another app answers it (SideStore or iLoader X), so siboot X can't. " +
+  'Close that app: swipe it away in the App Switcher. Then try again.';
+const MOBILE_DATA = "This iPhone is on mobile data, not Wi-Fi, and iOS doesn't accept new connections through the " +
+  "loopback then. Join Wi-Fi, or try Mobile Data Mode (beta) from siboot X's page.";
+const MOBILE_DATA_WIREGUARD = "This iPhone is on mobile data, not Wi-Fi, and iOS doesn't accept new connections " +
+  "through the loopback then. Join Wi-Fi: WireGuard stops in Airplane Mode, so Mobile Data Mode can't use it.";
 const REFUSED_ON_MOBILE_DATA = 'This iPhone is on mobile data, and iOS keeps its pairing port closed then, so %s:%d ' +
-  'refused the connection. Turn on Airplane Mode, keep LocalDevVPN connected, then try again.';
-const NO_ANSWER = 'The device stopped answering. Turn LocalDevVPN off and on, then try again.';
+  'refused the connection. Turn on Airplane Mode, keep Loopback on, then try again.';
+const NO_ANSWER = 'The device stopped answering. Turn Loopback off and on, then try again.';
 const NOT_FOUND = "The device's pairing service does not answer. Restart the device, then try again.";
 const MOVED = "The device's pairing service moved. Try again.";
 const SEARCHING = "Looking for the device's pairing service (%d%%).";
 
 class OpenError extends Error {}
-/** LocalDevVPN is missing, or the iPhone is on mobile data alone: the message says which. */
+/** The loopback doesn't answer, or the iPhone is on mobile data alone: the message says which. */
 class NoRoute extends OpenError {}
 /** The pairing port refused the dial while this iPhone was on mobile data
  *  alone: Airplane Mode, not another port, is what it takes. */
@@ -70,65 +84,88 @@ function overrideEndpoint() {
   return [v.slice(0, at), parseInt(v.slice(at + 1), 10)];
 }
 
-/** Whether a datagram from a port P to host:P comes back to the socket that
- *  sent it: LocalDevVPN hands every IPv4 packet for 10.7.0.1 back to the
- *  device with source and destination address swapped, ports unchanged. */
-function udpEcho(host, data, waitSec) {
+/** Whether a connection to host:P reaches siboot X's own listener on P: the
+ *  loopback hands every connection for 10.7.0.1 back to this device with the
+ *  addresses swapped and the ports unchanged (LocalDevVPN's
+ *  PacketTunnelProvider, read 2026-11-28; siboot X's WireGuard server).
+ *  Without it nothing answers. The connection taken has to come from `host`:
+ *  on a network whose own 10.7.0.1 answered, nothing reaches the listener. */
+function tcpEcho(host, waitSec) {
   return new Promise(resolve => {
-    const s = dgram.createSocket('udp4');
-    let done = false, timer = null;
-    const finish = (v, err) => {
+    const listener = net.createServer();
+    let dial = null, timer = null, done = false;
+    const finish = v => {
       if (done) return;
       done = true;
       if (timer) clearTimeout(timer);
-      try { s.close(); } catch (e) { /* closed */ }
-      if (err) log('device: ' + host + ': ' + err);
+      if (dial) dial.destroy();
+      try { listener.close(); } catch (e) { /* closed */ }
       resolve(v);
     };
-    s.on('error', e => finish(false, e.code || e.message));
-    s.on('message', m => { if (m.includes(data)) finish(true); });
-    let tries = 0;
-    const bindOne = () => {
-      let port;
-      do { port = 49152 + crypto.randomInt(16383); } while (port === 62078);
-      tries++;
-      s.once('listening', () => {
-        s.connect(port, host, err => {
-          if (err) { finish(false, err.code || err.message); return; }
-          s.send(data, e => { if (e) finish(false, e.code || e.message); });
-          timer = setTimeout(() => finish(false), waitSec * 1000);
-        });
-      });
-      try { s.bind(port, '0.0.0.0'); } catch (e) { if (tries < 8) bindOne(); else finish(false, 'no free UDP port'); }
-    };
-    bindOne();
+    listener.on('error', () => finish(false));
+    listener.on('connection', c => {
+      const from = (c.remoteAddress || '').replace(/^::ffff:/, '');
+      c.destroy();
+      finish(from === host);
+    });
+    listener.listen(0, '0.0.0.0', () => {
+      const port = listener.address().port;
+      dial = net.connect({ host, port });
+      dial.on('error', () => finish(false));
+      // Connected: the listener's side is taken at once, or within 0.5 s.
+      dial.on('connect', () => { if (timer) clearTimeout(timer); timer = setTimeout(() => finish(false), 500); });
+      timer = setTimeout(() => finish(false), waitSec * 1000);
+    });
   });
 }
 
-/** Whether LocalDevVPN answers (its echo of a datagram to 10.7.0.1).
+/** Whether the loopback answers (a connection to 10.7.0.1 comes back).
  *  `quiet`: a miss isn't logged (a popup asks every second). */
 async function vpnUp(tries = 2, quiet = false) {
-  // Two tries: back in the foreground, the first can go nowhere while LocalDevVPN comes back.
+  // Two tries: back in the foreground, the first can go nowhere while the
+  // VPN comes back. Through WireGuard the second waits longer: the WireGuard
+  // app waits up to 5 s before it shakes hands again with a server that
+  // hadn't answered (siboot X not running yet).
   for (let at = 0; at < tries; at++) {
     if (at) await sleep(300);
-    const word = Buffer.from('siboot X ' + crypto.randomBytes(8).toString('hex'));
-    if (await udpEcho(LOOPBACK, word, 0.6)) return true;
+    const wait = at && (netinfo.discoverVpn() || {}).kind === WIREGUARD ? 5.0 : 0.8;
+    if (await module.exports.tcpEcho(LOOPBACK, wait)) return true;
     if (!quiet) log('device: nothing came back from ' + LOOPBACK);
   }
   return false;
 }
 
-/** null when the device can be reached through LocalDevVPN, else why not:
- *  NO_VPN, or MOBILE_DATA on mobile data without Wi-Fi (LocalDevVPN's echo
- *  comes back then too, but iOS refuses the dial). With neither Wi-Fi nor
- *  mobile data (Airplane Mode), LocalDevVPN alone decides (siboot 2.2.0). */
+/** Which app the loopback is: WIREGUARD when siboot X's WireGuard server
+ *  carried something lately, else by the address the tunnel has
+ *  (Loopback.conf's is siboot X's own; LocalDevVPN's are its defaults); null
+ *  when it can't be told. */
+function loopbackKind() {
+  if (wireguard.recently(15)) return WIREGUARD;
+  const vpn = netinfo.discoverVpn();
+  return vpn ? vpn.kind : null;
+}
+
+/** Why the loopback doesn't answer: WIREGUARD_TAKEN when WireGuard is on but
+ *  siboot X's server hasn't its port (another app holds it), else NO_VPN. */
+function notUpWhy() {
+  const held = wireguard.status();
+  if (held && held.error && (netinfo.discoverVpn() || {}).kind === WIREGUARD) return WIREGUARD_TAKEN;
+  return NO_VPN;
+}
+
+/** null when the device can be reached through the loopback, else why not:
+ *  NO_VPN (WIREGUARD_TAKEN when WireGuard is on but another app holds its
+ *  port), or MOBILE_DATA on mobile data without Wi-Fi (the loopback answers
+ *  then too, but iOS refuses the dial; MOBILE_DATA_WIREGUARD through
+ *  WireGuard, which Mobile Data Mode can't use). With neither Wi-Fi nor
+ *  mobile data (Airplane Mode), the loopback alone decides. */
 async function route() {
   if (overrideEndpoint()) return null;
-  if (!await module.exports.vpnUp()) return NO_VPN;
+  if (!await module.exports.vpnUp()) return module.exports.notUpWhy();
   const links = await netinfo.links();
   if (links.mobileOnly) {
     log('device: on mobile data, not Wi-Fi (' + links.summary() + ')');
-    return MOBILE_DATA;
+    return module.exports.loopbackKind() === WIREGUARD ? MOBILE_DATA_WIREGUARD : MOBILE_DATA;
   }
   return null;
 }
@@ -392,7 +429,7 @@ class Tunnel {
         throw new OpenError(MOVED);
       }
       if (e instanceof rppairing.VerifyError || e instanceof TimeoutError) {
-        if (/LocalDevVPN/.test(e.message)) { log('device: ' + e.message); throw new NoRoute(NO_ROUTE); }
+        if (e.message.includes(rppairing.NO_ANSWER)) { log('device: ' + e.message); throw new NoRoute(NO_ROUTE); }
         throw new OpenError('pair-verify: ' + e.message);
       }
       throw e;
@@ -533,7 +570,8 @@ class Session {
   }
 }
 
-module.exports = { LOOPBACK, PAIRING_PORT, NO_VPN, NO_ROUTE, MOBILE_DATA, REFUSED_ON_MOBILE_DATA, NO_ANSWER, NOT_FOUND,
-  MOVED, SEARCHING, OpenError, NoRoute, RefusedOnMobileData, Searching, NotPaired, hostUuid, overrideEndpoint, udpEcho,
-  vpnUp, route, knock, ANSWERED, CLOSED,
-  SILENT, advertisedPorts, endpoint, searching, sweep, Tunnel, Session, savedPort, savePort, forgetPort };
+module.exports = { LOOPBACK, PAIRING_PORT, WIREGUARD, LOCALDEVVPN, NO_VPN, NO_ROUTE, WIREGUARD_TAKEN, MOBILE_DATA,
+  MOBILE_DATA_WIREGUARD, REFUSED_ON_MOBILE_DATA, NO_ANSWER, NOT_FOUND, MOVED, SEARCHING, OpenError, NoRoute,
+  RefusedOnMobileData, Searching, NotPaired, hostUuid, overrideEndpoint, tcpEcho, vpnUp, loopbackKind, notUpWhy, route,
+  knock, ANSWERED, CLOSED, SILENT, advertisedPorts, endpoint, searching, sweep, Tunnel, Session, savedPort, savePort,
+  forgetPort };

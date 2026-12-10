@@ -58,7 +58,7 @@ function say(text = '') {
 function checklist(app = host.appName()) {
   return ['Before you start:', '',
     '1. Developer Mode: On (Settings › Privacy & Security; not there? it shows once siboot X starts pairing)',
-    '2. LocalDevVPN: Connect, on Wi-Fi',
+    '2. Loopback: On, on Wi-Fi (in WireGuard: siboot X shows how)',
     `3. Local Network: Allow (when ${app} asks)`,
     `4. Keep ${app} open while siboot X works, or the Picture in Picture siboot X's page starts.`];
 }
@@ -207,12 +207,23 @@ async function followThere(r, request, failing) {
   }
 }
 
+/** siboot X's WireGuard server (device/wireguard.js) while siboot X runs: on
+ *  with siboot X, off as it quits or updates, so the next build can take the
+ *  port. Not with a stand-in iPhone (SIBOOTX_DEVICE: tests). */
+function loopback(on) {
+  const session = require('./device/session');
+  const wireguard = require('./device/wireguard');
+  if (!on) wireguard.stop();
+  else if (!session.overrideEndpoint()) wireguard.start();
+}
+
 /** `refresh [bundle ID]` with no siboot X running: every app (or that one) refreshed, without the page.
  *  Mobile Data Mode isn't offered (`headless`): on mobile data alone, it says so. */
 async function refresh(only = null) {
   const { App } = require('./app');
   log(`siboot X ${VERSION} refreshing ${only || 'every app'}, without the page`);
   held.start();
+  loopback(true);
   try {
     const app = new App();
     app.headless = true;
@@ -220,7 +231,10 @@ async function refresh(only = null) {
     const code = await followHere(app, "Can't refresh");
     await app.dropSession();
     return code;
-  } finally { held.stop(); }
+  } finally {
+    loopback(false);
+    held.stop();
+  }
 }
 
 function refreshThere(r, only = null) {
@@ -237,6 +251,7 @@ async function openJit(name, script, there) {
   const failing = `Can't open ${shown} with JIT`;
   if (there) return followThere(there, { action: 'jit', bundle_id: bundleId, name: shown, script: script || '' }, failing);
   held.start();
+  loopback(true);
   try {
     const app = new appMod.App();
     app.headless = true;            // no page: Mobile Data Mode isn't offered
@@ -245,7 +260,10 @@ async function openJit(name, script, there) {
     await Promise.allSettled(jit.servingNow());
     await app.dropSession();
     return code;
-  } finally { held.stop(); }
+  } finally {
+    loopback(false);
+    held.stop();
+  }
 }
 
 async function update() {
@@ -313,6 +331,7 @@ async function serve(saved, restarted, kept) {
   const port = await freePort(saved ? saved.port : null);
   const running = new Running(port, saved ? saved.key : nodeCrypto.randomBytes(16).toString('hex'));
   held.start();
+  loopback(true);
   const app = new appMod.App();
   let finish;
   const finished = new Promise(r => { finish = r; });
@@ -321,6 +340,7 @@ async function serve(saved, restarted, kept) {
   server.welcomeFor = WELCOME;
   server.welcomeUntil = Date.now() + WELCOME;
   try { await server.start(); } catch (e) {
+    loopback(false);
     say(`siboot X can't serve its page on port ${port}: ${e.message}`);
     held.stop();
     return 1;
@@ -353,6 +373,7 @@ async function serve(saved, restarted, kept) {
   door.stop();
   server.stop();
   await app.dropSession();
+  loopback(false);
   held.stop();
   if (event === UPDATED) {
     say('✓ siboot X updated; starting it.');
@@ -371,4 +392,4 @@ function write(t) {
 }
 
 module.exports = { write, UPDATED, WELCOME, PREFERRED_PORT, USAGE, say, checklist, Running, free, freePort, main, ended, followHere,
-  followThere, refresh, refreshThere, openJit, update, serve };
+  followThere, loopback, refresh, refreshThere, openJit, update, serve };

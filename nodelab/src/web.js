@@ -39,6 +39,7 @@ const resources = require('./resources');
 const state = require('./state');
 const switchMod = require('./switch');
 const { line: log } = require('./log');
+const wireguard = require('./device/wireguard');
 
 const CSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; " +
   "img-src 'self' data: blob: https:; media-src 'self' blob: mediastream:; base-uri 'none'; form-action 'none'; " +
@@ -48,7 +49,8 @@ const ART = ['SibootLogo', 'AppLogo', 'SideStoreLogo', 'LiveContainerLogo', 'Mad
   'CertsLogo', 'EntitlementsLogo', 'JITLogo', 'PairingLogo', 'SourcesLogo', 'DownloadsLogo'];
 const HEAD_WAIT = 15;       // a request's head must come this soon (browsers open connections ahead of need)
 const BODY_WAIT = 60;       // an upload that sends nothing for this long has stopped
-// Links siboot X may hand to iOS (`open_url`): the apps it installs and hands over to, Shortcuts, and web pages.
+// Links siboot X may hand to iOS (`open_url`): the apps it installs and hands over to, Shortcuts and web pages
+// (About's credits, the App Store).
 const OPENABLE = ['iloaderx://', 'sidestore://', 'livecontainer://', 'altstore-classic://', 'shortcuts://', 'https://'];
 // What the page may save in the Files app's sibootx folder.
 const SAVABLE = ['.plist', '.p12'];
@@ -259,7 +261,16 @@ async function action(app, r, web) {
         const on = a === 'devmode_on';
         return task('settings', 'Developer Mode', x => x.developerMode(on));
       }
-      case 'check': app.checkNetwork(); return ok;
+      case 'check': {
+        if (r.now === true) {
+          // Turn on Loopback's Check again: answered when it's done.
+          const why = await app.checkLoopback();
+          const on = app.snapshotDevice().vpn === true;
+          return { ok: true, on, message: on ? '' : why };
+        }
+        app.checkNetwork();
+        return ok;
+      }
       case 'mobile_note': app.mobile.closeNote(); return ok;
       case 'update': return task('about', 'Checking for updates', x => x.updateSiboot());
       case 'open_url': {
@@ -269,6 +280,11 @@ async function action(app, r, web) {
         return { ok: true, url };
       }
       case 'save_file': return { ok: true, message: saveFile(str(r, 'name'), str(r, 'data')) };
+      case 'save_wireguard': {
+        const file = wireguard.writeConfig(state.exports());
+        log(`loopback: ${path.basename(file)} saved for WireGuard`);
+        return { ok: true, message: `Saved in Files: On My iPhone › ${host.appName()} › root › sibootx › ${path.basename(file)}` };
+      }
       case 'lc_install': {
         const key = str(r, 'key'), i = index(r, 'index') || 0, title = str(r, 'name');
         return task('lc', `${title} to LiveContainer`, x => x.lcInstall(key, i));

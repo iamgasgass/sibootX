@@ -1,6 +1,6 @@
 # siboot X for Node.js Lab
 
-siboot X 2.7.0 (`2.7.0-nodelab.1`) for [Node.js Lab](https://apps.apple.com/app/id1550710789),
+siboot X 2.8.0 (`2.8.0-nodelab.1`) for [Node.js Lab](https://apps.apple.com/app/id1550710789),
 free on the App Store: siboot X for a-Shell ([`../ashell`](../ashell#readme)) written again in
 JavaScript for Node.js Lab's Node 18, module for module, with the same page (iLoader X's tabs) in
 Node.js Lab's browser. Nothing from npm: one file, `sibootx.js`, and Node's own modules.
@@ -8,17 +8,23 @@ Node.js Lab's browser. Nothing from npm: one file, `sibootx.js`, and Node's own 
 It does what the a-Shell build does, with the same words on its page: pairing, iLoader X, SideStore,
 LiveContainer + SideStore, Madeira, AltStore or any IPA, My Apps and its refresh, App IDs, JIT,
 certificates (SideStore's, imported, enterprise), sources, install options, anisette servers,
-switching from BariStore, storage, Reset, the report for GitHub, and siboot 2.2.0's Mobile Data Mode
-(beta: on mobile data alone, the tunnel opened in Airplane Mode and kept; [how](../ashell/README.md#mobile-data-mode-beta)). What it hands iLoader X after the
+switching from BariStore, storage, Reset, the report for GitHub, siboot 2.2.0's Mobile Data Mode
+(beta: on mobile data alone, the tunnel opened in Airplane Mode and kept; [how](../ashell/README.md#mobile-data-mode-beta)),
+and siboot 2.3.0's Loopback through WireGuard (siboot X is the WireGuard server at 127.0.0.1:51820;
+[how](../ashell/README.md#loopback-wireguard)). What it hands iLoader X after the
 install (the pairing file and the certificate) is in the [main README](../README.md#what-it-is).
 
 ## How to use it
 
-Before the first run, as for every siboot X:
+Needs Node.js Lab and [WireGuard](https://apps.apple.com/app/id1441195209) from the App Store. Before
+the first run, as for every siboot X:
 
 1. **Developer Mode: On** (Settings › Privacy & Security › Developer Mode, then Restart). Not
    listed? It shows once siboot X is waiting to pair, so turn it on then.
-2. **LocalDevVPN:** on Wi-Fi, open it and tap **Connect**.
+2. **Loopback:** on Wi-Fi, turn it on in WireGuard. siboot X shows how when it's off (Settings ›
+   iPhone › **Set up Loopback** too): **Save Loopback.conf** puts the tunnel in Files (On My iPhone ›
+   Node.js Lab › root › sibootx); in WireGuard, tap +, then Create from file or archive, and pick
+   it. LocalDevVPN, taken down from the App Store, still works where it's installed.
 3. **Local Network:** tap **Allow** when Node.js Lab asks (Settings › Privacy & Security › Local
    Network › Node.js Lab, if it was turned down).
 
@@ -64,8 +70,13 @@ the same from Node.js Lab's terminal.
   and the page shows an **Open** button where iOS wants a tap). Settings › Help › **Report a
   problem** gives an **Open GitHub** button, and **Copy the report** when the report is too long
   for the address.
-- An exported pairing file or certificate is saved in the Files app, On My iPhone › Node.js Lab ›
-  root › sibootx.
+- An exported pairing file or certificate, and Loopback.conf, are saved in the Files app, On My
+  iPhone › Node.js Lab › root › sibootx.
+- The WireGuard server ([`src/device/wireguard.js`](src/device/wireguard.js)) runs on Node's
+  `dgram`. Node's crypto has X25519 and ChaCha20-Poly1305 but not BLAKE2s with a key, so
+  [`src/blake2s.js`](src/blake2s.js) is BLAKE2s (and HMAC-BLAKE2s) in plain JavaScript. As in
+  a-Shell, it runs while siboot X does (its page, `refresh` and `openjit` too), and lets the port go
+  when siboot X quits or starts again into an update.
 - siboot X keeps its own files in `.sibootx/` beside `app.js` (hidden in Files).
 - No Shortcuts action runs a command in Node.js Lab, so there's no refresh from Shortcuts:
   **My apps** refreshes, and Settings › **Running siboot X** shows the page's address and the
@@ -78,9 +89,10 @@ the same from Node.js Lab's terminal.
   that are up and running (libuv), and iOS shows `pdp_ip0` up but not running, so mobile data
   usually isn't listed at all: then, with no Wi-Fi (no `en` interface with an IPv4 address),
   siboot X tries a connection to gsa.apple.com, the sign-in's first host. It opens on mobile data,
-  not in Airplane Mode (LocalDevVPN carries only its own 10.7.0.x addresses). Where `pdp_ip0` is
+  not in Airplane Mode (the loopback carries only its own 10.7.0.x addresses). Where `pdp_ip0` is
   listed, its addresses tell it, as in a-Shell. `node sibootx.js refresh` and `openjit` with no
-  siboot X running don't offer it (no page to answer on).
+  siboot X running don't offer it (no page to answer on). Through WireGuard, which stops in Airplane
+  Mode, it isn't offered at all: on mobile data alone, siboot X says to join Wi-Fi.
 
 | Command, in Node.js Lab's terminal | |
 |---|---|
@@ -107,7 +119,13 @@ cd nodelab
 node build.js            # bin/sibootx.js (src/ in one file, with the page, its art and the certificates) and bin/latest.json
 node build.js --check    # bin/ matches src/
 node --test test/*.test.js
+WGPEER=../ashell/tests/peers/wgpeer/target/release/wgpeer node --test test/wireguard.test.js   # against boringtun
 ```
+
+`test/wireguard.test.js` runs siboot X's WireGuard server against boringtun (Cloudflare's WireGuard,
+what em_proxy runs on) playing the WireGuard app, as a-Shell's tests do; build it with `cargo build
+--release` in [`../ashell/tests/peers/wgpeer`](../ashell/tests/peers/wgpeer). Without `WGPEER` those
+skip.
 
 `src/` runs as it is too: `node src/main.js`. The build is the same from the same sources. Pushing
 `main` publishes it: `app.js` and **Check for updates** read `nodelab/bin/latest.json` and
