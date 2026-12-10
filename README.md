@@ -18,8 +18,7 @@
 ---
 
 **siboot X** ([iamgasgass/sibootX](https://github.com/iamgasgass/sibootX)) is a fork of
-[siboot by FrizzleM](https://github.com/FrizzleM/siboot), kept up to date with it (siboot 2.1.1,
-`585b32a`), that installs **[iLoader X](https://github.com/iamgasgass/iLoaderX)**. It is not the
+[siboot by FrizzleM](https://github.com/FrizzleM/siboot) that installs **[iLoader X](https://github.com/iamgasgass/iLoaderX)**. It is not the
 official siboot and is not affiliated with FrizzleM.
 
 > [!CAUTION]
