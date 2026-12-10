@@ -79,7 +79,9 @@ def checklist(app=None):
             "   Settings › Privacy & Security",
             "   (not there? it shows once",
             "   siboot X starts pairing)",
-            "2. LocalDevVPN: Connect, on Wi-Fi",
+            "2. Loopback: On, on Wi-Fi",
+            "   (in WireGuard:",
+            "   siboot X shows how)",
             "3. Local Network: Allow",
             "   (when %s asks)" % app] + ["4. " + keep[0]] + ["   " + l for l in keep[1:]]
 
@@ -350,18 +352,33 @@ def refresh(only=None):
     from . import app as app_mod
     log("siboot X %s refreshing %s, without the page" % (VERSION, only or "every app"))
     held.start()
-    app = app_mod.App()
-    app.headless = True
-    if not app.spawn_task("apps", "Refreshing", lambda a: a.refresh(only)):
-        say("Can't refresh: siboot X is busy.")
-        return 1
-    return follow_here(app, "Can't refresh")
+    loopback(True)
+    try:
+        app = app_mod.App()
+        app.headless = True
+        if not app.spawn_task("apps", "Refreshing", lambda a: a.refresh(only)):
+            say("Can't refresh: siboot X is busy.")
+            return 1
+        return follow_here(app, "Can't refresh")
+    finally:
+        loopback(False)
 
 
 def refresh_there(r, only=None):
     """`sibootx refresh [bundle ID]` while siboot X runs: that one refreshes."""
     return follow_there(r, {"action": "refresh", "bundle_id": only} if only else {"action": "refresh"},
                         "Can't refresh")
+
+
+def loopback(on):
+    """siboot X's WireGuard server (device/wireguard.py) while siboot X runs:
+    on with siboot X, off as it quits or updates, so the next build can take
+    the port. Not with a stand-in iPhone (SIBOOTX_DEVICE: tests)."""
+    from .device import session, wireguard
+    if not on:
+        wireguard.stop()
+    elif not session.override_endpoint():
+        wireguard.start()
 
 
 def open_jit(name, script, there):
@@ -380,15 +397,19 @@ def open_jit(name, script, there):
         return follow_there(there, {"action": "jit", "bundle_id": bundle_id, "name": shown, "script": script or ""},
                             failing)
     held.start()
-    app = app_mod.App()
-    app.headless = True               # no page: Mobile Data Mode isn't offered
-    if not app.spawn_task("jit", "JIT for %s" % shown, lambda a: a.enable_jit(bundle_id, shown, script)):
-        say("%s: siboot X is busy." % failing)
-        return 1
-    code = follow_here(app, failing)
-    for t in jit.serving():
-        t.join()
-    return code
+    loopback(True)
+    try:
+        app = app_mod.App()
+        app.headless = True               # no page: Mobile Data Mode isn't offered
+        if not app.spawn_task("jit", "JIT for %s" % shown, lambda a: a.enable_jit(bundle_id, shown, script)):
+            say("%s: siboot X is busy." % failing)
+            return 1
+        code = follow_here(app, failing)
+        for t in jit.serving():
+            t.join()
+        return code
+    finally:
+        loopback(False)
 
 
 def update():
@@ -457,6 +478,7 @@ def serve(saved, restarted, kept):
     port = free_port(saved.port if saved else None)
     running = Running(port, saved.key if saved else os.urandom(16).hex())
     held.start()
+    loopback(True)
     app = app_mod.App()
     events = queue.Queue()
     app.on_updated = lambda: events.put("updated")
@@ -464,6 +486,7 @@ def serve(saved, restarted, kept):
     try:
         server.start()
     except OSError as e:
+        loopback(False)
         say("siboot X can't serve its page on port %d: %s" % (port, e))
         return 1
     running.save()
@@ -512,6 +535,7 @@ def serve(saved, restarted, kept):
         event = "quit"
     server.stop()
     app.drop_session()
+    loopback(False)
     held.stop()
     if event == "updated":
         say(style(GREEN, "✓") + " siboot X updated; starting it.")

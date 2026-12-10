@@ -1,13 +1,19 @@
 """One live connection to this device: control channel + TLS-PSK CDTunnel +
-our TCP stack + RSD service map. LocalDevVPN loops 10.7.0.1 back to the
-device's own RemotePairing service (port 49152, or another dynamic port).
+our TCP stack + RSD service map. The loopback hands every connection for
+10.7.0.1 back to the device with source and destination swapped, so it
+reaches the device's own RemotePairing service (port 49152, or another
+dynamic port) from outside, as a computer's would. WireGuard does that
+through siboot X's own WireGuard server (wireguard.py), and LocalDevVPN, gone
+from the App Store in December 2026, still does where it's installed.
 
 a-Shell can run `ifconfig` whenever it likes, so Wi-Fi and mobile data are
 read at every check (rootshell could only note them at the start; Open Minis
-could not read them at all): on mobile data alone LocalDevVPN carries the
+could not read them at all): on mobile data alone the loopback carries the
 connection but iOS refuses every new one, so that is said at once, before any
 port is knocked on. In Airplane Mode the device takes them again, which
-Mobile Data Mode (app.py, mobiledata.py; siboot 2.2.0) has the user turn on."""
+Mobile Data Mode (app.py, mobiledata.py; siboot 2.2.0) has the user turn on.
+WireGuard stops in Airplane Mode (the app pauses with no network), so Mobile
+Data Mode works only through LocalDevVPN."""
 
 import errno
 import json
@@ -23,19 +29,27 @@ import uuid
 from .. import state
 from ..log import line as log
 from ..pairing import mdns, netinfo
-from . import rppairing, tls_psk, xpc
+from . import rppairing, tls_psk, wireguard, xpc
 from .tcp import Reassembler, Stack, TcpError
 
 LOOPBACK = "10.7.0.1"
 PAIRING_PORT = 49152
 
-NO_VPN = "LocalDevVPN is not connected. Open it and tap Connect."
-NO_ROUTE = "No connection to the device. Join Wi-Fi and connect LocalDevVPN."
-MOBILE_DATA = ("This iPhone is on mobile data, not Wi-Fi, and iOS doesn't accept new connections from LocalDevVPN "
-               "then. Join Wi-Fi, or try Mobile Data Mode (beta) from siboot X's page.")
+# The apps that loop 10.7.0.1 back to this iPhone.
+WIREGUARD, LOCALDEVVPN = "WireGuard", "LocalDevVPN"
+
+NO_VPN = "Loopback isn't on. Turn it on in WireGuard, then try again."
+NO_ROUTE = "No connection to the device. Join Wi-Fi and turn on Loopback in WireGuard."
+WIREGUARD_TAKEN = ("WireGuard is on, but another app answers it (SideStore or iLoader X), so siboot X can't. Close "
+                   "that app: swipe it away in the App Switcher. Then try again.")
+MOBILE_DATA = ("This iPhone is on mobile data, not Wi-Fi, and iOS doesn't accept new connections through the "
+               "loopback then. Join Wi-Fi, or try Mobile Data Mode (beta) from siboot X's page.")
+MOBILE_DATA_WIREGUARD = ("This iPhone is on mobile data, not Wi-Fi, and iOS doesn't accept new connections through "
+                         "the loopback then. Join Wi-Fi: WireGuard stops in Airplane Mode, so Mobile Data Mode "
+                         "can't use it.")
 REFUSED_ON_MOBILE_DATA = ("This iPhone is on mobile data, and iOS keeps its pairing port closed then, so %s:%d "
-                          "refused the connection. Turn on Airplane Mode, keep LocalDevVPN connected, then try again.")
-NO_ANSWER = "The device stopped answering. Turn LocalDevVPN off and on, then try again."
+                          "refused the connection. Turn on Airplane Mode, keep Loopback on, then try again.")
+NO_ANSWER = "The device stopped answering. Turn Loopback off and on, then try again."
 NOT_FOUND = "The device's pairing service does not answer. Restart the device, then try again."
 MOVED = "The device's pairing service moved. Try again."
 SEARCHING = "Looking for the device's pairing service (%d%%)."
@@ -46,8 +60,8 @@ class OpenError(Exception):
 
 
 class NoRoute(OpenError):
-    """LocalDevVPN is missing, or the iPhone is on mobile data alone: the
-    message says which."""
+    """The loopback doesn't answer, or the iPhone is on mobile data alone:
+    the message says which."""
 
 
 class RefusedOnMobileData(NoRoute):
@@ -84,58 +98,49 @@ def override_endpoint():
     return (host, int(port)) if host and port.isdigit() else None
 
 
-def udp_echo(host, data, wait):
-    """Whether a datagram from a port P to host:P comes back to the socket
-    that sent it: LocalDevVPN hands every IPv4 packet for 10.7.0.1 back to
-    the device with source and destination address swapped, ports unchanged
-    (its PacketTunnelProvider, read 2026-11-28); without it nothing comes
-    back."""
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+def tcp_echo(host, wait):
+    """Whether a connection to host:P reaches siboot X's own listener on P: the
+    loopback hands every connection for 10.7.0.1 back to this device with
+    the addresses swapped and the ports unchanged (LocalDevVPN's
+    PacketTunnelProvider, read 2026-11-28; siboot X's WireGuard server). Without it nothing answers. The
+    connection taken has to come from `host`: on a network whose own
+    10.7.0.1 answered, nothing reaches the listener."""
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    dial = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
-        for _ in range(8):
-            port = 49152 + int.from_bytes(os.urandom(2), "big") % 16383
-            if port == 62078:
-                continue
-            try:
-                s.bind(("0.0.0.0", port))
-                break
-            except OSError:
-                continue
-        else:
-            raise OSError("no free UDP port")
-        # Connected, so that only what comes from host:port is received.
-        s.connect((host, port))
-        s.send(data)
-        end = time.monotonic() + wait
-        got = b""
-        while True:
-            left = end - time.monotonic()
-            if left <= 0:
-                return False
-            s.settimeout(left)
-            try:
-                got += s.recv(256)
-            except socket.timeout:
-                return False
-            except ConnectionRefusedError:
-                return False
-            if data in got:
-                return True
+        listener.bind(("0.0.0.0", 0))
+        listener.listen(1)
+        port = listener.getsockname()[1]
+        dial.settimeout(wait)
+        try:
+            dial.connect((host, port))
+        except (socket.timeout, OSError):
+            return False
+        listener.settimeout(0.5)
+        try:
+            taken, peer = listener.accept()
+        except (socket.timeout, OSError):
+            return False
+        taken.close()
+        return peer[0] == host
     finally:
-        s.close()
+        dial.close()
+        listener.close()
 
 
 def vpn_up(tries=2, quiet=False):
-    """Whether LocalDevVPN answers (its echo of a datagram to 10.7.0.1).
+    """Whether the loopback answers (a connection to 10.7.0.1 comes back).
     `quiet`: a miss isn't logged (a popup asks every second)."""
-    # Two tries: back in the foreground, the first can go nowhere while
-    # LocalDevVPN comes back (the owner's log, 1.1.0).
+    # Two tries: back in the foreground, the first can go nowhere while the
+    # VPN comes back (the owner's log, 1.1.0). Through WireGuard the second
+    # waits longer: the WireGuard app waits up to 5 s before it shakes hands
+    # again with a server that hadn't answered (siboot X not running yet).
     for at in range(tries):
         if at:
             time.sleep(0.3)
-        word = ("siboot X %s" % os.urandom(8).hex()).encode()
+        wait = 5.0 if at and (netinfo.discover_vpn() or {}).get("kind") == WIREGUARD else 0.8
         try:
-            if udp_echo(LOOPBACK, word, 0.6):
+            if tcp_echo(LOOPBACK, wait):
                 return True
             if not quiet:
                 log("device: nothing came back from %s" % LOOPBACK)
@@ -145,19 +150,42 @@ def vpn_up(tries=2, quiet=False):
     return False
 
 
+def loopback_kind():
+    """Which app the loopback is: WIREGUARD when siboot X's WireGuard server
+    carried something lately, else by the address the tunnel has
+    (Loopback.conf's is siboot X's own; LocalDevVPN's are its defaults); None
+    when it can't be told."""
+    if wireguard.recently(15):
+        return WIREGUARD
+    vpn = netinfo.discover_vpn()
+    return vpn["kind"] if vpn else None
+
+
+def not_up_why():
+    """Why the loopback doesn't answer: WIREGUARD_TAKEN when WireGuard is on
+    but siboot X's server hasn't its port (another app holds it), else
+    NO_VPN."""
+    held = wireguard.status()
+    if held and held["error"] and (netinfo.discover_vpn() or {}).get("kind") == WIREGUARD:
+        return WIREGUARD_TAKEN
+    return NO_VPN
+
+
 def route():
-    """None when the device can be reached through LocalDevVPN, else why
-    not: NO_VPN, or MOBILE_DATA on mobile data without Wi-Fi (LocalDevVPN's
-    echo comes back then too, but iOS refuses the dial). With neither Wi-Fi
-    nor mobile data (Airplane Mode), LocalDevVPN alone decides (siboot 2.2.0)."""
+    """None when the device can be reached through the loopback, else why
+    not: NO_VPN (WIREGUARD_TAKEN when WireGuard is on but another app holds
+    its port), or MOBILE_DATA on mobile data without Wi-Fi (the loopback
+    answers then too, but iOS refuses the dial; MOBILE_DATA_WIREGUARD through
+    WireGuard, which Mobile Data Mode can't use). With neither Wi-Fi nor
+    mobile data (Airplane Mode), the loopback alone decides."""
     if override_endpoint():
         return None
     if not vpn_up():
-        return NO_VPN
+        return not_up_why()
     links = netinfo.links()
     if links.mobile_only:
         log("device: on mobile data, not Wi-Fi (%s)" % links.summary())
-        return MOBILE_DATA
+        return MOBILE_DATA_WIREGUARD if loopback_kind() == WIREGUARD else MOBILE_DATA
     return None
 
 
@@ -167,8 +195,8 @@ ANSWERED, CLOSED, SILENT = "answered", "closed", "silent"
 def knock(host, port, answer):
     """Does `port` answer an RPPairing handshake as the device's RemotePairing
     service does? ANSWERED; CLOSED (refused, or something else took it: look
-    elsewhere); SILENT (nothing came back: LocalDevVPN is not carrying it).
-    LocalDevVPN hands a packet for 10.7.0.1:P back to this device's own port
+    elsewhere); SILENT (nothing came back: the loopback is not carrying it).
+    The loopback hands a packet for 10.7.0.1:P back to this device's own port
     P, so a socket whose own port is P (or two of ours, each on the other's)
     connects to itself and reads its own handshake: not an answer (1.3.2
     took one for the service, saved its port and never connected again: a
@@ -484,7 +512,7 @@ class Tunnel:
             _forget_port()
             raise OpenError(MOVED)
         except rppairing.VerifyError as e:
-            if "LocalDevVPN" in str(e):
+            if rppairing.NO_ANSWER in str(e):
                 log("device: %s" % e)
                 raise NoRoute(NO_ROUTE)
             raise OpenError("pair-verify: %s" % e)
