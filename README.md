@@ -7,7 +7,7 @@
 **iLoader X from a terminal. Sideload straight from your iPhone. No PC, no certificate.**
 
 [![Install](https://img.shields.io/badge/Install-siboot%20X-AC1A32?style=for-the-badge)](#how-to-use-it)
-[![Version](https://img.shields.io/badge/a--Shell-2.7.0-AC1A32?style=for-the-badge)](ashell#whats-been-tested)
+[![Version](https://img.shields.io/badge/a--Shell-2.8.0-AC1A32?style=for-the-badge)](ashell#whats-been-tested)
 [![Platform](https://img.shields.io/badge/platform-iOS%2027%2B-lightgrey?style=for-the-badge&logo=apple)](#requirements)
 [![Runs in](https://img.shields.io/badge/runs%20in-a--Shell-orange?style=for-the-badge)](https://apps.apple.com/app/id1473805438)
 [![Runs in](https://img.shields.io/badge/runs%20in-iSH-orange?style=for-the-badge)](https://apps.apple.com/app/id1436902243)
@@ -74,7 +74,8 @@ tools:
   [Mobile Data Mode, beta](ashell#mobile-data-mode-beta))
 - [a-Shell](https://apps.apple.com/app/id1473805438) or [a-Shell mini](https://apps.apple.com/app/id1543537943)
   (or [iSH](https://apps.apple.com/app/id1436902243) / [Node.js Lab](https://apps.apple.com/app/id1550710789)) and
-  [LocalDevVPN](https://apps.apple.com/app/id6755608044), all free on the App Store
+  [WireGuard](https://apps.apple.com/app/id1441195209) for [Loopback](#loopback-through-wireguard), all free
+  on the App Store (LocalDevVPN, taken down from the App Store, still works where it's installed)
 - Your Apple Account (a free one works; it's never stored)
 
 ## How to use it
@@ -85,7 +86,8 @@ Pairing and installing are confirmed on an iPhone in a-Shell (siboot X 2.6.1, De
 
 1. **Turn on Developer Mode.** Settings › Privacy & Security › Developer Mode, then restart. Not
    there yet? It appears once siboot X is waiting to pair, so turn it on then.
-2. **Connect LocalDevVPN.** On Wi-Fi, open it and tap **Connect**.
+2. **Turn on Loopback.** On Wi-Fi, in WireGuard. The first time, siboot X shows how: get WireGuard,
+   **Save Loopback.conf**, import it in WireGuard (+, Create from file or archive), and turn it on.
 3. **Run siboot X.** Paste this into [a-Shell](https://apps.apple.com/app/id1473805438) (or
    [a-Shell mini](https://apps.apple.com/app/id1543537943), much smaller) and press Return:
 
@@ -110,7 +112,8 @@ Pairing and installing are confirmed on an iPhone in iSH (siboot X 1.1.1, Decemb
 
 1. **Turn on Developer Mode.** Settings › Privacy & Security › Developer Mode, then restart. Not
    there yet? It appears once siboot X is waiting to pair, so turn it on then.
-2. **Connect LocalDevVPN.** On Wi-Fi, open it and tap **Connect**.
+2. **Turn on Loopback.** On Wi-Fi, in WireGuard. The first time, siboot X shows how (**Save
+   Loopback.conf**, then import it in WireGuard).
 3. **Location for iSH: Always** (Settings › Privacy & Security › Location Services › iSH, or when iSH
    asks). It keeps siboot X running while you're in Safari and Settings; the location is never kept or
    sent.
@@ -135,7 +138,8 @@ SideStore or StikDebug) still works. The full walkthrough is in [ish/README.md](
 
 Confirmed working on an iPhone in [Node.js Lab](https://apps.apple.com/app/id1550710789) (siboot X 2.6.1-nodelab.4, December 2026).
 
-1. **Developer Mode** on, and **LocalDevVPN** connected on Wi-Fi.
+1. **Developer Mode** on, and **Loopback** on in WireGuard, on Wi-Fi (siboot X shows how the first
+   time).
 2. Save [`nodelab/bin/app.js`](nodelab/bin/app.js) in Node.js Lab's root folder (the Files app's On
    My iPhone › Node.js Lab › root, its **Local** tab) and run it (▶). The first time, it downloads
    siboot X (one file, `sibootx.js`, checked against its SHA-256 before it runs) and starts it. Tap
@@ -147,7 +151,7 @@ keeps Node.js Lab running meanwhile. Later, run `app.js` again; About › **Chec
 newest build. It's the a-Shell version written again in JavaScript, with the same page and tools.
 Details: [nodelab/README.md](nodelab#readme).
 
-The iSH version (1.5.1), the a-Shell version (2.7.0) and the Node.js Lab version (2.7.0) all have BariStore 1.3.3's extras: themes (OLED black included), your own
+The iSH version (1.6.0), the a-Shell version (2.8.0) and the Node.js Lab version (2.8.0) all have BariStore 1.3.3's extras: themes (OLED black included), your own
 anisette servers, install options (extensions, Increased Memory Limit, your own icon, App ID,
 LiveContainer copies), an app's own options and Sign again, updates from sources, Install to
 LiveContainer, a certificate imported from Files, an enterprise certificate instead of the Apple ID,
@@ -160,11 +164,23 @@ several addresses, older .p12 files, Wi-Fi on any interface, and Settings › He
 ([in iSH](ish/README.md#whats-new-in-150), [in a-Shell](ashell/README.md#whats-new-in-260)).
 
 The a-Shell version (2.7.0) and the Node.js Lab version (2.7.0) also have siboot 2.2.0's **Mobile Data
-Mode (beta)**: on mobile data without Wi-Fi, iOS refuses LocalDevVPN's new connections, so siboot X
+Mode (beta)**: on mobile data without Wi-Fi, iOS refuses the loopback's new connections, so siboot X
 offers to open its tunnel in Airplane Mode, has you turn Airplane Mode off again before the sign-in,
 downloads and signing, and keeps the tunnel ([how](ashell/README.md#mobile-data-mode-beta)). Pairing
-still needs Wi-Fi once. Not in iSH, which can't tell Wi-Fi from mobile data
-([why](ish/README.md#mobile-data-mode)). Not yet tried on an iPhone.
+still needs Wi-Fi once. It needs a loopback that keeps running in Airplane Mode (LocalDevVPN, where
+it's still installed): WireGuard stops there, so through WireGuard it isn't offered. Not in iSH, which
+can't tell Wi-Fi from mobile data ([why](ish/README.md#mobile-data-mode)). Not yet tried on an iPhone.
+
+#### Loopback through WireGuard
+
+siboot X reaches the iPhone it runs on through a VPN that hands every connection for 10.7.0.1 back to
+it. LocalDevVPN did that until it was taken down from the App Store (December 2026). Since siboot
+2.3.0, it's **WireGuard**, with siboot X itself as the WireGuard server at 127.0.0.1:51820 while it runs:
+in a-Shell (2.8.0), Node.js Lab (2.8.0) and iSH (1.6.0). **Save Loopback.conf** on siboot X's Turn on
+Loopback popup (or [iLoader X's site](https://iamgasgass.github.io/iLoaderX/loopback.html): the same
+file, which iLoader X 1.7.0 answers too), import it in WireGuard, and turn it on. While SideStore or
+iLoader X holds the port in the background, siboot X can't answer and says to close it
+([how it works](ashell/README.md#loopback-wireguard)). Not yet tried on an iPhone with WireGuard.
 
 ### In rootshell (outdated)
 
@@ -261,9 +277,9 @@ and keep and run nothing that doesn't match.
 
 | Path | What's in it |
 | :-- | :-- |
-| `ish/` | siboot X 1.5.1 for iSH: the Rust source in `rootshell/` built as a 32-bit x86 Linux program (`bin/sibootx-i586`), and its `install.sh` |
-| `ashell/` | siboot X 2.7.0 for a-Shell and a-Shell mini (recommended): a Python package (`sibootx/`), built into `bin/sibootx.zip` by `build.py`, its page, tests and `install.sh` |
-| `nodelab/` | siboot X 2.7.0 for Node.js Lab: the a-Shell version written again in JavaScript (`src/`), built into one file, `bin/sibootx.js` (its SHA-256 in `bin/latest.json`), by `build.js`, its page, tests, and `bin/app.js`, the file kept in Node.js Lab that downloads and starts it |
+| `ish/` | siboot X 1.6.0 for iSH: the Rust source in `rootshell/` built as a 32-bit x86 Linux program (`bin/sibootx-i586`), and its `install.sh` |
+| `ashell/` | siboot X 2.8.0 for a-Shell and a-Shell mini (recommended): a Python package (`sibootx/`), built into `bin/sibootx.zip` by `build.py`, its page, tests and `install.sh` |
+| `nodelab/` | siboot X 2.8.0 for Node.js Lab: the a-Shell version written again in JavaScript (`src/`), built into one file, `bin/sibootx.js` (its SHA-256 in `bin/latest.json`), by `build.js`, its page, tests, and `bin/app.js`, the file kept in Node.js Lab that downloads and starts it |
 | `rootshell/` | siboot X's Rust source (the iSH build's too); for rootshell a WebAssembly program (`bin/sibootx.wasm`), discontinued there |
 | `minis/` | siboot X 0.23.0 for Open Minis (discontinued): its own Rust program on SideInstaller's vendored idevice and isideload, built for aarch64 Linux (`bin/sibootx-aarch64`), and its `install.sh` |
 
@@ -296,6 +312,14 @@ siboot X for Node.js Lab:
 
 ```sh
 cd nodelab && node build.js && node --test test/*.test.js   # nodelab/bin/sibootx.js and its SHA-256 into bin/latest.json
+```
+
+The WireGuard server's tests against boringtun, in all three, need the test peer built once
+(`WGPEER` set to it; without it they skip):
+
+```sh
+(cd ashell/tests/peers/wgpeer && cargo build --release)
+export WGPEER=$PWD/ashell/tests/peers/wgpeer/target/release/wgpeer
 ```
 
 siboot X for Open Minis, from `minis/` (it builds on [SideInstaller](https://github.com/FrizzleM/SideInstaller)'s vendored crates at `58c5ea5`, cloned beside `minis/` first: [minis/README.md](minis#building)):

@@ -245,7 +245,8 @@ uses, and LiveContainer2/3 copies from it).
 ## What's new in 2.8.0
 
 [siboot 2.3.0](https://github.com/FrizzleM/siboot/commit/899a486)'s **Loopback through WireGuard**,
-now that LocalDevVPN is gone, in siboot X; Node.js Lab's and iSH's siboot X have it too.
+now that LocalDevVPN is gone, in siboot X; Node.js Lab's siboot X (2.8.0-nodelab.1) and iSH's
+(1.6.0, [how](../ish/README.md#whats-new-in-160)) have it too.
 
 ### Loopback: WireGuard
 
