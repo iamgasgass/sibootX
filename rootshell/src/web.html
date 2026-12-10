@@ -1132,8 +1132,8 @@ function switchTab(t) {
 function installHeader() {
   const d = S.device;
   let dot;
-  if (d.vpn === true) dot = dotLine(d.paired && d.name ? d.name + (d.ios ? ' · iOS ' + d.ios : '') : 'Tunnel connected', 'positive');
-  else if (d.vpn === false) dot = dotLine('Tunnel off', 'negative');
+  if (d.vpn === true) dot = dotLine(d.paired && d.name ? d.name + (d.ios ? ' · iOS ' + d.ios : '') : S.loopback ? 'Loopback on' : 'Tunnel connected', 'positive');
+  else if (d.vpn === false) dot = dotLine(S.loopback ? 'Loopback off' : 'Tunnel off', 'negative');
   else dot = dotLine(d.paired ? 'Paired with ' + (d.name || 'this iPhone') : 'Not paired yet', 'muted');
   return brand('SibootLogo', 'siboot X', dot);
 }
@@ -1220,10 +1220,17 @@ function upload(file) {
 
 function requirement() {
   if (S.run.running || S.device.vpn !== false) return null;
+  const again = h('button', {class: 'linkish', type: 'button', onclick: () => act('check', null, true)}, icon('refresh'), 'Check again');
+  if (!S.loopback) {
+    return card(h('div', {class: 'req'}, icon('warn', 'negative'), h('div', {class: 'text'},
+      h('div', {class: 'strong'}, 'Connect LocalDevVPN'), meta('Open LocalDevVPN and tap Connect.'), again)));
+  }
   return card(h('div', {class: 'req'}, icon('warn', 'negative'), h('div', {class: 'text'},
-    h('div', {class: 'strong'}, 'Connect LocalDevVPN'),
-    meta('Open LocalDevVPN and tap Connect.'),
-    h('button', {class: 'linkish', type: 'button', onclick: () => act('check', null, true)}, icon('refresh'), 'Check again'))));
+    h('div', {class: 'strong'}, 'Turn on Loopback'),
+    meta(S.loopback.server === 'taken' ? 'Another app holds WireGuard’s port: swipe SideStore and iLoader X away.'
+                                       : 'siboot X reaches this iPhone through Loopback, a VPN in WireGuard.'),
+    h('button', {class: 'linkish', type: 'button', onclick: () => localPopup({loopback: true})}, icon('link'), 'Set up Loopback'),
+    again)));
 }
 
 function surface() {
@@ -2035,14 +2042,16 @@ function settingsBody() {
     card(sectionTitle('phone', 'iPhone'),
       h('div', {class: 'rows'},
         kv('Paired', d.paired ? d.name || 'Yes' : 'No'),
-        kv('LocalDevVPN', d.vpn == null ? 'Not checked' : d.vpn ? 'Connected' : 'Off'),
+        S.loopback ? kv('Loopback', d.vpn == null ? 'Not checked' : d.vpn ? 'On' : 'Off')
+                   : kv('LocalDevVPN', d.vpn == null ? 'Not checked' : d.vpn ? 'Connected' : 'Off'),
         kv('Developer Mode', d.devmode == null ? 'Not checked' : d.devmode ? 'On' : 'Off')),
       taskBox('settings'),
       h('div', {class: 'btns'},
         d.devmode !== true && secondary('Show Developer Mode in Settings', () => act('devmode_show'), {disabled: busy() || !d.paired}),
         d.devmode === false && secondary('Turn on Developer Mode', () => localPopup({title: 'Turn on Developer Mode?', ok: 'Turn on',
           message: 'Only works without a passcode. The iPhone restarts.', onok: () => act('devmode_on')}), {disabled: busy()}),
-        secondary('Check LocalDevVPN', () => act('check'), {disabled: busy()}),
+        S.loopback && secondary('Set up Loopback', () => localPopup({loopback: true}), {icon: 'link'}),
+        secondary(S.loopback ? 'Check Loopback' : 'Check LocalDevVPN', () => act('check'), {disabled: busy()}),
         d.paired && secondary('Forget pairing', () => localPopup({title: 'Forget the pairing?', ok: 'Forget', danger: true,
           message: 'siboot X pairs again next time.', onok: () => act('forget_pairing')}), {danger: true, disabled: busy()}))),
     card(sectionTitle('file', 'Downloads'),
@@ -2240,6 +2249,43 @@ function offerFile(file) {
   localPopup({icon: 'file', title: 'Your file is ready', message: file.name, ok: 'Save', onok: () => saveFile(file)});
 }
 
+// siboot X reaches this iPhone through a VPN that hands its connections to
+// 10.7.0.1 back to it (device/session.rs). LocalDevVPN did that, and it's gone
+// from the App Store: WireGuard does it now, with siboot X answering it itself
+// (device/wireguard.rs, siboot 2.3.0's Loopback). S.loopback is null in
+// rootshell's WebAssembly build, which has no WireGuard server.
+
+/** Loopback.conf, from the state: saved on the tap itself (Safari's share
+ *  sheet needs one). */
+function saveLoopbackConf() {
+  const L = S.loopback;
+  saveFile({name: L.conf, type: 'application/octet-stream', data: btoa(L.text)});
+}
+
+function loopbackButtons() {
+  const L = S.loopback;
+  return L && h('div', {class: 'btns'},
+    secondary('App Store', () => runGuideAction(L.wireguard_store), {icon: 'out', small: true}),
+    secondary('Save ' + L.conf, saveLoopbackConf, {icon: 'file', small: true}));
+}
+
+/** Settings › iPhone › Set up Loopback, and a failed install's guide. */
+function loopbackPopup() {
+  const L = S.loopback;
+  return popup({icon: 'link', title: 'Turn on Loopback', body: [
+      h('p', {class: 'msg'}, 'siboot X reaches this iPhone through a VPN that hands its connections back to it. ' +
+                             'LocalDevVPN did that, and it’s gone from the App Store: use WireGuard.'),
+      steps(['Get WireGuard from the App Store.',
+             'Tap Save ' + L.conf + ' and save it in Files. In WireGuard, tap +, then Create from file or archive, and pick it.',
+             'Turn on Loopback in WireGuard, then come back here.']),
+      loopbackButtons(),
+      S.device.vpn === true && h('p', {class: 'msg'}, 'Loopback is on.'),
+      L.server === 'taken' && h('p', {class: 'msg'}, 'Another app holds WireGuard’s port (SideStore or iLoader X), ' +
+                                                     'so siboot X can’t answer it: swipe that app away in the App Switcher.'),
+      notes(['WireGuard works only while siboot X runs.', 'Still have LocalDevVPN? Connecting it works too.'])],
+    actions: [primary('Check again', () => act('check')), secondary('Close', closeLocal)]});
+}
+
 async function saveFile(f) {
   const bin = atob(f.data);
   const bytes = new Uint8Array(bin.length);
@@ -2301,7 +2347,8 @@ function drawOverlay() {
     shape = 'pairing';
     build = pairingPopup;
   } else if (ui.local) {
-    sig = shape = 'local' + ui.local.id;
+    shape = 'local' + ui.local.id;
+    sig = shape + (ui.local.loopback ? JSON.stringify([S.device.vpn, S.loopback && S.loopback.server]) : '');
     build = () => localBuild(ui.local);
   } else if (ui.runPopup && !S.run.running && (S.run.done || S.run.error)) {
     sig = shape = 'run' + JSON.stringify([S.run.done, S.run.error, S.run.guide]);
@@ -2372,8 +2419,8 @@ function questionPopup(q) {
                             secondary('Cancel', cancel)]});
   }
   if (q.kind === 'pairing' || q.kind === 'guide') {
-    return popup({art: q.kind === 'pairing' ? 'PairingLogo' : null, icon: q.kind === 'guide' ? 'list' : null, title: q.title,
-                  body: [q.message && h('p', {class: 'msg'}, q.message), steps(q.steps), notes(q.notes)],
+    return popup({art: q.kind === 'pairing' ? 'PairingLogo' : null, icon: q.kind === 'guide' ? (q.loopback ? 'link' : 'list') : null, title: q.title,
+                  body: [q.message && h('p', {class: 'msg'}, q.message), steps(q.steps), q.loopback && loopbackButtons(), notes(q.notes)],
                   actions: q.import && q.button
                     ? [primary(q.button, () => answer(q.id, true)),
                        secondary('Import pairing file', () => pickPairingFile(data => answer(q.id, {import: data}))),
@@ -2409,6 +2456,7 @@ function pairingPopup() {
 }
 
 function localBuild(l) {
+  if (l.loopback && S.loopback) return loopbackPopup();
   let field = null;
   if (l.input) field = h('input', Object.assign({class: 'field input', 'data-key': 'local'}, l.input));
   const ok = async () => {
@@ -2447,7 +2495,8 @@ function runPopup() {
 }
 
 function runGuideAction(what) {
-  if (what.startsWith('https://')) window.open(what, '_blank', 'noopener,noreferrer');
+  if (what === 'loopback') localPopup({loopback: true});
+  else if (what.startsWith('https://')) window.open(what, '_blank', 'noopener,noreferrer');
   else if (what.startsWith('#')) { ui.runPopup = false; go(what.slice(1)); }
   else act(what);
 }

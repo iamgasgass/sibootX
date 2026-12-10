@@ -3,9 +3,10 @@
 > [!TIP]
 > **siboot X in a-Shell or a-Shell mini is the recommended one** ([`../ashell`](../ashell#readme)).
 > In iSH, pairing with Settings ("Pair with siboot X") and installing iLoader X
-> are confirmed on an iPhone (siboot X 1.1.1, December 2026). siboot X 1.5.1 for iSH is the
-> fastest yet and keeps the iPhone through an install (a tunnel that goes is opened again and the upload
-> goes on where it stopped), with iLoader X 1.6's JIT ([below](#whats-new-in-140)).
+> are confirmed on an iPhone (siboot X 1.1.1, December 2026). siboot X 1.6.0 for iSH answers
+> WireGuard itself, now that LocalDevVPN is gone from the App Store ([Loopback](#whats-new-in-160)), and
+> keeps the iPhone through an install (a tunnel that goes is opened again and the upload goes on where it
+> stopped), with iLoader X 1.6's JIT ([below](#whats-new-in-140)).
 
 siboot X, the same app as [in rootshell](../rootshell#readme), running in
 [iSH](https://apps.apple.com/app/id1436902243) (free, App Store). It installs
@@ -44,8 +45,9 @@ siboot 2.2.0's Mobile Data Mode (beta), in siboot X 2.7.0 for a-Shell and Node.j
 mobile data before each new tunnel, and iSH has no interface list to tell them by: it runs no
 `ifconfig`, and siboot X finds its Wi-Fi address only from the route iOS takes, which on mobile data
 is the mobile one. So in iSH, as before, install and refresh on Wi-Fi. On mobile data alone, iOS
-refuses LocalDevVPN's new connections, and siboot X ends up saying the pairing service doesn't
-answer (after searching the other ports).
+refuses the loopback's new connections, and siboot X ends up saying the pairing service doesn't
+answer (after searching the other ports). WireGuard, siboot X's Loopback since 1.6.0, stops in
+Airplane Mode anyway, so Mobile Data Mode couldn't use it.
 
 ### Pairing in iSH
 
@@ -102,7 +104,7 @@ siboot X elsewhere. Any RemotePairing file made for this iPhone works: an
 `rp_pairing_file.plist` with `private_key`, `public_key`, `identifier` (and
 `alt_irk`), the layout of idevice's `RpPairingFile`, which siboot X also
 writes. An older `.mobiledevicepairing` (lockdown) file won't do, and siboot X
-says so. Importing needs no LocalDevVPN.
+says so. Importing needs no Loopback.
 
 The pairing is kept in `~/.sibootx/rp_pairing_file.plist`, as in rootshell,
 and isn't asked for again until the iPhone forgets it (Developer Mode turned
@@ -119,6 +121,32 @@ that version, siboot X says so at start, answers DNS meanwhile, and resolves
 its own lookups through the servers the iPhone had
 ([`src/pairing/dnssd.rs`](../rootshell/src/pairing/dnssd.rs)). Set it back
 anyway: Settings › Wi-Fi › ⓘ › Configure DNS › **Automatic**.
+
+## What's new in 1.6.0
+
+[siboot 2.3.0](https://github.com/FrizzleM/siboot/commit/899a486)'s **Loopback through WireGuard**, as
+in siboot X 2.8.0 for a-Shell ([how](../ashell/README.md#loopback-wireguard)). LocalDevVPN was taken
+down from the App Store (December 2026); WireGuard can't hand packets back to this iPhone by itself, so
+siboot X answers it: while siboot X runs (its page, and `sibootx refresh` and `sibootx openjit` without
+it), it's the WireGuard server at 127.0.0.1:51820 on a thread of its own
+([`src/device/wireguard.rs`](../rootshell/src/device/wireguard.rs), iLoader X 1.7.0's, with em_proxy's
+keys), and sends each IPv4 packet for 10.7.0.1 back with the addresses swapped. iSH's sockets are iOS's,
+so WireGuard reaches it as it reaches a-Shell's siboot X.
+
+- **Turn on Loopback**: when Loopback doesn't answer, Install shows how (get WireGuard, **Save
+  Loopback.conf**, in WireGuard tap +, then Create from file or archive, turn it on, then **Continue**),
+  and so do the Install tab's card and Settings › iPhone › **Set up Loopback**. Save Loopback.conf
+  hands the file to Safari's share sheet: save it in Files. It's the same file as
+  [iamgasgass.github.io/iLoaderX/loopback.html](https://iamgasgass.github.io/iLoaderX/loopback.html)'s
+  and SideStore.conf's keys, so a SideStore user's tunnel works too.
+- While another app holds the port (SideStore or iLoader X, in the background), siboot X can't answer
+  WireGuard: it tries again every 3 seconds and, when Loopback doesn't answer, says to close that app.
+- siboot X checks Loopback as before, with a datagram to 10.7.0.1 that has to come back to the port it
+  left from: through WireGuard it does, as through LocalDevVPN. LocalDevVPN, where it's still
+  installed, keeps working.
+- It works only while siboot X runs (Location for iSH: Always keeps it running behind Safari and
+  WireGuard). rootshell's WebAssembly build, which can't run in rootshell 1.0.18 anyway, has no UDP
+  server and still asks for LocalDevVPN.
 
 ## What's new in 1.5.1
 
@@ -266,13 +294,15 @@ Everything [siboot X for a-Shell](../ashell#readme) 2.3.0 took from BariStore 1.
 ## Running it
 
 Needs iOS 27 or later, Wi-Fi, Developer Mode on, iSH and
-[LocalDevVPN](https://apps.apple.com/app/id6755608044) from the App Store,
-and, the first time, pairing with Settings as in a-Shell, or a pairing file
+[WireGuard](https://apps.apple.com/app/id1441195209) from the App Store (for
+[Loopback](#whats-new-in-160)), and, the first time, pairing with Settings as in a-Shell, or a pairing file
 ([above](#pairing-in-ish)).
 
 1. **Developer Mode: On** (Settings › Privacy & Security › Developer Mode,
    then Restart).
-2. **LocalDevVPN:** on Wi-Fi, open it and tap **Connect**.
+2. **Loopback:** on Wi-Fi, turn it on in WireGuard. siboot X shows how when
+   it's off (Settings › iPhone › **Set up Loopback** too). LocalDevVPN, taken
+   down from the App Store, still works where it's installed.
 3. **Location for iSH: Always.** iSH asks the first time siboot X starts; or
    Settings › Privacy & Security › Location Services › iSH. It's what keeps
    siboot X running while you're in Safari, Files or Settings. siboot X reads
@@ -325,12 +355,12 @@ A free Apple Account's apps last 7 days. `sibootx refresh` renews every app
 siboot X installed, keeping its data, so a Shortcut can do it. In the
 Shortcuts app:
 
-1. **Connect LocalDevVPN** (LocalDevVPN).
+1. **Set VPN**: Connect, Loopback (WireGuard's tunnel).
 2. **Wait**: 3 seconds.
 3. **Run Command** (iSH): `sibootx refresh`.
 
 siboot X answers in one line, "Refreshed SideStore, LiveContainer.", or why
-not. A refresh needs what an install needs (Wi-Fi, LocalDevVPN, the pairing).
+not. A refresh needs what an install needs (Wi-Fi, Loopback, the pairing).
 What only you can answer (a sign-in Apple asks for again, which team signs)
 stops it, and it says so: open siboot X and refresh from **My apps**. With
 siboot X running already, that one refreshes, and its page shows it. To have
@@ -349,7 +379,7 @@ From `../rootshell`:
 ```sh
 rustup target add i586-unknown-linux-musl
 cargo build --release --target i586-unknown-linux-musl --no-default-features --features ish
-cp target/i586-unknown-linux-musl/release/siboot ../ish/bin/sibootx-i586
+cp target/i586-unknown-linux-musl/release/sibootx ../ish/bin/sibootx-i586
 sha256sum ../ish/bin/sibootx-i586   # into install.sh's SHA256, the size into SIZE
 ```
 
@@ -404,6 +434,14 @@ cd root && ../ish/build/ish -r . /bin/sh -c '/bin/siboot-tests --test-threads=1 
 
 ## What's been tested
 
+- **siboot X 1.6.0 for iSH** (10 December 2026), siboot 2.3.0 (`899a486`): Loopback through WireGuard.
+  126 tests, natively and built for i586 musl as iSH runs it (soft crypto), among them the WireGuard
+  server against boringtun (`WGPEER=…/ashell/tests/peers/wgpeer`) playing the WireGuard app: a packet
+  back with its addresses swapped, a run of 2000, IPv6 dropped, the app turned off and on, siboot X
+  started again while the app kept its keys; and the port another app holds, tried again and let go.
+  Run from its source on Linux, siboot X held 127.0.0.1:51820 and let it go on Quit, its page showed
+  Turn on Loopback (Install, the Install tab's card, Settings) in Chromium, and Save Loopback.conf gave
+  the same file as iLoader X's site. Not yet run in iSH's emulator or on an iPhone with WireGuard.
 - **siboot X 1.5.1 for iSH** (7 December 2026), siboot 2.1.1 (`585b32a`): 120 tests, among them
   siboot 2.1.1's p12 fixtures (SideStore 0.6.4's unencrypted .p12, an AltSign build's with the empty
   password, OpenSSL's with a certificate ID for its password) opened by trying passwords in turn, and

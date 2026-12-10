@@ -91,8 +91,8 @@ impl Control {
     pub async fn open(host: &str, port: u16, record: &PairingRecord) -> Result<Control, VerifyError> {
         let stream = crate::rt::time::timeout(std::time::Duration::from_secs(8), TcpStream::connect(host, port))
             .await
-            .map_err(|_| other(format!("{host}:{port} did not answer (is LocalDevVPN connected?)")))?
-            .map_err(|e| other(format!("{host}:{port}: {e} (is LocalDevVPN connected?)")))?;
+            .map_err(|_| other(format!("{host}:{port} did not answer ({})", super::session::NO_ANSWER)))?
+            .map_err(|e| other(format!("{host}:{port}: {e} ({})", super::session::NO_ANSWER)))?;
         let mut c = Control {
             stream, sequence: 0, encrypted_sequence: 0, client: None, server: None,
             psk: Vec::new(), peer_info: Json::Null,

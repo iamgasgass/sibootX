@@ -34,7 +34,7 @@ pub async fn report(checks: bool) -> String {
     add!("host", if cfg!(feature = "ish") { "iSH (i586)".to_string() } else { crate::rootshell::HOST.to_string() });
     add!("home", state::home().display().to_string());
     let route = session::route().await;
-    add!("connection", match route { Ok(()) => "Wi-Fi and LocalDevVPN".into(), Err(e) => e.to_string() });
+    add!("connection", match route { Ok(()) => "Wi-Fi and Loopback".into(), Err(e) => e.to_string() });
     let port = std::fs::read_to_string(state::path("device-port")).ok().map(|p| p.trim().to_string())
         .filter(|p| !p.is_empty());
     add!("device port", port.unwrap_or_else(|| format!("{} (none saved)", session::PAIRING_PORT)));

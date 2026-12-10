@@ -49,6 +49,54 @@ pub struct Guide {
     pub action: Option<(String, String)>,
 }
 
+/// Turn on Loopback's words (the page's popup says the same).
+const LOOPBACK_WHY: &str = "siboot X reaches this iPhone through a VPN that hands its connections back to it. \
+                            LocalDevVPN did that, and it’s gone from the App Store: use WireGuard.";
+const LOOPBACK_STEPS: &[&str] = &[
+    "Get WireGuard from the App Store.",
+    "Tap Save Loopback.conf and save it in Files. In WireGuard, tap +, then Create from file or archive, and pick it.",
+    "Turn on Loopback in WireGuard, then come back and tap Continue.",
+];
+const LOOPBACK_NOTES: &[&str] = &[
+    "WireGuard works only while siboot X runs.",
+    "Still have LocalDevVPN? Connecting it works too.",
+];
+/// WireGuard on the App Store.
+#[cfg(not(target_arch = "wasm32"))]
+pub const WIREGUARD_STORE: &str = "https://apps.apple.com/app/id1441195209";
+
+/// What the page's Turn on Loopback needs: WireGuard's App Store page,
+/// Loopback.conf (its name and text, saved from the page) and how siboot
+/// X's server is doing. Null in rootshell's WebAssembly build (no server).
+fn loopback_info() -> Json {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use crate::device::wireguard;
+        let (code, seen) = wireguard::status();
+        json!({
+            "wireguard_store": WIREGUARD_STORE, "conf": "Loopback.conf", "text": wireguard::CONFIG,
+            "server": match code { wireguard::STATUS_ANSWERING => "answering", wireguard::STATUS_TAKEN => "taken", _ => "stopped" },
+            "seen": seen.map(|d| d.as_secs()),
+        })
+    }
+    #[cfg(target_arch = "wasm32")]
+    Json::Null
+}
+
+/// An install's guide for a route check that failed (session::route).
+fn route_guide(why: &str) -> Guide {
+    if why == session::WIREGUARD_TAKEN {
+        return Guide { title: "Close the other app".into(), action: None,
+                       steps: vec!["Swipe SideStore and iLoader X away in the App Switcher.".into(), "Tap Install again.".into()] };
+    }
+    if cfg!(target_arch = "wasm32") {
+        return Guide { title: "Connect LocalDevVPN".into(), action: None,
+                       steps: vec!["Join Wi-Fi.".into(), "Open LocalDevVPN and tap Connect.".into(), "Tap Install again.".into()] };
+    }
+    Guide { title: "Turn on Loopback".into(), action: Some(("Set up Loopback".into(), "loopback".into())),
+            steps: vec!["Join Wi-Fi.".into(), "Turn on Loopback in WireGuard.".into(), "Tap Install again.".into()] }
+}
+
 /// How an install ended well.
 #[derive(Clone, Serialize)]
 pub struct Done {
@@ -107,6 +155,9 @@ pub struct Question {
     /// A pairing question that also takes a pairing file picked on the
     /// page: answered `{"import": <base64>}`.
     pub import: bool,
+    /// A guide with Turn on Loopback's buttons too (WireGuard's App Store
+    /// page, Save Loopback.conf).
+    pub loopback: bool,
 }
 
 #[derive(Clone, Default, Serialize)]
@@ -284,6 +335,7 @@ impl App {
         json!({
             "version": env!("CARGO_PKG_VERSION"),
             "boot": boot_id(),
+            "loopback": loopback_info(),
             "host": host_info(),
             "device": i.device,
             "account": i.account,
@@ -360,11 +412,21 @@ impl App {
                             ..Default::default() }).await == Some(json!(true))
     }
 
-    async fn guide(&self, title: &str, steps: &[&str], notes: &[&str], button: &str) -> bool {
-        self.ask(Question { kind: "guide".into(), title: title.into(), button: button.into(),
-                            steps: steps.iter().map(|s| s.to_string()).collect(),
-                            notes: notes.iter().map(|s| s.to_string()).collect(), ..Default::default() })
-            .await == Some(json!(true))
+    /// Turn on Loopback, as the install's first step asks for it: WireGuard,
+    /// Loopback.conf and siboot X's own server (siboot 2.3.0's popup).
+    async fn loopback_guide(&self) -> bool {
+        let wasm = cfg!(target_arch = "wasm32");
+        let q = if wasm {
+            Question { kind: "guide".into(), title: "Connect LocalDevVPN".into(), button: "Continue".into(),
+                       steps: vec!["Open LocalDevVPN and tap Connect.".into(), "Come back and tap Continue.".into()],
+                       ..Default::default() }
+        } else {
+            Question { kind: "guide".into(), title: "Turn on Loopback".into(), button: "Continue".into(), loopback: true,
+                       message: LOOPBACK_WHY.into(),
+                       steps: LOOPBACK_STEPS.iter().map(|s| s.to_string()).collect(),
+                       notes: LOOPBACK_NOTES.iter().map(|s| s.to_string()).collect(), ..Default::default() }
+        };
+        self.ask(q).await == Some(json!(true))
     }
 
     /// Questions from install.rs, as choice popups.
@@ -490,8 +552,8 @@ impl App {
 
     // ------------------------------------------------------------ the device
 
-    /// Wi-Fi and LocalDevVPN, noted for the header.
-    /// The header's tunnel dot: Wi-Fi and LocalDevVPN checked in the
+    /// Wi-Fi and the loopback, noted for the header.
+    /// The header's tunnel dot: Wi-Fi and the loopback checked in the
     /// background, unless an install or a task is using them.
     pub fn check_network(&self) {
         if self.busy() || lock(&self.inner).run.running {
@@ -985,9 +1047,9 @@ impl App {
                         logf!("install: {e}; installing the kept {} {}", build.name(), k.version);
                         return Ok((kept, None));
                     }
-                    return Err(format!("{e} Where GitHub is blocked: turn LocalDevVPN off, connect the VPN that \
+                    return Err(format!("{e} Where GitHub is blocked: turn Loopback off, connect the VPN that \
                                         reaches GitHub, and tap Install. siboot X gets {} first, then asks for \
-                                        LocalDevVPN.", build.short()));
+                                        Loopback.", build.short()));
                 }
             },
         };
@@ -1027,10 +1089,10 @@ impl App {
 
         // 1 · Connect the VPN. Where GitHub is blocked it's reached only
         // through another VPN, and iOS runs one VPN at a time: while
-        // LocalDevVPN isn't on, the IPA is got first (step 5, early), then
-        // LocalDevVPN is asked for.
+        // Loopback isn't on, the IPA is got first (step 5, early), then
+        // Loopback is asked for.
         self.set_step("network", StepState::Active);
-        self.status("Checking Wi-Fi and LocalDevVPN");
+        self.status("Checking Wi-Fi and Loopback");
         let mut asked = false;
         let mut early: Option<(std::path::PathBuf, Option<Release>)> = None;
         loop {
@@ -1047,27 +1109,19 @@ impl App {
                                 self.set_step("download", StepState::Done);
                             }
                             Err(e) => {
-                                logf!("install: no download before LocalDevVPN: {e}");
+                                logf!("install: no download before Loopback: {e}");
                                 self.set_step("download", StepState::Pending);
                             }
                         }
                     }
                     self.set_step("network", StepState::Waiting);
-                    let go = self.guide("Connect LocalDevVPN", &[
-                        "Open LocalDevVPN and tap Connect.",
-                        "Come back and tap Continue.",
-                    ], &[], "Continue").await;
+                    let go = self.loopback_guide().await;
                     if !go {
                         return Err(fail("Install cancelled.".into()));
                     }
                     self.set_step("network", StepState::Active);
                 }
-                Err(why) => return Err((why.to_string(), Some(Guide {
-                    title: "Connect LocalDevVPN".into(),
-                    steps: vec!["Join Wi-Fi.".into(),
-                                "Open LocalDevVPN and tap Connect.".into(), "Tap Install again.".into()],
-                    action: None,
-                }))),
+                Err(why) => return Err((why.to_string(), Some(route_guide(why)))),
             }
         }
         self.set_step("network", StepState::Done);
@@ -1106,7 +1160,7 @@ impl App {
                     self.set_step("connect", StepState::Pending);
                 }
                 Some(Err(OpenError::NoVpn(why))) => return Err(fail(why)),
-                Some(Err(e)) => return Err(fail(format!("Couldn't reach this iPhone ({e}). Check LocalDevVPN and try again."))),
+                Some(Err(e)) => return Err(fail(format!("Couldn't reach this iPhone ({e}). Check Loopback and try again."))),
                 None => unreachable!(),
             }
         };
@@ -1144,7 +1198,7 @@ impl App {
         };
         self.set_step("signin", StepState::Done);
 
-        // 5 · Download (done already when it came before LocalDevVPN).
+        // 5 · Download (done already when it came before Loopback).
         self.set_step("download", StepState::Active);
         let (ipa, release) = match (build, &custom, early) {
             (Build::Custom, Some(c), _) => (std::path::PathBuf::from(&c.path), None),

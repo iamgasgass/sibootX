@@ -320,7 +320,7 @@ pub fn staging_path() -> String {
 }
 
 /// Why an upload or install stopped: the device answered no (`Refused`), or
-/// the connection to it went (`Lost`: the tunnel, LocalDevVPN, iOS taking
+/// the connection to it went (`Lost`: the tunnel, the loopback, iOS taking
 /// the program's sockets), which a new tunnel can take up again.
 #[derive(Debug)]
 pub enum Fault {

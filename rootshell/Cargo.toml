@@ -1,6 +1,6 @@
 [package]
 name = "sibootx"
-version = "1.5.1"
+version = "1.6.0"
 edition = "2021"
 description = "siboot X: installs iLoader X onto the iPhone it runs on, from rootshell or iSH (App Store): pairs, signs and installs on the iPhone itself, and hands iLoader X its pairing and certificate"
 license = "MIT"
@@ -38,6 +38,9 @@ des = "0.8"
 cbc = { version = "0.1", features = ["alloc"] }
 aes-gcm = "0.10"
 chacha20poly1305 = "0.10"
+# The WireGuard server (src/device/wireguard.rs): RustCrypto's BLAKE2s, on the
+# digest 0.10 that hmac 0.12 is built on.
+blake2 = "0.10.6"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 num-bigint = "0.4"

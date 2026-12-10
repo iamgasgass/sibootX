@@ -1,5 +1,6 @@
 //! One live connection to this device: control channel + TLS-PSK CDTunnel +
-//! our TCP stack + RSD service map. LocalDevVPN loops 10.7.0.1 back to the
+//! our TCP stack + RSD service map. The loopback (WireGuard with siboot X's
+//! own server, device/wireguard.rs, or LocalDevVPN) loops 10.7.0.1 back to the
 //! device's own RemotePairing service (port 49152, or another dynamic port,
 //! which Bonjour names: rootshell may browse `_remotepairing._tcp`).
 
@@ -75,12 +76,25 @@ pub fn note_wifi() {
 }
 
 pub const NO_WIFI: &str = "This iPhone isn't on Wi-Fi. Join Wi-Fi, then quit siboot X and open it again.";
+#[cfg(not(target_arch = "wasm32"))]
+pub const NO_VPN: &str = "Loopback isn't on. Turn it on in WireGuard, then try again.";
+/// rootshell's WebAssembly build has no WireGuard server: LocalDevVPN only.
+#[cfg(target_arch = "wasm32")]
 pub const NO_VPN: &str = "LocalDevVPN isn't connected. Open it and tap Connect.";
+/// The loopback doesn't answer and another app holds WireGuard's port, so
+/// siboot X's server can't answer it (device/wireguard.rs). iSH has no
+/// interface list to tell WireGuard's tunnel by, so it's said as a maybe.
+pub const WIREGUARD_TAKEN: &str = "Loopback doesn't answer, and another app holds WireGuard's port (SideStore or \
+                                   iLoader X), so siboot X can't answer it. Close that app: swipe it away in the App \
+                                   Switcher. Then try again.";
+/// What a pair-verify that couldn't reach the device adds.
+pub const NO_ANSWER: &str = "is the loopback on?";
 
-/// Wi-Fi (as siboot X started) and LocalDevVPN, or which one is missing.
-/// LocalDevVPN hands every IPv4 packet for 10.7.0.1 back to the device with
-/// source and destination address swapped, ports unchanged (its
-/// PacketTunnelProvider, read 2026-11-28), so a datagram from a port P to
+/// Wi-Fi (as siboot X started) and the loopback, or which one is missing.
+/// The loopback hands every IPv4 packet for 10.7.0.1 back to the device with
+/// source and destination address swapped, ports unchanged (LocalDevVPN's
+/// PacketTunnelProvider, read 2026-11-28; siboot X's WireGuard server,
+/// device/wireguard.rs, as siboot 2.3.0's), so a datagram from a port P to
 /// 10.7.0.1:P comes back to the socket that sent it; without it nothing
 /// comes back. It does on mobile data too, which the device's services
 /// refuse, hence Wi-Fi first. A datagram, not a TCP connection: rootshell's
@@ -102,7 +116,7 @@ async fn route_logged(log: bool) -> Result<(), &'static str> {
     }
     let host = override_endpoint().map_or_else(|| LOOPBACK.to_string(), |(h, _)| h);
     // Two tries: back in the foreground, the first can go nowhere while
-    // LocalDevVPN comes back (the owner's log, 1.1.0).
+    // the VPN comes back (the owner's log, 1.1.0).
     for _ in 0..2 {
         let word = format!("siboot X {}", hex::encode(rand::random::<[u8; 8]>()));
         match crate::net::udp_echo(&host, word.as_bytes(), Duration::from_millis(600)).await {
@@ -113,7 +127,17 @@ async fn route_logged(log: bool) -> Result<(), &'static str> {
         }
         rt::time::sleep(Duration::from_millis(300)).await;
     }
-    Err(NO_VPN)
+    Err(not_up_why())
+}
+
+/// Why the loopback doesn't answer: WIREGUARD_TAKEN while another app holds
+/// WireGuard's port, else NO_VPN.
+fn not_up_why() -> &'static str {
+    #[cfg(not(target_arch = "wasm32"))]
+    if override_endpoint().is_none() && super::wireguard::status().0 == super::wireguard::STATUS_TAKEN {
+        return WIREGUARD_TAKEN;
+    }
+    NO_VPN
 }
 
 /// SIBOOTX_DEVICE=host:port points at a mock device in tests.
@@ -130,7 +154,7 @@ enum Knock {
     Answered,
     /// Refused, or something else took the connection: look elsewhere.
     Closed,
-    /// Nothing came back in time: LocalDevVPN (or Wi-Fi) is not carrying it.
+    /// Nothing came back in time: the loopback (or Wi-Fi) is not carrying it.
     Silent,
 }
 
@@ -165,6 +189,9 @@ async fn knock(host: &str, port: u16, answer: Duration) -> Knock {
     if answered { Knock::Answered } else { Knock::Closed }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub const NO_ROUTE: &str = "Can't reach this iPhone. Join Wi-Fi and turn on Loopback in WireGuard.";
+#[cfg(target_arch = "wasm32")]
 pub const NO_ROUTE: &str = "Can't reach this iPhone. Check Wi-Fi and LocalDevVPN.";
 
 /// The ports Bonjour lists for `_remotepairing._tcp` (rootshell 1.0.16-177
@@ -326,7 +353,7 @@ impl Tunnel {
         let mut control = match Control::open(host, pairing_port, record).await {
             Ok(c) => c,
             Err(VerifyError::NotPaired) => return Err(OpenError::NotPaired),
-            Err(VerifyError::Other(why)) if why.contains("LocalDevVPN") => {
+            Err(VerifyError::Other(why)) if why.contains(NO_ANSWER) => {
                 logf!("device: {why}");
                 return Err(OpenError::NoVpn(NO_ROUTE.into()));
             }

@@ -302,7 +302,7 @@ pub fn own_addresses() -> (Vec<[u8; 4]>, &'static str) {
     // iSH runs no `ifconfig` (it has no interface list to show), but its
     // sockets are iOS's: the address iOS sends from toward the mDNS group,
     // or toward the internet, is the Wi-Fi's while Wi-Fi is joined
-    // (LocalDevVPN routes only its own addresses).
+    // (the loopback routes only its own addresses).
     #[cfg(feature = "ish")]
     for (ip, port) in [([224, 0, 0, 251], PORT), ([1, 1, 1, 1], 53)] {
         if let Some(own) = crate::rootshell::local_address_toward(ip, port)
@@ -599,7 +599,7 @@ mod tests {
     }
 
     /// On mobile data en0 has no IPv4 address: only the carrier's
-    /// interface and LocalDevVPN's tunnel have one.
+    /// interface and the loopback's tunnel have one.
     #[test]
     fn no_wifi_on_mobile_data() {
         let text = "pdp_ip0: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1450\n\

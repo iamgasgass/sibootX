@@ -166,6 +166,7 @@ fn main() -> ExitCode {
                           only.as_deref().unwrap_or("every app"));
                     #[cfg(feature = "ish")]
                     rootshell::keepalive::start();
+                    loopback();
                     let app = app::App::new();
                     if app.spawn_task("apps", "Refreshing", move |a| async move { a.refresh(only).await }).is_err() {
                         say("Can't refresh: siboot X is busy.");
@@ -187,6 +188,7 @@ fn main() -> ExitCode {
             }
             #[cfg(feature = "ish")]
             rootshell::keepalive::start();
+            loopback();
             let app = app::App::new();
             let title = format!("JIT for {shown}");
             let (id, shown2) = (bundle_id.clone(), shown.clone());
@@ -231,6 +233,18 @@ fn main() -> ExitCode {
             let _ = std::fs::remove_file(state::path("running"));
             state::end(code)
         }
+    }
+}
+
+/// siboot X's WireGuard server (device/wireguard.rs, siboot 2.3.0's
+/// Loopback) while siboot X runs: its page, and `refresh` and `openjit`
+/// without it. It lets the port go as siboot X ends (`state::end`), an
+/// update's restart too. Not with a stand-in iPhone (SIBOOTX_DEVICE: tests),
+/// nor in rootshell's WebAssembly build, which has no UDP server.
+fn loopback() {
+    #[cfg(not(target_arch = "wasm32"))]
+    if std::env::var_os("SIBOOTX_DEVICE").is_none() {
+        device::wireguard::start();
     }
 }
 
@@ -408,7 +422,9 @@ const CHECKLIST: &[&str] = &[
     "",
     "1. Developer Mode: On",
     "   Settings › Privacy & Security",
-    "2. LocalDevVPN: Connect, on Wi-Fi",
+    "2. Loopback: On, on Wi-Fi",
+    "   (in WireGuard: siboot X shows",
+    "   how)",
     "3. Location for iSH: Always",
     "   (keeps siboot X running behind",
     "   Safari: iSH asks, or Settings",
@@ -508,6 +524,7 @@ async fn open() -> i32 {
     device::session::note_wifi();
     #[cfg(feature = "ish")]
     rootshell::keepalive::start();
+    loopback();
     #[cfg(feature = "ish")]
     if let Some(own) = pairing::dnssd::points_here() {
         // Left on Manual after pairing: the iPhone has no DNS but siboot X's.

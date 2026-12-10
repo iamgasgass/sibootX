@@ -27,6 +27,9 @@ pub fn live_path() -> PathBuf {
 /// Ends siboot X: no longer running.
 pub fn end(code: i32) -> ! {
     let _ = std::fs::remove_file(live_path());
+    // The WireGuard port, let go before the next build (an update's) binds it.
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::device::wireguard::stop();
     std::process::exit(code)
 }
 
