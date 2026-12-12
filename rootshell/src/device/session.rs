@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::net::Ipv6Addr;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 use serde_json::{json, Value as Json};
 
@@ -167,21 +168,42 @@ pub async fn vpn_up(tries: u32, log: bool) -> bool {
         if at > 0 {
             rt::time::sleep(Duration::from_millis(300)).await;
         }
+        // The echo that answered last first: Clash Mi's loopback hands back
+        // connections, not datagrams, and the datagram's 600 ms would be
+        // waited at every check otherwise.
+        let order = if ECHO.load(Ordering::Relaxed) == ECHO_TCP { [ECHO_TCP, ECHO_UDP] } else { [ECHO_UDP, ECHO_TCP] };
+        for kind in order {
+            if echo(&host, kind, log).await {
+                ECHO.store(kind, Ordering::Relaxed);
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Which echo `vpn_up` got an answer to last.
+static ECHO: AtomicU8 = AtomicU8::new(ECHO_UDP);
+const ECHO_UDP: u8 = 0;
+const ECHO_TCP: u8 = 1;
+
+async fn echo(host: &str, kind: u8, log: bool) -> bool {
+    if kind == ECHO_UDP {
         let word = format!("siboot X {}", hex::encode(rand::random::<[u8; 8]>()));
-        match crate::net::udp_echo(&host, word.as_bytes(), Duration::from_millis(600)).await {
+        match crate::net::udp_echo(host, word.as_bytes(), Duration::from_millis(600)).await {
             Ok(true) => return true,
             Ok(false) if log => logf!("device: nothing came back from {host}"),
             Err(e) if log => logf!("device: {host}: {e}"),
             _ => {}
         }
-        // Clash Mi's loopback hands back connections, not datagrams.
-        #[cfg(not(target_arch = "wasm32"))]
-        match crate::net::tcp_echo(&host, Duration::from_millis(800)).await {
-            Ok(true) => return true,
-            Ok(false) if log => logf!("device: no connection came back from {host}"),
-            Err(e) if log => logf!("device: {host}: {e}"),
-            _ => {}
-        }
+        return false;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    match crate::net::tcp_echo(host, Duration::from_millis(800)).await {
+        Ok(true) => return true,
+        Ok(false) if log => logf!("device: no connection came back from {host}"),
+        Err(e) if log => logf!("device: {host}: {e}"),
+        _ => {}
     }
     false
 }
@@ -303,6 +325,33 @@ pub fn searching() -> Option<u32> {
 
 fn save_port(port: u16) {
     let _ = std::fs::write(state::path("device-port"), port.to_string());
+    let mut seen = seen_ports();
+    seen.retain(|p| *p != port);
+    seen.insert(0, port);
+    seen.truncate(PORTS_KEPT);
+    let text: Vec<String> = seen.iter().map(u16::to_string).collect();
+    let _ = std::fs::write(state::path(PORTS_FILE), text.join("\n") + "\n");
+}
+
+/// The ports the pairing service was found on, latest first: iOS picks one
+/// at boot and keeps it until the next, so one seen before is the likeliest
+/// after the saved one. Kept through a pairing file's import (the same
+/// iPhone, most of the time); gone with Forget pairing and Reset.
+pub const PORTS_FILE: &str = "device-ports";
+const PORTS_KEPT: usize = 6;
+
+fn seen_ports() -> Vec<u16> {
+    std::fs::read_to_string(state::path(PORTS_FILE)).unwrap_or_default()
+        .lines().filter_map(|l| l.trim().parse().ok()).filter(|p| *p != PAIRING_PORT).collect()
+}
+
+/// The order the search tries `ports` in: nearest the latest port seen first
+/// (iOS's next pick is often close to its last), else as given.
+fn nearest_first(mut ports: Vec<u16>, near: Option<u16>) -> Vec<u16> {
+    if let Some(n) = near {
+        ports.sort_by_key(|p| (p.abs_diff(n), *p));
+    }
+    ports
 }
 
 /// Where the RemotePairing service answers. Usually 49152, but iOS takes
@@ -325,11 +374,21 @@ pub async fn endpoint_progress(progress: &dyn Fn(u32), stop_at_refusal: bool) ->
     let saved = std::fs::read_to_string(state::path("device-port")).ok()
         .and_then(|s| s.trim().parse::<u16>().ok()).filter(|p| *p != PAIRING_PORT);
     let mut tried = Vec::new();
-    for port in saved.into_iter().chain([PAIRING_PORT]) {
+    let mut first: Vec<u16> = saved.into_iter().collect();
+    for p in seen_ports() {
+        if !first.contains(&p) {
+            first.push(p);
+        }
+    }
+    let latest = first.first().copied();
+    for port in first.into_iter().chain([PAIRING_PORT]) {
         match knock(LOOPBACK, port, Duration::from_secs(5)).await {
             Knock::Answered => {
                 if port == PAIRING_PORT && saved.is_some() {
                     let _ = std::fs::remove_file(state::path("device-port"));
+                } else if port != PAIRING_PORT && Some(port) != saved {
+                    logf!("device: the pairing service answers on {port} (seen before)");
+                    save_port(port);
                 }
                 return Ok((LOOPBACK.to_string(), port));
             }
@@ -368,7 +427,8 @@ pub async fn endpoint_progress(progress: &dyn Fn(u32), stop_at_refusal: bool) ->
         tried.push(port);
     }
     logf!("device: {PAIRING_PORT} is not the pairing service; searching the other dynamic ports");
-    let ports: Vec<u16> = (PAIRING_PORT + 1..=u16::MAX).filter(|p| *p != 62078 && !tried.contains(p)).collect();
+    let ports: Vec<u16> = nearest_first((PAIRING_PORT + 1..=u16::MAX).filter(|p| *p != 62078 && !tried.contains(p)).collect(),
+                                        latest);
     #[cfg(feature = "ish")]
     {
         use super::sweep::Found;
@@ -621,5 +681,63 @@ mod clash_mi {
             assert_eq!(route().await, Ok(()));
             netlinks::fake(None);
         });
+    }
+
+    /// In Airplane Mode (where mDNS has nothing to say) with no port saved, as
+    /// after a pairing file's import before 1.7.3: a port the service was seen
+    /// on is tried before any search, and answers at once. Run with mihomo up:
+    /// `--ignored`.
+    #[test]
+    #[ignore]
+    fn a_port_seen_before_answers_without_a_search() {
+        use std::io::{Read, Write};
+        let _home = state::test_home();
+        let service = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+        let port = service.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut c in service.incoming().flatten() {
+                let mut buf = [0u8; 64];
+                if c.read(&mut buf).unwrap_or(0) > 0 {
+                    let _ = c.write_all(b"RPPairing\x00\x00");
+                }
+            }
+        });
+        let _ = std::fs::remove_file(state::path("device-port"));
+        std::fs::write(state::path(PORTS_FILE), format!("{port}\n")).unwrap();
+        rt::block_on(async {
+            netlinks::fake(Some(Links { online: false, wifi: None, addr: None }));
+            let started = std::time::Instant::now();
+            let r = endpoint_progress(&|p| panic!("searched ({p}%)"), true).await;
+            netlinks::fake(None);
+            assert_eq!(r.ok().map(|e| e.1), Some(port));
+            assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+            assert_eq!(std::fs::read_to_string(state::path("device-port")).unwrap(), port.to_string(), "saved");
+        });
+        let _ = std::fs::remove_file(state::path("device-port"));
+        let _ = std::fs::remove_file(state::path(PORTS_FILE));
+    }
+}
+
+#[cfg(test)]
+mod ports {
+    use super::*;
+
+    /// The ports the service was found on are kept, latest first, six of
+    /// them; the search starts next to the latest.
+    #[test]
+    fn seen_ports_and_the_search_order() {
+        let _home = state::test_home();
+        let _ = std::fs::remove_file(state::path(PORTS_FILE));
+        for p in [59871, 65068, 50000, 50001, 50002, 50003, 50004, 65068] {
+            save_port(p);
+        }
+        assert_eq!(seen_ports(), vec![65068, 50004, 50003, 50002, 50001, 50000]);
+        assert_eq!(std::fs::read_to_string(state::path("device-port")).unwrap(), "65068");
+        let order = nearest_first((49153..=65535).collect(), Some(65068));
+        assert_eq!(&order[..5], &[65068, 65067, 65069, 65066, 65070]);
+        assert_eq!(order.len(), 65535 - 49153 + 1);
+        assert_eq!(nearest_first(vec![49153, 49154], None), vec![49153, 49154]);
+        let _ = std::fs::remove_file(state::path(PORTS_FILE));
+        let _ = std::fs::remove_file(state::path("device-port"));
     }
 }

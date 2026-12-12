@@ -1768,7 +1768,8 @@ impl App {
              with private_key and identifier), not an older .mobiledevicepairing file.")?;
         state::write_private(&flow::record_path(), &record.to_xml())
             .map_err(|e| format!("The pairing file couldn't be saved: {e}"))?;
-        let _ = std::fs::remove_file(state::path("device-port"));
+        // The port stays: it's the iPhone's, not the file's (a file for another
+        // iPhone finds its own once this one refuses).
         logf!("pair: imported a pairing file ({})", record.host.identifier);
         if let Ok(mut s) = self.session.try_lock() {
             *s = None;
@@ -2051,6 +2052,7 @@ impl App {
         *self.session.lock().await = None;
         let _ = std::fs::remove_file(flow::record_path());
         let _ = std::fs::remove_file(state::path("device-port"));
+        let _ = std::fs::remove_file(state::path(crate::device::session::PORTS_FILE));
         let mut i = lock(&self.inner);
         i.device = DeviceInfo::default();
         i.targets = None;
@@ -2321,9 +2323,9 @@ impl App {
 
 /// What Reset (and a switch) forgets, besides the pairing, the downloads
 /// and the anisette identities.
-const RESET: [&str; 18] = ["account.plist", "team", "installed.json", "catalog.json", "sources.json", "settings.json",
+const RESET: [&str; 19] = ["account.plist", "team", "installed.json", "catalog.json", "sources.json", "settings.json",
                            "signing-key.der", "signing-key.previous.der", "anisette-server", "anisette-choice",
-                           "host-uuid", "device-port", "welcomed", "task-running", "signed.ipa", "host.plist",
+                           "host-uuid", "device-port", "device-ports", "welcomed", "task-running", "signed.ipa", "host.plist",
                            "pairing.plist", "enterprise.json"];
 
 /// The anisette identities, the user's icons and the enterprise

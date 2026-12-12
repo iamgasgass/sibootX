@@ -8,7 +8,8 @@
 > takes Loopback in Clash Mi too ([below](#whats-new-in-161)), 1.7.0 has Mobile Data Mode (beta) as a-Shell's
 > ([below](#whats-new-in-170)), 1.7.1 no longer ends with "Bad system call" when another app holds
 > WireGuard's port ([below](#whats-new-in-171)), 1.7.2 no longer searches every port for minutes on mobile data
-> ([below](#whats-new-in-172)), and
+> ([below](#whats-new-in-172)), 1.7.3 keeps the ports the iPhone's pairing service was seen on
+> ([below](#whats-new-in-173)), and
 > keeps the iPhone through an install (a tunnel that goes is opened again and the upload goes on where it
 > stopped), with iLoader X 1.6's JIT ([below](#whats-new-in-140)).
 
@@ -165,6 +166,25 @@ that version, siboot X says so at start, answers DNS meanwhile, and resolves
 its own lookups through the servers the iPhone had
 ([`src/pairing/dnssd.rs`](../rootshell/src/pairing/dnssd.rs)). Set it back
 anyway: Settings › Wi-Fi › ⓘ › Configure DNS › **Automatic**.
+
+## What's new in 1.7.3
+
+From a log on an iPhone (1.7.2, 5G): Mobile Data Mode worked as it should (the page's load let
+go, the tap offered it, Airplane Mode seen in 3.5 s), and then the dial searched every port for two
+minutes. The iPhone's pairing service was on **65068**, found by mDNS twice on Wi-Fi, but importing the
+pairing file forgot it, and in Airplane Mode mDNS has nothing to say: the search starts at 49153, and
+65068 is near the end.
+
+- **Importing a pairing file keeps the port** (it's the iPhone's, not the file's). Forget pairing and
+  Reset still forget it.
+- **The ports the service was seen on are kept** (`~/.sibootx/device-ports`, the latest 6) and tried
+  after the saved one, before 49152: a port seen before answers at once, without a search.
+- **The search starts next to the latest port seen**, and goes outwards, instead of from 49153.
+- **The loopback check tries first the echo that answered last**: through Clash Mi (connections, not
+  datagrams) it no longer waits 0.6 s for a datagram at every dial ("nothing came back from 10.7.0.1").
+
+A new test with mihomo (`--ignored`): in Airplane Mode, no port saved, a port seen before answers in
+under a second, no search, and is saved; another checks the kept ports and the search's order.
 
 ## What's new in 1.7.2
 
@@ -551,6 +571,9 @@ cd root && ../ish/build/ish -r . /bin/sh -c '/bin/siboot-tests --test-threads=1 
 
 ## What's been tested
 
+- **siboot X 1.7.3 for iSH** (12 December 2026): the pairing service's ports kept (a pairing file's
+  import too) and tried before any search; the search from the latest one outwards; the echo that answered
+  first. 136 tests natively and for i586 musl, and with mihomo the three of the dial (`--ignored`).
 - **siboot X 1.7.2 for iSH** (12 December 2026): no port search on a refusal where it may be mobile
   data, in the page's loads and the commands too; Wi-Fi answers kept. 135 tests natively and for i586
   musl, and with mihomo the two of Mobile Data Mode's dial (`--ignored`). Not yet tried on an iPhone.
