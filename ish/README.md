@@ -83,8 +83,8 @@ the internet ([`src/netlinks.rs`](../rootshell/src/netlinks.rs)):
 
 The offer always has **This iPhone Is on Wi-Fi**, in case a guess is wrong. What you answer is kept for
 that address while siboot X runs; "Wi-Fi" is kept after it too (`~/.sibootx/wifi-addresses`, the
-latest 8), so the next run, its loads and its commands search that network's ports as before. Every step is logged under "Mobile Data Mode:". Not yet tried on an
-iPhone.
+latest 8), so the next run, its loads and its commands search that network's ports as before. Every step is logged under "Mobile Data Mode:". Confirmed working on
+an iPhone with Clash Mi (December 2026).
 
 ### Loopback: Clash Mi or WireGuard
 
@@ -182,8 +182,8 @@ ran on, with every other port refusing too.
   iOS doesn't take it through this loopback there. Join Wi-Fi…", instead of searching for minutes.
   With no port seen before, the search runs as before.
 
-Whether iOS takes the pairing port in Airplane Mode through Clash Mi's loopback is what this iPhone's
-log will tell: siboot 2.2.0's Mobile Data Mode was made with LocalDevVPN. A new test with mihomo
+iOS takes the pairing port in Airplane Mode through Clash Mi's loopback: confirmed on an iPhone
+(December 2026); siboot 2.2.0's Mobile Data Mode was made with LocalDevVPN. A new test with mihomo
 (`--ignored`): a port that refuses for 3 s and then answers is waited for (3–6 s, no search); one that
 keeps refusing ends the dial after 20 s with those words, no search.
 
@@ -599,7 +599,7 @@ cd root && ../ish/build/ish -r . /bin/sh -c '/bin/siboot-tests --test-threads=1 
   first. 136 tests natively and for i586 musl, and with mihomo the three of the dial (`--ignored`).
 - **siboot X 1.7.2 for iSH** (12 December 2026): no port search on a refusal where it may be mobile
   data, in the page's loads and the commands too; Wi-Fi answers kept. 135 tests natively and for i586
-  musl, and with mihomo the two of Mobile Data Mode's dial (`--ignored`). Not yet tried on an iPhone.
+  musl, and with mihomo the two of Mobile Data Mode's dial (`--ignored`). Since confirmed on an iPhone with Clash Mi.
 - **siboot X 1.7.1 for iSH** (12 December 2026): "Bad system call" as it started, seen on an iPhone
   with 1.7.0, found and gone: no `clock_nanosleep` left (traced with WireGuard's port taken). 135 tests,
   natively and built for i586 musl.

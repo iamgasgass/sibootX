@@ -178,8 +178,8 @@ Loopback.yaml ([below](#loopback-in-clash-mi)), or LocalDevVPN where it's still 
 stops there, so through WireGuard it isn't offered. In iSH it's the same, with one difference: iSH
 can't list interfaces, so siboot X tells Wi-Fi from mobile data by the address iOS sends from, and where
 that can't tell, it asks once the pairing port refused, with **This iPhone Is on Wi-Fi** as an answer
-([how](ish/README.md#mobile-data-mode-beta)). Confirmed on an iPhone with Clash Mi in iLoader X
-(December 2026); not yet tried on an iPhone in siboot X.
+([how](ish/README.md#mobile-data-mode-beta)). Confirmed working on an iPhone with Clash Mi in siboot X,
+in a-Shell, iSH and the Node.js Lab, as in iLoader X (December 2026).
 
 #### Loopback
 

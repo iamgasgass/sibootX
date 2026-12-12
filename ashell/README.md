@@ -335,8 +335,8 @@ to Clash Mi**, then **Add** (or, in Clash Mi, + › Add Profile Link with that a
 **Loopback** and **Connect**. Only 10.7.x.x goes into it, with the default route left out, and its
 tunnel is 10.7.1.1, LocalDevVPN's address; mihomo's `loopback-address` hands every TCP connection for
 10.7.0.1 back to the iPhone, which is how siboot X checks Loopback here and how it reaches the device.
-The rest of the internet goes on as without a VPN, and siboot X needn't stay open for it. Not yet tried
-on an iPhone in siboot X (it is in iLoader X, Mobile Data Mode included, December 2026). iOS connects
+The rest of the internet goes on as without a VPN, and siboot X needn't stay open for it. Confirmed
+working on an iPhone in siboot X, Mobile Data Mode included, as in iLoader X (December 2026). iOS connects
 one VPN at a time: Clash Mi or WireGuard's Loopback, not both.
 
 ## What's new in 2.7.0
