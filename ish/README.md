@@ -610,14 +610,14 @@ cd root && ../ish/build/ish -r . /bin/sh -c '/bin/siboot-tests --test-threads=1 
   off before the internet; pairing and the header) and the addresses `netlinks` reads. Against mihomo
   with the Loopback profile's tunnel on Linux: where it can't tell, the search stops at the refusal on
   49152; on mobile data it says the port refused and turn on Airplane Mode; with no route out, the
-  route check lets the dial go. The popups at 390 px in Chromium, without errors. Not yet run in iSH's
-  emulator or on an iPhone.
+  route check lets the dial go. The popups at 390 px in Chromium, without errors. Since confirmed on an
+  iPhone with Clash Mi.
 - **siboot X 1.6.1 for iSH** (12 December 2026): Loopback in Clash Mi. 127 tests, natively and built
   for i586 musl, among them `tcp_echoes` (a connection to its own port comes back from the address
   dialled; one to TEST-NET-1 doesn't, within its time limit). Against mihomo (KaringX's
   Meta-improve-v1.19.34, Clash Mi's core) with the Loopback profile's tunnel on Linux, the i586 build's
-  check through 10.7.0.1: datagram no, connection yes; with mihomo stopped, both no, at once. Not yet
-  run in iSH's emulator or on an iPhone with Clash Mi.
+  check through 10.7.0.1: datagram no, connection yes; with mihomo stopped, both no, at once. Since
+  confirmed on an iPhone with Clash Mi.
 - **siboot X 1.6.0 for iSH** (10 December 2026), siboot 2.3.0 (`899a486`): Loopback through WireGuard.
   126 tests, natively and built for i586 musl as iSH runs it (soft crypto), among them the WireGuard
   server against boringtun (`WGPEER=…/ashell/tests/peers/wgpeer`) playing the WireGuard app: a packet
@@ -625,7 +625,8 @@ cd root && ../ish/build/ish -r . /bin/sh -c '/bin/siboot-tests --test-threads=1 
   started again while the app kept its keys; and the port another app holds, tried again and let go.
   Run from its source on Linux, siboot X held 127.0.0.1:51820 and let it go on Quit, its page showed
   Turn on Loopback (Install, the Install tab's card, Settings) in Chromium, and Save Loopback.conf gave
-  the same file as iLoader X's site. Not yet run in iSH's emulator or on an iPhone with WireGuard.
+  the same file as iLoader X's site. Since confirmed on an iPhone with WireGuard, on Wi-Fi (no Mobile
+  Data Mode, WireGuard's limits).
 - **siboot X 1.5.1 for iSH** (7 December 2026), siboot 2.1.1 (`585b32a`): 120 tests, among them
   siboot 2.1.1's p12 fixtures (SideStore 0.6.4's unencrypted .p12, an AltSign build's with the empty
   password, OpenSSL's with a certificate ID for its password) opened by trying passwords in turn, and

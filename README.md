@@ -216,7 +216,8 @@ in a-Shell (2.8.0), Node.js Lab (2.8.0) and iSH (1.6.0). **Save Loopback.conf** 
 Loopback popup (or [iLoader X's site](https://iamgasgass.github.io/iLoaderX/loopback.html): the same
 file, which iLoader X 1.7.0 answers too), import it in WireGuard, and turn it on. While SideStore or
 iLoader X holds the port in the background, siboot X can't answer and says to close it
-([how it works](ashell/README.md#loopback-wireguard)). Not yet tried on an iPhone with WireGuard.
+([how it works](ashell/README.md#loopback-wireguard)). Confirmed working on an iPhone with WireGuard (December 2026), on Wi-Fi only: WireGuard's limits
+leave Mobile Data Mode out, so on mobile data use Clash Mi.
 
 ### In rootshell (outdated)
 

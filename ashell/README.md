@@ -582,7 +582,8 @@ cd ashell && python3 -c "import sys; sys.path.insert(0, '.'); from sibootx impor
   another app holds; the loopback told apart by the tunnel's address; Turn on Loopback through an
   install, cancelled and answered; and Mobile Data Mode not offered through WireGuard. Run from its
   source, siboot X held 127.0.0.1:51820, its page showed Turn on Loopback in a browser, and Save
-  Loopback.conf wrote the same file as iLoader X's site. Not yet run on an iPhone with WireGuard.
+  Loopback.conf wrote the same file as iLoader X's site. Since confirmed on an iPhone with WireGuard,
+  on Wi-Fi (no Mobile Data Mode, WireGuard's limits).
 
 - **siboot X 2.7.0** (9 December 2026), siboot 2.2.0 merged (`c4c475c`): Mobile Data Mode (beta)
   ([how](#mobile-data-mode-beta)). 217 tests, all passing (5 skipped: the Rust oracles and
@@ -592,7 +593,7 @@ cd ashell && python3 -c "import sys; sys.path.insert(0, '.'); from sibootx impor
   mobile data, a dial refused as mobile data came back, and RSD asked again through the kept tunnel;
   and siboot X's own: Wi-Fi at en2 with mobile data on, the served app's own tunnel through Airplane
   Mode, and the refused dial with siboot X's port search. The page was clicked through in a browser
-  (the offer, Airplane Mode on, connecting, the note). Not yet run on an iPhone.
+  (the offer, Airplane Mode on, connecting, the note). Since confirmed on an iPhone with Clash Mi.
 
 - **siboot X 2.6.1 on an iPhone in a-Shell** (iOS 27, Wi-Fi, LocalDevVPN; owner, December 2026):
   **works**. The install line opens siboot X in a-Shell's browser, "Pair with siboot X" shows in
