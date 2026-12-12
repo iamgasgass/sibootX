@@ -5,7 +5,8 @@
 > In iSH, pairing with Settings ("Pair with siboot X") and installing iLoader X
 > are confirmed on an iPhone (siboot X 1.1.1, December 2026). siboot X 1.6.0 for iSH answers
 > WireGuard itself, now that LocalDevVPN is gone from the App Store ([Loopback](#whats-new-in-160)), 1.6.1
-> takes Loopback in Clash Mi too ([below](#whats-new-in-161)), and
+> takes Loopback in Clash Mi too ([below](#whats-new-in-161)), 1.7.0 has Mobile Data Mode (beta) as a-Shell's
+> ([below](#whats-new-in-170)), and
 > keeps the iPhone through an install (a tunnel that goes is opened again and the upload goes on where it
 > stopped), with iLoader X 1.6's JIT ([below](#whats-new-in-140)).
 
@@ -39,17 +40,44 @@ runs Alpine Linux for x86 by emulating it.
 | TLS (Apple, GitHub, anisette) | rootshell's (Network.framework) | siboot X's own (rustls, Mozilla's and Apple's roots) |
 | Speed | WebAssembly | emulated x86: signing and the upload take longer |
 
-### Mobile Data Mode
+### Mobile Data Mode (beta)
 
-siboot 2.2.0's Mobile Data Mode (beta), in siboot X 2.7.0 for a-Shell and Node.js Lab
-([how](../ashell/README.md#mobile-data-mode-beta)), isn't in iSH. It hangs on telling Wi-Fi from
-mobile data before each new tunnel, and iSH has no interface list to tell them by: it runs no
-`ifconfig`, and siboot X finds its Wi-Fi address only from the route iOS takes, which on mobile data
-is the mobile one. So in iSH, as before, install and refresh on Wi-Fi. On mobile data alone, iOS
-refuses the loopback's new connections, and siboot X ends up saying the pairing service doesn't
-answer (after searching the other ports). WireGuard, siboot X's Loopback since 1.6.0, stops in
-Airplane Mode anyway; Loopback in Clash Mi, which siboot X 1.6.1 for iSH takes, doesn't, but the
-Wi-Fi it can't tell from mobile data stays: in iSH, install and refresh on Wi-Fi.
+Since 1.7.0, siboot 2.2.0's **Mobile Data Mode (beta)** works in iSH as in siboot X for a-Shell and
+Node.js Lab ([how](../ashell/README.md#mobile-data-mode-beta)): the same popups, steps and words. On
+mobile data without Wi-Fi, iOS refuses every new connection the loopback carries to the iPhone's pairing
+service; in Airplane Mode it takes them, and a tunnel opened then keeps working once mobile data is
+back. So what you start (an install, a refresh, a tool, JIT) offers Mobile Data Mode before a new
+tunnel, a popup walks you through Control Center to turn Airplane Mode on and carries on by itself,
+another has it turned off before the sign-in, the download, Apple's signing or JIT's disk image, and the
+tunnel is kept. JIT asks RSD for debugserver through it once the disk image is on; the second tunnel an
+app siboot X serves gets has Airplane Mode turned on first too. A task that ends in Airplane Mode says it
+can go off. The header says "On mobile data", and Settings has a Mobile Data Mode row.
+
+It needs a loopback that keeps running in Airplane Mode: Clash Mi with Loopback.yaml, or LocalDevVPN
+where it's still installed. WireGuard stops there, so through WireGuard it isn't offered: on mobile data
+alone, siboot X says to join Wi-Fi. Pairing with Settings needs Wi-Fi once (a pairing file doesn't); a
+tool's list read as its page opens, and `sibootx refresh` or `sibootx openjit` with no page to answer
+on, never ask.
+
+**What differs from a-Shell: telling Wi-Fi from mobile data.** a-Shell reads `ifconfig` (en0,
+pdp_ip0). iSH has no interface list: no `ifconfig`, no netlink, no `/proc/net` (iSH's own source,
+`fs/sock.c` and `fs/proc`). Its sockets are iOS's, so siboot X reads the address iOS sends from toward
+the internet ([`src/netlinks.rs`](../rootshell/src/netlinks.rs)):
+
+- **No route out** (or only a loopback's own address, 10.7.x.x): Airplane Mode. This it knows for
+  certain, so the Airplane Mode popups close by themselves as in a-Shell.
+- **Wi-Fi**: an address in 192.168.0.0/16 or 172.16.0.0/12 (home routers, Personal Hotspot), which
+  carriers don't hand out.
+- **Mobile data**: an address in 100.64.0.0/10 (carriers' shared space), or IPv6 with no IPv4 (an
+  IPv6-only carrier). Then it offers Mobile Data Mode before the dial, as a-Shell does.
+- **Anything else** (10.x.x.x, a public address): it can't tell, so it dials as usual. When the saved
+  pairing port and 49152 both refuse, which on mobile data alone they always do, it stops there and
+  asks, saying why: **Try Mobile Data Mode**, or **This iPhone Is on Wi-Fi**, which searches the other
+  ports as before.
+
+The offer always has **This iPhone Is on Wi-Fi**, in case a guess is wrong. What you answer is kept for
+that address while siboot X runs. Every step is logged under "Mobile Data Mode:". Not yet tried on an
+iPhone.
 
 ### Loopback: Clash Mi or WireGuard
 
@@ -132,6 +160,28 @@ that version, siboot X says so at start, answers DNS meanwhile, and resolves
 its own lookups through the servers the iPhone had
 ([`src/pairing/dnssd.rs`](../rootshell/src/pairing/dnssd.rs)). Set it back
 anyway: Settings › Wi-Fi › ⓘ › Configure DNS › **Automatic**.
+
+## What's new in 1.7.0
+
+siboot 2.2.0's **Mobile Data Mode (beta)**, as siboot X 2.7.0 for a-Shell and Node.js Lab have it,
+ported to the Rust source ([`src/app/mobile.rs`](../rootshell/src/app/mobile.rs), from
+`ashell/sibootx/mobiledata.py`), with the same popups and words ([how it works in iSH](#mobile-data-mode-beta)).
+
+- Before each new tunnel, on mobile data alone, in what you tapped: the offer, then Airplane Mode on
+  (closed by itself once there's no route out and Loopback answers); before the sign-in, downloads,
+  signing, a refresh's signing and JIT's disk image, Airplane Mode off (closed once there's a route
+  out again). Install, refresh, the tools, updates, sources, JIT and its served apps' own tunnel.
+- The route check says "on mobile data" (and through WireGuard, to join Wi-Fi); a refusal on mobile
+  data doesn't search the other ports; the header says "On mobile data"; Settings › iPhone has a Mobile
+  Data Mode row; "You can turn off Airplane Mode" when a task ends in it.
+- JIT asks RSD again through the tunnel kept from Airplane Mode once the disk image is on
+  (`Session::discover_again`), instead of opening another.
+- Wi-Fi or mobile data from the address iOS sends from (`src/netlinks.rs`); where that can't tell, the
+  question comes after the pairing port refused, with **This iPhone Is on Wi-Fi**.
+- Pairing with Settings says it needs Wi-Fi on mobile data alone or in Airplane Mode; importing a
+  pairing file doesn't.
+- `sibootx refresh` and `sibootx openjit` without the page, and a tool's list read as its page opens,
+  never ask. rootshell's WebAssembly build doesn't have it.
 
 ## What's new in 1.6.1
 
@@ -321,7 +371,8 @@ Everything [siboot X for a-Shell](../ashell#readme) 2.3.0 took from BariStore 1.
 
 ## Running it
 
-Needs iOS 27 or later, Wi-Fi, Developer Mode on, iSH and, for
+Needs iOS 27 or later, Wi-Fi (once paired, mobile data too, with Clash Mi:
+[Mobile Data Mode, beta](#mobile-data-mode-beta)), Developer Mode on, iSH and, for
 [Loopback](#loopback-clash-mi-or-wireguard), [Clash Mi](https://apps.apple.com/app/id6744321968) or
 [WireGuard](https://apps.apple.com/app/id1441195209) from the App Store, and, the first time, pairing with Settings as in a-Shell, or a pairing file
 ([above](#pairing-in-ish)).
@@ -463,6 +514,15 @@ cd root && ../ish/build/ish -r . /bin/sh -c '/bin/siboot-tests --test-threads=1 
 
 ## What's been tested
 
+- **siboot X 1.7.0 for iSH** (12 December 2026): Mobile Data Mode (beta). 135 tests, natively and built
+  for i586 musl, among them six of Mobile Data Mode's own (the offer and Airplane Mode on, closed once
+  there's no route out; "This iPhone Is on Wi-Fi" kept for its address; Cancel with the action's
+  words; never asked by a page's load, a command without the page or through WireGuard; Airplane Mode
+  off before the internet; pairing and the header) and the addresses `netlinks` reads. Against mihomo
+  with the Loopback profile's tunnel on Linux: where it can't tell, the search stops at the refusal on
+  49152; on mobile data it says the port refused and turn on Airplane Mode; with no route out, the
+  route check lets the dial go. The popups at 390 px in Chromium, without errors. Not yet run in iSH's
+  emulator or on an iPhone.
 - **siboot X 1.6.1 for iSH** (12 December 2026): Loopback in Clash Mi. 127 tests, natively and built
   for i586 musl, among them `tcp_echoes` (a connection to its own port comes back from the address
   dialled; one to TEST-NET-1 doesn't, within its time limit). Against mihomo (KaringX's

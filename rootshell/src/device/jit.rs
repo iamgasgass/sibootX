@@ -64,7 +64,7 @@ async fn ddi_download(http: &crate::http::Client, name: &str) -> Result<Vec<u8>,
 const TSS_URL: &str = "http://gs.apple.com/TSS/controller?action=2";
 const CRYPTEXD: &str = "com.apple.security.cryptexd.remote";
 const APP_SERVICE: &str = "com.apple.coredevice.appservice";
-const DEBUG_PROXY: &str = "com.apple.internal.dt.remote.debugproxy";
+pub const DEBUG_PROXY: &str = "com.apple.internal.dt.remote.debugproxy";
 const DDI_IDENTIFIER: &str = "com.apple.MobileAsset.DDI";
 /// The four payloads a cryptex install pushes besides the ticket.
 const PAYLOADS: [&str; 4] = ["Cryptex1,GenericDmg", "Cryptex1,GenericTrustCache", "Cryptex1,CryptexInfoPlist",

@@ -1,0 +1,270 @@
+//! Wi-Fi, mobile data or neither, as far as siboot X can tell, for Mobile
+//! Data Mode (app/mobile.rs; siboot 2.2.0's, SideInstaller 2.3.0's).
+//!
+//! a-Shell reads them from `ifconfig` (en0, pdp_ip0). iSH has no interface
+//! list: no `ifconfig`, no netlink, no /proc/net (ish-app/ish, fs/sock.c and
+//! fs/proc, read 2026-12-12). What it has are iOS's own sockets, so the
+//! address iOS sends from toward the internet is the one thing it reads:
+//!
+//! - **None** (or only a loopback's own address: 10.7.x.x, 172.19.x.x,
+//!   fdfe:dcbe:9876::): neither Wi-Fi nor mobile data, Airplane Mode as a
+//!   rule. Loopback in Clash Mi or WireGuard carries 10.7.x.x only, so
+//!   without a network iOS has no route out. This is certain.
+//! - **Wi-Fi**: an address in 192.168.0.0/16 or 172.16.0.0/12 (home routers,
+//!   Personal Hotspot's 172.20.10.x), which carriers don't hand out, or one
+//!   the user said was Wi-Fi.
+//! - **Mobile data**: one in 100.64.0.0/10 (carriers' shared space), IPv6
+//!   with no IPv4 at all (IPv6-only carriers), or one the user said was
+//!   mobile data.
+//! - Anything else (10.x.x.x, a public address): it can't tell. Mobile Data
+//!   Mode then asks only after the iPhone's pairing port refused, and says so;
+//!   "This iPhone Is on Wi-Fi" carries on the usual way.
+//!
+//! Every guess is the user's to overrule: the offer always says Wi-Fi is an
+//! answer too.
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::sync::Mutex;
+use std::time::Duration;
+
+/// What `links` found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Links {
+    /// A route out (Wi-Fi or mobile data): not Airplane Mode.
+    pub online: bool,
+    /// Wi-Fi (Some(true)), mobile data (Some(false)), or can't tell (None).
+    /// None when offline.
+    pub wifi: Option<bool>,
+    /// The address iOS sends from toward the internet.
+    pub addr: Option<IpAddr>,
+}
+
+impl Links {
+    /// On mobile data and, as far as it can tell, not on Wi-Fi: iOS keeps
+    /// the pairing listener closed then.
+    pub fn mobile_only(&self) -> bool {
+        self.online && self.wifi == Some(false)
+    }
+
+    /// Neither Wi-Fi nor mobile data: Airplane Mode, as a rule.
+    pub fn offline(&self) -> bool {
+        !self.online
+    }
+
+    pub fn summary(&self) -> String {
+        let at = self.addr.map(|a| format!(" at {a}")).unwrap_or_default();
+        match (self.online, self.wifi) {
+            (false, _) => "no route out: Airplane Mode".into(),
+            (true, Some(true)) => format!("Wi-Fi{at}"),
+            (true, Some(false)) => format!("mobile data{at}"),
+            (true, None) => format!("online{at}, Wi-Fi or mobile data unknown"),
+        }
+    }
+}
+
+/// Addresses the user said were Wi-Fi (true) or mobile data (false), while
+/// siboot X runs.
+static TOLD: Mutex<Vec<(IpAddr, bool)>> = Mutex::new(Vec::new());
+/// Tests: what `links` says.
+#[cfg(test)]
+static FAKE: Mutex<Option<Links>> = Mutex::new(None);
+
+fn told() -> std::sync::MutexGuard<'static, Vec<(IpAddr, bool)>> {
+    TOLD.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Remembers that `addr` is Wi-Fi (`wifi`) or mobile data, as the user said.
+pub fn tell(addr: Option<IpAddr>, wifi: bool) {
+    if let Some(a) = addr {
+        let mut t = told();
+        t.retain(|(x, _)| *x != a);
+        t.push((a, wifi));
+    }
+}
+
+/// A loopback's own address, or none worth reading.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn tunnel_or_local(a: IpAddr) -> bool {
+    match a {
+        IpAddr::V4(v) => {
+            let o = v.octets();
+            v.is_unspecified() || v.is_loopback() || v.is_link_local() || (o[0] == 10 && o[1] == 7)
+                || (o[0] == 172 && o[1] == 19)
+        }
+        IpAddr::V6(v) => {
+            let s = v.segments();
+            v.is_unspecified() || v.is_loopback() || (s[0] & 0xffc0) == 0xfe80
+                || (s[0] == 0xfdfe && s[1] == 0xdcbe && s[2] == 0x9876)
+        }
+    }
+}
+
+/// The source address for `to`, as iOS routes it.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn source(to: SocketAddr) -> Option<IpAddr> {
+    let bind: SocketAddr = if to.is_ipv4() { (Ipv4Addr::UNSPECIFIED, 0).into() } else { (Ipv6Addr::UNSPECIFIED, 0).into() };
+    let u = UdpSocket::bind(bind).ok()?;
+    u.connect(to).ok()?;
+    Some(u.local_addr().ok()?.ip()).filter(|a| !tunnel_or_local(*a))
+}
+
+/// What an address says, by itself.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub fn guess(v4: Option<Ipv4Addr>, v6: Option<Ipv6Addr>) -> Option<bool> {
+    let addr: Option<IpAddr> = v4.map(IpAddr::V4).or(v6.map(IpAddr::V6));
+    if let Some(a) = addr {
+        if let Some((_, wifi)) = told().iter().find(|(x, _)| *x == a) {
+            return Some(*wifi);
+        }
+    }
+    match v4 {
+        Some(v) => {
+            let o = v.octets();
+            if o[0] == 192 && o[1] == 168 || o[0] == 172 && (16..32).contains(&o[1]) {
+                Some(true)
+            } else if o[0] == 100 && (64..128).contains(&o[1]) {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        None if v6.is_some() => Some(false),
+        None => None,
+    }
+}
+
+/// Wi-Fi, mobile data or neither, now.
+pub fn links() -> Links {
+    #[cfg(test)]
+    if let Some(l) = *FAKE.lock().unwrap_or_else(|e| e.into_inner()) {
+        return l;
+    }
+    read_links()
+}
+
+/// rootshell's WebAssembly build has no such sockets: online, can't tell
+/// (Mobile Data Mode isn't offered there).
+#[cfg(target_arch = "wasm32")]
+fn read_links() -> Links {
+    Links { online: true, wifi: None, addr: None }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_links() -> Links {
+    let v4 = match source("1.1.1.1:53".parse().unwrap()) {
+        Some(IpAddr::V4(v)) => Some(v),
+        _ => None,
+    };
+    // IPv6 only when there's no IPv4 route: an IPv6-only carrier.
+    let v6 = if v4.is_some() {
+        None
+    } else {
+        match source("[2606:4700:4700::1111]:53".parse().unwrap()) {
+            Some(IpAddr::V6(v)) => Some(v),
+            _ => None,
+        }
+    };
+    let addr = v4.map(IpAddr::V4).or(v6.map(IpAddr::V6));
+    Links { online: addr.is_some(), wifi: if addr.is_some() { guess(v4, v6) } else { None }, addr }
+}
+
+/// Tests: `links` says `l` (None: the real one again).
+#[cfg(test)]
+pub fn fake(l: Option<Links>) {
+    *FAKE.lock().unwrap_or_else(|e| e.into_inner()) = l;
+}
+
+/// Where a request is tried once mobile data is back: the host the sign-in
+/// goes to first.
+pub const INTERNET: (&str, u16) = ("gsa.apple.com", 443);
+
+/// Whether a connection to the internet gets through now: mobile data has an
+/// address a moment before it does. On a thread of its own, with a time
+/// limit (rootshell's connect has none).
+pub async fn internet(wait: Duration) -> bool {
+    #[cfg(test)]
+    if let Some(l) = *FAKE.lock().unwrap_or_else(|e| e.into_inner()) {
+        return l.online;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::net::ToSocketAddrs;
+        let ok = (INTERNET.0, INTERNET.1).to_socket_addrs().ok()
+            .and_then(|mut a| a.next())
+            .is_some_and(|a| std::net::TcpStream::connect_timeout(&a, wait).is_ok());
+        let _ = tx.send(ok);
+    });
+    let until = std::time::Instant::now() + wait + Duration::from_secs(3);
+    loop {
+        match rx.try_recv() {
+            Ok(ok) => return ok,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => return false,
+            Err(_) if std::time::Instant::now() > until => return false,
+            Err(_) => crate::rt::time::sleep(Duration::from_millis(50)).await,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn addresses_say_what_they_can() {
+        let v4 = |s: &str| Some(s.parse::<Ipv4Addr>().unwrap());
+        assert_eq!(guess(v4("192.168.1.23"), None), Some(true));
+        assert_eq!(guess(v4("172.20.10.2"), None), Some(true)); // Personal Hotspot
+        assert_eq!(guess(v4("100.72.1.9"), None), Some(false));
+        assert_eq!(guess(None, Some("2a01:4f8::1".parse().unwrap())), Some(false));
+        assert_eq!(guess(v4("10.143.2.7"), None), None);
+        assert_eq!(guess(v4("151.38.4.1"), None), None);
+        tell(Some("10.143.2.7".parse().unwrap()), false);
+        assert_eq!(guess(v4("10.143.2.7"), None), Some(false));
+        tell(Some("10.143.2.7".parse().unwrap()), true);
+        assert_eq!(guess(v4("10.143.2.7"), None), Some(true));
+        assert!(tunnel_or_local("10.7.1.1".parse().unwrap()));
+        assert!(tunnel_or_local("172.19.0.1".parse().unwrap()));
+        assert!(tunnel_or_local("fdfe:dcbe:9876::2".parse().unwrap()));
+        assert!(!tunnel_or_local("10.8.0.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn links_read_the_route() {
+        // Whatever this machine has, it says it consistently.
+        let l = links();
+        assert_eq!(l.online, l.addr.is_some());
+        assert!(l.online || l.wifi.is_none());
+    }
+}
+
+/// Which app's tunnel carries 10.7.0.1, by this iPhone's address in it, as
+/// a-Shell's `loopback_kind` reads it: WireGuard's is 10.7.0.10
+/// (Loopback.conf), LocalDevVPN's 10.7.0.0; "Loopback" for any other (Clash
+/// Mi's, 10.7.1.1, among them).
+pub fn loopback_kind() -> &'static str {
+    #[cfg(test)]
+    if let Some(k) = *FAKE_KIND.lock().unwrap_or_else(|e| e.into_inner()) {
+        return k;
+    }
+    let Ok(u) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) else { return "Loopback" };
+    if u.connect((Ipv4Addr::new(10, 7, 0, 1), 62078)).is_err() {
+        return "Loopback";
+    }
+    match u.local_addr().map(|a| a.ip()) {
+        Ok(IpAddr::V4(v)) if v.octets() == [10, 7, 0, 10] => WIREGUARD,
+        Ok(IpAddr::V4(v)) if v.octets() == [10, 7, 0, 0] => LOCALDEVVPN,
+        _ => "Loopback",
+    }
+}
+
+pub const WIREGUARD: &str = "WireGuard";
+pub const LOCALDEVVPN: &str = "LocalDevVPN";
+
+#[cfg(test)]
+static FAKE_KIND: Mutex<Option<&'static str>> = Mutex::new(None);
+
+/// Tests: `loopback_kind` says `k`.
+#[cfg(test)]
+pub fn fake_kind(k: Option<&'static str>) {
+    *FAKE_KIND.lock().unwrap_or_else(|e| e.into_inner()) = k;
+}

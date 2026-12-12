@@ -21,8 +21,11 @@ pub const LOOPBACK: &str = "10.7.0.1";
 pub const PAIRING_PORT: u16 = 49152;
 
 pub struct Session {
-    _control: Control,
+    /// Kept while the session is, and shared by one asked again
+    /// (`discover_again`).
+    _control: std::sync::Arc<Control>,
     stack: Stack,
+    rsd_port: u16,
     pub services: BTreeMap<String, u16>,
     pub properties: plist::Dictionary,
     pub udid: String,
@@ -33,6 +36,14 @@ pub enum OpenError {
     NoVpn(String),
     NotPaired,
     Failed(String),
+    /// The pairing port refused on mobile data alone (as `netlinks` tells):
+    /// mobile data came back between the route check and the dial.
+    RefusedOnMobileData(String),
+    /// The saved port and 49152 refused, and siboot X can't tell Wi-Fi
+    /// from mobile data (iSH): on mobile data alone iOS refuses every port,
+    /// on Wi-Fi the service may be on another. Mobile Data Mode asks which
+    /// (`endpoint_progress`, `stop_at_refusal`).
+    MaybeMobile,
 }
 
 impl std::fmt::Display for OpenError {
@@ -41,6 +52,8 @@ impl std::fmt::Display for OpenError {
             OpenError::NoVpn(why) => write!(f, "{why}"),
             OpenError::NotPaired => write!(f, "this iPhone no longer accepts siboot X's pairing; pair again"),
             OpenError::Failed(why) => write!(f, "{why}"),
+            OpenError::RefusedOnMobileData(why) => write!(f, "{why}"),
+            OpenError::MaybeMobile => write!(f, "{REFUSED_MAYBE_MOBILE}"),
         }
     }
 }
@@ -87,6 +100,23 @@ pub const NO_VPN: &str = "LocalDevVPN isn't connected. Open it and tap Connect."
 pub const WIREGUARD_TAKEN: &str = "Loopback doesn't answer, and another app holds WireGuard's port (SideStore or \
                                    iLoader X), so siboot X can't answer it. Close that app: swipe it away in the App \
                                    Switcher. Then try again.";
+/// The route check on mobile data alone (as far as `netlinks` tells): the
+/// loopback answers then too, but iOS refuses every new connection.
+pub const MOBILE_DATA: &str = "This iPhone is on mobile data, not Wi-Fi, and iOS doesn't accept new connections \
+                               through the loopback then. Join Wi-Fi, or try Mobile Data Mode (beta) from siboot X's page.";
+/// The same through WireGuard, which Mobile Data Mode can't use.
+pub const MOBILE_DATA_WIREGUARD: &str = "This iPhone is on mobile data, not Wi-Fi, and iOS doesn't accept new \
+                                         connections through the loopback then. Join Wi-Fi: WireGuard stops in Airplane \
+                                         Mode, so Mobile Data Mode can't use it.";
+/// A refusal in the search on mobile data alone: Airplane Mode, not another
+/// port, is what it takes.
+fn refused_on_mobile_data(port: u16) -> String {
+    format!("This iPhone is on mobile data, and iOS keeps its pairing port closed then, so {LOOPBACK}:{port} refused the \
+             connection. Turn on Airplane Mode, keep Loopback on, then try again.")
+}
+/// The pairing port refused where siboot X can't tell Wi-Fi from mobile data.
+pub const REFUSED_MAYBE_MOBILE: &str = "The iPhone's pairing port refused the connection, as iOS does on mobile data \
+                                        without Wi-Fi. Join Wi-Fi, or try Mobile Data Mode (beta) from siboot X's page.";
 /// What a pair-verify that couldn't reach the device adds.
 pub const NO_ANSWER: &str = "is the loopback on?";
 
@@ -116,13 +146,30 @@ async fn route_logged(log: bool) -> Result<(), &'static str> {
     if override_endpoint().is_none() && WIFI.get().copied().flatten() == Some(false) {
         return Err(NO_WIFI);
     }
-    let host = override_endpoint().map_or_else(|| LOOPBACK.to_string(), |(h, _)| h);
     // Two tries: back in the foreground, the first can go nowhere while
     // the VPN comes back (the owner's log, 1.1.0).
-    for _ in 0..2 {
+    if vpn_up(2, log).await {
+        return mobile_data_or_not(log);
+    }
+    Err(not_up_why())
+}
+
+/// Whether the loopback answers, Wi-Fi or not (`route`'s echo, `tries`
+/// times). `log`: a miss is logged (Mobile Data Mode's popups ask every
+/// half second, quietly).
+pub async fn vpn_up(tries: u32, log: bool) -> bool {
+    #[cfg(test)]
+    if let Some(up) = *FAKE_VPN.lock().unwrap_or_else(|e| e.into_inner()) {
+        return up;
+    }
+    let host = override_endpoint().map_or_else(|| LOOPBACK.to_string(), |(h, _)| h);
+    for at in 0..tries {
+        if at > 0 {
+            rt::time::sleep(Duration::from_millis(300)).await;
+        }
         let word = format!("siboot X {}", hex::encode(rand::random::<[u8; 8]>()));
         match crate::net::udp_echo(&host, word.as_bytes(), Duration::from_millis(600)).await {
-            Ok(true) => return Ok(()),
+            Ok(true) => return true,
             Ok(false) if log => logf!("device: nothing came back from {host}"),
             Err(e) if log => logf!("device: {host}: {e}"),
             _ => {}
@@ -130,14 +177,35 @@ async fn route_logged(log: bool) -> Result<(), &'static str> {
         // Clash Mi's loopback hands back connections, not datagrams.
         #[cfg(not(target_arch = "wasm32"))]
         match crate::net::tcp_echo(&host, Duration::from_millis(800)).await {
-            Ok(true) => return Ok(()),
+            Ok(true) => return true,
             Ok(false) if log => logf!("device: no connection came back from {host}"),
             Err(e) if log => logf!("device: {host}: {e}"),
             _ => {}
         }
-        rt::time::sleep(Duration::from_millis(300)).await;
     }
-    Err(not_up_why())
+    false
+}
+
+/// Tests: what `vpn_up` says (None: the real check).
+#[cfg(test)]
+pub static FAKE_VPN: std::sync::Mutex<Option<bool>> = std::sync::Mutex::new(None);
+
+/// The loopback answers: on mobile data alone (as `netlinks` tells) iOS
+/// refuses the dial all the same, so that's said at once, before any port
+/// is knocked on. In Airplane Mode the device takes it again, which Mobile
+/// Data Mode has the user turn on (app/mobile.rs; siboot 2.2.0).
+fn mobile_data_or_not(log: bool) -> Result<(), &'static str> {
+    if override_endpoint().is_some() {
+        return Ok(());
+    }
+    let links = crate::netlinks::links();
+    if links.mobile_only() {
+        if log {
+            logf!("device: on mobile data, not Wi-Fi ({})", links.summary());
+        }
+        return Err(if crate::netlinks::loopback_kind() == crate::netlinks::WIREGUARD { MOBILE_DATA_WIREGUARD } else { MOBILE_DATA });
+    }
+    Ok(())
 }
 
 /// Why the loopback doesn't answer: WIREGUARD_TAKEN while another app holds
@@ -151,7 +219,7 @@ fn not_up_why() -> &'static str {
 }
 
 /// SIBOOTX_DEVICE=host:port points at a mock device in tests.
-fn override_endpoint() -> Option<(String, u16)> {
+pub fn override_endpoint() -> Option<(String, u16)> {
     let v = std::env::var("SIBOOTX_DEVICE").ok()?;
     let (h, p) = v.rsplit_once(':')?;
     Some((h.to_string(), p.parse().ok()?))
@@ -243,10 +311,14 @@ fn save_port(port: u16) {
 /// the port found is remembered; restarting the iPhone gives it 49152
 /// again. `progress(pct)` while the ports are searched (BariStore 1.3.3).
 pub async fn endpoint() -> Result<(String, u16), OpenError> {
-    endpoint_progress(&|_| {}).await
+    endpoint_progress(&|_| {}, false).await
 }
 
-pub async fn endpoint_progress(progress: &dyn Fn(u32)) -> Result<(String, u16), OpenError> {
+/// `stop_at_refusal`: when the saved port and 49152 both refuse, says
+/// OpenError::MaybeMobile rather than searching on (Mobile Data Mode, where
+/// siboot X can't tell Wi-Fi from mobile data). On mobile data alone, as
+/// `netlinks` tells, it never searches on: every port refuses then.
+pub async fn endpoint_progress(progress: &dyn Fn(u32), stop_at_refusal: bool) -> Result<(String, u16), OpenError> {
     if let Some(e) = override_endpoint() {
         return Ok(e);
     }
@@ -269,6 +341,18 @@ pub async fn endpoint_progress(progress: &dyn Fn(u32)) -> Result<(String, u16), 
                 tried.push(port);
             }
         }
+    }
+    // On mobile data alone every port refuses (`route` says so first, but
+    // mobile data can come back while the dial waits): Airplane Mode, not
+    // the other ports, is what it takes (siboot 2.2.0).
+    let links = crate::netlinks::links();
+    if links.mobile_only() {
+        logf!("device: on mobile data, not Wi-Fi ({}): not searching the other ports", links.summary());
+        return Err(OpenError::RefusedOnMobileData(refused_on_mobile_data(tried.last().copied().unwrap_or(PAIRING_PORT))));
+    }
+    if stop_at_refusal && links.online && links.wifi != Some(true) {
+        logf!("device: the pairing port refused ({}): Wi-Fi or mobile data?", links.summary());
+        return Err(OpenError::MaybeMobile);
     }
     #[cfg(feature = "ish")]
     let listed = crate::rt::block_in_place(|| crate::mdns::advertised_ports(Duration::from_secs(1)));
@@ -480,7 +564,19 @@ impl Session {
         let udid = properties.get("UniqueDeviceID").and_then(plist::Value::as_string)
             .unwrap_or(&record.peer.udid).to_string();
         logf!("device: RSD lists {} services", services.len());
-        Ok(Session { _control: control, stack, services, properties, udid })
+        Ok(Session { _control: std::sync::Arc::new(control), stack, rsd_port, services, properties, udid })
+    }
+
+    /// RSD asked again through this session's tunnel: once the developer
+    /// disk image is on, its list has debugserver too, as tunnels kept open
+    /// do (pymobiledevice3's tunneld; siboot 2.2.0). Mobile Data Mode uses
+    /// it, since a new tunnel needs Airplane Mode again.
+    pub async fn discover_again(&self) -> Result<Session, OpenError> {
+        let rsd = self.stack.connect(self.rsd_port).await.map_err(|e| OpenError::Failed(format!("RSD: {e}")))?;
+        let (services, properties) = xpc::rsd_handshake(rsd, host_uuid()).await.map_err(OpenError::Failed)?;
+        logf!("device: RSD asked again lists {} services", services.len());
+        Ok(Session { _control: self._control.clone(), stack: self.stack.clone(), rsd_port: self.rsd_port, services,
+                     properties, udid: self.udid.clone() })
     }
 
     pub fn port(&self, names: &[&str]) -> Result<u16, String> {
@@ -495,5 +591,35 @@ impl Session {
     pub async fn connect(&self, names: &[&str]) -> Result<TcpConn, String> {
         let port = self.port(names)?;
         self.stack.connect(port).await
+    }
+}
+
+#[cfg(test)]
+mod clash_mi {
+    use super::*;
+    use crate::netlinks::{self, Links};
+
+    /// Through a loopback that hands connections back (mihomo with Clash Mi's
+    /// Loopback profile, on Linux), where nothing listens on 49152: the port
+    /// refuses, and where siboot X can't tell Wi-Fi from mobile data the
+    /// search stops there for Mobile Data Mode to ask; on mobile data it
+    /// isn't searched at all. Run with mihomo up: `--ignored`.
+    #[test]
+    #[ignore]
+    fn the_search_stops_at_a_refusal() {
+        let _home = state::test_home();
+        let _ = std::fs::remove_file(state::path("device-port"));
+        rt::block_on(async {
+            netlinks::fake(Some(Links { online: true, wifi: None, addr: None }));
+            let r = endpoint_progress(&|_| {}, true).await;
+            assert!(matches!(r, Err(OpenError::MaybeMobile)), "{r:?}");
+            netlinks::fake(Some(Links { online: true, wifi: Some(false), addr: None }));
+            let r = endpoint_progress(&|_| {}, false).await;
+            assert!(matches!(&r, Err(OpenError::RefusedOnMobileData(why)) if why.contains("10.7.0.1:49152 refused")), "{r:?}");
+            assert_eq!(route().await, Err(MOBILE_DATA));
+            netlinks::fake(Some(Links { online: false, wifi: None, addr: None }));
+            assert_eq!(route().await, Ok(()));
+            netlinks::fake(None);
+        });
     }
 }

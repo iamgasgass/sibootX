@@ -7,6 +7,7 @@ use plist::{Dictionary, Value};
 use serde::Serialize;
 use serde_json::{json, Value as Json};
 use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{oneshot, Mutex as AsyncMutex};
@@ -18,6 +19,9 @@ use crate::handoff::{self, SignIn};
 use crate::install::{self, Installed};
 use crate::pairing::{flow, record::PairingRecord};
 use crate::{logf, rt, sources, state};
+
+mod mobile;
+use mobile::Need;
 
 /// iLoader X's eight steps, as its Install tab names them.
 const STEPS: [&str; 8] = ["network", "pair", "connect", "signin", "download", "sign", "install", "finish"];
@@ -86,6 +90,11 @@ fn loopback_info() -> Json {
 
 /// An install's guide for a route check that failed (session::route).
 fn route_guide(why: &str) -> Guide {
+    if why == session::MOBILE_DATA_WIREGUARD {
+        return Guide { title: "Join Wi-Fi".into(), action: None,
+                       steps: vec!["Join Wi-Fi: WireGuard stops in Airplane Mode, so Mobile Data Mode can't use it.".into(),
+                                   "Tap Install again.".into()] };
+    }
     if why == session::WIREGUARD_TAKEN {
         return Guide { title: "Close the other app".into(), action: None,
                        steps: vec!["Swipe SideStore and iLoader X away in the App Switcher.".into(), "Tap Install again.".into()] };
@@ -159,6 +168,13 @@ pub struct Question {
     /// A guide with Turn on Loopback's buttons too (WireGuard's App Store
     /// page, Save Loopback.conf).
     pub loopback: bool,
+    /// Mobile Data Mode's (kind "mobile"): "offer", "airplane_on" or
+    /// "airplane_off"; the offer's Wi-Fi tip and its "This iPhone Is on
+    /// Wi-Fi" answer; what a popup that closes by itself still waits for.
+    pub stage: String,
+    pub tip: String,
+    pub wifi: bool,
+    pub waiting: Option<String>,
 }
 
 #[derive(Clone, Default, Serialize)]
@@ -170,6 +186,8 @@ pub struct DeviceInfo {
     pub ios: String,
     pub devmode: Option<bool>,
     pub vpn: Option<bool>,
+    /// On mobile data alone, as far as siboot X tells (Mobile Data Mode).
+    pub mobile: Option<bool>,
 }
 
 #[derive(Clone, Default, Serialize)]
@@ -243,6 +261,10 @@ struct Inner {
     self_update: Option<String>,
     /// The enterprise certificate in use (Settings › Signing), as the page shows it.
     enterprise: Option<Json>,
+    /// Mobile Data Mode, as the page shows it, and what the user started
+    /// (app/mobile.rs).
+    mobile: mobile::View,
+    action: Option<mobile::Action>,
 }
 
 type Apple = (gsa::GrandSlam, gsa::Account);
@@ -258,6 +280,12 @@ pub struct App {
     busy: Arc<AsyncMutex<()>>,
     run_handle: Arc<Mutex<Option<rt::JoinHandle<()>>>>,
     task_handle: Arc<Mutex<Option<rt::JoinHandle<()>>>>,
+    /// Mobile Data Mode: no page to answer on; the next task is the page's
+    /// own load; a dial in Airplane Mode; the note's watch (app/mobile.rs).
+    headless: Arc<AtomicBool>,
+    quiet_next: Arc<AtomicBool>,
+    dialing: Arc<AtomicBool>,
+    watching: Arc<AtomicBool>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -286,6 +314,10 @@ impl App {
             busy: Arc::default(),
             run_handle: Arc::default(),
             task_handle: Arc::default(),
+            headless: Arc::default(),
+            quiet_next: Arc::default(),
+            dialing: Arc::default(),
+            watching: Arc::default(),
         };
         {
             let mut i = lock(&app.inner);
@@ -371,6 +403,7 @@ impl App {
             "tracks": tracks,
             "self_update": i.self_update,
             "enterprise": i.enterprise,
+            "mobile": i.mobile,
             "installed": installed,
             "downloads": downloads,
             "anisette": anisette::chosen().unwrap_or_default(),
@@ -493,14 +526,26 @@ impl App {
         }
         let app = self.clone();
         let (tool, title) = (tool.to_string(), title.to_string());
+        // The page's own load as a tool's page opens: it never asks for Mobile
+        // Data Mode, and on mobile data alone it ends without a word.
+        let quiet = self.take_quiet();
         lock(&self.inner).task = Some(Task { tool: tool.clone(), title: title.clone(), running: true, ..Default::default() });
         mark_task(Some((&title, &tool, "")));
         let handle = rt::spawn(async move {
             let _guard = app.busy.lock().await;
             logf!("task: {title}");
+            app.mobile_begin(&title, quiet, "Cancelled.");
             let result = job(app.clone()).await;
+            let skipped = app.mobile_finish();
             mark_task(None);
             let mut i = lock(&app.inner);
+            if result.is_err() && skipped {
+                logf!("task: not run on mobile data: {title}");
+                if i.task.as_ref().is_some_and(|t| t.title == title) {
+                    i.task = None;
+                }
+                return;
+            }
             let t = i.task.get_or_insert_with(Task::default);
             t.running = false;
             t.progress = None;
@@ -525,6 +570,9 @@ impl App {
         if let Some(h) = lock(&self.task_handle).take() {
             h.abort();
             mark_task(None);
+            if !lock(&self.inner).run.running {
+                self.mobile_finish();
+            }
         }
         let mut i = lock(&self.inner);
         if let Some(t) = i.task.as_mut().filter(|t| t.running) {
@@ -563,7 +611,7 @@ impl App {
         let app = self.clone();
         rt::spawn(async move {
             let route = session::route_quietly().await;
-            lock(&app.inner).device.vpn = Some(route.is_ok());
+            app.note_route(&route);
         });
     }
 
@@ -576,13 +624,15 @@ impl App {
 
     async fn check_route(&self) -> Result<(), &'static str> {
         let route = session::route().await;
-        lock(&self.inner).device.vpn = Some(route.is_ok());
+        self.note_route(&route);
         route
     }
 
-    /// A live session (reused while it answers), or why there's none.
+    /// A live session (reused while it answers), or why there's none. On
+    /// mobile data alone, a new one asks for Mobile Data Mode first.
     async fn device(&self) -> Result<Arc<Session>, OpenError> {
         let mut guard = self.session.lock().await;
+        let kept = guard.is_some();
         if let Some(s) = guard.as_ref() {
             // Bounded: after rootshell was in the background, a tunnel iOS
             // took away may never answer.
@@ -593,19 +643,14 @@ impl App {
             logf!("device: the kept tunnel doesn't answer; opening a new one");
             *guard = None;
         }
-        self.check_route().await.map_err(|e| OpenError::NoVpn(e.into()))?;
         let record = flow::load_record().ok_or(OpenError::NotPaired)?;
         // Looking for the pairing service can take a minute or more (the saved port, 49152, mDNS, then
         // every dynamic port): the install or task shows how far, unbounded; the tunnel then has 45 s
-        // (BariStore 1.3.3).
+        // (BariStore 1.3.3). Through Mobile Data Mode on mobile data alone (`dial`).
         let me = self.clone();
-        let (host, port) = session::endpoint_progress(&move |pct| {
+        let s = Arc::new(self.dial(&record, kept, &move |pct| {
             me.progress(format!("{} ({pct}%).", session::SEARCHING), pct);
-        }).await?;
-        let s = match rt::time::timeout(Duration::from_secs(45), Session::open_at(&record, &host, port)).await {
-            Ok(opened) => Arc::new(opened?),
-            Err(_) => return Err(OpenError::NoVpn(session::NO_ROUTE.into())),
-        };
+        }).await?);
         let values = services::device_values(&s).await.unwrap_or_default();
         let dm = services::developer_mode(&s).await.ok().flatten();
         {
@@ -723,12 +768,21 @@ impl App {
     /// A new pairing: announced to Settings, the code shown when it asks,
     /// or a pairing file picked on the page.
     async fn pair_now(&self) -> Result<PairingRecord, String> {
+        // A pairing file needs no network (iSH): only pairing with Settings
+        // needs Wi-Fi, so that's said when it's asked for.
+        let import = cfg!(feature = "ish");
+        if !import {
+            self.pairing_network()?;
+        }
         let answer = self.ask(pairing_question()).await;
         if let Some(data) = answer.as_ref().and_then(|a| a.get("import")).and_then(Json::as_str) {
             return self.import_pairing(data);
         }
         if answer != Some(json!(true)) {
             return Err("Pairing cancelled.".into());
+        }
+        if import {
+            self.pairing_network()?;
         }
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let app = self.clone();
@@ -785,6 +839,7 @@ impl App {
     /// The signed-in Apple ID: kept while its token lasts, the saved one
     /// renewed without a password, else a sign-in popup.
     async fn apple(&self) -> Result<Arc<Apple>, String> {
+        self.require_internet(Need::Apple).await?;
         let mut guard = self.apple.lock().await;
         if let Some(a) = guard.as_ref().filter(|a| a.1.token_fresh()) {
             return Ok(a.clone());
@@ -949,6 +1004,7 @@ impl App {
         if !url.starts_with("https://") && !url.starts_with("http://") {
             return Err("Paste the IPA's full https:// link.".into());
         }
+        self.require_internet(Need::Download).await?;
         let dest = catalog::downloads_dir().join("Custom.ipa");
         crate::rootshell::files::make_dirs(&catalog::downloads_dir()).map_err(|e| e.to_string())?;
         let part = dest.with_extension("part");
@@ -1002,7 +1058,9 @@ impl App {
         }
         let handle = rt::spawn(async move {
             let _guard = app.busy.lock().await;
+            app.mobile_begin("Install", false, "Install cancelled.");
             let result = app.install_run(choice, custom).await;
+            app.mobile_finish();
             mark_task(None);
             let mut i = lock(&app.inner);
             i.run.running = false;
@@ -1036,6 +1094,7 @@ impl App {
     /// newest can't be asked for (GitHub blocked, or no internet), the copy
     /// kept from an earlier install is installed.
     async fn get_build(&self, build: Build, choice: &Choice, ios: &str) -> Result<(std::path::PathBuf, Option<Release>), String> {
+        self.require_internet(Need::Download).await?;
         let ios = if ios.is_empty() { "27.0" } else { ios };
         self.status(format!("Finding the newest {}", build.name()));
         let release = match choice.version.clone() {
@@ -1068,6 +1127,7 @@ impl App {
         if let Some(h) = lock(&self.run_handle).take() {
             h.abort();
             mark_task(None);
+            self.mobile_finish();
         }
         let mut i = lock(&self.inner);
         if i.run.running {
@@ -1098,7 +1158,8 @@ impl App {
         let mut early: Option<(std::path::PathBuf, Option<Release>)> = None;
         loop {
             match self.check_route().await {
-                Ok(()) => break,
+                // On mobile data alone, step 3 asks whether to use Mobile Data Mode.
+                Ok(()) | Err(session::MOBILE_DATA) => break,
                 Err(why) if why == session::NO_VPN && !asked => {
                     asked = true;
                     if build != Build::Custom {
@@ -1132,7 +1193,16 @@ impl App {
         let _session = loop {
             if flow::load_record().is_none() {
                 self.set_step("pair", StepState::Waiting);
-                self.pair_now().await.map_err(fail)?;
+                self.pair_now().await.map_err(|e| {
+                    // Pairing needs Wi-Fi, mobile data or not (siboot 2.2.0).
+                    let guide = (e == mobile::PAIRING_NEEDS_WIFI).then(|| Guide {
+                        title: "Pairing needs Wi-Fi".into(), action: None,
+                        steps: vec!["Join Wi-Fi and keep Loopback on.".into(),
+                                    "Try again. siboot X pairs this iPhone once; after that, Mobile Data Mode (beta) \
+                                     works on mobile data.".into()],
+                    });
+                    (e, guide)
+                })?;
                 paired_now = true;
             }
             self.set_step("pair", StepState::Done);
@@ -1160,7 +1230,7 @@ impl App {
                     let _ = std::fs::remove_file(flow::record_path());
                     self.set_step("connect", StepState::Pending);
                 }
-                Some(Err(OpenError::NoVpn(why))) => return Err(fail(why)),
+                Some(Err(OpenError::NoVpn(why) | OpenError::RefusedOnMobileData(why))) => return Err(fail(why)),
                 Some(Err(e)) => return Err(fail(format!("Couldn't reach this iPhone ({e}). Check Loopback and try again."))),
                 None => unreachable!(),
             }
@@ -1192,6 +1262,8 @@ impl App {
                 None
             }
             None => {
+                // Mobile Data Mode: Airplane Mode off before the sign-in (siboot 2.2.0).
+                self.require_internet(Need::Install).await.map_err(fail)?;
                 let apple = self.apple().await.map_err(fail)?;
                 let team = self.team(&apple).await.map_err(fail)?;
                 Some((apple, team))
@@ -1385,6 +1457,9 @@ impl App {
             return Err("siboot X didn't install this app, so it has no IPA to sign it again from.".into());
         }
         let mut session = self.device_for_tool().await?;
+        if crate::enterprise::load().is_none() {
+            self.require_internet(Need::Refresh).await?;
+        }
         let mut signer = self.signer().await?;
         let on_device: Vec<String> = services::installed_apps(&session).await.unwrap_or_default().iter()
             .map(|a| text(a, "CFBundleIdentifier")).collect();
@@ -1812,12 +1887,15 @@ impl App {
                 return Err("JIT cancelled.".into());
             }
         }
+        if !jit::ddi_installed(&s).await.unwrap_or(false) {
+            // Downloaded or not, Apple signs it for this iPhone (siboot 2.2.0).
+            self.require_internet(Need::DiskImage).await?;
+        }
         let app = self.clone();
         let progress = move |t: String| app.status(t);
         let s = if jit::ensure_ddi(&s, &progress).await? {
             // debugserver appears with the image: RSD is asked again.
-            *self.session.lock().await = None;
-            self.device_for_tool().await?
+            self.services_again(s).await?
         } else {
             s
         };
@@ -1843,18 +1921,37 @@ impl App {
         let script = jit::choose(name, bundle_id, &jit_requests_of(bundle_id), Some((&facts.0, &facts.1)),
                                  chosen.as_deref());
         // A served app gets a tunnel of its own, as StikDebug's debug sessions have.
+        // On mobile data alone it goes through Mobile Data Mode too: Airplane
+        // Mode is asked for again before it opens.
         let own = if script != jit::DETACH {
             self.status(format!("Connecting for {name}"));
             let record = flow::load_record().ok_or(NO_DEVICE)?;
-            match rt::time::timeout(Duration::from_secs(45), Session::open(&record)).await {
-                Ok(Ok(own)) => Some(Arc::new(own)),
-                Ok(Err(e)) => return Err(e.to_string()),
-                Err(_) => return Err(session::NO_ROUTE.into()),
-            }
+            Some(Arc::new(self.dial(&record, false, &|_| {}).await.map_err(|e| e.to_string())?))
         } else {
             None
         };
         jit::enable(&s, own, bundle_id, name, script, &progress).await
+    }
+
+    /// The device's services once the disk image is on. In Mobile Data Mode
+    /// RSD is asked through the tunnel open, since a new tunnel needs
+    /// Airplane Mode again; otherwise, or when that doesn't list
+    /// debugserver, a new session is opened (siboot 2.2.0).
+    async fn services_again(&self, s: Arc<Session>) -> Result<Arc<Session>, String> {
+        if self.mobile_on() {
+            match s.discover_again().await {
+                Ok(again) if again.services.contains_key(jit::DEBUG_PROXY) => {
+                    logf!("jit: RSD asked again through the open tunnel");
+                    let again = Arc::new(again);
+                    *self.session.lock().await = Some(again.clone());
+                    return Ok(again);
+                }
+                Ok(_) => logf!("jit: RSD asked again lists no debugserver; opening a new tunnel"),
+                Err(e) => logf!("jit: RSD asked again through the open tunnel: {e}; opening a new tunnel"),
+            }
+        }
+        *self.session.lock().await = None;
+        self.device_for_tool().await
     }
 
     /// Tools › Sources.
@@ -1905,6 +2002,7 @@ impl App {
             let v = app.versions.get(index).cloned().ok_or("That version is no longer listed.")?;
             (app, v)
         };
+        self.require_internet(Need::Download).await?;
         let dest = catalog::downloads_dir().join("Custom.ipa");
         crate::rootshell::files::make_dirs(&catalog::downloads_dir()).map_err(|e| e.to_string())?;
         let part = dest.with_extension("part");
@@ -2602,6 +2700,7 @@ impl App {
             let (a, at) = offer(&i.catalog, &e).ok_or_else(|| format!("Its source no longer offers {}.", e.name))?;
             (a.clone(), a.versions[at].clone())
         };
+        self.require_internet(Need::Download).await?;
         let dir = catalog::downloads_dir();
         crate::rootshell::files::make_dirs(&dir).map_err(|err| err.to_string())?;
         let part = dir.join("Update.part");
@@ -3024,6 +3123,8 @@ mod tests {
 
     #[test]
     fn the_catalog_is_sent_once_per_change() {
+        // Not while another test makes an App (each new one counts a new catalog).
+        let _home = crate::state::test_home();
         let app = App::new();
         lock(&app.inner).catalog = vec![listed("com.delta", &[("a", "", "1.6")])];
         let first = app.snapshot_having(None);

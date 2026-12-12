@@ -69,7 +69,7 @@ tools:
 ## Requirements
 
 - An iPhone or iPad on **iOS 27 or later**
-- Wi-Fi (once paired, mobile data works too in a-Shell and Node.js Lab, through Airplane Mode, with
+- Wi-Fi (once paired, mobile data works too in a-Shell, Node.js Lab and iSH, through Airplane Mode, with
   Loopback in Clash Mi: [Mobile Data Mode, beta](ashell#mobile-data-mode-beta))
 - [a-Shell](https://apps.apple.com/app/id1473805438) or [a-Shell mini](https://apps.apple.com/app/id1543537943)
   (or [iSH](https://apps.apple.com/app/id1436902243) / [Node.js Lab](https://apps.apple.com/app/id1550710789)) and,
@@ -155,7 +155,7 @@ keeps Node.js Lab running meanwhile. Later, run `app.js` again; About › **Chec
 newest build. It's the a-Shell version written again in JavaScript, with the same page and tools.
 Details: [nodelab/README.md](nodelab#readme).
 
-The iSH version (1.6.1), the a-Shell version (2.8.0) and the Node.js Lab version (2.8.0) all have BariStore 1.3.3's extras: themes (OLED black included), your own
+The iSH version (1.7.0), the a-Shell version (2.8.0) and the Node.js Lab version (2.8.0) all have BariStore 1.3.3's extras: themes (OLED black included), your own
 anisette servers, install options (extensions, Increased Memory Limit, your own icon, App ID,
 LiveContainer copies), an app's own options and Sign again, updates from sources, Install to
 LiveContainer, a certificate imported from Files, an enterprise certificate instead of the Apple ID,
@@ -167,15 +167,17 @@ day it frees up), Use main profile with a choice when iOS refuses an app's exten
 several addresses, older .p12 files, Wi-Fi on any interface, and Settings › Help to report a problem on GitHub
 ([in iSH](ish/README.md#whats-new-in-150), [in a-Shell](ashell/README.md#whats-new-in-260)).
 
-The a-Shell version (2.7.0) and the Node.js Lab version (2.7.0) also have siboot 2.2.0's **Mobile Data
-Mode (beta)**: on mobile data without Wi-Fi, iOS refuses the loopback's new connections, so siboot X
+The a-Shell version (2.7.0), the Node.js Lab version (2.7.0) and the iSH version (1.7.0) also have siboot
+2.2.0's **Mobile Data Mode (beta)**: on mobile data without Wi-Fi, iOS refuses the loopback's new connections, so siboot X
 offers to open its tunnel in Airplane Mode, has you turn Airplane Mode off again before the sign-in,
 downloads and signing, and keeps the tunnel ([how](ashell/README.md#mobile-data-mode-beta)). Pairing
 still needs Wi-Fi once. It needs a loopback that keeps running in Airplane Mode: **Clash Mi** with
 Loopback.yaml ([below](#loopback-in-clash-mi)), or LocalDevVPN where it's still installed. WireGuard
-stops there, so through WireGuard it isn't offered. Not in iSH, which can't tell Wi-Fi from mobile data
-([why](ish/README.md#mobile-data-mode)). Confirmed on an iPhone with Clash Mi in iLoader X (December
-2026); not yet tried on an iPhone in siboot X.
+stops there, so through WireGuard it isn't offered. In iSH it's the same, with one difference: iSH
+can't list interfaces, so siboot X tells Wi-Fi from mobile data by the address iOS sends from, and where
+that can't tell, it asks once the pairing port refused, with **This iPhone Is on Wi-Fi** as an answer
+([how](ish/README.md#mobile-data-mode-beta)). Confirmed on an iPhone with Clash Mi in iLoader X
+(December 2026); not yet tried on an iPhone in siboot X.
 
 #### Loopback
 
@@ -309,7 +311,7 @@ and keep and run nothing that doesn't match.
 
 | Path | What's in it |
 | :-- | :-- |
-| `ish/` | siboot X 1.6.1 for iSH: the Rust source in `rootshell/` built as a 32-bit x86 Linux program (`bin/sibootx-i586`), and its `install.sh` |
+| `ish/` | siboot X 1.7.0 for iSH: the Rust source in `rootshell/` built as a 32-bit x86 Linux program (`bin/sibootx-i586`), and its `install.sh` |
 | `ashell/` | siboot X 2.8.0 for a-Shell and a-Shell mini (recommended): a Python package (`sibootx/`), built into `bin/sibootx.zip` by `build.py`, its page, tests and `install.sh` |
 | `nodelab/` | siboot X 2.8.0 for Node.js Lab: the a-Shell version written again in JavaScript (`src/`), built into one file, `bin/sibootx.js` (its SHA-256 in `bin/latest.json`), by `build.js`, its page, tests, and `bin/app.js`, the file kept in Node.js Lab that downloads and starts it |
 | `rootshell/` | siboot X's Rust source (the iSH build's too); for rootshell a WebAssembly program (`bin/sibootx.wasm`), discontinued there |

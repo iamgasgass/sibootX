@@ -429,7 +429,13 @@ fn reply(result: Result<(), String>) -> Value {
 /// page follows it in the state.
 async fn action(app: &App, r: &Value) -> Value {
     let a = s(r, "action");
+    // `auto`: the page's own load as a tool's page opens, not a tap (Mobile Data Mode).
+    app.quiet_next(r.get("auto") == Some(&Value::Bool(true)));
     match a.as_str() {
+        "mobile_note" => {
+            app.close_mobile_note();
+            json!({"ok": true})
+        }
         "choose" => {
             let build = Build::from_key(&s(r, "build")).unwrap_or(Build::ILoaderX);
             app.choose_build(build, Channel::from_key(&s(r, "channel")));

@@ -27,6 +27,7 @@ mod install;
 mod log;
 mod mdns;
 mod net;
+mod netlinks;
 mod pairing;
 mod png;
 mod rootshell;
@@ -168,6 +169,8 @@ fn main() -> ExitCode {
                     rootshell::keepalive::start();
                     loopback();
                     let app = app::App::new();
+                    // No page to answer on: Mobile Data Mode isn't offered.
+                    app.set_headless();
                     if app.spawn_task("apps", "Refreshing", move |a| async move { a.refresh(only).await }).is_err() {
                         say("Can't refresh: siboot X is busy.");
                         return ExitCode::from(1);
@@ -190,6 +193,7 @@ fn main() -> ExitCode {
             rootshell::keepalive::start();
             loopback();
             let app = app::App::new();
+            app.set_headless(); // no page: Mobile Data Mode isn't offered
             let title = format!("JIT for {shown}");
             let (id, shown2) = (bundle_id.clone(), shown.clone());
             if app.spawn_task("jit", &title, move |a| async move { a.enable_jit(&id, &shown2, script).await }).is_err() {
