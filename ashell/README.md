@@ -104,13 +104,13 @@ or a-Shell mini's **Execute Command**.
 **Ready-made ones**, linked as in siboot under My Apps' count, and in Settings ›
 Shortcuts: siboot's own refresh shortcut with siboot X's command, for either loopback.
 
-- **[sibootx refresh, Clash Mi](https://www.icloud.com/shortcuts/315d0a15901b4ba7a3b0f962d99a257f)** (recommended; Settings: "Refresh shortcut
+- **[sibootx refresh, Clash Mi](https://www.icloud.com/shortcuts/0c3c4e84df0f4854b6ad93a4dfe4f29d)** (recommended; Settings: "Refresh shortcut
   (Clash Mi)"):
   1. **Start VPN Service** (Clash Mi): on.
   2. **Execute Command** (a-Shell): `sibootx refresh`.
   3. **Show Alert** "sibootx": what the command answered.
   4. **Start VPN Service** (Clash Mi): off.
-- **[sibootx Refresh, LocalDevVPN](https://www.icloud.com/shortcuts/e0e8abeaf6354716bd4ac7ddd1690687)** (siboot's, where LocalDevVPN is still
+- **[sibootx Refresh, LocalDevVPN](https://www.icloud.com/shortcuts/8dab337838e64e14a9bddce7835cddb5)** (siboot's, where LocalDevVPN is still
   installed; Settings: "Refresh shortcut (LocalDevVPN)"): the same, with
   **LocalDevVPN** connect and disconnect around it.
 
@@ -264,16 +264,23 @@ uses, and LiveContainer2/3 copies from it).
   is never sent back to the page, and the log never holds an email, a password,
   a code or the page's key.
 
+## What's new in 2.8.4
+
+The two refresh shortcuts shared again with siboot's options on a-Shell's **Execute Command**
+(`keepGoing`, and the window closed when it's done), as siboot's own shortcut has them:
+[sibootx refresh](https://www.icloud.com/shortcuts/0c3c4e84df0f4854b6ad93a4dfe4f29d) (Clash Mi, recommended) and
+[sibootx Refresh](https://www.icloud.com/shortcuts/8dab337838e64e14a9bddce7835cddb5) (LocalDevVPN). Every link to them is theirs now.
+
 ## What's new in 2.8.3
 
-**The two refresh shortcuts, made again for a-Shell**: [sibootx refresh](https://www.icloud.com/shortcuts/315d0a15901b4ba7a3b0f962d99a257f)
-(Clash Mi, recommended) and [sibootx Refresh](https://www.icloud.com/shortcuts/e0e8abeaf6354716bd4ac7ddd1690687) (LocalDevVPN) now run
+**The two refresh shortcuts, made again for a-Shell**: [sibootx refresh](https://www.icloud.com/shortcuts/0c3c4e84df0f4854b6ad93a4dfe4f29d)
+(Clash Mi, recommended) and [sibootx Refresh](https://www.icloud.com/shortcuts/8dab337838e64e14a9bddce7835cddb5) (LocalDevVPN) now run
 a-Shell's **Execute Command** (a-Shell mini's before); the links in My Apps, Settings, the READMEs and
 iLoader X's install page are theirs. In a-Shell mini, swap that action for a-Shell mini's.
 
 ## What's new in 2.8.2
 
-**The refresh shortcut for Clash Mi, the recommended one**: [sibootx refresh](https://www.icloud.com/shortcuts/315d0a15901b4ba7a3b0f962d99a257f) turns Clash Mi on
+**The refresh shortcut for Clash Mi, the recommended one**: [sibootx refresh](https://www.icloud.com/shortcuts/0c3c4e84df0f4854b6ad93a4dfe4f29d) turns Clash Mi on
 (its Start VPN Service), runs `sibootx refresh`, shows the answer and turns Clash Mi off. My Apps links
 it first ("this shortcut (Clash Mi), or this one (LocalDevVPN)"), and Settings › Shortcuts has
 **Refresh shortcut (Clash Mi)** and **Refresh shortcut (LocalDevVPN)**
@@ -282,7 +289,7 @@ it first ("this shortcut (Clash Mi), or this one (LocalDevVPN)"), and Settings �
 ## What's new in 2.8.1
 
 **siboot's refresh shortcut, for siboot X**: My Apps says "You can automate the refresh with
-[this shortcut](https://www.icloud.com/shortcuts/e0e8abeaf6354716bd4ac7ddd1690687)" under its count, as siboot's My apps does, and the link opens it in Shortcuts
+[this shortcut](https://www.icloud.com/shortcuts/8dab337838e64e14a9bddce7835cddb5)" under its count, as siboot's My apps does, and the link opens it in Shortcuts
 (before, it pointed at Settings' commands). It's siboot's shortcut with `sibootx refresh` in it
 ([what it does](#refreshing-from-shortcuts)). Settings › Shortcuts has **Get the refresh shortcut**
 too, and names a-Shell's action as a-Shell does, **Execute Command** (it said "Run Command", iSH's).
@@ -548,6 +555,10 @@ cd ashell && python3 -c "import sys; sys.path.insert(0, '.'); from sibootx impor
 
 ## What's been tested
 
+- **siboot X 2.8.4** (12 December 2026): the refresh shortcuts' new links, each read from iCloud: the
+  loopback on, a-Shell's Execute Command `sibootx refresh` with keepGoing and the window closed (as
+  siboot's), Show Alert "sibootx" with its output, the loopback off. Checked in Chromium: links and
+  buttons send open_url with the new addresses, no errors. 229 tests, all passing (11 skipped).
 - **siboot X 2.8.3** (12 December 2026): the two refresh shortcuts' new links, each read from iCloud:
   Start VPN Service on (Clash Mi) or LocalDevVPN connect, a-Shell's Execute Command `sibootx refresh`, Show
   Alert "sibootx" with that command's output, then off. Checked in Chromium: My Apps' links and Settings'
