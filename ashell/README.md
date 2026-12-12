@@ -29,13 +29,16 @@ and the same source also builds siboot X for iSH ([`../ish`](../ish#readme)).
 ## Running it
 
 Needs iOS 27 or later, Wi-Fi, and, from the App Store, a-Shell (or a-Shell
-mini, much smaller) and [WireGuard](https://apps.apple.com/app/id1441195209)
-for siboot's [Loopback](#loopback-wireguard). Before the first run:
+mini, much smaller) and, for [Loopback](#loopback-clash-mi), [Clash
+Mi](https://apps.apple.com/app/id6744321968) or [WireGuard](https://apps.apple.com/app/id1441195209)
+([how](#loopback-wireguard)). Before the first run:
 
 1. **Developer Mode: On** (Settings › Privacy & Security › Developer Mode, then
    Restart). Not listed? It shows once siboot X is waiting to pair, so turn it on
    then; the iPhone restarts, and the next run keeps the pairing.
-2. **Loopback:** on Wi-Fi, turn it on in WireGuard. siboot X shows how when
+2. **Loopback:** on Wi-Fi, connect Clash Mi with iLoader X's
+   [Loopback.yaml](https://iamgasgass.github.io/iLoaderX/loopback.html#clashmi)
+   (Mobile Data Mode too), or turn it on in WireGuard: siboot X shows how when
    it's off (Settings › iPhone › **Set up Loopback** too). LocalDevVPN, taken
    down from the App Store, still works where it's installed.
 3. **Local Network:** tap **Allow** when a-Shell asks. siboot X asks before the
@@ -98,7 +101,7 @@ A free Apple Account's apps last 7 days. `sibootx refresh` renews every app
 siboot X installed, keeping its data, so a Shortcut can do it. In the Shortcuts
 app:
 
-1. **Set VPN**: Connect, Loopback (WireGuard's tunnel).
+1. **Set VPN**: Connect, Clash Mi (or Loopback, WireGuard's tunnel).
 2. **Wait**: 3 seconds.
 3. **Execute Command** (a-Shell): `sibootx refresh`; under Show More, **Open the
    app to execute the commands?**: **Yes** (in the background, a-Shell's
@@ -270,6 +273,21 @@ reaches it only through the loopback. When it's off, Install and what you start 
 Loopback** (Settings › iPhone › **Set up Loopback** too), and carry on by themselves once it answers.
 LocalDevVPN, where it's still installed, keeps working as before.
 
+### Loopback: Clash Mi
+
+[Clash Mi](https://apps.apple.com/app/id6744321968) (mihomo, free on the App Store) hands connections
+back by itself, as LocalDevVPN did, and keeps going in Airplane Mode, so Mobile Data Mode works through
+it. It takes iLoader X's profile,
+[`Loopback.yaml`](https://iamgasgass.github.io/iLoaderX/Loopback.yaml): on the iPhone, open
+[iLoader X's Loopback page](https://iamgasgass.github.io/iLoaderX/loopback.html#clashmi) and tap **Add
+to Clash Mi**, then **Add** (or, in Clash Mi, + › Add Profile Link with that address); choose
+**Loopback** and **Connect**. Only 10.7.x.x goes into it, with the default route left out, and its
+tunnel is 10.7.1.1, LocalDevVPN's address; mihomo's `loopback-address` hands every TCP connection for
+10.7.0.1 back to the iPhone, which is how siboot X checks Loopback here and how it reaches the device.
+The rest of the internet goes on as without a VPN, and siboot X needn't stay open for it. Not yet tried
+on an iPhone in siboot X (it is in iLoader X, Mobile Data Mode included, December 2026). iOS connects
+one VPN at a time: Clash Mi or WireGuard's Loopback, not both.
+
 ## What's new in 2.7.0
 
 [siboot 2.2.0](https://github.com/FrizzleM/siboot/commit/c4c475c)'s **Mobile Data Mode (beta)**
@@ -296,9 +314,9 @@ ends in Airplane Mode says it can go off. A refused dial on mobile data no longe
 ports (the saved one, mDNS, then all of them, which took up to 90 seconds): it says to turn on
 Airplane Mode. The header says "On mobile data", and Settings has a Mobile Data Mode row.
 
-It needs a loopback that keeps running in Airplane Mode: LocalDevVPN, where it's still installed.
-WireGuard stops there, so through WireGuard it isn't offered (since 2.8.0): on mobile data alone,
-siboot X says to join Wi-Fi.
+It needs a loopback that keeps running in Airplane Mode: Clash Mi with Loopback.yaml
+([how](#loopback-clash-mi)), or LocalDevVPN where it's still installed. WireGuard stops there, so
+through WireGuard it isn't offered (since 2.8.0): on mobile data alone, siboot X says to join Wi-Fi.
 
 What it doesn't cover: pairing (siboot X shows itself to Settings at the Wi-Fi address, so pairing
 needs Wi-Fi once, and says so), a tool's list read as its page opens (skipped on mobile data alone

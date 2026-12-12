@@ -49,6 +49,13 @@ refuses the loopback's new connections, and siboot X ends up saying the pairing 
 answer (after searching the other ports). WireGuard, siboot X's Loopback since 1.6.0, stops in
 Airplane Mode anyway, so Mobile Data Mode couldn't use it.
 
+### Loopback: WireGuard, not Clash Mi
+
+Loopback in [Clash Mi](https://iamgasgass.github.io/iLoaderX/loopback.html#clashmi), which works for
+iLoader X and for siboot X in a-Shell and Node.js Lab, doesn't for siboot X in iSH: iSH's siboot X checks
+Loopback with a datagram to 10.7.0.1 (a TCP connection nobody answers would hold up the whole
+program), and Clash Mi hands back TCP connections only. Use WireGuard with Loopback.conf here.
+
 ### Pairing in iSH
 
 Settings › Privacy & Security › Developer Mode lists "Pair with …" for a

@@ -11,17 +11,21 @@ certificates (SideStore's, imported, enterprise), sources, install options, anis
 switching from BariStore, storage, Reset, the report for GitHub, siboot 2.2.0's Mobile Data Mode
 (beta: on mobile data alone, the tunnel opened in Airplane Mode and kept; [how](../ashell/README.md#mobile-data-mode-beta)),
 and siboot 2.3.0's Loopback through WireGuard (siboot X is the WireGuard server at 127.0.0.1:51820;
-[how](../ashell/README.md#loopback-wireguard)). What it hands iLoader X after the
+[how](../ashell/README.md#loopback-wireguard)), or Loopback in Clash Mi, Mobile Data Mode included
+([how](../ashell/README.md#loopback-clash-mi)). What it hands iLoader X after the
 install (the pairing file and the certificate) is in the [main README](../README.md#what-it-is).
 
 ## How to use it
 
-Needs Node.js Lab and [WireGuard](https://apps.apple.com/app/id1441195209) from the App Store. Before
+Needs Node.js Lab and [Clash Mi](https://apps.apple.com/app/id6744321968) or
+[WireGuard](https://apps.apple.com/app/id1441195209) from the App Store. Before
 the first run, as for every siboot X:
 
 1. **Developer Mode: On** (Settings › Privacy & Security › Developer Mode, then Restart). Not
    listed? It shows once siboot X is waiting to pair, so turn it on then.
-2. **Loopback:** on Wi-Fi, turn it on in WireGuard. siboot X shows how when it's off (Settings ›
+2. **Loopback:** on Wi-Fi, connect Clash Mi with iLoader X's
+   [Loopback.yaml](https://iamgasgass.github.io/iLoaderX/loopback.html#clashmi) (Mobile Data Mode
+   too), or turn it on in WireGuard. siboot X shows WireGuard's steps when it's off (Settings ›
    iPhone › **Set up Loopback** too): **Save Loopback.conf** puts the tunnel in Files (On My iPhone ›
    Node.js Lab › root › sibootx); in WireGuard, tap +, then Create from file or archive, and pick
    it. LocalDevVPN, taken down from the App Store, still works where it's installed.
@@ -92,7 +96,8 @@ the same from Node.js Lab's terminal.
   not in Airplane Mode (the loopback carries only its own 10.7.0.x addresses). Where `pdp_ip0` is
   listed, its addresses tell it, as in a-Shell. `node sibootx.js refresh` and `openjit` with no
   siboot X running don't offer it (no page to answer on). Through WireGuard, which stops in Airplane
-  Mode, it isn't offered at all: on mobile data alone, siboot X says to join Wi-Fi.
+  Mode, it isn't offered at all: on mobile data alone, siboot X says to join Wi-Fi. Clash Mi keeps
+  going in Airplane Mode, so through it Mobile Data Mode is offered.
 
 | Command, in Node.js Lab's terminal | |
 |---|---|
