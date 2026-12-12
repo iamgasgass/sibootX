@@ -334,7 +334,10 @@ impl App {
                 // take minutes to say so. Not through WireGuard, which Mobile Data Mode
                 // can't use: the search is all there is then.
                 let stop = netlinks::loopback_kind() != netlinks::WIREGUARD;
-                let (host, port) = session::endpoint_progress(progress, stop).await?;
+                // Just after Airplane Mode came on (Mobile Data Mode): the ports seen
+                // before are knocked on again while iOS reopens its listener.
+                let airplane = self.dialing.load(Ordering::SeqCst);
+                let (host, port) = session::endpoint_dial(progress, stop, airplane).await?;
                 match rt::time::timeout(Duration::from_secs(45), Session::open_at(record, &host, port)).await {
                     Ok(opened) => opened,
                     Err(_) => Err(OpenError::NoVpn(session::NO_ROUTE.into())),

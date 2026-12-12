@@ -9,7 +9,8 @@
 > ([below](#whats-new-in-170)), 1.7.1 no longer ends with "Bad system call" when another app holds
 > WireGuard's port ([below](#whats-new-in-171)), 1.7.2 no longer searches every port for minutes on mobile data
 > ([below](#whats-new-in-172)), 1.7.3 keeps the ports the iPhone's pairing service was seen on
-> ([below](#whats-new-in-173)), and
+> ([below](#whats-new-in-173)), 1.7.4 waits for it in Airplane Mode instead of searching
+> ([below](#whats-new-in-174)), and
 > keeps the iPhone through an install (a tunnel that goes is opened again and the upload goes on where it
 > stopped), with iLoader X 1.6's JIT ([below](#whats-new-in-140)).
 
@@ -166,6 +167,25 @@ that version, siboot X says so at start, answers DNS meanwhile, and resolves
 its own lookups through the servers the iPhone had
 ([`src/pairing/dnssd.rs`](../rootshell/src/pairing/dnssd.rs)). Set it back
 anyway: Settings › Wi-Fi › ⓘ › Configure DNS › **Automatic**.
+
+## What's new in 1.7.4
+
+From the next log (1.7.3, 5G): the port was kept as it should (65068, found by mDNS on Wi-Fi, tried first
+from then on), and in Airplane Mode it **refused**, 24 ms after Airplane Mode was seen. Then the search
+ran on, with every other port refusing too.
+
+- **Just after Airplane Mode comes on, the ports seen before are knocked on again**, every second for up
+  to 20 s, while iOS reopens its pairing listener after the network changed. The log says how long it
+  took ("answers in Airplane Mode after … s").
+- **If they still refuse, no search**: every other port refuses too, so siboot X says it at once,
+  "In Airplane Mode the iPhone's pairing port (10.7.0.1:…) still refused the connection after 20 s, so
+  iOS doesn't take it through this loopback there. Join Wi-Fi…", instead of searching for minutes.
+  With no port seen before, the search runs as before.
+
+Whether iOS takes the pairing port in Airplane Mode through Clash Mi's loopback is what this iPhone's
+log will tell: siboot 2.2.0's Mobile Data Mode was made with LocalDevVPN. A new test with mihomo
+(`--ignored`): a port that refuses for 3 s and then answers is waited for (3–6 s, no search); one that
+keeps refusing ends the dial after 20 s with those words, no search.
 
 ## What's new in 1.7.3
 
@@ -571,6 +591,9 @@ cd root && ../ish/build/ish -r . /bin/sh -c '/bin/siboot-tests --test-threads=1 
 
 ## What's been tested
 
+- **siboot X 1.7.4 for iSH** (12 December 2026): in Airplane Mode the ports seen before knocked on
+  again for up to 20 s, then said, never searched. 136 tests natively and for i586 musl, and with mihomo
+  the five of the dial (`--ignored`).
 - **siboot X 1.7.3 for iSH** (12 December 2026): the pairing service's ports kept (a pairing file's
   import too) and tried before any search; the search from the latest one outwards; the echo that answered
   first. 136 tests natively and for i586 musl, and with mihomo the three of the dial (`--ignored`).

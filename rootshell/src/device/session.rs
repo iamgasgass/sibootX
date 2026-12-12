@@ -368,37 +368,81 @@ pub async fn endpoint() -> Result<(String, u16), OpenError> {
 /// siboot X can't tell Wi-Fi from mobile data). On mobile data alone, as
 /// `netlinks` tells, it never searches on: every port refuses then.
 pub async fn endpoint_progress(progress: &dyn Fn(u32), stop_at_refusal: bool) -> Result<(String, u16), OpenError> {
+    endpoint_dial(progress, stop_at_refusal, false).await
+}
+
+/// How long a dial just after Airplane Mode came on knocks again on the
+/// ports the service was seen on, while they refuse: iOS reopens the
+/// pairing listener a moment after the network changes.
+pub const AIRPLANE_SETTLE: Duration = Duration::from_secs(20);
+
+/// The known ports kept refusing in Airplane Mode: no search, which would
+/// only find every other port refusing too.
+pub fn refused_in_airplane_mode(port: u16) -> String {
+    format!("In Airplane Mode the iPhone's pairing port (10.7.0.1:{port}) still refused the connection after \
+             {} s, so iOS doesn't take it through this loopback there. Join Wi-Fi and keep Loopback on, then try \
+             again.", AIRPLANE_SETTLE.as_secs())
+}
+
+/// `endpoint_progress`; `airplane`: Mobile Data Mode just had Airplane Mode
+/// turned on for this dial.
+pub async fn endpoint_dial(progress: &dyn Fn(u32), stop_at_refusal: bool, airplane: bool)
+                           -> Result<(String, u16), OpenError> {
     if let Some(e) = override_endpoint() {
         return Ok(e);
     }
     let saved = std::fs::read_to_string(state::path("device-port")).ok()
         .and_then(|s| s.trim().parse::<u16>().ok()).filter(|p| *p != PAIRING_PORT);
-    let mut tried = Vec::new();
-    let mut first: Vec<u16> = saved.into_iter().collect();
+    let mut known: Vec<u16> = saved.into_iter().collect();
     for p in seen_ports() {
-        if !first.contains(&p) {
-            first.push(p);
+        if !known.contains(&p) {
+            known.push(p);
         }
     }
-    let latest = first.first().copied();
-    for port in first.into_iter().chain([PAIRING_PORT]) {
-        match knock(LOOPBACK, port, Duration::from_secs(5)).await {
-            Knock::Answered => {
-                if port == PAIRING_PORT && saved.is_some() {
-                    let _ = std::fs::remove_file(state::path("device-port"));
-                } else if port != PAIRING_PORT && Some(port) != saved {
-                    logf!("device: the pairing service answers on {port} (seen before)");
-                    save_port(port);
+    let latest = known.first().copied();
+    let first: Vec<u16> = known.iter().copied().chain([PAIRING_PORT]).collect();
+    let started = std::time::Instant::now();
+    let mut rounds = 0u32;
+    loop {
+        rounds += 1;
+        for &port in &first {
+            match knock(LOOPBACK, port, Duration::from_secs(5)).await {
+                Knock::Answered => {
+                    if port == PAIRING_PORT && saved.is_some() {
+                        let _ = std::fs::remove_file(state::path("device-port"));
+                    } else if port != PAIRING_PORT && Some(port) != saved {
+                        logf!("device: the pairing service answers on {port} (seen before)");
+                        save_port(port);
+                    }
+                    if rounds > 1 {
+                        logf!("device: {port} answers in Airplane Mode after {:.1} s", started.elapsed().as_secs_f64());
+                    }
+                    return Ok((LOOPBACK.to_string(), port));
                 }
-                return Ok((LOOPBACK.to_string(), port));
+                // Silence is no route at all (siboot X): knocking on 16 000 more
+                // ports would only wait longer.
+                Knock::Silent => return Err(OpenError::NoVpn(NO_ROUTE.into())),
+                Knock::Closed => {
+                    if rounds == 1 {
+                        logf!("device: port {port} refused");
+                    }
+                }
             }
-            // Silence is no route at all (siboot X): knocking on 16 000 more
-            // ports would only wait longer.
-            Knock::Silent => return Err(OpenError::NoVpn(NO_ROUTE.into())),
-            Knock::Closed => {
-                logf!("device: port {port} refused");
-                tried.push(port);
-            }
+        }
+        // Only for a port seen before: with none, 49152 alone isn't worth the wait.
+        if !airplane || latest.is_none() || !crate::netlinks::links().offline() || started.elapsed() >= AIRPLANE_SETTLE {
+            break;
+        }
+        if rounds == 1 {
+            logf!("device: Airplane Mode just came on; knocking again for up to {} s", AIRPLANE_SETTLE.as_secs());
+        }
+        rt::time::sleep(Duration::from_secs(1)).await;
+    }
+    let mut tried = first;
+    if airplane && rounds > 1 {
+        if let Some(port) = latest {
+            logf!("device: {port} still refused in Airplane Mode after {:.0} s: not searching", started.elapsed().as_secs_f64());
+            return Err(OpenError::NoVpn(refused_in_airplane_mode(port)));
         }
     }
     // On mobile data alone every port refuses (`route` says so first, but
@@ -712,6 +756,58 @@ mod clash_mi {
             assert_eq!(r.ok().map(|e| e.1), Some(port));
             assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
             assert_eq!(std::fs::read_to_string(state::path("device-port")).unwrap(), port.to_string(), "saved");
+        });
+        let _ = std::fs::remove_file(state::path("device-port"));
+        let _ = std::fs::remove_file(state::path(PORTS_FILE));
+    }
+}
+
+#[cfg(test)]
+mod airplane {
+    use super::*;
+    use crate::netlinks::{self, Links};
+
+    /// Just after Airplane Mode came on, the port seen before refuses for a
+    /// while, then answers (iOS reopening its listener): the dial waits for
+    /// it. A port that keeps refusing ends the dial after AIRPLANE_SETTLE,
+    /// with no search. (Without `airplane`, a dial of its own, the first
+    /// refusals are final, as `a_port_seen_before_answers_without_a_search`
+    /// and the others show.) Run with mihomo up: `--ignored`.
+    #[test]
+    #[ignore]
+    fn the_port_seen_before_is_waited_for() {
+        use std::io::{Read, Write};
+        let _home = state::test_home();
+        let port = std::net::TcpListener::bind("0.0.0.0:0").unwrap().local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(3));
+            let service = std::net::TcpListener::bind(("0.0.0.0", port)).unwrap();
+            for mut c in service.incoming().flatten() {
+                let mut buf = [0u8; 64];
+                if c.read(&mut buf).unwrap_or(0) > 0 {
+                    let _ = c.write_all(b"RPPairing\x00\x00");
+                }
+            }
+        });
+        let _ = std::fs::remove_file(state::path("device-port"));
+        let _ = std::fs::remove_file(state::path(PORTS_FILE));
+        save_port(port);
+        rt::block_on(async {
+            netlinks::fake(Some(Links { online: false, wifi: None, addr: None }));
+            let started = std::time::Instant::now();
+            let r = endpoint_dial(&|p| panic!("searched ({p}%)"), true, true).await;
+            assert_eq!(r.ok().map(|e| e.1), Some(port));
+            assert!((Duration::from_secs(3)..Duration::from_secs(6)).contains(&started.elapsed()), "{:?}", started.elapsed());
+
+            // A port nothing listens on: refused to the end, then said, without a search.
+            let gone = std::net::TcpListener::bind("0.0.0.0:0").unwrap().local_addr().unwrap().port();
+            let _ = std::fs::remove_file(state::path(PORTS_FILE));
+            save_port(gone);
+            let started = std::time::Instant::now();
+            let r = endpoint_dial(&|p| panic!("searched ({p}%)"), true, true).await;
+            assert!(matches!(&r, Err(OpenError::NoVpn(why)) if *why == refused_in_airplane_mode(gone)), "{r:?}");
+            assert!(started.elapsed() >= AIRPLANE_SETTLE && started.elapsed() < AIRPLANE_SETTLE + Duration::from_secs(5));
+            netlinks::fake(None);
         });
         let _ = std::fs::remove_file(state::path("device-port"));
         let _ = std::fs::remove_file(state::path(PORTS_FILE));
