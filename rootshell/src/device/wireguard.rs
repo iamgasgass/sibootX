@@ -539,7 +539,7 @@ fn bind(address: SocketAddrV4, shared: &Shared) -> Option<UdpSocket> {
 fn pause(shared: &Shared, wait: Duration) {
     let until = Instant::now() + wait;
     while !shared.stop.load(Ordering::SeqCst) && Instant::now() < until {
-        thread::sleep(Duration::from_millis(100));
+        crate::rootshell::nap(Duration::from_millis(100));
     }
 }
 

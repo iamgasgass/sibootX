@@ -6,7 +6,8 @@
 > are confirmed on an iPhone (siboot X 1.1.1, December 2026). siboot X 1.6.0 for iSH answers
 > WireGuard itself, now that LocalDevVPN is gone from the App Store ([Loopback](#whats-new-in-160)), 1.6.1
 > takes Loopback in Clash Mi too ([below](#whats-new-in-161)), 1.7.0 has Mobile Data Mode (beta) as a-Shell's
-> ([below](#whats-new-in-170)), and
+> ([below](#whats-new-in-170)), 1.7.1 no longer ends with "Bad system call" when another app holds
+> WireGuard's port ([below](#whats-new-in-171)), and
 > keeps the iPhone through an install (a tunnel that goes is opened again and the upload goes on where it
 > stopped), with iLoader X 1.6's JIT ([below](#whats-new-in-140)).
 
@@ -160,6 +161,18 @@ that version, siboot X says so at start, answers DNS meanwhile, and resolves
 its own lookups through the servers the iPhone had
 ([`src/pairing/dnssd.rs`](../rootshell/src/pairing/dnssd.rs)). Set it back
 anyway: Settings › Wi-Fi › ⓘ › Configure DNS › **Automatic**.
+
+## What's new in 1.7.1
+
+siboot X no longer ends with **"Bad system call"** as it starts. When another app already answered
+WireGuard at 127.0.0.1:51820 (SideStore, iLoader X, or a siboot X still running), siboot X's
+own WireGuard server tried again every 3 s, and it waited with Rust's `std::thread::sleep`: musl sleeps
+with `clock_nanosleep`, which iSH doesn't have, and the App Store's iSH ends a program that asks
+for a call it doesn't have, with SIGSYS, where newer builds answer ENOSYS. The wait (and the port
+search's pacing, which slept the same way) now polls with nothing to wait on, as `rootshell::nap`
+already did. Checked with the port taken: 1.7.0 asked `clock_nanosleep` 80 times in 8 s, 1.7.1 never;
+the only other calls it lacks left in the program are musl's 64-bit-time fallbacks, which iSH's
+vDSO and 32-bit times never reach.
 
 ## What's new in 1.7.0
 
@@ -514,6 +527,9 @@ cd root && ../ish/build/ish -r . /bin/sh -c '/bin/siboot-tests --test-threads=1 
 
 ## What's been tested
 
+- **siboot X 1.7.1 for iSH** (12 December 2026): "Bad system call" as it started, seen on an iPhone
+  with 1.7.0, found and gone: no `clock_nanosleep` left (traced with WireGuard's port taken). 135 tests,
+  natively and built for i586 musl.
 - **siboot X 1.7.0 for iSH** (12 December 2026): Mobile Data Mode (beta). 135 tests, natively and built
   for i586 musl, among them six of Mobile Data Mode's own (the offer and Airplane Mode on, closed once
   there's no route out; "This iPhone Is on Wi-Fi" kept for its address; Cancel with the action's

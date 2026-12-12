@@ -131,7 +131,7 @@ fn pass(host: [u8; 4], ports: &[u16], window: usize, rate: f64, wait: Duration, 
                 // At most `rate` a second, the first `window` at once.
                 let due = begun + Duration::from_secs_f64(i.saturating_sub(window) as f64 / rate);
                 if let Some(left) = due.checked_duration_since(Instant::now()) {
-                    std::thread::sleep(left);
+                    crate::rootshell::nap(left);
                 }
                 let addr = SocketAddr::from((host, port));
                 match TcpStream::connect_timeout(&addr, wait) {
