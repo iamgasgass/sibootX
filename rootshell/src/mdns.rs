@@ -302,11 +302,12 @@ pub fn own_addresses() -> (Vec<[u8; 4]>, &'static str) {
     // iSH runs no `ifconfig` (it has no interface list to show), but its
     // sockets are iOS's: the address iOS sends from toward the mDNS group,
     // or toward the internet, is the Wi-Fi's while Wi-Fi is joined
-    // (the loopback routes only its own addresses).
+    // (the loopback routes only its own addresses). Not one in 10.7.x.x:
+    // a loopback's own (WireGuard's 10.7.0.10, Clash Mi's 10.7.1.1).
     #[cfg(feature = "ish")]
     for (ip, port) in [([224, 0, 0, 251], PORT), ([1, 1, 1, 1], 53)] {
         if let Some(own) = crate::rootshell::local_address_toward(ip, port)
-            .filter(|a| a[0] != 127 && !(a[0] == 10 && a[1] == 7 && a[2] == 0)) {
+            .filter(|a| a[0] != 127 && !(a[0] == 10 && a[1] == 7)) {
             return (vec![own], "the route iOS takes");
         }
     }

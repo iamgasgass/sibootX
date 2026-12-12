@@ -60,6 +60,7 @@ const LOOPBACK_STEPS: &[&str] = &[
 const LOOPBACK_NOTES: &[&str] = &[
     "WireGuard works only while siboot X runs.",
     "Still have LocalDevVPN? Connecting it works too.",
+    "Or Clash Mi: add its Loopback profile (iamgasgass.github.io/iLoaderX/loopback.html) and Connect it.",
 ];
 /// WireGuard on the App Store.
 #[cfg(not(target_arch = "wasm32"))]

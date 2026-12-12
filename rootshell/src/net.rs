@@ -170,6 +170,68 @@ pub async fn udp_echo(host: &str, data: &[u8], wait: Duration) -> io::Result<boo
     }
 }
 
+/// Whether a connection to `host`:P comes back to a listener of this
+/// program's own on P, from `host`, within `wait`. The loopback hands every
+/// connection for its address back to the device with the addresses
+/// swapped and the ports unchanged, as it does datagrams (`udp_echo`); Clash
+/// Mi's `loopback-address` does that for TCP only, so it answers this and
+/// not `udp_echo`. The connection taken has to come from `host`: on a
+/// network whose own 10.7.0.1 answered, nothing reaches the listener.
+///
+/// Not rootshell's sockets: their connect has no time limit, and a SYN
+/// nobody answers would hold up the whole program. The system's, on a
+/// thread of its own, with a time limit; this task waits in short sleeps
+/// meanwhile, so the others run (WireGuard's server among them, which
+/// answers it in iSH). Not in rootshell's WebAssembly build, which has
+/// neither.
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn tcp_echo(host: &str, wait: Duration) -> io::Result<bool> {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    let ip: IpAddr = match host.parse() {
+        Ok(ip) => ip,
+        Err(_) => return Err(io::Error::new(io::ErrorKind::InvalidInput, "not an address")),
+    };
+    let listener = std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+    listener.set_nonblocking(true)?;
+    let port = listener.local_addr()?.port();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let came = (|| {
+            let dial = std::net::TcpStream::connect_timeout(&SocketAddr::new(ip, port), wait)?;
+            // The connection is in the listener's queue once connect returns;
+            // a moment more for a stack that hands it over later.
+            let until = Instant::now() + Duration::from_millis(500);
+            loop {
+                match listener.accept() {
+                    Ok((_, peer)) => {
+                        drop(dial);
+                        return Ok(peer.ip() == ip);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < until => {
+                        rs::nap(Duration::from_millis(10));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+                    Err(e) => return Err(e),
+                }
+            }
+        })();
+        let _ = tx.send(came);
+    });
+    loop {
+        match rx.try_recv() {
+            Ok(Ok(came)) => return Ok(came),
+            // No answer in time, refused, unreachable: nothing came back.
+            Ok(Err(e)) if matches!(
+                e.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock | io::ErrorKind::ConnectionRefused
+            ) => return Ok(false),
+            Ok(Err(e)) => return Err(e),
+            Err(std::sync::mpsc::TryRecvError::Empty) => crate::rt::time::sleep(Duration::from_millis(20)).await,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => return Ok(false),
+        }
+    }
+}
+
 /// A UDP socket, used as BSD's are, each call blocking: the mDNS
 /// announcements and the look at what they bring back.
 pub struct UdpSocket {
@@ -262,6 +324,21 @@ mod tests {
             server.await.unwrap();
             ticker.abort();
             assert!(ticks.load(std::sync::atomic::Ordering::SeqCst) >= 5);
+        });
+    }
+
+    /// A connection to its own port comes back from the address dialled (as
+    /// the loopback hands it back); one where nothing answers does not, and
+    /// within its time limit.
+    #[test]
+    fn tcp_echoes() {
+        rt::block_on(async {
+            assert!(tcp_echo("127.0.0.1", Duration::from_secs(2)).await.unwrap());
+            let at = Instant::now();
+            // TEST-NET-1 (RFC 5737): nothing answers from there.
+            assert!(!tcp_echo("192.0.2.1", Duration::from_millis(600)).await.unwrap_or(false));
+            assert!(at.elapsed() < Duration::from_secs(3));
+            assert!(tcp_echo("not an address", Duration::from_millis(100)).await.is_err());
         });
     }
 

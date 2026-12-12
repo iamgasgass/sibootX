@@ -74,7 +74,7 @@ tools:
 - [a-Shell](https://apps.apple.com/app/id1473805438) or [a-Shell mini](https://apps.apple.com/app/id1543537943)
   (or [iSH](https://apps.apple.com/app/id1436902243) / [Node.js Lab](https://apps.apple.com/app/id1550710789)) and,
   for [Loopback](#loopback), [Clash Mi](https://apps.apple.com/app/id6744321968) or
-  [WireGuard](https://apps.apple.com/app/id1441195209) (WireGuard in iSH), all free on the App Store
+  [WireGuard](https://apps.apple.com/app/id1441195209), all free on the App Store
   (LocalDevVPN, taken down from the App Store, still works where it's installed)
 - Your Apple Account (a free one works; it's never stored)
 
@@ -114,9 +114,10 @@ Pairing and installing are confirmed on an iPhone in iSH (siboot X 1.1.1, Decemb
 
 1. **Turn on Developer Mode.** Settings › Privacy & Security › Developer Mode, then restart. Not
    there yet? It appears once siboot X is waiting to pair, so turn it on then.
-2. **Turn on Loopback.** On Wi-Fi, in WireGuard. The first time, siboot X shows how (**Save
-   Loopback.conf**, then import it in WireGuard). In iSH it has to be WireGuard: siboot X checks the
-   loopback there with a datagram, and Clash Mi hands back connections only.
+2. **Turn on Loopback.** On Wi-Fi: **Connect** it in Clash Mi
+   ([Add to Clash Mi](https://iamgasgass.github.io/iLoaderX/loopback.html#clashmi)), or turn it on in
+   WireGuard (the first time, siboot X shows how: **Save Loopback.conf**, then import it in WireGuard).
+   Clash Mi works in iSH since siboot X 1.6.1.
 3. **Location for iSH: Always** (Settings › Privacy & Security › Location Services › iSH, or when iSH
    asks). It keeps siboot X running while you're in Safari and Settings; the location is never kept or
    sent.
@@ -154,7 +155,7 @@ keeps Node.js Lab running meanwhile. Later, run `app.js` again; About › **Chec
 newest build. It's the a-Shell version written again in JavaScript, with the same page and tools.
 Details: [nodelab/README.md](nodelab#readme).
 
-The iSH version (1.6.0), the a-Shell version (2.8.0) and the Node.js Lab version (2.8.0) all have BariStore 1.3.3's extras: themes (OLED black included), your own
+The iSH version (1.6.1), the a-Shell version (2.8.0) and the Node.js Lab version (2.8.0) all have BariStore 1.3.3's extras: themes (OLED black included), your own
 anisette servers, install options (extensions, Increased Memory Limit, your own icon, App ID,
 LiveContainer copies), an app's own options and Sign again, updates from sources, Install to
 LiveContainer, a certificate imported from Files, an enterprise certificate instead of the Apple ID,
@@ -188,7 +189,7 @@ English and Italian):
 | Hands connections back | by itself, as LocalDevVPN did | through siboot X, while it runs |
 | Mobile Data Mode (beta) | yes: it keeps going in Airplane Mode | no: it stops in Airplane Mode |
 | a-Shell, a-Shell mini, Node.js Lab | yes | yes |
-| iSH | no: siboot X checks with a datagram there | yes |
+| iSH | yes, since 1.6.1 | yes |
 
 #### Loopback in Clash Mi
 
@@ -199,8 +200,9 @@ English and Italian):
 **Connect**. As LocalDevVPN did, only 10.7.x.x goes into it, with the default route left out, and
 mihomo's `loopback-address` hands every connection for 10.7.0.1 back to the iPhone: the rest of the
 internet goes on as without a VPN, and siboot X needn't stay open for it. siboot X checks Loopback with
-a TCP connection in a-Shell and Node.js Lab, which Clash Mi hands back; in iSH it checks with a
-datagram, which Clash Mi doesn't, so use WireGuard there. In a Shortcut, **Set VPN** connects **Clash
+a TCP connection, which Clash Mi hands back: in a-Shell and Node.js Lab always, in iSH after the
+datagram it tries first, which Clash Mi doesn't hand back (since siboot X 1.6.1 for iSH,
+[how](ish/README.md#whats-new-in-161)). In a Shortcut, **Set VPN** connects **Clash
 Mi**. iOS connects one VPN at a time: Clash Mi or WireGuard's Loopback, not both.
 
 #### Loopback in WireGuard
@@ -307,7 +309,7 @@ and keep and run nothing that doesn't match.
 
 | Path | What's in it |
 | :-- | :-- |
-| `ish/` | siboot X 1.6.0 for iSH: the Rust source in `rootshell/` built as a 32-bit x86 Linux program (`bin/sibootx-i586`), and its `install.sh` |
+| `ish/` | siboot X 1.6.1 for iSH: the Rust source in `rootshell/` built as a 32-bit x86 Linux program (`bin/sibootx-i586`), and its `install.sh` |
 | `ashell/` | siboot X 2.8.0 for a-Shell and a-Shell mini (recommended): a Python package (`sibootx/`), built into `bin/sibootx.zip` by `build.py`, its page, tests and `install.sh` |
 | `nodelab/` | siboot X 2.8.0 for Node.js Lab: the a-Shell version written again in JavaScript (`src/`), built into one file, `bin/sibootx.js` (its SHA-256 in `bin/latest.json`), by `build.js`, its page, tests, and `bin/app.js`, the file kept in Node.js Lab that downloads and starts it |
 | `rootshell/` | siboot X's Rust source (the iSH build's too); for rootshell a WebAssembly program (`bin/sibootx.wasm`), discontinued there |

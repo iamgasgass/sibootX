@@ -77,7 +77,7 @@ pub fn note_wifi() {
 
 pub const NO_WIFI: &str = "This iPhone isn't on Wi-Fi. Join Wi-Fi, then quit siboot X and open it again.";
 #[cfg(not(target_arch = "wasm32"))]
-pub const NO_VPN: &str = "Loopback isn't on. Turn it on in WireGuard, then try again.";
+pub const NO_VPN: &str = "Loopback isn't on. Turn it on in Clash Mi or WireGuard, then try again.";
 /// rootshell's WebAssembly build has no WireGuard server: LocalDevVPN only.
 #[cfg(target_arch = "wasm32")]
 pub const NO_VPN: &str = "LocalDevVPN isn't connected. Open it and tap Connect.";
@@ -97,9 +97,11 @@ pub const NO_ANSWER: &str = "is the loopback on?";
 /// device/wireguard.rs, as siboot 2.3.0's), so a datagram from a port P to
 /// 10.7.0.1:P comes back to the socket that sent it; without it nothing
 /// comes back. It does on mobile data too, which the device's services
-/// refuse, hence Wi-Fi first. A datagram, not a TCP connection: rootshell's
-/// connect has no time limit, and a SYN nobody answers would hold up the
-/// whole program.
+/// refuse, hence Wi-Fi first. A datagram first, not a TCP connection:
+/// rootshell's connect has no time limit, and a SYN nobody answers would
+/// hold up the whole program. Then, off WebAssembly (iSH), a connection with
+/// a time limit on a thread of its own (`net::tcp_echo`): Clash Mi's
+/// loopback hands back connections only.
 pub async fn route() -> Result<(), &'static str> {
     route_logged(true).await
 }
@@ -122,6 +124,14 @@ async fn route_logged(log: bool) -> Result<(), &'static str> {
         match crate::net::udp_echo(&host, word.as_bytes(), Duration::from_millis(600)).await {
             Ok(true) => return Ok(()),
             Ok(false) if log => logf!("device: nothing came back from {host}"),
+            Err(e) if log => logf!("device: {host}: {e}"),
+            _ => {}
+        }
+        // Clash Mi's loopback hands back connections, not datagrams.
+        #[cfg(not(target_arch = "wasm32"))]
+        match crate::net::tcp_echo(&host, Duration::from_millis(800)).await {
+            Ok(true) => return Ok(()),
+            Ok(false) if log => logf!("device: no connection came back from {host}"),
             Err(e) if log => logf!("device: {host}: {e}"),
             _ => {}
         }

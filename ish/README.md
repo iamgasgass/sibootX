@@ -4,7 +4,8 @@
 > **siboot X in a-Shell or a-Shell mini is the recommended one** ([`../ashell`](../ashell#readme)).
 > In iSH, pairing with Settings ("Pair with siboot X") and installing iLoader X
 > are confirmed on an iPhone (siboot X 1.1.1, December 2026). siboot X 1.6.0 for iSH answers
-> WireGuard itself, now that LocalDevVPN is gone from the App Store ([Loopback](#whats-new-in-160)), and
+> WireGuard itself, now that LocalDevVPN is gone from the App Store ([Loopback](#whats-new-in-160)), 1.6.1
+> takes Loopback in Clash Mi too ([below](#whats-new-in-161)), and
 > keeps the iPhone through an install (a tunnel that goes is opened again and the upload goes on where it
 > stopped), with iLoader X 1.6's JIT ([below](#whats-new-in-140)).
 
@@ -47,14 +48,17 @@ mobile data before each new tunnel, and iSH has no interface list to tell them b
 is the mobile one. So in iSH, as before, install and refresh on Wi-Fi. On mobile data alone, iOS
 refuses the loopback's new connections, and siboot X ends up saying the pairing service doesn't
 answer (after searching the other ports). WireGuard, siboot X's Loopback since 1.6.0, stops in
-Airplane Mode anyway, so Mobile Data Mode couldn't use it.
+Airplane Mode anyway; Loopback in Clash Mi, which siboot X 1.6.1 for iSH takes, doesn't, but the
+Wi-Fi it can't tell from mobile data stays: in iSH, install and refresh on Wi-Fi.
 
-### Loopback: WireGuard, not Clash Mi
+### Loopback: Clash Mi or WireGuard
 
-Loopback in [Clash Mi](https://iamgasgass.github.io/iLoaderX/loopback.html#clashmi), which works for
-iLoader X and for siboot X in a-Shell and Node.js Lab, doesn't for siboot X in iSH: iSH's siboot X checks
-Loopback with a datagram to 10.7.0.1 (a TCP connection nobody answers would hold up the whole
-program), and Clash Mi hands back TCP connections only. Use WireGuard with Loopback.conf here.
+Both work in iSH since 1.6.1 ([what's new](#whats-new-in-161)):
+
+- **Clash Mi**: add the Loopback profile from
+  [iamgasgass.github.io/iLoaderX/loopback.html](https://iamgasgass.github.io/iLoaderX/loopback.html#clashmi)
+  (**Add to Clash Mi**) and **Connect** it. It needs nothing of siboot X's running.
+- **WireGuard**: Loopback.conf, answered by siboot X itself while it runs ([1.6.0](#whats-new-in-160)).
 
 ### Pairing in iSH
 
@@ -128,6 +132,23 @@ that version, siboot X says so at start, answers DNS meanwhile, and resolves
 its own lookups through the servers the iPhone had
 ([`src/pairing/dnssd.rs`](../rootshell/src/pairing/dnssd.rs)). Set it back
 anyway: Settings › Wi-Fi › ⓘ › Configure DNS › **Automatic**.
+
+## What's new in 1.6.1
+
+**Loopback in [Clash Mi](https://iamgasgass.github.io/iLoaderX/loopback.html#clashmi)**, as in iLoader X
+and siboot X for a-Shell and Node.js Lab. Clash Mi's `loopback-address` hands connections for 10.7.0.1
+back to this iPhone with the addresses swapped, TCP only: the datagram iSH's siboot X checked Loopback
+with never came back through it.
+
+- siboot X checks Loopback with the datagram first, as before (WireGuard and LocalDevVPN answer it),
+  then with a TCP connection to 10.7.0.1 on the port of a listener of its own, which the connection has
+  to reach, coming from 10.7.0.1 ([`src/net.rs`](../rootshell/src/net.rs), `tcp_echo`, as
+  a-Shell's `tcp_echo`). Not with rootshell's connect, which has no time limit: the system's, on a
+  thread of its own, with 0.8 seconds to connect, so a missing Loopback can't hold up siboot X.
+- Turn on Loopback (Install, the Install tab's card, Settings › iPhone › **Set up Loopback**) says
+  Clash Mi works too, and "Loopback isn't on" names both apps.
+- The address siboot X tells the pairing host by skips all of 10.7.x.x (Clash Mi's tunnel is 10.7.1.1).
+- rootshell's WebAssembly build is unchanged.
 
 ## What's new in 1.6.0
 
@@ -300,16 +321,17 @@ Everything [siboot X for a-Shell](../ashell#readme) 2.3.0 took from BariStore 1.
 
 ## Running it
 
-Needs iOS 27 or later, Wi-Fi, Developer Mode on, iSH and
-[WireGuard](https://apps.apple.com/app/id1441195209) from the App Store (for
-[Loopback](#whats-new-in-160)), and, the first time, pairing with Settings as in a-Shell, or a pairing file
+Needs iOS 27 or later, Wi-Fi, Developer Mode on, iSH and, for
+[Loopback](#loopback-clash-mi-or-wireguard), [Clash Mi](https://apps.apple.com/app/id6744321968) or
+[WireGuard](https://apps.apple.com/app/id1441195209) from the App Store, and, the first time, pairing with Settings as in a-Shell, or a pairing file
 ([above](#pairing-in-ish)).
 
 1. **Developer Mode: On** (Settings › Privacy & Security › Developer Mode,
    then Restart).
-2. **Loopback:** on Wi-Fi, turn it on in WireGuard. siboot X shows how when
-   it's off (Settings › iPhone › **Set up Loopback** too). LocalDevVPN, taken
-   down from the App Store, still works where it's installed.
+2. **Loopback:** on Wi-Fi, Connect it in Clash Mi
+   ([Add to Clash Mi](https://iamgasgass.github.io/iLoaderX/loopback.html#clashmi)) or turn it on in
+   WireGuard. siboot X shows WireGuard's way when it's off (Settings › iPhone › **Set up Loopback**
+   too). LocalDevVPN, taken down from the App Store, still works where it's installed.
 3. **Location for iSH: Always.** iSH asks the first time siboot X starts; or
    Settings › Privacy & Security › Location Services › iSH. It's what keeps
    siboot X running while you're in Safari, Files or Settings. siboot X reads
@@ -362,7 +384,7 @@ A free Apple Account's apps last 7 days. `sibootx refresh` renews every app
 siboot X installed, keeping its data, so a Shortcut can do it. In the
 Shortcuts app:
 
-1. **Set VPN**: Connect, Loopback (WireGuard's tunnel).
+1. **Set VPN**: Connect, Clash Mi (or Loopback, WireGuard's tunnel).
 2. **Wait**: 3 seconds.
 3. **Run Command** (iSH): `sibootx refresh`.
 
@@ -441,6 +463,12 @@ cd root && ../ish/build/ish -r . /bin/sh -c '/bin/siboot-tests --test-threads=1 
 
 ## What's been tested
 
+- **siboot X 1.6.1 for iSH** (12 December 2026): Loopback in Clash Mi. 127 tests, natively and built
+  for i586 musl, among them `tcp_echoes` (a connection to its own port comes back from the address
+  dialled; one to TEST-NET-1 doesn't, within its time limit). Against mihomo (KaringX's
+  Meta-improve-v1.19.34, Clash Mi's core) with the Loopback profile's tunnel on Linux, the i586 build's
+  check through 10.7.0.1: datagram no, connection yes; with mihomo stopped, both no, at once. Not yet
+  run in iSH's emulator or on an iPhone with Clash Mi.
 - **siboot X 1.6.0 for iSH** (10 December 2026), siboot 2.3.0 (`899a486`): Loopback through WireGuard.
   126 tests, natively and built for i586 musl as iSH runs it (soft crypto), among them the WireGuard
   server against boringtun (`WGPEER=…/ashell/tests/peers/wgpeer`) playing the WireGuard app: a packet

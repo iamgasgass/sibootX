@@ -2282,7 +2282,8 @@ function loopbackPopup() {
       S.device.vpn === true && h('p', {class: 'msg'}, 'Loopback is on.'),
       L.server === 'taken' && h('p', {class: 'msg'}, 'Another app holds WireGuard’s port (SideStore or iLoader X), ' +
                                                      'so siboot X can’t answer it: swipe that app away in the App Switcher.'),
-      notes(['WireGuard works only while siboot X runs.', 'Still have LocalDevVPN? Connecting it works too.'])],
+      notes(['WireGuard works only while siboot X runs.', 'Still have LocalDevVPN? Connecting it works too.',
+             'Or Clash Mi: add its Loopback profile (iamgasgass.github.io/iLoaderX/loopback.html) and Connect it.'])],
     actions: [primary('Check again', () => act('check')), secondary('Close', closeLocal)]});
 }
 
