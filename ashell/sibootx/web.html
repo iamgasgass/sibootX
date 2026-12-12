@@ -1599,12 +1599,12 @@ function myAppsHeader() {
   return brand('AppsLogo', 'My Apps', dot && [dot, refreshShortcut()]);
 }
 
-/** siboot X's refresh shortcuts, siboot's own with siboot X's command: the loopback on, a-Shell mini's Execute Command
+/** siboot X's refresh shortcuts, siboot's own with siboot X's command: the loopback on, a-Shell's Execute Command
  *  `sibootx refresh`, its answer in an alert, the loopback off. The recommended one turns Clash Mi on and off (its
- *  Start VPN Service), the other LocalDevVPN, as siboot's. a-Shell's Execute Command takes a-Shell mini's place in
- *  a-Shell. */
-const REFRESH_SHORTCUT = 'https://www.icloud.com/shortcuts/d3eeb6e25590446ead1a60001991611d';
-const REFRESH_SHORTCUT_LDV = 'https://www.icloud.com/shortcuts/0d04b35af6e74ddea01ca9f7451817fa';
+ *  Start VPN Service), the other LocalDevVPN, as siboot's. a-Shell mini's Execute Command takes a-Shell's place in
+ *  a-Shell mini. */
+const REFRESH_SHORTCUT = 'https://www.icloud.com/shortcuts/315d0a15901b4ba7a3b0f962d99a257f';
+const REFRESH_SHORTCUT_LDV = 'https://www.icloud.com/shortcuts/e0e8abeaf6354716bd4ac7ddd1690687';
 
 const shortcutLink = (url, text) => h('a', {href: url, onclick: e => { e.preventDefault(); openLink(url); }}, text);
 
