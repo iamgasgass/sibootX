@@ -1599,15 +1599,20 @@ function myAppsHeader() {
   return brand('AppsLogo', 'My Apps', dot && [dot, refreshShortcut()]);
 }
 
-/** siboot X's refresh shortcut, siboot's own with siboot X's command: LocalDevVPN on, a-Shell mini's Execute Command
- *  `sibootx refresh`, its answer in an alert, LocalDevVPN off. a-Shell's Execute Command takes its place in a-Shell. */
-const REFRESH_SHORTCUT = 'https://www.icloud.com/shortcuts/0d04b35af6e74ddea01ca9f7451817fa';
+/** siboot X's refresh shortcuts, siboot's own with siboot X's command: the loopback on, a-Shell mini's Execute Command
+ *  `sibootx refresh`, its answer in an alert, the loopback off. The recommended one turns Clash Mi on and off (its
+ *  Start VPN Service), the other LocalDevVPN, as siboot's. a-Shell's Execute Command takes a-Shell mini's place in
+ *  a-Shell. */
+const REFRESH_SHORTCUT = 'https://www.icloud.com/shortcuts/d3eeb6e25590446ead1a60001991611d';
+const REFRESH_SHORTCUT_LDV = 'https://www.icloud.com/shortcuts/0d04b35af6e74ddea01ca9f7451817fa';
+
+const shortcutLink = (url, text) => h('a', {href: url, onclick: e => { e.preventDefault(); openLink(url); }}, text);
 
 /** Under the count, as siboot's My apps: a shortcut that runs sibootx refresh on a schedule (opens in Shortcuts
  *  through iOS). */
 function refreshShortcut() {
-  return h('p', {class: 'note'}, 'You can automate the refresh with ',
-    h('a', {href: REFRESH_SHORTCUT, onclick: e => { e.preventDefault(); openLink(REFRESH_SHORTCUT); }}, 'this shortcut'));
+  return h('p', {class: 'note'}, 'You can automate the refresh with ', shortcutLink(REFRESH_SHORTCUT, 'this shortcut'),
+    ' (Clash Mi), or ', shortcutLink(REFRESH_SHORTCUT_LDV, 'this one'), ' (LocalDevVPN)');
 }
 
 /** An app's own art when it's one of siboot X's, its source's icon when it came from one. */
@@ -2269,14 +2274,15 @@ function settingsBody() {
       ui.log != null && h('pre', {class: 'log'}, ui.log || 'Empty.')),
     h('div', {id: 'shortcuts', 'data-k': 'shortcuts', class: 'anchor'}),
     card(sectionTitle('bolt', 'Shortcuts'),
-      meta('Shortcuts make siboot X one tap: get the refresh shortcut, or add an “Execute Command” action of ' + APP() +
+      meta('Shortcuts make siboot X one tap: get a refresh shortcut, or add an “Execute Command” action of ' + APP() +
            ' with one of these commands.'),
       h('div', {class: 'rows'},
         cmdRow('sibootx', 'Opens siboot X.'),
         cmdRow('sibootx refresh', 'Refreshes every app, without opening the page.'),
         cmdRow('sibootx openjit APP', 'Opens an app with JIT (APP: its bundle id, as My Apps shows it).')),
-      h('div', {class: 'btns'}, secondary('Get the refresh shortcut', () => openLink(REFRESH_SHORTCUT)),
-        secondary('Open Shortcuts', () => act('open_shortcuts')))),
+      h('div', {class: 'btns'}, secondary('Refresh shortcut (Clash Mi)', () => openLink(REFRESH_SHORTCUT)),
+        secondary('Refresh shortcut (LocalDevVPN)', () => openLink(REFRESH_SHORTCUT_LDV))),
+      h('div', {class: 'btns'}, secondary('Open Shortcuts', () => act('open_shortcuts')))),
     card(sectionTitle('power', 'siboot X ' + S.version), taskBox('about'),
       h('div', {class: 'btns'},
         secondary('Check for updates', () => act('update'), {disabled: busy()}),

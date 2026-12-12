@@ -101,18 +101,22 @@ A free Apple Account's apps last 7 days. `sibootx refresh` renews every app
 siboot X installed, keeping its data, so a Shortcut can do it, through a-Shell's
 or a-Shell mini's **Execute Command**.
 
-**The ready-made one: [sibootx Refresh](https://www.icloud.com/shortcuts/0d04b35af6e74ddea01ca9f7451817fa)** (linked as in siboot, under
-My Apps' count and in Settings › Shortcuts, "Get the refresh shortcut"). It's
-siboot's own refresh shortcut with siboot X's command:
+**Ready-made ones**, linked as in siboot under My Apps' count, and in Settings ›
+Shortcuts: siboot's own refresh shortcut with siboot X's command, for either loopback.
 
-1. **LocalDevVPN**: connect.
-2. **Execute Command** (a-Shell mini): `sibootx refresh`.
-3. **Show Alert** "sibootx": what the command answered.
-4. **LocalDevVPN**: disconnect.
+- **[sibootx refresh, Clash Mi](https://www.icloud.com/shortcuts/d3eeb6e25590446ead1a60001991611d)** (recommended; Settings: "Refresh shortcut
+  (Clash Mi)"):
+  1. **Start VPN Service** (Clash Mi): on.
+  2. **Execute Command** (a-Shell mini): `sibootx refresh`.
+  3. **Show Alert** "sibootx": what the command answered.
+  4. **Start VPN Service** (Clash Mi): off.
+- **[sibootx Refresh, LocalDevVPN](https://www.icloud.com/shortcuts/0d04b35af6e74ddea01ca9f7451817fa)** (siboot's, where LocalDevVPN is still
+  installed; Settings: "Refresh shortcut (LocalDevVPN)"): the same, with
+  **LocalDevVPN** connect and disconnect around it.
 
 In a-Shell (not mini), put a-Shell's **Execute Command** in place of a-Shell
-mini's. Through Clash Mi or WireGuard rather than LocalDevVPN, put **Set VPN**
-(Connect, then Disconnect, that VPN) in place of the two LocalDevVPN actions.
+mini's. Through WireGuard, put **Set VPN** (Connect, then Disconnect, Loopback)
+in place of the two loopback actions.
 
 To make one yourself, in the Shortcuts app:
 
@@ -259,6 +263,14 @@ uses, and LiveContainer2/3 copies from it).
 - An answer goes to the question that asked for it and no further: the password
   is never sent back to the page, and the log never holds an email, a password,
   a code or the page's key.
+
+## What's new in 2.8.2
+
+**The refresh shortcut for Clash Mi, the recommended one**: [sibootx refresh](https://www.icloud.com/shortcuts/d3eeb6e25590446ead1a60001991611d) turns Clash Mi on
+(its Start VPN Service), runs `sibootx refresh`, shows the answer and turns Clash Mi off. My Apps links
+it first ("this shortcut (Clash Mi), or this one (LocalDevVPN)"), and Settings › Shortcuts has
+**Refresh shortcut (Clash Mi)** and **Refresh shortcut (LocalDevVPN)**
+([both](#refreshing-from-shortcuts)).
 
 ## What's new in 2.8.1
 
@@ -529,6 +541,10 @@ cd ashell && python3 -c "import sys; sys.path.insert(0, '.'); from sibootx impor
 
 ## What's been tested
 
+- **siboot X 2.8.2** (12 December 2026): the Clash Mi refresh shortcut, read from iCloud (Clash Mi's
+  Start VPN Service on, a-Shell mini's Execute Command `sibootx refresh`, Show Alert, Start VPN Service
+  off), linked first. Checked in Chromium: My Apps' two links and Settings' two buttons each send
+  open_url with their shortcut's address, no errors. 229 tests, all passing (11 skipped).
 - **siboot X 2.8.1** (12 December 2026): the refresh shortcut linked as in siboot. The shortcut read
   from iCloud: siboot's own (`c4c9b41…`) with `sibootx refresh` and the alert titled "sibootx", its
   four actions as listed above. The page checked in Chromium: the link under My Apps' count and Settings'
