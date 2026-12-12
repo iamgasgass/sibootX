@@ -21,8 +21,8 @@
 # a-Shell and a-Shell mini name themselves in TERM_PROGRAM, as siboot X reads it
 # (sibootx/ashell.py). Pasted anywhere else (Open Minis, a computer), the line
 # installs nothing and says where siboot X runs (as BariStore 1.3.0's does).
-SHA256=39ccc495760793d117b930f411b4ecd7e691e13f7548e2bff28721611620df47
-VERSION=2.8.0
+SHA256=b20009dd39384b1c8d99a514eda751d60582016221c36b43f552b39a0db7034d
+VERSION=2.8.1
 BRANCH=main
 FILE=ashell/bin/sibootx.zip
 BASES="${SIBOOTX_BASE:-https://raw.githubusercontent.com/iamgasgass/sibootX/$BRANCH https://cdn.jsdelivr.net/gh/iamgasgass/sibootX@$BRANCH https://fastly.jsdelivr.net/gh/iamgasgass/sibootX@$BRANCH https://gcore.jsdelivr.net/gh/iamgasgass/sibootX@$BRANCH}"
@@ -35,7 +35,7 @@ if [ "$TERM_PROGRAM" != "a-Shell" ]; then
   echo "siboot X runs in a-Shell or a-Shell mini, free on the"
   echo "App Store. Open one of them and paste this line there:"
   echo "  curl -fsSL https://raw.githubusercontent.com/iamgasgass/sibootX/main/ashell/install.sh | sh"
-  echo "On iSH (recommended), use this line instead:"
+  echo "On iSH, use this line instead:"
   echo "  wget -qO- https://raw.githubusercontent.com/iamgasgass/sibootX/main/ish/install.sh | sh"
   ok=0
 fi

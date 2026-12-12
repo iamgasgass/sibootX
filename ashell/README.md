@@ -98,8 +98,23 @@ apps, as **My apps** does.
 ### Refreshing from Shortcuts
 
 A free Apple Account's apps last 7 days. `sibootx refresh` renews every app
-siboot X installed, keeping its data, so a Shortcut can do it. In the Shortcuts
-app:
+siboot X installed, keeping its data, so a Shortcut can do it, through a-Shell's
+or a-Shell mini's **Execute Command**.
+
+**The ready-made one: [sibootx Refresh](https://www.icloud.com/shortcuts/0d04b35af6e74ddea01ca9f7451817fa)** (linked as in siboot, under
+My Apps' count and in Settings › Shortcuts, "Get the refresh shortcut"). It's
+siboot's own refresh shortcut with siboot X's command:
+
+1. **LocalDevVPN**: connect.
+2. **Execute Command** (a-Shell mini): `sibootx refresh`.
+3. **Show Alert** "sibootx": what the command answered.
+4. **LocalDevVPN**: disconnect.
+
+In a-Shell (not mini), put a-Shell's **Execute Command** in place of a-Shell
+mini's. Through Clash Mi or WireGuard rather than LocalDevVPN, put **Set VPN**
+(Connect, then Disconnect, that VPN) in place of the two LocalDevVPN actions.
+
+To make one yourself, in the Shortcuts app:
 
 1. **Set VPN**: Connect, Clash Mi (or Loopback, WireGuard's tunnel).
 2. **Wait**: 3 seconds.
@@ -117,7 +132,7 @@ again, which team signs) stops it, and it says so: open siboot X and refresh
 from **My apps**. With siboot X running already, that one refreshes, and its page
 shows it.
 
-To have it run by itself, make that Shortcut, then Shortcuts › Automation ›
+To have it run by itself, get or make that Shortcut, then Shortcuts › Automation ›
 New Automation: **Time of Day**, Daily (or **When Charger Is Connected**),
 **Run Immediately**, then **Run Shortcut** with it. Once a day keeps 7-day apps
 going.
@@ -244,6 +259,16 @@ uses, and LiveContainer2/3 copies from it).
 - An answer goes to the question that asked for it and no further: the password
   is never sent back to the page, and the log never holds an email, a password,
   a code or the page's key.
+
+## What's new in 2.8.1
+
+**siboot's refresh shortcut, for siboot X**: My Apps says "You can automate the refresh with
+[this shortcut](https://www.icloud.com/shortcuts/0d04b35af6e74ddea01ca9f7451817fa)" under its count, as siboot's My apps does, and the link opens it in Shortcuts
+(before, it pointed at Settings' commands). It's siboot's shortcut with `sibootx refresh` in it
+([what it does](#refreshing-from-shortcuts)). Settings › Shortcuts has **Get the refresh shortcut**
+too, and names a-Shell's action as a-Shell does, **Execute Command** (it said "Run Command", iSH's).
+`install.sh`, pasted outside a-Shell, no longer calls iSH the recommended way: a-Shell and a-Shell mini
+are, as every README says.
 
 ## What's new in 2.8.0
 
@@ -504,6 +529,12 @@ cd ashell && python3 -c "import sys; sys.path.insert(0, '.'); from sibootx impor
 
 ## What's been tested
 
+- **siboot X 2.8.1** (12 December 2026): the refresh shortcut linked as in siboot. The shortcut read
+  from iCloud: siboot's own (`c4c9b41…`) with `sibootx refresh` and the alert titled "sibootx", its
+  four actions as listed above. The page checked in Chromium: the link under My Apps' count and Settings'
+  **Get the refresh shortcut** each ask siboot X to open that address (`open_url`, which takes https
+  links), no errors. 229 tests, all passing (11 skipped: the Rust oracles, smolpeer, and what needs
+  hosts this machine can't reach).
 - **siboot X 2.8.0** (10 December 2026), siboot 2.3.0 merged (`899a486`): Loopback through WireGuard
   ([how](#loopback-wireguard)). 235 tests, all passing (5 skipped: the Rust oracles and smolpeer, not
   built here), among them siboot 2.3.0's: the WireGuard server against boringtun (Cloudflare's
