@@ -7,7 +7,8 @@
 > WireGuard itself, now that LocalDevVPN is gone from the App Store ([Loopback](#whats-new-in-160)), 1.6.1
 > takes Loopback in Clash Mi too ([below](#whats-new-in-161)), 1.7.0 has Mobile Data Mode (beta) as a-Shell's
 > ([below](#whats-new-in-170)), 1.7.1 no longer ends with "Bad system call" when another app holds
-> WireGuard's port ([below](#whats-new-in-171)), and
+> WireGuard's port ([below](#whats-new-in-171)), 1.7.2 no longer searches every port for minutes on mobile data
+> ([below](#whats-new-in-172)), and
 > keeps the iPhone through an install (a tunnel that goes is opened again and the upload goes on where it
 > stopped), with iLoader X 1.6's JIT ([below](#whats-new-in-140)).
 
@@ -74,10 +75,13 @@ the internet ([`src/netlinks.rs`](../rootshell/src/netlinks.rs)):
 - **Anything else** (10.x.x.x, a public address): it can't tell, so it dials as usual. When the saved
   pairing port and 49152 both refuse, which on mobile data alone they always do, it stops there and
   asks, saying why: **Try Mobile Data Mode**, or **This iPhone Is on Wi-Fi**, which searches the other
-  ports as before.
+  ports as before. Where nothing can ask (a list read as its page opens, `sibootx refresh` or `openjit`
+  with no page), it stops there too, in a second or two, without searching (since 1.7.2): a load is let
+  go, as on mobile data alone, and a command says to join Wi-Fi or try Mobile Data Mode.
 
 The offer always has **This iPhone Is on Wi-Fi**, in case a guess is wrong. What you answer is kept for
-that address while siboot X runs. Every step is logged under "Mobile Data Mode:". Not yet tried on an
+that address while siboot X runs; "Wi-Fi" is kept after it too (`~/.sibootx/wifi-addresses`, the
+latest 8), so the next run, its loads and its commands search that network's ports as before. Every step is logged under "Mobile Data Mode:". Not yet tried on an
 iPhone.
 
 ### Loopback: Clash Mi or WireGuard
@@ -161,6 +165,26 @@ that version, siboot X says so at start, answers DNS meanwhile, and resolves
 its own lookups through the servers the iPhone had
 ([`src/pairing/dnssd.rs`](../rootshell/src/pairing/dnssd.rs)). Set it back
 anyway: Settings › Wi-Fi › ⓘ › Configure DNS › **Automatic**.
+
+## What's new in 1.7.2
+
+On mobile data, siboot X no longer searches 16 000 ports for minutes, stuck at 99 %, as a screen
+recording on an iPhone (5G, the page's own My Apps load) showed with 1.7.1. Where siboot X
+can't tell Wi-Fi from mobile data by the address (a carrier's 10.x.x.x, for one), the
+search stopped at the refusal only in what you tapped; a page's own load and the commands without the
+page went on searching every port, and on mobile data every port refuses. Now:
+
+- **They stop at the refusal too**, in a second or two: the load is let go (tap it, and Mobile Data
+  Mode is offered, with **This iPhone Is on Wi-Fi**), the commands say to join Wi-Fi or try Mobile Data
+  Mode. Through WireGuard, which Mobile Data Mode can't use, the search runs as before.
+- **"This iPhone Is on Wi-Fi" is kept** for that address after siboot X ends
+  (`~/.sibootx/wifi-addresses`), so on that Wi-Fi the next loads and commands search as before.
+- **The search, where it runs, ends**: its second pass (the ports that didn't answer in time) went at
+  a fifth of the first one's pace under a progress bar held at 99 %; it now goes at 2/5 of it, as
+  90–99 %.
+
+A new test (with mihomo and Clash Mi's Loopback profile, `--ignored`) dials as the page's load: an
+answer in 1.2 s, no port searched; 1.7.1's code searched (the test fails there).
 
 ## What's new in 1.7.1
 
@@ -527,6 +551,9 @@ cd root && ../ish/build/ish -r . /bin/sh -c '/bin/siboot-tests --test-threads=1 
 
 ## What's been tested
 
+- **siboot X 1.7.2 for iSH** (12 December 2026): no port search on a refusal where it may be mobile
+  data, in the page's loads and the commands too; Wi-Fi answers kept. 135 tests natively and for i586
+  musl, and with mihomo the two of Mobile Data Mode's dial (`--ignored`). Not yet tried on an iPhone.
 - **siboot X 1.7.1 for iSH** (12 December 2026): "Bad system call" as it started, seen on an iPhone
   with 1.7.0, found and gone: no `clock_nanosleep` left (traced with WireGuard's port taken). 135 tests,
   natively and built for i586 musl.

@@ -93,13 +93,16 @@ pub fn sweep(host: [u8; 4], ports: &[u16], window: usize, rate: f64, wait: Durat
              -> Found {
     let total = ports.len().max(1);
     let answered = AtomicBool::new(false);
-    let (found, silent) = pass(host, ports, window, rate, wait, &answered, &|n| progress((n * 100 / total).min(99) as u32));
+    // The first pass is 0–90 %, the second (the ports that didn't answer in
+    // time) 90–99 %, so it moves on to the end instead of waiting at 99 %.
+    let (found, silent) = pass(host, ports, window, rate, wait, &answered, &|n| progress((n * 90 / total).min(90) as u32));
     let found = match found {
         Some(p) => Some(p),
         None if !silent.is_empty() => {
             logf!("device: {} ports did not answer; trying them again", silent.len());
-            let offset = ports.len() - silent.len();
-            pass(host, &silent, 16, 50.0, wait, &answered, &|n| progress(((offset + n) * 100 / total).min(99) as u32)).0
+            let again = silent.len();
+            pass(host, &silent, (window / 2).max(1), rate / 2.5, wait, &answered,
+                 &|n| progress((90 + n * 9 / again).min(99) as u32)).0
         }
         None => None,
     };

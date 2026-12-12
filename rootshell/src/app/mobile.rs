@@ -329,9 +329,11 @@ impl App {
             unknown = false;
             let opened = async {
                 self.check_route().await.map_err(|e| OpenError::NoVpn(e.into()))?;
-                // Stopped at a refusal only where it can ask whether that's mobile data, and
-                // not through WireGuard, which Mobile Data Mode can't use.
-                let stop = self.can_ask() && netlinks::loopback_kind() != netlinks::WIREGUARD;
+                // Stopped at a refusal unless it's surely Wi-Fi (endpoint_progress): on
+                // mobile data every one of 16 000 ports refuses, and the search would
+                // take minutes to say so. Not through WireGuard, which Mobile Data Mode
+                // can't use: the search is all there is then.
+                let stop = netlinks::loopback_kind() != netlinks::WIREGUARD;
                 let (host, port) = session::endpoint_progress(progress, stop).await?;
                 match rt::time::timeout(Duration::from_secs(45), Session::open_at(record, &host, port)).await {
                     Ok(opened) => opened,
@@ -346,6 +348,22 @@ impl App {
                         return Err(OpenError::RefusedOnMobileData(why));
                     }
                     logf!("Mobile Data Mode: the dial was refused on mobile data; asking for Airplane Mode again");
+                }
+                Err(OpenError::MaybeMobile) if !self.can_ask() => {
+                    // A page's own load, or a command without the page: nothing to ask, so
+                    // nothing searched either. A load is let go as on mobile data alone; a
+                    // tap asks, and "This iPhone Is on Wi-Fi" searches.
+                    self.mobile_dial_ended(false);
+                    let skipped = lock(&self.inner).action.as_mut().filter(|a| a.quiet).map(|a| {
+                        a.skipped = true;
+                        a.name.clone()
+                    });
+                    let links = netlinks::links();
+                    if let Some(name) = skipped {
+                        self.mobile_log(&format!("{name} not started: the pairing port refused ({}), and it wasn't \
+                                                  a tap.", links.summary()));
+                    }
+                    return Err(OpenError::NoVpn(session::REFUSED_MAYBE_MOBILE.into()));
                 }
                 Err(OpenError::MaybeMobile) if attempt < 3 => {
                     self.mobile_dial_ended(false);
@@ -730,6 +748,36 @@ mod tests {
             assert!(!app.can_ask());
             assert_eq!(app.mobile_prepare(false, false).await, Ok(()));
             assert!(question(&app).is_none());
+        });
+    }
+
+    /// The page's own load where siboot X can't tell Wi-Fi from mobile data,
+    /// and the pairing port refuses (iOS on mobile data): no search of 16 000
+    /// ports, an answer in seconds, the load let go. A tap asks instead. Run
+    /// with mihomo up (Clash Mi's Loopback profile): `--ignored`.
+    #[test]
+    #[ignore]
+    fn a_load_does_not_search_on_maybe_mobile_data() {
+        use crate::pairing::record::{HostIdentity, Peer};
+        let _net = Net::new(Links { online: true, wifi: None, addr: Some("10.143.2.7".parse().unwrap()) }, "Loopback");
+        let _ = std::fs::remove_file(crate::state::path("device-port"));
+        let record = PairingRecord { host: HostIdentity::generate(), peer: Peer::default() };
+        rt::block_on(async {
+            let app = App::new();
+            app.mobile_begin("Reading the iPhone", true, "Cancelled.");
+            let started = Instant::now();
+            let r = app.dial(&record, false, &|p| panic!("searched ({p}%)")).await;
+            assert!(matches!(&r, Err(OpenError::NoVpn(why)) if why == session::REFUSED_MAYBE_MOBILE), "{:?}", r.err());
+            assert!(started.elapsed() < Duration::from_secs(15), "{:?}", started.elapsed());
+            assert!(question(&app).is_none());
+            assert!(app.mobile_finish(), "the load is let go");
+
+            // Headless (sibootx refresh): the same, with its words.
+            app.set_headless();
+            app.mobile_begin("Refreshing", false, "Cancelled.");
+            let r = app.dial(&record, false, &|p| panic!("searched ({p}%)")).await;
+            assert!(matches!(&r, Err(OpenError::NoVpn(why)) if why == session::REFUSED_MAYBE_MOBILE), "{:?}", r.err());
+            assert!(!app.mobile_finish());
         });
     }
 

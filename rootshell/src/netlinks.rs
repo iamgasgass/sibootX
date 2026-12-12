@@ -74,12 +74,35 @@ fn told() -> std::sync::MutexGuard<'static, Vec<(IpAddr, bool)>> {
 }
 
 /// Remembers that `addr` is Wi-Fi (`wifi`) or mobile data, as the user said.
+/// Wi-Fi answers are kept on disk too (`WIFI_FILE`), so `sibootx refresh`
+/// and `openjit` without the page, and the page's own loads, know that
+/// network the next time: a home Wi-Fi keeps its address, a carrier's
+/// changes, so mobile data answers are kept only while siboot X runs.
 pub fn tell(addr: Option<IpAddr>, wifi: bool) {
     if let Some(a) = addr {
         let mut t = told();
         t.retain(|(x, _)| *x != a);
         t.push((a, wifi));
+        drop(t);
+        let mut saved = wifi_saved();
+        saved.retain(|x| *x != a);
+        if wifi {
+            saved.push(a);
+        }
+        let start = saved.len().saturating_sub(WIFI_KEPT);
+        let text: String = saved[start..].iter().map(|a| format!("{a}\n")).collect();
+        let _ = std::fs::write(crate::state::path(WIFI_FILE), text);
     }
+}
+
+/// The addresses the user said were Wi-Fi, in ~/.sibootx.
+const WIFI_FILE: &str = "wifi-addresses";
+/// How many of them are kept (the latest).
+const WIFI_KEPT: usize = 8;
+
+fn wifi_saved() -> Vec<IpAddr> {
+    std::fs::read_to_string(crate::state::path(WIFI_FILE)).unwrap_or_default()
+        .lines().filter_map(|l| l.trim().parse().ok()).collect()
 }
 
 /// A loopback's own address, or none worth reading.
@@ -115,6 +138,9 @@ pub fn guess(v4: Option<Ipv4Addr>, v6: Option<Ipv6Addr>) -> Option<bool> {
     if let Some(a) = addr {
         if let Some((_, wifi)) = told().iter().find(|(x, _)| *x == a) {
             return Some(*wifi);
+        }
+        if wifi_saved().contains(&a) {
+            return Some(true);
         }
     }
     match v4 {
@@ -211,6 +237,8 @@ mod tests {
 
     #[test]
     fn addresses_say_what_they_can() {
+        let _home = crate::state::test_home();
+        let _ = std::fs::remove_file(crate::state::path(WIFI_FILE));
         let v4 = |s: &str| Some(s.parse::<Ipv4Addr>().unwrap());
         assert_eq!(guess(v4("192.168.1.23"), None), Some(true));
         assert_eq!(guess(v4("172.20.10.2"), None), Some(true)); // Personal Hotspot
@@ -222,6 +250,19 @@ mod tests {
         assert_eq!(guess(v4("10.143.2.7"), None), Some(false));
         tell(Some("10.143.2.7".parse().unwrap()), true);
         assert_eq!(guess(v4("10.143.2.7"), None), Some(true));
+        // A Wi-Fi answer outlives the run; a mobile data one takes it back.
+        told().clear();
+        assert_eq!(guess(v4("10.143.2.7"), None), Some(true), "kept in ~/.sibootx");
+        tell(Some("10.143.2.7".parse().unwrap()), false);
+        told().clear();
+        assert_eq!(guess(v4("10.143.2.7"), None), None);
+        for i in 0..10 {
+            tell(Some(format!("10.0.0.{i}").parse().unwrap()), true);
+        }
+        assert_eq!(wifi_saved().len(), WIFI_KEPT);
+        assert!(!wifi_saved().contains(&"10.0.0.0".parse().unwrap()), "the oldest go");
+        told().clear();
+        let _ = std::fs::remove_file(crate::state::path(WIFI_FILE));
         assert!(tunnel_or_local("10.7.1.1".parse().unwrap()));
         assert!(tunnel_or_local("172.19.0.1".parse().unwrap()));
         assert!(tunnel_or_local("fdfe:dcbe:9876::2".parse().unwrap()));
