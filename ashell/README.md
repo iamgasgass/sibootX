@@ -102,7 +102,7 @@ siboot X installed, keeping its data, so a Shortcut can do it, through a-Shell's
 or a-Shell mini's **Execute Command**.
 
 **Ready-made ones**, linked as in siboot under My Apps' count, and in Settings ›
-Shortcuts: siboot's own refresh shortcut with siboot X's command, for either loopback.
+Shortcuts: the refresh shortcut, for either loopback.
 
 - **[sibootx refresh, Clash Mi](https://www.icloud.com/shortcuts/0c3c4e84df0f4854b6ad93a4dfe4f29d)** (recommended; Settings: "Refresh shortcut
   (Clash Mi)"):
@@ -110,7 +110,7 @@ Shortcuts: siboot's own refresh shortcut with siboot X's command, for either loo
   2. **Execute Command** (a-Shell): `sibootx refresh`.
   3. **Show Alert** "sibootx": what the command answered.
   4. **Start VPN Service** (Clash Mi): off.
-- **[sibootx Refresh, LocalDevVPN](https://www.icloud.com/shortcuts/8dab337838e64e14a9bddce7835cddb5)** (siboot's, where LocalDevVPN is still
+- **[sibootx Refresh, LocalDevVPN](https://www.icloud.com/shortcuts/8dab337838e64e14a9bddce7835cddb5)** (where LocalDevVPN is still
   installed; Settings: "Refresh shortcut (LocalDevVPN)"): the same, with
   **LocalDevVPN** connect and disconnect around it.
 
@@ -288,9 +288,9 @@ it first ("this shortcut (Clash Mi), or this one (LocalDevVPN)"), and Settings �
 
 ## What's new in 2.8.1
 
-**siboot's refresh shortcut, for siboot X**: My Apps says "You can automate the refresh with
+**The refresh shortcut**: My Apps says "You can automate the refresh with
 [this shortcut](https://www.icloud.com/shortcuts/8dab337838e64e14a9bddce7835cddb5)" under its count, as siboot's My apps does, and the link opens it in Shortcuts
-(before, it pointed at Settings' commands). It's siboot's shortcut with `sibootx refresh` in it
+(before, it pointed at Settings' commands). It runs `sibootx refresh`
 ([what it does](#refreshing-from-shortcuts)). Settings › Shortcuts has **Get the refresh shortcut**
 too, and names a-Shell's action as a-Shell does, **Execute Command** (it said "Run Command", iSH's).
 `install.sh`, pasted outside a-Shell, no longer calls iSH the recommended way: a-Shell and a-Shell mini

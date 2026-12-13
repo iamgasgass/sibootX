@@ -61,8 +61,8 @@ tools:
   or a link, each signed and set up as iLoader X sets it up.
 - **My apps** shows what siboot X installed and how many days each has left, and refreshes them;
   `sibootx refresh` does it from a Shortcut: in a-Shell or a-Shell mini, the recommended way, with
-  [this shortcut](https://www.icloud.com/shortcuts/0c3c4e84df0f4854b6ad93a4dfe4f29d) for Clash Mi (recommended) or [this one](https://www.icloud.com/shortcuts/8dab337838e64e14a9bddce7835cddb5) for LocalDevVPN,
-  siboot's own with siboot X's command ([how](ashell#refreshing-from-shortcuts));
+  [this shortcut](https://www.icloud.com/shortcuts/0c3c4e84df0f4854b6ad93a4dfe4f29d) for Clash Mi (recommended) or [this one](https://www.icloud.com/shortcuts/8dab337838e64e14a9bddce7835cddb5) for LocalDevVPN
+  ([how](ashell#refreshing-from-shortcuts));
   in iSH, with its Run Command ([how](ish#refreshing-from-shortcuts)).
 - **Tools:** the pairing file (export it, or hand it to iLoader X, SideStore, LiveContainer, StikDebug and
   the rest), JIT, certificates, entitlements, every sideloaded app on the iPhone, and app sources, with
