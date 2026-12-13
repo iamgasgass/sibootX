@@ -335,13 +335,14 @@ class AppService:
             raise JitError("the device refused the %s: %r" % (what, _d(reply, "CoreDevice.error")))
         return output
 
-    def launch(self, bundle_id, stopped):
+    def launch(self, bundle_id, stopped, arguments=()):
         """Launches the app, stopped at its first instruction when `stopped`
-        (apps served through brk must not run before the debugger is there);
-        its pid."""
+        (apps served through brk must not run before the debugger is there),
+        with `arguments` (LiveContainer's `-selected FOLDER`: the app it
+        runs); its pid."""
         output = self.invoke("com.apple.coredevice.feature.launchapplication", {
             "applicationSpecifier": {"bundleIdentifier": {"_0": bundle_id}},
-            "options": {"arguments": [], "environmentVariables": {}, "standardIOUsesPseudoterminals": True,
+            "options": {"arguments": list(arguments), "environmentVariables": {}, "standardIOUsesPseudoterminals": True,
                         "startStopped": stopped, "terminateExisting": True, "user": {"active": True},
                         "platformSpecificOptions": plistlib.dumps({}, fmt=plistlib.FMT_XML)},
             "standardIOIdentifiers": {}}, "launch")
@@ -379,11 +380,11 @@ def process_name(path):
     return path.rstrip("/").rsplit("/", 1)[-1]
 
 
-def launch(session, bundle_id, stopped):
-    """Launches the app on a connection of its own; its pid."""
+def launch(session, bundle_id, stopped, arguments=()):
+    """Launches the app on a connection of its own, with `arguments`; its pid."""
     apps = AppService(session)
     try:
-        return apps.launch(bundle_id, stopped)
+        return apps.launch(bundle_id, stopped, arguments)
     finally:
         apps.close()
 
@@ -991,9 +992,10 @@ def _heartbeat(own, done):
             "up, as in iLoader X" % e)
 
 
-def enable(session, open_own, bundle_id, name, progress, script):
+def enable(session, open_own, bundle_id, name, progress, script, arguments=()):
     """Enables JIT for `bundle_id` (`name`: its display name) with `script`
-    (`choose`) and starts it. A served app is served on a thread of its own
+    (`choose`) and starts it with `arguments` (an app inside LiveContainer:
+    LiveContainer with `-selected` and the app's folder, lcapps.py). A served app is served on a thread of its own
     and its own tunnel (`open_own()`, as StikDebug's debug sessions have):
     the store's tasks may close theirs meanwhile. The task ends once the app
     runs (owner, 1.2.4-alpha.2: "JIT aktifleştirilsin yeter")."""
@@ -1009,7 +1011,7 @@ def enable(session, open_own, bundle_id, name, progress, script):
         progress("Starting %s" % name)
         # An app that is only attached and detached starts running: one started
         # stopped stayed frozen after the detach (owner: JITProbe hung).
-        pid = launch(own or session, bundle_id, served)
+        pid = launch(own or session, bundle_id, served, arguments)
         log("jit: %s launched as pid %d" % (bundle_id, pid))
         progress("Attaching the debugger")
         gdb = open_gdb(own or session)

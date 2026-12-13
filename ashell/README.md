@@ -88,6 +88,7 @@ Ctrl-C.
 | `sibootx update` | Puts the published build in place of this one (also: About › Check for updates, which starts siboot X again into it; or the install line again). |
 | `sibootx refresh` | Refreshes every app siboot X installed (`sibootx refresh <bundle ID>`: one of them) and answers in one line. With siboot X running, that one refreshes; otherwise it refreshes in this window, without the page. For a Shortcut: [below](#refreshing-from-shortcuts), or Settings › Shortcuts. |
 | `sibootx openjit APP` | Enables JIT for an app (its name or bundle id) and opens it. |
+| `sibootx openjit lc APP` | Opens an app inside LiveContainer with JIT at once (APP: its identifier, as Tools › JIT › In LiveContainer shows it). |
 | `sibootx log` | Prints siboot X's log, to share when something goes wrong. |
 | `sibootx --version` | Its version. |
 
@@ -234,7 +235,8 @@ Everything BariStore 1.3.2 has for a store that fits siboot X's tabs:
   heartbeat answered, and a-Shell kept running with silent audio only while
   an app is served. Auto picks as StikDebug does: its lists, LiveContainer,
   else what siboot X found in the app's code when it signed it. A script per
-  app, or `sibootx openjit APP [script]`.
+  app, or `sibootx openjit APP [script]`. Since 2.9.0, an app inside
+  LiveContainer too ([above](#whats-new-in-290)).
 - **Sources**: an app's page has **To LiveContainer** (through LiveContainer's
   own Sources when the app comes from one).
 
@@ -263,6 +265,28 @@ uses, and LiveContainer2/3 copies from it).
 - An answer goes to the question that asked for it and no further: the password
   is never sent back to the page, and the log never holds an email, a password,
   a code or the page's key.
+
+## What's new in 2.9.0
+
+**JIT for an app inside LiveContainer**, in one tap. **Tools › JIT › In LiveContainer** reads
+LiveContainer's apps in its own Documents, through house_arrest, as LiveContainer lists them: each
+`Documents/Applications/*.app`, its Info.plist and LCAppInfo.plist (the identifier LiveContainer gives it,
+its name and version). Its hidden and locked apps are left out, since LiveContainer asks for Face ID
+before it shows or opens them, and so are the apps it shares with LiveContainer2 and 3: they are in its
+app group, which house_arrest doesn't open.
+
+**Enable JIT** on one starts LiveContainer under the debugger with the launch argument `-selected` and
+the app's folder, as LiveContainer's own JIT launch does: `selected` is the setting LiveContainer reads at
+start to know which app to run, and a launch argument comes first in what it reads, so the app opens at
+once, with no LiveContainer screen in between. LiveContainer is then served as Tools › JIT serves any
+app: attached and let go without TXM; with TXM, served with Universal (what LiveContainer's apps ask
+for), or the script picked for that app (kept as `lc:` and its identifier). An app LiveContainer never
+ran gets its data container first, as LiveContainer's own first run makes it (LCContainerInfo.plist and
+LCDataUUID): without one LiveContainer stops at "Container not found!".
+
+**`sibootx openjit lc APP [script]`** does the same from a Shortcut (Settings › Shortcuts lists it),
+with the identifier Tools › JIT › In LiveContainer shows: the running siboot X opens it, or this window
+does without the page.
 
 ## What's new in 2.8.4
 
@@ -555,6 +579,16 @@ cd ashell && python3 -c "import sys; sys.path.insert(0, '.'); from sibootx impor
 
 ## What's been tested
 
+- **siboot X 2.9.0** (13 December 2026): JIT for an app inside LiveContainer. LiveContainer's
+  container in memory, as house_arrest vends it: its apps listed by name with the identifier LiveContainer
+  gives them (its own one where it renames an app), hidden and locked apps and folders that aren't apps
+  left out; an app found in any case, read anew when its folder moved; a data container made once for an
+  app never run (its LCContainerInfo.plist and LCDataUUID), a first one made the default. Enable JIT
+  asks to launch LiveContainer with `-selected` and the app's folder, with Universal, the script picked for
+  `lc:` and the app, or the command's; the launch request carries those arguments. `sibootx openjit lc`:
+  its usage, wrong scripts refused, the name as last read. The page in Chromium at 390 px: Tools › JIT ›
+  In LiveContainer sends `lc_apps`, Enable JIT `jit` with `lc`, the script pick `lc:`; Settings ›
+  Shortcuts lists the command; no errors. 237 tests, all passing (11 skipped). Not yet run on an iPhone.
 - **siboot X 2.8.4** (12 December 2026): the refresh shortcuts' new links, each read from iCloud: the
   loopback on, a-Shell's Execute Command `sibootx refresh` with keepGoing and the window closed (as
   siboot's), Show Alert "sibootx" with its output, the loopback off. Checked in Chromium: links and

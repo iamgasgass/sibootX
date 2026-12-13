@@ -16,7 +16,8 @@ import threading
 import time
 import traceback
 
-from . import VERSION, ashell, catalog, enterprise, handoff, held, install, loopback, mobiledata, sources, state, switch
+from . import VERSION, ashell, catalog, enterprise, handoff, held, install, lcapps, loopback, mobiledata, sources, state, \
+    switch
 from .apple import anisette, gsa, portal as portal_mod
 from .device import jit, services, session as session_mod, tcp, tls_psk, xpc
 from .log import line as log
@@ -268,6 +269,7 @@ class App:
             "run": self._run(catalog.ILOADERX), "task": None,
             "question": None, "next_id": 0, "pairing": None, "versions": None, "madeira_stable": None,
             "apps": None, "certs": None, "targets": None, "app_ids": None, "app_ids_info": None, "jit_apps": None, "jit_txm": False,
+            "lc_apps": None,
             "catalog": sources.cached_catalog(), "sources": sources.sources(), "refreshing": False,
         }
         record = flow.load_record()
@@ -313,6 +315,7 @@ class App:
                 "builds": builds, "custom": i["custom"], "run": i["run"], "task": i["task"],
                 "question": i["question"], "pairing": i["pairing"], "versions": versions, "apps": i["apps"],
                 "certs": i["certs"], "targets": i["targets"], "app_ids": i["app_ids"], "app_ids_info": i["app_ids_info"], "jit_apps": i["jit_apps"], "jit_txm": i["jit_txm"],
+                "lc_apps": i["lc_apps"],
                 "sources": i["sources"], "suggested": sources.suggested(i["sources"]), "catalog": i["catalog"],
                 "refreshing": i["refreshing"], "updates": sources_updates(i["catalog"], entries),
                 "tracks": {e.bundle_id: tracks(i["catalog"], e) for e in entries},
@@ -2070,22 +2073,7 @@ class App:
         script`), else the one saved for the app (Tools › JIT), else from
         StikDebug's lists (BariStore's)."""
         chosen = script or state.settings()["jit_scripts"].get(bundle_id) or None
-        s = self.device_for_tool()
-        if not jit.ddi_installed(s):
-            if not os.path.isfile(os.path.join(state.path("ddi"), "BuildManifest.plist")):
-                try:
-                    size = jit.ddi_download_size(sources.client())
-                except Exception:
-                    size = 0
-                mb = " (%d MB)" % (size // 1000000) if size > 0 else ""
-                if not self.confirm("Download the Developer Disk Image?", "JIT needs it on this iPhone. siboot X "
-                                    "downloads it once%s." % mb, "Download"):
-                    raise Cancelled("JIT cancelled.")
-            # Downloaded or not, Apple signs it for this iPhone (siboot 2.2.0).
-            self.mobile.require_internet("disk image")
-        if jit.ensure_ddi(s, sources.client(), self.status):
-            # debugserver appears with the image: RSD is asked again.
-            s = self.services_again(s)
+        s = self.jit_device()
         e = next((x for x in install.installed() if x.bundle_id == bundle_id), None)
         if e is not None and not e.jit_read and not chosen and os.path.isfile(e.ipa):
             # Signed before siboot X looked (2.2.0 and older): its code is read once now.
@@ -2106,6 +2094,82 @@ class App:
         # A served app's own tunnel goes through Mobile Data Mode too: on mobile
         # data alone, Airplane Mode is asked for again before it opens.
         return jit.enable(s, lambda: self._dial(record), bundle_id, name, self.status, script)
+
+    def jit_device(self):
+        """The iPhone's services for JIT: the developer disk image on it
+        (downloaded once, asked first)."""
+        s = self.device_for_tool()
+        if not jit.ddi_installed(s):
+            if not os.path.isfile(os.path.join(state.path("ddi"), "BuildManifest.plist")):
+                try:
+                    size = jit.ddi_download_size(sources.client())
+                except Exception:
+                    size = 0
+                mb = " (%d MB)" % (size // 1000000) if size > 0 else ""
+                if not self.confirm("Download the Developer Disk Image?", "JIT needs it on this iPhone. siboot X "
+                                    "downloads it once%s." % mb, "Download"):
+                    raise Cancelled("JIT cancelled.")
+            # Downloaded or not, Apple signs it for this iPhone (siboot 2.2.0).
+            self.mobile.require_internet("disk image")
+        if jit.ensure_ddi(s, sources.client(), self.status):
+            # debugserver appears with the image: RSD is asked again.
+            s = self.services_again(s)
+        return s
+
+    def lc_id(self, s):
+        """LiveContainer's identifier on the iPhone (the first one: its copies
+        share its apps), else the one siboot X installed."""
+        ids = [_text(a, "CFBundleIdentifier") for a in services.installed_apps(s)]
+        lc = next((i for i in ids if i.startswith("com.kdt.livecontainer")), None) or next(
+            (e.bundle_id for e in install.installed() if e.build == catalog.LIVECONTAINER
+             or e.original_id.startswith("com.kdt.livecontainer")), None)
+        if lc is None:
+            raise Failure("LiveContainer isn't on this iPhone: install it from the Install tab first.")
+        return lc
+
+    def load_lc_apps(self):
+        """Tools › JIT › In LiveContainer: LiveContainer's apps, read in its
+        own Documents (lcapps.py), kept for `sibootx openjit lc`."""
+        s = self.device_for_tool()
+        lc = self.lc_id(s)
+        self.status("Reading LiveContainer")
+        afc = services.app_container(s, lc, False)
+        try:
+            apps = lcapps.read(afc)
+        finally:
+            afc.close()
+        lcapps.save(lc, apps)
+        with self.lock:
+            self.i["lc_apps"] = apps
+            self.i["jit_txm"] = jit.has_txm(self.facts or {})
+        log("livecontainer: %d app(s) in %s" % (len(apps), lc))
+        return ""
+
+    def enable_jit_lc(self, bundle_id, script=None):
+        """JIT for an app inside LiveContainer, in one tap: LiveContainer
+        started under the debugger with the app as its `selected` one, as its
+        own JIT launch does (lcapps.py), served as StikDebug serves it.
+        `script`: the user's choice (`sibootx openjit lc APP script`), else the
+        one saved for the app (Tools › JIT: "lc:" and its identifier), else
+        LiveContainer's (Universal: its apps ask through its process)."""
+        s = self.jit_device()
+        lc = self.lc_id(s)
+        before = (lcapps.saved() or {"apps": []})["apps"]
+        self.status("Reading LiveContainer")
+        afc = services.app_container(s, lc, False)
+        try:
+            a = lcapps.find(afc, bundle_id, before)
+            if a is not None:
+                lcapps.give_container(afc, a["folder"], a["bundle_id"])
+        finally:
+            afc.close()
+        if a is None:
+            raise Failure("LiveContainer doesn't have %s, or hides or locks it." % bundle_id.strip())
+        chosen = script or state.settings()["jit_scripts"].get(lcapps.PREFIX + a["bundle_id"]) or None
+        script = jit.choose(a["name"], lc, [], self.facts, chosen)
+        record = flow.load_record()
+        return jit.enable(s, lambda: self._dial(record), lc, a["name"], self.status, script,
+                          ["-selected", a["folder"]])
 
     def services_again(self, s):
         """The device's services once the disk image is on. In Mobile Data
@@ -2251,7 +2315,7 @@ class App:
         for name in ("account.plist", "team", "pairing.plist", "installed.json", "catalog.json", "sources.json",
                      "settings.json", "signing-key.der", "signing-key.previous.der", "anisette-server",
                      "anisette-choice", "host-uuid", "device-port", "welcomed", "live.json", "task-running",
-                     "signed.ipa", "host.plist"):
+                     "signed.ipa", "host.plist", lcapps.SAVED):
             try:
                 os.remove(state.path(name))
             except OSError:
@@ -2372,7 +2436,7 @@ class App:
 
     def forget_pairing(self):
         self.drop_session()
-        for f in (flow.record_path(), state.path("device-port")):
+        for f in (flow.record_path(), state.path("device-port"), state.path(lcapps.SAVED)):
             try:
                 os.remove(f)
             except OSError:
@@ -2380,7 +2444,7 @@ class App:
         with self.lock:
             self.i["device"] = {"paired": False, "name": "", "udid": "", "model": "", "ios": "", "devmode": None,
                                 "vpn": None, "via": None, "mobile": None}
-            self.i["targets"] = self.i["apps"] = self.i["jit_apps"] = None
+            self.i["targets"] = self.i["apps"] = self.i["jit_apps"] = self.i["lc_apps"] = None
 
     def developer_mode(self, turn_on):
         s = self.device_for_tool()

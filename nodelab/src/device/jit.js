@@ -315,11 +315,12 @@ class AppService {
     return output;
   }
 
-  /** Launches the app, stopped at its first instruction when `stopped`; its pid. */
-  async launch(bundleId, stopped) {
+  /** Launches the app, stopped at its first instruction when `stopped`, with
+   *  `args` (LiveContainer's `-selected FOLDER`: the app it runs); its pid. */
+  async launch(bundleId, stopped, args = []) {
     const output = await this.invoke('com.apple.coredevice.feature.launchapplication', {
       applicationSpecifier: { bundleIdentifier: { _0: bundleId } },
-      options: { arguments: [], environmentVariables: {}, standardIOUsesPseudoterminals: true,
+      options: { arguments: [...args], environmentVariables: {}, standardIOUsesPseudoterminals: true,
         startStopped: stopped, terminateExisting: true, user: { active: true },
         platformSpecificOptions: plist.dumpsXml({}) },
       standardIOIdentifiers: {} }, 'launch');
@@ -357,10 +358,10 @@ function parseProcesses(output) {
 /** The executable's name, the path's last part. */
 function processName(p) { const s = p.replace(/\/+$/, ''); return s.slice(s.lastIndexOf('/') + 1); }
 
-/** Launches the app on a connection of its own; its pid. */
-async function launch(session, bundleId, stopped) {
+/** Launches the app on a connection of its own, with `args`; its pid. */
+async function launch(session, bundleId, stopped, args = []) {
   const apps = await AppService.open(session);
-  try { return await apps.launch(bundleId, stopped); } finally { apps.close(); }
+  try { return await apps.launch(bundleId, stopped, args); } finally { apps.close(); }
 }
 
 // --- debugserver -----------------------------------------------------------------
@@ -882,9 +883,10 @@ async function serveWindow(own, pid, name, bundleId) {
 }
 
 /** Enables JIT for `bundleId` (`name`: its display name) with `script`
- * (`choose`) and starts it. A served app is served in the background on its
+ * (`choose`) and starts it with `args` (an app inside LiveContainer: LiveContainer
+ * with `-selected` and the app's folder, lcapps.js). A served app is served in the background on its
  * own tunnel (`openOwn()`); the task ends once the app runs. */
-async function enable(session, openOwn, bundleId, name, progress, script) {
+async function enable(session, openOwn, bundleId, name, progress, script, args = []) {
   log('jit: ' + bundleId + ' with ' + script);
   const served = script !== DETACH;
   let own = null, gdb = null, handed = false;
@@ -895,7 +897,7 @@ async function enable(session, openOwn, bundleId, name, progress, script) {
   try {
     progress('Starting ' + name);
     // An app that is only attached and detached starts running: one started stopped stayed frozen after the detach.
-    const pid = await launch(own || session, bundleId, served);
+    const pid = await launch(own || session, bundleId, served, args);
     log('jit: ' + bundleId + ' launched as pid ' + pid);
     progress('Attaching the debugger');
     gdb = await openGdb(own || session);

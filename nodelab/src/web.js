@@ -234,8 +234,10 @@ async function action(app, r, web) {
         return task('entitlements', 'Asking Apple', x => x.addCapabilities(appId, caps));
       }
       case 'jit_apps': return task('jit', 'Reading the apps', x => x.loadJitApps());
+      case 'lc_apps': return task('jit', 'Reading LiveContainer', x => x.loadLcApps());
       case 'jit': {
         const bid = str(r, 'bundle_id'), name = str(r, 'name'), script = str(r, 'script') || null;
+        if (r.lc === true) return task('jit', 'JIT for ' + name, x => x.enableJitLc(bid, script));
         return task('jit', 'JIT for ' + name, x => x.enableJit(bid, name, script));
       }
       case 'switch_files': return { ok: true, files: switchMod.found() };

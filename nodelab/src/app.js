@@ -22,6 +22,7 @@ const enterprise = require('./enterprise');
 const handoff = require('./handoff');
 const held = require('./held');
 const install = require('./install');
+const lcapps = require('./lcapps');
 const loopback = require('./loopback');
 const mobiledata = require('./mobiledata');
 const sources = require('./sources');
@@ -272,7 +273,7 @@ class App {
       enterprise: null, self_update: null,
       run: App.run(catalog.ILOADERX), task: null,
       question: null, next_id: 0, pairing: null, open: null, versions: null, madeira_stable: null,
-      apps: null, certs: null, targets: null, app_ids: null, app_ids_info: null, jit_apps: null, jit_txm: false,
+      apps: null, certs: null, targets: null, app_ids: null, app_ids_info: null, jit_apps: null, jit_txm: false, lc_apps: null,
       catalog: sources.cachedCatalog(), sources: sources.sources(), refreshing: false,
     };
     const record = flow.loadRecord();
@@ -313,7 +314,7 @@ class App {
       choice: { ...choice, version: choice.version ? choice.version.json() : null },
       builds, custom: i.custom, run: i.run, task: i.task, question: i.question, pairing: i.pairing, open: i.open,
       versions, apps: i.apps, certs: i.certs, targets: i.targets, app_ids: i.app_ids, app_ids_info: i.app_ids_info,
-      jit_apps: i.jit_apps, jit_txm: i.jit_txm, sources: i.sources, suggested: sources.suggested(i.sources),
+      jit_apps: i.jit_apps, jit_txm: i.jit_txm, lc_apps: i.lc_apps, sources: i.sources, suggested: sources.suggested(i.sources),
       catalog: i.catalog, refreshing: i.refreshing, updates: sourcesUpdates(i.catalog, entries), tracks: trackOf,
       installed: entries.map(e => e.json()), downloads, settings: state.settings(), options: this.installOptions().json(),
       anisette: anisette.chosen() || '', anisette_servers: anisette.SERVERS, anisette_added: anisette.added(),
@@ -1355,10 +1356,7 @@ class App {
    *  preferences, read through house_arrest). */
   async lcSources() {
     const s = await this.deviceForTool();
-    const ids = (await services.installedApps(s)).map(a => text(a, 'CFBundleIdentifier'));
-    const lc = ids.find(i => i.startsWith('com.kdt.livecontainer')) || (install.installed().find(e => e.build === catalog.LIVECONTAINER
-      || e.original_id.startsWith('com.kdt.livecontainer')) || {}).bundle_id;
-    if (!lc) throw new Failure("LiveContainer isn't on this iPhone: install it from the Install tab first.");
+    const lc = await this.lcId(s);
     const afc = await services.appContainer(s, lc, false);
     let prefs;
     try {
@@ -1856,23 +1854,7 @@ class App {
    *  the app (Tools › JIT), else from StikDebug's lists (BariStore's). */
   async enableJit(bundleId, name, script = null) {
     const chosen = script || state.settings().jit_scripts[bundleId] || null;
-    let s = await this.deviceForTool();
-    if (!(await jit.ddiInstalled(s))) {
-      if (!isFile(path.join(state.path('ddi'), 'BuildManifest.plist'))) {
-        let size = 0;
-        try { size = await jit.ddiDownloadSize(sources.client()); } catch (e) { size = 0; }
-        const mb = size > 0 ? ` (${MB(size)} MB)` : '';
-        if (!(await this.confirm('Download the Developer Disk Image?', `JIT needs it on this iPhone. siboot X downloads it once${mb}.`, 'Download'))) {
-          throw new Cancelled('JIT cancelled.');
-        }
-      }
-      // Downloaded or not, Apple signs it for this iPhone (siboot 2.2.0).
-      await this.mobile.requireInternet('disk image');
-    }
-    if (await jit.ensureDdi(s, sources.client(), t => this.status(t))) {
-      // debugserver appears with the image: RSD is asked again.
-      s = await this.servicesAgain(s);
-    }
+    const s = await this.jitDevice();
     const e = install.installed().find(x => x.bundle_id === bundleId);
     if (e && !e.jit_read && !chosen && isFile(e.ipa)) {
       // Signed before siboot X looked: its code is read once now.
@@ -1893,6 +1875,79 @@ class App {
     // A served app's own tunnel goes through Mobile Data Mode too: on mobile
     // data alone, Airplane Mode is asked for again before it opens.
     return jit.enable(s, () => this.dial(record), bundleId, name, t => this.status(t), chosenScript);
+  }
+
+  /** The iPhone's services for JIT: the developer disk image on it
+   *  (downloaded once, asked first). */
+  async jitDevice() {
+    let s = await this.deviceForTool();
+    if (!(await jit.ddiInstalled(s))) {
+      if (!isFile(path.join(state.path('ddi'), 'BuildManifest.plist'))) {
+        let size = 0;
+        try { size = await jit.ddiDownloadSize(sources.client()); } catch (e) { size = 0; }
+        const mb = size > 0 ? ` (${MB(size)} MB)` : '';
+        if (!(await this.confirm('Download the Developer Disk Image?', `JIT needs it on this iPhone. siboot X downloads it once${mb}.`, 'Download'))) {
+          throw new Cancelled('JIT cancelled.');
+        }
+      }
+      // Downloaded or not, Apple signs it for this iPhone (siboot 2.2.0).
+      await this.mobile.requireInternet('disk image');
+    }
+    if (await jit.ensureDdi(s, sources.client(), t => this.status(t))) {
+      // debugserver appears with the image: RSD is asked again.
+      s = await this.servicesAgain(s);
+    }
+    return s;
+  }
+
+  /** LiveContainer's identifier on the iPhone (the first one: its copies
+   *  share its apps), else the one siboot X installed. */
+  async lcId(s) {
+    const ids = (await services.installedApps(s)).map(a => text(a, 'CFBundleIdentifier'));
+    const lc = ids.find(i => i.startsWith('com.kdt.livecontainer')) || (install.installed().find(e => e.build === catalog.LIVECONTAINER
+      || e.original_id.startsWith('com.kdt.livecontainer')) || {}).bundle_id;
+    if (!lc) throw new Failure("LiveContainer isn't on this iPhone: install it from the Install tab first.");
+    return lc;
+  }
+
+  /** Tools › JIT › In LiveContainer: LiveContainer's apps, read in its own
+   *  Documents (lcapps.js), kept for `openjit lc`. */
+  async loadLcApps() {
+    const s = await this.deviceForTool();
+    const lc = await this.lcId(s);
+    this.status('Reading LiveContainer');
+    const afc = await services.appContainer(s, lc, false);
+    let apps;
+    try { apps = await lcapps.read(afc); } finally { afc.close(); }
+    lcapps.save(lc, apps);
+    this.i.lc_apps = apps;
+    this.i.jit_txm = jit.hasTxm(this.facts || {});
+    log(`livecontainer: ${apps.length} app(s) in ${lc}`);
+    return '';
+  }
+
+  /** JIT for an app inside LiveContainer, in one tap: LiveContainer started
+   *  under the debugger with the app as its `selected` one, as its own JIT
+   *  launch does (lcapps.js), served as StikDebug serves it. `script`: the
+   *  user's choice (`openjit lc APP script`), else the one saved for the app
+   *  (Tools › JIT: "lc:" and its identifier), else LiveContainer's
+   *  (Universal: its apps ask through its process). */
+  async enableJitLc(bundleId, script = null) {
+    const s = await this.jitDevice();
+    const lc = await this.lcId(s);
+    const before = (lcapps.saved() || { apps: [] }).apps;
+    this.status('Reading LiveContainer');
+    const afc = await services.appContainer(s, lc, false);
+    let a;
+    try {
+      a = await lcapps.find(afc, bundleId, before);
+      if (a) await lcapps.giveContainer(afc, a.folder, a.bundle_id);
+    } finally { afc.close(); }
+    if (!a) throw new Failure(`LiveContainer doesn't have ${bundleId.trim()}, or hides or locks it.`);
+    const chosen = script || state.settings().jit_scripts[lcapps.PREFIX + a.bundle_id] || null;
+    const chosenScript = jit.choose(a.name, lc, [], this.facts, chosen);
+    const record = flow.loadRecord();
+    return jit.enable(s, () => this.dial(record), lc, a.name, t => this.status(t), chosenScript, ['-selected', a.folder]);
   }
 
   /** The device's services once the disk image is on. In Mobile Data Mode RSD
@@ -2008,7 +2063,7 @@ class App {
     await this.dropSession();
     for (const name of ['account.plist', 'team', 'pairing.plist', 'installed.json', 'catalog.json', 'sources.json',
       'settings.json', 'signing-key.der', 'signing-key.previous.der', 'anisette-server', 'anisette-choice', 'host-uuid',
-      'device-port', 'welcomed', 'live.json', 'task-running', 'signed.ipa', 'host.plist']) remove(state.path(name));
+      'device-port', 'welcomed', 'live.json', 'task-running', 'signed.ipa', 'host.plist', lcapps.SAVED]) remove(state.path(name));
     remove(flow.recordPath());
     state.removeTree(catalog.downloadsDir());
     enterprise.forget();
@@ -2100,9 +2155,9 @@ class App {
 
   async forgetPairing() {
     await this.dropSession();
-    for (const f of [flow.recordPath(), state.path('device-port')]) remove(f);
+    for (const f of [flow.recordPath(), state.path('device-port'), state.path(lcapps.SAVED)]) remove(f);
     this.i.device = { paired: false, name: '', udid: '', model: '', ios: '', devmode: null, vpn: null, via: null, mobile: null };
-    this.i.targets = this.i.apps = this.i.jit_apps = null;
+    this.i.targets = this.i.apps = this.i.jit_apps = this.i.lc_apps = null;
   }
 
   async developerMode(turnOn) {

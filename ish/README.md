@@ -10,7 +10,8 @@
 > WireGuard's port ([below](#whats-new-in-171)), 1.7.2 no longer searches every port for minutes on mobile data
 > ([below](#whats-new-in-172)), 1.7.3 keeps the ports the iPhone's pairing service was seen on
 > ([below](#whats-new-in-173)), 1.7.4 waits for it in Airplane Mode instead of searching
-> ([below](#whats-new-in-174)), and
+> ([below](#whats-new-in-174)), 1.8.0 opens an app inside LiveContainer with JIT in one tap
+> ([below](#whats-new-in-180)), and
 > keeps the iPhone through an install (a tunnel that goes is opened again and the upload goes on where it
 > stopped), with iLoader X 1.6's JIT ([below](#whats-new-in-140)).
 
@@ -167,6 +168,16 @@ that version, siboot X says so at start, answers DNS meanwhile, and resolves
 its own lookups through the servers the iPhone had
 ([`src/pairing/dnssd.rs`](../rootshell/src/pairing/dnssd.rs)). Set it back
 anyway: Settings › Wi-Fi › ⓘ › Configure DNS › **Automatic**.
+
+## What's new in 1.8.0
+
+**JIT for an app inside LiveContainer**, in one tap, as in siboot X 2.9.0 for a-Shell
+([how it works](../ashell/README.md#whats-new-in-290)). **Tools › JIT › In LiveContainer** reads
+LiveContainer's apps in its own Documents through house_arrest (its hidden and locked apps, and those it
+shares with LiveContainer2 and 3, left out); **Enable JIT** starts LiveContainer under the debugger with
+`-selected` and the app's folder, so the app opens at once, with no LiveContainer screen in between, and
+an app LiveContainer never ran gets its data container first. **`sibootx openjit lc APP [script]`**
+does it from iSH's Run Command (Settings › Shortcuts lists it), with the identifier that list shows.
 
 ## What's new in 1.7.4
 
@@ -444,7 +455,8 @@ Everything [siboot X for a-Shell](../ashell#readme) 2.3.0 took from BariStore 1.
 - **Finding the iPhone's pairing service as BariStore 1.3.3:** after the saved port and 49152,
   mDNSResponder is asked, then every dynamic port is tried (64 at a time, the silent ones again
   slower), with no time limit and its progress shown.
-- **Commands for Shortcuts** (iSH's "Run Command" action): `sibootx refresh`, `sibootx openjit APP`.
+- **Commands for Shortcuts** (iSH's "Run Command" action): `sibootx refresh`, `sibootx openjit APP`,
+  and since 1.8.0 `sibootx openjit lc APP` ([above](#whats-new-in-180)).
 
 ## Running it
 
@@ -499,6 +511,7 @@ command in `/usr/local/bin`.
 | `sibootx` | Opens siboot X. |
 | `sibootx refresh` | Refreshes every app siboot X installed (`sibootx refresh <bundle ID>`: one of them) and answers in one line. With siboot X running, that one refreshes; otherwise it refreshes without the page. For a Shortcut: [below](#refreshing-from-shortcuts). |
 | `sibootx openjit APP` | Opens APP (its bundle ID) with JIT; a script name after it picks the script. |
+| `sibootx openjit lc APP` | Opens an app inside LiveContainer with JIT at once (APP: its identifier, as Tools › JIT › In LiveContainer shows it); a script name after it picks the script. |
 | `sibootx update` | Puts the published build in place of this one (also About › Check for updates). |
 | `sibootx log` | Prints siboot X's log. |
 | `sibootx --version` | Its version. |
@@ -591,6 +604,12 @@ cd root && ../ish/build/ish -r . /bin/sh -c '/bin/siboot-tests --test-threads=1 
 
 ## What's been tested
 
+- **siboot X 1.8.0 for iSH** (13 December 2026): JIT for an app inside LiveContainer, as a-Shell's
+  2.9.0. Against an AFC service in memory: LiveContainer's apps listed (hidden, locked and not apps left
+  out), one found in any case and read anew when its folder moved, a data container made once; the
+  launch request carries `-selected` and the folder; `sibootx openjit lc` parsed with and without a
+  script, wrong ones refused. The page in Chromium at 390 px, no errors. 136 tests natively, 141 with
+  `ish` natively and for i586 musl; the WebAssembly build checks clean. Not yet run on an iPhone.
 - **siboot X 1.7.4 for iSH** (12 December 2026): in Airplane Mode the ports seen before knocked on
   again for up to 20 s, then said, never searched. 136 tests natively and for i586 musl, and with mihomo
   the five of the dial (`--ignored`).

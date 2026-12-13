@@ -514,8 +514,13 @@ async fn action(app: &App, r: &Value) -> Value {
             reply(app.spawn_task("entitlements", "Asking Apple", move |app| async move { app.add_capabilities(&id, caps).await }))
         }
         "jit_apps" => reply(app.spawn_task("jit", "Reading the apps", |app| async move { app.load_jit_apps().await })),
+        "lc_apps" => reply(app.spawn_task("jit", "Reading LiveContainer", |app| async move { app.load_lc_apps().await })),
         "jit" => {
             let (id, name, script) = (s(r, "bundle_id"), s(r, "name"), s(r, "script"));
+            if r.get("lc").and_then(Value::as_bool) == Some(true) {
+                return reply(app.spawn_task("jit", &format!("JIT for {name}"),
+                                            move |app| async move { app.enable_jit_lc(&id, Some(script)).await }));
+            }
             reply(app.spawn_task("jit", &format!("JIT for {name}"),
                                  move |app| async move { app.enable_jit(&id, &name, Some(script)).await }))
         }

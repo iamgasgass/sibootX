@@ -1790,14 +1790,14 @@ const JIT_NAMES = {universal: 'Universal', legacy: 'Legacy', geode: 'Geode', mac
  *  app's JIT requests while it runs (an emulator, LiveContainer's apps). Auto: StikDebug's lists, else what siboot X
  *  found in the app's code, else Universal. Attach only isn't a choice: it's what every app gets on an iPhone without
  *  TXM, and on one with it it gives no JIT memory (a pick of it saved earlier reads as Auto). Kept for the app,
- *  `sibootx openjit` too. */
-function jitScriptPick(a) {
-  let saved = ((S.settings || {}).jit_scripts || {})[a.bundle_id] || '';
+ *  `sibootx openjit` too. An app inside LiveContainer keeps its own, under "lc:" and its identifier. */
+function jitScriptPick(a, key = a.bundle_id) {
+  let saved = ((S.settings || {}).jit_scripts || {})[key] || '';
   if (!JIT_NAMES[saved]) saved = '';
   const opt = (v, label) => h('option', {value: v, selected: saved === v}, label);
   return h('select', {class: 'pick', 'aria-label': 'JIT script for ' + a.name, onchange: e => {
     const m = Object.assign({}, (S.settings || {}).jit_scripts || {});
-    if (e.target.value) m[a.bundle_id] = e.target.value; else delete m[a.bundle_id];
+    if (e.target.value) m[key] = e.target.value; else delete m[key];
     saveSetting({jit_scripts: m});
   }}, opt('', 'Auto (' + (JIT_NAMES[a.jit_auto] || 'Universal') + ')'), opt('universal', 'Universal'),
      opt('legacy', 'Legacy'), opt('geode', 'Geode'), opt('macios', 'maciOS'));
@@ -1814,7 +1814,24 @@ function jitBody() {
             S.jit_txm ? jitScriptPick(a) : h('div', {class: 'meta'}, 'Attached, then let go')),
           secondary('Enable JIT', () => act('jit', {bundle_id: a.bundle_id, name: a.name}), {small: true, icon: 'bolt', disabled: busy()}))))
         : meta('No app here can use JIT. Apps siboot X installs can.'))),
+    lcJitCard(),
   ];
+}
+/** Tools › JIT › In LiveContainer: LiveContainer's apps, read in its own Documents (its hidden and locked ones, and
+ *  those it shares with LiveContainer2 and 3, left out), each opened with JIT at once: LiveContainer started with the
+ *  app as its selected one, no LiveContainer screen in between. `sibootx openjit lc` and the identifier shown. */
+function lcJitCard() {
+  const list = S.lc_apps;
+  return card(sectionTitle('bolt', 'In LiveContainer'),
+    meta('Apps inside LiveContainer, opened with JIT at once. In a shortcut: sibootx openjit lc and the identifier shown here.'),
+    h('div', {class: 'btns'}, secondary(list ? 'Reload' : 'Load LiveContainer’s apps', () => act('lc_apps'), {disabled: busy()})),
+    list && (list.length ? h('div', {class: 'rows'}, list.map(a => h('div', {class: 'row jitrow', 'data-k': 'lc:' + a.bundle_id},
+        h('div', {class: 'grow text'}, h('div', {class: 'strong ellipsis'}, a.name),
+          h('div', {class: 'meta break'}, a.bundle_id),
+          S.jit_txm ? jitScriptPick({bundle_id: a.bundle_id, name: a.name, jit_auto: 'universal'}, 'lc:' + a.bundle_id)
+                    : h('div', {class: 'meta'}, 'Attached, then let go')),
+        secondary('Enable JIT', () => act('jit', {lc: true, bundle_id: a.bundle_id, name: a.name}), {small: true, icon: 'bolt', disabled: busy()}))))
+      : meta('LiveContainer has no app here. Its hidden and locked apps, and those it shares with LiveContainer2 and 3, aren’t listed.')));
 }
 
 function entitlementsBody() {
@@ -2116,7 +2133,8 @@ function settingsBody() {
       h('div', {class: 'rows'},
         cmdRow('sibootx', 'Opens siboot X.'),
         cmdRow('sibootx refresh', 'Refreshes every app, without opening the page.'),
-        cmdRow('sibootx openjit APP', 'Opens an app with JIT (APP: its bundle id, as My Apps shows it).'))),
+        cmdRow('sibootx openjit APP', 'Opens an app with JIT (APP: its bundle id, as My Apps shows it).'),
+        cmdRow('sibootx openjit lc APP', 'Opens an app inside LiveContainer with JIT (APP: its identifier, as Tools › JIT › In LiveContainer shows it).'))),
     card(sectionTitle('power', 'siboot X ' + S.version), taskBox('about'),
       h('div', {class: 'btns'},
         secondary('Check for updates', () => act('update'), {disabled: busy()}),

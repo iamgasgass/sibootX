@@ -24,6 +24,7 @@ mod enterprise;
 mod handoff;
 mod http;
 mod install;
+mod lcapps;
 mod log;
 mod mdns;
 mod net;
@@ -63,6 +64,10 @@ sibootx refresh BUNDLE-ID
 sibootx openjit APP
                  open APP with JIT
                  (its bundle id)
+sibootx openjit lc APP
+                 open APP with JIT
+                 in LiveContainer
+                 (its identifier)
 sibootx update   update siboot X
 sibootx log      print the log
 sibootx --version";
@@ -75,8 +80,10 @@ enum Command {
     /// `sibootx refresh [BUNDLE-ID]`: every app (or that one) refreshed,
     /// through the running siboot X or without the page (siboot 2.1.0).
     Refresh { only: Option<String> },
-    /// `sibootx openjit APP [script]`: an app opened with JIT.
-    OpenJit { app: String, script: Option<String> },
+    /// `sibootx openjit APP [script]`: an app opened with JIT; `lc`: `sibootx
+    /// openjit lc APP [script]`, an app inside LiveContainer (its identifier
+    /// as Tools › JIT › In LiveContainer shows it).
+    OpenJit { app: String, script: Option<String>, lc: bool },
     Version,
     Help,
     /// The install line's step (install.sh): the `sibootx` command.
@@ -94,9 +101,14 @@ fn parse(args: &[String]) -> Result<Command, String> {
         ["log"] => Ok(Command::Log),
         ["refresh"] => Ok(Command::Refresh { only: None }),
         ["refresh", id] => Ok(Command::Refresh { only: Some(id.to_string()) }),
-        ["openjit", app] => Ok(Command::OpenJit { app: app.to_string(), script: None }),
+        ["openjit", "lc", app] => Ok(Command::OpenJit { app: app.to_string(), script: None, lc: true }),
+        ["openjit", "lc", app, script] if device::jit::SCRIPTS.contains(script) =>
+            Ok(Command::OpenJit { app: app.to_string(), script: Some(script.to_string()), lc: true }),
+        ["openjit", "lc", ..] => Err("openjit lc takes the identifier of an app inside LiveContainer, and a \
+                                     script (detach, universal, legacy, geode or macios)".into()),
+        ["openjit", app] => Ok(Command::OpenJit { app: app.to_string(), script: None, lc: false }),
         ["openjit", app, script] if device::jit::SCRIPTS.contains(script) =>
-            Ok(Command::OpenJit { app: app.to_string(), script: Some(script.to_string()) }),
+            Ok(Command::OpenJit { app: app.to_string(), script: Some(script.to_string()), lc: false }),
         ["openjit", ..] => Err("openjit takes an app's bundle id, and a script \
                                (detach, universal, legacy, geode or macios)".into()),
         ["install"] => Ok(Command::Install),
@@ -179,12 +191,16 @@ fn main() -> ExitCode {
                 }
             }
         }),
-        Ok(Command::OpenJit { app: name, script }) => rt::block_on(async move {
-            let (bundle_id, shown) = app::jit_target(&name);
+        Ok(Command::OpenJit { app: name, script, lc }) => rt::block_on(async move {
+            let (bundle_id, shown) = if lc {
+                (name.trim().to_string(), lcapps::name_of(&name))
+            } else {
+                app::jit_target(&name)
+            };
             let failing = format!("Can't open {shown} with JIT");
             if let Some(r) = Running::load() {
                 if answers(&r).await {
-                    let request = json!({"action": "jit", "bundle_id": bundle_id, "name": shown,
+                    let request = json!({"action": "jit", "lc": lc, "bundle_id": bundle_id, "name": shown,
                                          "script": script.clone().unwrap_or_default()});
                     return follow_there(&r, request, &failing).await;
                 }
@@ -196,7 +212,12 @@ fn main() -> ExitCode {
             app.set_headless(); // no page: Mobile Data Mode isn't offered
             let title = format!("JIT for {shown}");
             let (id, shown2) = (bundle_id.clone(), shown.clone());
-            if app.spawn_task("jit", &title, move |a| async move { a.enable_jit(&id, &shown2, script).await }).is_err() {
+            let started = if lc {
+                app.spawn_task("jit", &title, move |a| async move { a.enable_jit_lc(&id, script).await })
+            } else {
+                app.spawn_task("jit", &title, move |a| async move { a.enable_jit(&id, &shown2, script).await })
+            };
+            if started.is_err() {
                 say(&format!("{failing}: siboot X is busy."));
                 return ExitCode::from(1);
             }
@@ -687,10 +708,16 @@ mod tests {
         assert_eq!(parse(&line("refresh")).unwrap(), Command::Refresh { only: None });
         assert_eq!(parse(&line("refresh com.a.b")).unwrap(), Command::Refresh { only: Some("com.a.b".into()) });
         assert!(parse(&line("refresh a b")).is_err());
-        assert_eq!(parse(&line("openjit com.a.b")).unwrap(), Command::OpenJit { app: "com.a.b".into(), script: None });
+        assert_eq!(parse(&line("openjit com.a.b")).unwrap(),
+                   Command::OpenJit { app: "com.a.b".into(), script: None, lc: false });
         assert_eq!(parse(&line("openjit com.a.b geode")).unwrap(),
-                   Command::OpenJit { app: "com.a.b".into(), script: Some("geode".into()) });
-        for bad in ["check", "log now", "pair", "verify x", "openjit", "openjit a nonsense"] {
+                   Command::OpenJit { app: "com.a.b".into(), script: Some("geode".into()), lc: false });
+        assert_eq!(parse(&line("openjit lc com.a.b")).unwrap(),
+                   Command::OpenJit { app: "com.a.b".into(), script: None, lc: true });
+        assert_eq!(parse(&line("openjit lc com.a.b legacy")).unwrap(),
+                   Command::OpenJit { app: "com.a.b".into(), script: Some("legacy".into()), lc: true });
+        for bad in ["check", "log now", "pair", "verify x", "openjit", "openjit a nonsense", "openjit lc",
+                    "openjit lc a nonsense", "openjit lc a universal more"] {
             assert!(parse(&line(bad)).is_err(), "{bad}");
         }
     }

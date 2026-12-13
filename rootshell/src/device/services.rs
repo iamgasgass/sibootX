@@ -131,6 +131,7 @@ pub async fn device_values(session: &Session) -> Result<Dictionary, String> {
 const AFC_MAGIC: &[u8; 8] = b"CFA6LPAA";
 const OP_STATUS: u64 = 0x01;
 const OP_DATA: u64 = 0x02;
+const OP_READ_DIR: u64 = 0x03;
 const OP_REMOVE: u64 = 0x08;
 const OP_MKDIR: u64 = 0x09;
 const OP_FILE_INFO: u64 = 0x0A;
@@ -214,6 +215,13 @@ impl Afc {
 
     pub async fn mkdir(&mut self, path: &str) -> Result<(), String> {
         self.op(OP_MKDIR, &Self::path(path), &[]).await.map(|_| ())
+    }
+
+    /// The names in a folder, without . and ..
+    pub async fn read_dir(&mut self, path: &str) -> Result<Vec<String>, String> {
+        let body = self.op(OP_READ_DIR, &Self::path(path), &[]).await?;
+        Ok(String::from_utf8_lossy(&body).split('\0').filter(|n| !n.is_empty() && *n != "." && *n != "..")
+            .map(str::to_string).collect())
     }
 
     pub async fn remove(&mut self, path: &str) -> Result<(), String> {
@@ -526,24 +534,28 @@ pub async fn app_container(session: &Session, bundle_id: &str, documents_only: b
     Ok(Afc::from_service(s))
 }
 
+/// An AFC service in memory, for the tests here and those of what reads an
+/// app's container (lcapps.rs).
 #[cfg(test)]
-mod tests {
+pub mod fake_afc {
     use super::*;
     use crate::device::tcp::{interop, Stack};
     use std::cell::RefCell;
     use std::collections::HashMap;
     use std::rc::Rc;
 
-    /// An AFC service in memory: open (any mode; 3 empties the file),
-    /// write, file info, close. `writes` counts the writes answered, and
+    /// An AFC service in memory: open (any mode; 3 empties the file, and a
+    /// file read must be there), read, write, file info, folders (made,
+    /// listed), close. `writes` counts the writes answered, and
     /// `most` how many came before their answer went out at most.
     #[derive(Default)]
-    struct Fake {
-        files: HashMap<String, Vec<u8>>,
-        handles: HashMap<u64, String>,
-        writes: usize,
+    pub struct Fake {
+        pub files: HashMap<String, Vec<u8>>,
+        pub dirs: Vec<String>,
+        handles: HashMap<u64, (String, usize)>,
+        pub writes: usize,
         waiting: usize,
-        most: usize,
+        pub most: usize,
     }
 
     fn reply(packet: u64, op: u64, body: &[u8]) -> Vec<u8> {
@@ -559,7 +571,7 @@ mod tests {
         /// Whole requests out of `got`, their answers. Writes are answered
         /// only once the next request is there or nothing else came, so a
         /// client that sends ahead is seen doing it.
-        fn answer(&mut self, got: &mut Vec<u8>) -> Vec<u8> {
+        pub fn answer(&mut self, got: &mut Vec<u8>) -> Vec<u8> {
             let mut out = Vec::new();
             while got.len() >= 40 {
                 let total = u64::from_le_bytes(got[8..16].try_into().unwrap()) as usize;
@@ -577,17 +589,57 @@ mod tests {
                     OP_OPEN => {
                         let mode = u64::from_le_bytes(header[..8].try_into().unwrap());
                         let path = name(&header[8..]);
+                        if mode == READ && !self.files.contains_key(&path) {
+                            out.extend(reply(packet, OP_STATUS, &8u64.to_le_bytes()));
+                            continue;
+                        }
                         let file = self.files.entry(path.clone()).or_default();
                         if mode == WRITE_TRUNCATE {
                             file.clear();
                         }
                         let handle = self.handles.len() as u64 + 1;
-                        self.handles.insert(handle, path);
+                        self.handles.insert(handle, (path, 0));
                         out.extend(reply(packet, OP_OPEN_RESULT, &handle.to_le_bytes()));
+                    }
+                    OP_READ => {
+                        let handle = u64::from_le_bytes(header[..8].try_into().unwrap());
+                        let most = u64::from_le_bytes(header[8..16].try_into().unwrap()) as usize;
+                        let (path, at) = self.handles[&handle].clone();
+                        let file = &self.files[&path];
+                        let end = file.len().min(at + most);
+                        let block = file[at.min(end)..end].to_vec();
+                        self.handles.insert(handle, (path, end));
+                        out.extend(reply(packet, OP_DATA, &block));
+                    }
+                    OP_READ_DIR => {
+                        let dir = name(&header);
+                        let prefix = format!("{dir}/");
+                        let mut names: Vec<String> = self.files.keys().chain(self.dirs.iter())
+                            .filter_map(|p| p.strip_prefix(&prefix)).map(|r| r.split('/').next().unwrap().to_string())
+                            .collect();
+                        names.sort();
+                        names.dedup();
+                        if names.is_empty() && !self.dirs.contains(&dir) {
+                            out.extend(reply(packet, OP_STATUS, &8u64.to_le_bytes()));
+                        } else {
+                            let mut body = b".\0..\0".to_vec();
+                            for n in names {
+                                body.extend_from_slice(n.as_bytes());
+                                body.push(0);
+                            }
+                            out.extend(reply(packet, OP_DATA, &body));
+                        }
+                    }
+                    OP_MKDIR => {
+                        let dir = name(&header);
+                        if !self.dirs.contains(&dir) {
+                            self.dirs.push(dir);
+                        }
+                        out.extend(reply(packet, OP_STATUS, &0u64.to_le_bytes()));
                     }
                     OP_WRITE => {
                         let handle = u64::from_le_bytes(header[..8].try_into().unwrap());
-                        let path = self.handles[&handle].clone();
+                        let path = self.handles[&handle].0.clone();
                         self.files.get_mut(&path).unwrap().extend_from_slice(&data);
                         self.writes += 1;
                         self.waiting += 1;
@@ -609,11 +661,20 @@ mod tests {
         }
     }
 
-    async fn afc(fake: Rc<RefCell<Fake>>) -> Afc {
+    pub async fn afc(fake: Rc<RefCell<Fake>>) -> Afc {
         let (stack, link_rx) = Stack::start("fd00::2".parse().unwrap(), "fd00::1".parse().unwrap(), 16000);
         interop::serve(stack.clone(), link_rx, 5100, move |got| fake.borrow_mut().answer(got));
         Afc { s: ServiceConn { conn: stack.connect(5100).await.expect("connect") }, packet: 0 }
     }
+
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::fake_afc::{afc, Fake};
+    use std::cell::RefCell;
+    use std::rc::Rc;
 
     /// A file goes over whole, with writes sent ahead of their answers, and
     /// the progress counts only what the device answered.

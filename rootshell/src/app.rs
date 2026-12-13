@@ -18,7 +18,7 @@ use crate::device::{jit, services, session::{self, OpenError, Session}};
 use crate::handoff::{self, SignIn};
 use crate::install::{self, Installed};
 use crate::pairing::{flow, record::PairingRecord};
-use crate::{logf, rt, sources, state};
+use crate::{lcapps, logf, rt, sources, state};
 
 mod mobile;
 use mobile::Need;
@@ -247,6 +247,8 @@ struct Inner {
     /// A free team's App IDs: {free, left, max}.
     app_ids_info: Option<Json>,
     jit_apps: Option<Vec<Json>>,
+    /// Tools › JIT › In LiveContainer: LiveContainer's apps, once read.
+    lc_apps: Option<Vec<lcapps::LcApp>>,
     /// Whether the connected iPhone has TXM (JIT memory made by the debugger).
     jit_txm: bool,
     catalog: Vec<sources::App>,
@@ -393,6 +395,7 @@ impl App {
             "app_ids": i.app_ids,
             "app_ids_info": i.app_ids_info,
             "jit_apps": i.jit_apps,
+            "lc_apps": i.lc_apps,
             "jit_txm": i.jit_txm,
             "sources": i.sources,
             "suggested": sources::suggested(&i.sources),
@@ -1879,27 +1882,7 @@ impl App {
     pub async fn enable_jit(&self, bundle_id: &str, name: &str, script: Option<String>) -> Result<String, String> {
         let chosen = script.filter(|s| !s.is_empty())
             .or_else(|| state::settings()["jit_scripts"][bundle_id].as_str().map(str::to_string));
-        let s = self.device_for_tool().await?;
-        if !jit::ddi_installed(&s).await.unwrap_or(false) && !state::path("ddi").join("BuildManifest.plist").is_file() {
-            let size = jit::ddi_download_size().await.unwrap_or(0);
-            let mb = if size > 0 { format!(" ({} MB)", size / 1_000_000) } else { String::new() };
-            if !self.confirm("Download the Developer Disk Image?", &format!("JIT needs it on this iPhone. siboot X \
-                downloads it once{mb}."), "Download").await {
-                return Err("JIT cancelled.".into());
-            }
-        }
-        if !jit::ddi_installed(&s).await.unwrap_or(false) {
-            // Downloaded or not, Apple signs it for this iPhone (siboot 2.2.0).
-            self.require_internet(Need::DiskImage).await?;
-        }
-        let app = self.clone();
-        let progress = move |t: String| app.status(t);
-        let s = if jit::ensure_ddi(&s, &progress).await? {
-            // debugserver appears with the image: RSD is asked again.
-            self.services_again(s).await?
-        } else {
-            s
-        };
+        let s = self.jit_device().await?;
         let entry = install::installed().into_iter().find(|e| e.bundle_id == bundle_id);
         if let Some(e) = entry.filter(|e| !e.jit_read && chosen.is_none() && std::path::Path::new(&e.ipa).is_file()) {
             // Signed before siboot X looked (1.1.2 and older): its code is read once now.
@@ -1921,9 +1904,15 @@ impl App {
         let facts = facts_of(&s);
         let script = jit::choose(name, bundle_id, &jit_requests_of(bundle_id), Some((&facts.0, &facts.1)),
                                  chosen.as_deref());
-        // A served app gets a tunnel of its own, as StikDebug's debug sessions have.
-        // On mobile data alone it goes through Mobile Data Mode too: Airplane
-        // Mode is asked for again before it opens.
+        self.start_jit(&s, bundle_id, name, script, &[]).await
+    }
+
+    /// The app started under the debugger with `script` and `arguments`. A
+    /// served app gets a tunnel of its own, as StikDebug's debug sessions
+    /// have. On mobile data alone it goes through Mobile Data Mode too:
+    /// Airplane Mode is asked for again before it opens.
+    async fn start_jit(&self, s: &Session, bundle_id: &str, name: &str, script: &'static str, arguments: &[String])
+                       -> Result<String, String> {
         let own = if script != jit::DETACH {
             self.status(format!("Connecting for {name}"));
             let record = flow::load_record().ok_or(NO_DEVICE)?;
@@ -1931,7 +1920,86 @@ impl App {
         } else {
             None
         };
-        jit::enable(&s, own, bundle_id, name, script, &progress).await
+        let app = self.clone();
+        let progress = move |t: String| app.status(t);
+        jit::enable(s, own, bundle_id, name, script, arguments, &progress).await
+    }
+
+    /// The iPhone's services for JIT: the developer disk image on it
+    /// (downloaded once, asked first).
+    async fn jit_device(&self) -> Result<Arc<Session>, String> {
+        let s = self.device_for_tool().await?;
+        if !jit::ddi_installed(&s).await.unwrap_or(false) && !state::path("ddi").join("BuildManifest.plist").is_file() {
+            let size = jit::ddi_download_size().await.unwrap_or(0);
+            let mb = if size > 0 { format!(" ({} MB)", size / 1_000_000) } else { String::new() };
+            if !self.confirm("Download the Developer Disk Image?", &format!("JIT needs it on this iPhone. siboot X \
+                downloads it once{mb}."), "Download").await {
+                return Err("JIT cancelled.".into());
+            }
+        }
+        if !jit::ddi_installed(&s).await.unwrap_or(false) {
+            // Downloaded or not, Apple signs it for this iPhone (siboot 2.2.0).
+            self.require_internet(Need::DiskImage).await?;
+        }
+        let app = self.clone();
+        let progress = move |t: String| app.status(t);
+        if jit::ensure_ddi(&s, &progress).await? {
+            // debugserver appears with the image: RSD is asked again.
+            return self.services_again(s).await;
+        }
+        Ok(s)
+    }
+
+    /// LiveContainer's identifier on the iPhone (the first one: its copies
+    /// share its apps), else the one siboot X installed.
+    async fn lc_id(&self, s: &Session) -> Result<String, String> {
+        let ids: Vec<String> = services::installed_apps(s).await?.iter().map(|a| text(a, "CFBundleIdentifier")).collect();
+        ids.iter().find(|i| i.starts_with("com.kdt.livecontainer")).cloned().or_else(|| {
+            install::installed().into_iter().find(|e| e.build == Build::LiveContainer.key()
+                || e.original_id.starts_with("com.kdt.livecontainer")).map(|e| e.bundle_id)
+        }).ok_or_else(|| "LiveContainer isn't on this iPhone: install it from the Install tab first.".into())
+    }
+
+    /// Tools › JIT › In LiveContainer: LiveContainer's apps, read in its own
+    /// Documents (lcapps.rs), kept for `sibootx openjit lc`.
+    pub async fn load_lc_apps(&self) -> Result<String, String> {
+        let s = self.device_for_tool().await?;
+        let lc = self.lc_id(&s).await?;
+        self.status("Reading LiveContainer");
+        let mut afc = services::app_container(&s, &lc, false).await?;
+        let apps = lcapps::read(&mut afc).await;
+        lcapps::save(&lc, &apps);
+        logf!("livecontainer: {} app(s) in {lc}", apps.len());
+        let facts = facts_of(&s);
+        let mut i = lock(&self.inner);
+        i.lc_apps = Some(apps);
+        i.jit_txm = jit::has_txm(&facts.0, &facts.1);
+        Ok(String::new())
+    }
+
+    /// JIT for an app inside LiveContainer, in one tap: LiveContainer
+    /// started under the debugger with the app as its `selected` one, as its
+    /// own JIT launch does (lcapps.rs), served as StikDebug serves it.
+    /// `script`: the user's choice (`sibootx openjit lc APP script`), else
+    /// the one saved for the app (Tools › JIT: "lc:" and its identifier),
+    /// else LiveContainer's (Universal: its apps ask through its process).
+    pub async fn enable_jit_lc(&self, bundle_id: &str, script: Option<String>) -> Result<String, String> {
+        let s = self.jit_device().await?;
+        let lc = self.lc_id(&s).await?;
+        let before = lcapps::saved().map(|(_, apps)| apps).unwrap_or_default();
+        self.status("Reading LiveContainer");
+        let mut afc = services::app_container(&s, &lc, false).await?;
+        let a = lcapps::find(&mut afc, bundle_id, &before).await.ok_or_else(|| {
+            format!("LiveContainer doesn't have {}, or hides or locks it.", bundle_id.trim())
+        })?;
+        lcapps::give_container(&mut afc, &a.folder, &a.bundle_id).await?;
+        drop(afc);
+        let chosen = script.filter(|s| !s.is_empty()).or_else(|| {
+            state::settings()["jit_scripts"][format!("{}{}", lcapps::PREFIX, a.bundle_id)].as_str().map(str::to_string)
+        });
+        let facts = facts_of(&s);
+        let script = jit::choose(&a.name, &lc, &[], Some((&facts.0, &facts.1)), chosen.as_deref());
+        self.start_jit(&s, &lc, &a.name, script, &["-selected".to_string(), a.folder.clone()]).await
     }
 
     /// The device's services once the disk image is on. In Mobile Data Mode
@@ -2053,11 +2121,13 @@ impl App {
         let _ = std::fs::remove_file(flow::record_path());
         let _ = std::fs::remove_file(state::path("device-port"));
         let _ = std::fs::remove_file(state::path(crate::device::session::PORTS_FILE));
+        let _ = std::fs::remove_file(state::path(lcapps::SAVED));
         let mut i = lock(&self.inner);
         i.device = DeviceInfo::default();
         i.targets = None;
         i.apps = None;
         i.jit_apps = None;
+        i.lc_apps = None;
     }
 
     // --- Install options and an app's own (BariStore's) ---
@@ -2323,10 +2393,10 @@ impl App {
 
 /// What Reset (and a switch) forgets, besides the pairing, the downloads
 /// and the anisette identities.
-const RESET: [&str; 19] = ["account.plist", "team", "installed.json", "catalog.json", "sources.json", "settings.json",
+const RESET: [&str; 20] = ["account.plist", "team", "installed.json", "catalog.json", "sources.json", "settings.json",
                            "signing-key.der", "signing-key.previous.der", "anisette-server", "anisette-choice",
                            "host-uuid", "device-port", "device-ports", "welcomed", "task-running", "signed.ipa", "host.plist",
-                           "pairing.plist", "enterprise.json"];
+                           "pairing.plist", "enterprise.json", lcapps::SAVED];
 
 /// The anisette identities, the user's icons and the enterprise
 /// certificate: gone with a reset or a switch.
@@ -2825,11 +2895,7 @@ impl App {
     /// container).
     async fn lc_sources(&self) -> Result<Vec<String>, String> {
         let s = self.device_for_tool().await?;
-        let ids: Vec<String> = services::installed_apps(&s).await?.iter().map(|a| text(a, "CFBundleIdentifier")).collect();
-        let lc = ids.iter().find(|i| i.starts_with("com.kdt.livecontainer")).cloned().or_else(|| {
-            install::installed().into_iter().find(|e| e.build == Build::LiveContainer.key()
-                || e.original_id.starts_with("com.kdt.livecontainer")).map(|e| e.bundle_id)
-        }).ok_or("LiveContainer isn't on this iPhone: install it from the Install tab first.")?;
+        let lc = self.lc_id(&s).await?;
         let mut afc = services::app_container(&s, &lc, false).await?;
         let prefs = afc.read_file(&format!("/Library/Preferences/{lc}.plist"), 4 << 20).await.unwrap_or_default();
         if prefs.is_empty() {

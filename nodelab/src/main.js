@@ -6,6 +6,7 @@ require('./compat');   // first: what Node.js Lab's vm2 sandbox lacks
 //     node sibootx.js                 open siboot X
 //     node sibootx.js refresh [ID]    refresh the apps siboot X installed (or one)
 //     node sibootx.js openjit APP     open APP with JIT
+//     node sibootx.js openjit lc APP  open an app inside LiveContainer with JIT
 //     node sibootx.js update          update siboot X
 //     node sibootx.js log             print the log
 //     node sibootx.js --version
@@ -45,6 +46,10 @@ node sibootx.js refresh BUNDLE-ID
 node sibootx.js openjit APP [script]
                          open APP with JIT
                          (its bundle id)
+node sibootx.js openjit lc APP [script]
+                         open APP with JIT
+                         in LiveContainer
+                         (its identifier)
 node sibootx.js update   update siboot X
 node sibootx.js log      print the log
 node sibootx.js --version`;
@@ -124,9 +129,10 @@ async function main(argv = [], { restarted = false, kept = {} } = {}) {
   fs.mkdirSync(state.home(), { recursive: true });
   const command = argv.length ? argv[0] : null;
   if (command === '--version' || command === '-V') { say('siboot X ' + VERSION); return 0; }
-  const known = { null: 1, update: 1, log: 1, refresh: 2, openjit: 3 };
+  const lc = command === 'openjit' && argv[1] === 'lc';
+  const known = { null: 1, update: 1, log: 1, refresh: 2, openjit: lc ? 4 : 3 };
   if (['-h', '--help', 'help'].includes(command) || !(String(command) in known) || argv.length > known[String(command)]
-      || (command === 'openjit' && argv.length < 2)) {
+      || (command === 'openjit' && argv.length < (lc ? 3 : 2))) {
     say(USAGE);
     return ['-h', '--help', 'help'].includes(command) ? 0 : 2;
   }
@@ -140,6 +146,7 @@ async function main(argv = [], { restarted = false, kept = {} } = {}) {
     const only = argv.length > 1 ? argv[1] : null;
     return there ? refreshThere(there, only) : refresh(only);
   }
+  if (lc) return openJitLc(argv[2], argv.length > 3 ? argv[3] : null, there);
   if (command === 'openjit') return openJit(argv[1], argv.length > 2 ? argv[2] : null, there);
   if (command === 'update') {
     if (there) {
@@ -256,6 +263,32 @@ async function openJit(name, script, there) {
     const app = new appMod.App();
     app.headless = true;            // no page: Mobile Data Mode isn't offered
     if (!app.spawnTask('jit', 'JIT for ' + shown, a => a.enableJit(bundleId, shown, script))) { say(`${failing}: siboot X is busy.`); return 1; }
+    const code = await followHere(app, failing);
+    await Promise.allSettled(jit.servingNow());
+    await app.dropSession();
+    return code;
+  } finally {
+    loopback(false);
+    held.stop();
+  }
+}
+
+/** `openjit lc APP [script]`: an app inside LiveContainer, by its identifier (Tools › JIT › In LiveContainer),
+ *  opened with JIT at once: no page, no LiveContainer screen. */
+async function openJitLc(name, script, there) {
+  const appMod = require('./app');
+  const jit = require('./device/jit');
+  const lcapps = require('./lcapps');
+  if (script !== null && !jit.SCRIPTS.includes(script)) { say(USAGE); return 2; }
+  const bundleId = name.trim(), shown = lcapps.nameOf(name);
+  const failing = `Can't open ${shown} with JIT`;
+  if (there) return followThere(there, { action: 'jit', lc: true, bundle_id: bundleId, name: shown, script: script || '' }, failing);
+  held.start();
+  loopback(true);
+  try {
+    const app = new appMod.App();
+    app.headless = true;            // no page: Mobile Data Mode isn't offered
+    if (!app.spawnTask('jit', 'JIT for ' + shown, a => a.enableJitLc(bundleId, script))) { say(`${failing}: siboot X is busy.`); return 1; }
     const code = await followHere(app, failing);
     await Promise.allSettled(jit.servingNow());
     await app.dropSession();

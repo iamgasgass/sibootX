@@ -234,7 +234,7 @@ fn sources_here(listed: &[Json]) -> Vec<u8> {
 /// before is gone (the pairing, the Apple ID, the icons, the enterprise
 /// certificate); the downloads stay.
 pub fn forget_current() {
-    for name in EXACT.iter().chain(&["signing-key.previous.der", "anisette-choice", "host.plist"]) {
+    for name in EXACT.iter().chain(&["signing-key.previous.der", "anisette-choice", "host.plist", crate::lcapps::SAVED]) {
         let _ = std::fs::remove_file(kept_as(name));
     }
     for e in std::fs::read_dir(state::home()).into_iter().flatten().flatten() {

@@ -464,6 +464,12 @@ class Afc:
             raise services.ServiceError("AFC error 8")
         return self.files[path]
 
+    def read_dir(self, path):
+        names = {p[len(path) + 1:].split("/")[0] for p in self.files if p.startswith(path + "/")}
+        if not names:
+            raise services.ServiceError("AFC error 8")
+        return sorted(names) + [".", ".."]
+
     def close(self):
         pass
 
@@ -1645,10 +1651,13 @@ class Commands(unittest.TestCase):
     def test_usage_fits_the_terminal_and_names_the_commands(self):
         from sibootx import main
         self.assertTrue(all(len(l) <= main.COLUMNS for l in main.USAGE.splitlines()), main.USAGE)
-        for cmd in ("sibootx refresh", "sibootx openjit APP"):
+        for cmd in ("sibootx refresh", "sibootx openjit APP", "sibootx openjit lc APP"):
             self.assertIn(cmd, main.USAGE)
         self.assertEqual(self.run_main(["openjit"])[0], 2)
         self.assertEqual(self.run_main(["openjit", "a.b", "nonsense"])[0], 2)
+        self.assertEqual(self.run_main(["openjit", "lc"])[0], 2)
+        self.assertEqual(self.run_main(["openjit", "lc", "a.b", "nonsense"])[0], 2)
+        self.assertEqual(self.run_main(["openjit", "lc", "a.b", "universal", "more"])[0], 2)
 
     def test_refresh_without_the_page_says_why_in_one_line(self):
         code, out = self.run_main(["refresh"])
@@ -1667,6 +1676,165 @@ class Commands(unittest.TestCase):
         self.assertTrue([l for l in out.splitlines() if l.strip()][-1].startswith("Can't open Emu with JIT: "), out)
         install.save([])
 
+    def test_openjit_lc_names_the_app_as_liveContainer_was_read(self):
+        from sibootx import lcapps
+        lcapps.save("com.kdt.livecontainer", [{"folder": "Emu.app", "bundle_id": "com.example.emu", "name": "Emu",
+                                               "version": "1.0", "jit": True}])
+        try:
+            self.assertEqual(lcapps.name_of("COM.EXAMPLE.EMU"), "Emu")
+            self.assertEqual(lcapps.name_of("com.other.app "), "com.other.app")
+            code, out = self.run_main(["openjit", "lc", "com.example.emu"])
+            self.assertEqual(code, 1)
+            self.assertTrue([l for l in out.splitlines() if l.strip()][-1].startswith("Can't open Emu with JIT: "),
+                            out)
+        finally:
+            os.remove(state.path(lcapps.SAVED))
+
+
+
+def lc_app(info, lc=None):
+    files = {"Info.plist": plistlib.dumps(info)}
+    if lc is not None:
+        files["LCAppInfo.plist"] = plistlib.dumps(lc, fmt=plistlib.FMT_BINARY)
+    return files
+
+
+def lc_container(apps):
+    """LiveContainer's container: its apps' folders under Documents/Applications."""
+    files = {}
+    for folder, parts in apps.items():
+        for name, data in parts.items():
+            files["/Documents/Applications/%s/%s" % (folder, name)] = data
+    return files
+
+
+class InLiveContainer(unittest.TestCase):
+    """Tools › JIT › In LiveContainer and `sibootx openjit lc`: LiveContainer's apps as it lists them, and JIT as
+    its own JIT launch gives it (LiveContainer with `-selected` and the app's folder)."""
+
+    def files(self):
+        return lc_container({
+            "Emu.app": lc_app({"CFBundleIdentifier": "com.example.emu", "CFBundleDisplayName": "Emu",
+                               "CFBundleShortVersionString": "2.1"}, {"isJITNeeded": True}),
+            "Renamed.app": lc_app({"CFBundleIdentifier": "com.example.game.lc1234", "CFBundleName": "Game",
+                                   "CFBundleVersion": "7"},
+                                  {"doUseLCBundleId": True, "LCOrignalBundleIdentifier": "com.example.game",
+                                   "LCDataUUID": "AAAA"}),
+            "Hidden.app": lc_app({"CFBundleIdentifier": "com.example.hidden"}, {"isHidden": True}),
+            "Locked.app": lc_app({"CFBundleIdentifier": "com.example.locked"}, {"isLocked": True}),
+            "NoId.app": lc_app({"CFBundleName": "No id"}),
+            "Broken.app": {"Info.plist": b"not a plist"},
+            "notes.txt": {"x": b""},
+        })
+
+    def test_the_apps_as_liveContainer_lists_them(self):
+        from sibootx import lcapps
+        apps = lcapps.read(Afc(self.files()))
+        self.assertEqual([(a["name"], a["bundle_id"], a["folder"], a["version"], a["jit"]) for a in apps],
+                         [("Emu", "com.example.emu", "Emu.app", "2.1", True),
+                          ("Game", "com.example.game", "Renamed.app", "7", False)])
+        self.assertEqual(lcapps.read(Afc({})), [], "no Applications folder: no apps")
+
+    def test_found_by_its_identifier_in_any_case_hidden_and_locked_left_out(self):
+        from sibootx import lcapps
+        afc = Afc(self.files())
+        self.assertEqual(lcapps.find(afc, " COM.EXAMPLE.GAME ")["folder"], "Renamed.app")
+        moved = [{"folder": "Old.app", "bundle_id": "com.example.emu", "name": "Emu"}]
+        self.assertEqual(lcapps.find(afc, "com.example.emu", moved)["folder"], "Emu.app", "a folder gone: read anew")
+        hinted = [{"folder": "Emu.app", "bundle_id": "com.example.emu", "name": "Emu"}]
+        self.assertEqual(lcapps.find(afc, "com.example.emu", hinted)["name"], "Emu")
+        for gone in ("com.example.hidden", "com.example.locked", "com.example.none"):
+            self.assertIsNone(lcapps.find(afc, gone), gone)
+
+    def test_an_app_never_run_gets_its_data_container(self):
+        from sibootx import lcapps
+        files = self.files()
+        afc = Afc(files)
+        self.assertTrue(lcapps.give_container(afc, "Emu.app", "com.example.emu"))
+        lc = plistlib.loads(files["/Documents/Applications/Emu.app/LCAppInfo.plist"])
+        name = lc["LCDataUUID"]
+        self.assertEqual(lc["LCContainers"], [{"folderName": name, "name": name}])
+        self.assertTrue(lc["isJITNeeded"], "the rest kept")
+        info = plistlib.loads(files["/Documents/Data/Application/%s/LCContainerInfo.plist" % name])
+        self.assertEqual((info["appIdentifier"], info["name"]), ("com.example.emu", name))
+        self.assertTrue(0 <= info["keychainGroupId"] < lcapps.KEYCHAIN_GROUPS)
+        self.assertFalse(lcapps.give_container(afc, "Emu.app", "com.example.emu"), "once")
+        self.assertFalse(lcapps.give_container(afc, "Renamed.app", "com.example.game"), "it has one")
+        files["/Documents/Applications/Two.app/LCAppInfo.plist"] = plistlib.dumps(
+            {"LCContainers": [{"folderName": "BBBB", "name": "Work"}, {"folderName": "CCCC", "name": "Home"}]})
+        self.assertTrue(lcapps.give_container(afc, "Two.app", "com.example.two"))
+        two = plistlib.loads(files["/Documents/Applications/Two.app/LCAppInfo.plist"])
+        self.assertEqual((two["LCDataUUID"], len(two["LCContainers"])), ("BBBB", 2), "its first as the default")
+
+    def test_kept_between_runs(self):
+        from sibootx import lcapps
+        self.assertIsNone(lcapps.saved())
+        lcapps.save("com.kdt.livecontainer", [{"folder": "Emu.app", "bundle_id": "com.example.emu", "name": "Emu"},
+                                              {"folder": 3, "bundle_id": "x"}])
+        try:
+            d = lcapps.saved()
+            self.assertEqual((d["lc"], [a["bundle_id"] for a in d["apps"]]), ("com.kdt.livecontainer",
+                                                                              ["com.example.emu"]))
+        finally:
+            os.remove(state.path(lcapps.SAVED))
+
+    def test_jit_starts_liveContainer_with_the_app_selected(self):
+        from sibootx import lcapps
+        files = self.files()
+        calls = {}
+        a = app_mod.App()
+        a.facts = {"ProductVersion": "26.0"}
+        with mock.patch.object(app_mod.App, "jit_device", lambda self: "session"), \
+                mock.patch.object(app_mod.App, "lc_id", lambda self, s: "com.kdt.livecontainer"), \
+                mock.patch.object(services, "app_container", lambda s, bid, docs: calls.setdefault(
+                    "vended", (bid, docs)) and Afc(files)), \
+                mock.patch.object(app_mod.flow, "load_record", lambda: None), \
+                mock.patch.object(jit, "has_txm", lambda facts: True), \
+                mock.patch.object(jit, "enable", lambda s, own, bid, name, progress, script, arguments=():
+                                  calls.update(enable=(s, bid, name, script, list(arguments))) or "started"):
+            self.assertEqual(a.enable_jit_lc("COM.EXAMPLE.EMU"), "started")
+            self.assertEqual(calls["vended"], ("com.kdt.livecontainer", False))
+            self.assertEqual(calls["enable"], ("session", "com.kdt.livecontainer", "Emu", jit.UNIVERSAL_JS,
+                                               ["-selected", "Emu.app"]))
+            self.assertIn("LCDataUUID", plistlib.loads(files["/Documents/Applications/Emu.app/LCAppInfo.plist"]))
+            state.save_settings({"jit_scripts": {"lc:com.example.game": "legacy"}})
+            try:
+                a.enable_jit_lc("com.example.game")
+                self.assertEqual(calls["enable"][2:], ("Game", jit.LEGACY_JS, ["-selected", "Renamed.app"]))
+                a.enable_jit_lc("com.example.game", "geode")
+                self.assertEqual(calls["enable"][3], jit.GEODE_JS, "the command's choice first")
+            finally:
+                state.save_settings({"jit_scripts": {}})
+            with self.assertRaises(app_mod.Failure) as e:
+                a.enable_jit_lc("com.example.hidden")
+            self.assertIn("hides or locks", str(e.exception))
+
+    def test_the_page_asks_for_either(self):
+        siboot = app_mod.App()
+        asked = []
+        with mock.patch.object(app_mod.App, "enable_jit_lc", lambda self, bid, script: asked.append(
+                ("lc", bid, script)) or "lc started"), \
+                mock.patch.object(app_mod.App, "enable_jit", lambda self, bid, name, script: asked.append(
+                    ("app", bid, script)) or "app started"), \
+                mock.patch.object(app_mod.App, "load_lc_apps", lambda self: asked.append(("read",)) or ""):
+            for r in ({"action": "jit", "lc": True, "bundle_id": "com.example.emu", "name": "Emu"},
+                      {"action": "jit", "bundle_id": "com.example.app", "name": "App", "script": "legacy"},
+                      {"action": "lc_apps"}):
+                self.assertEqual(web.action(siboot, r, None), {"ok": True})
+                deadline = time.monotonic() + 5
+                while siboot.busy() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+        self.assertEqual(asked, [("lc", "com.example.emu", None), ("app", "com.example.app", "legacy"), ("read",)])
+        self.assertIsNone(siboot.snapshot()["lc_apps"])
+
+    def test_the_launch_carries_the_arguments(self):
+        sent = {}
+        apps = jit.AppService.__new__(jit.AppService)
+        apps.invoke = lambda feature, body, what: sent.update(body=body) or {"processToken": {"processIdentifier": 7}}
+        self.assertEqual(apps.launch("com.kdt.livecontainer", True, ["-selected", "Emu.app"]), 7)
+        self.assertEqual(sent["body"]["options"]["arguments"], ["-selected", "Emu.app"])
+        apps.launch("com.example.app", False)
+        self.assertEqual(sent["body"]["options"]["arguments"], [])
 
 
 class InstallOptionsOnThePage(unittest.TestCase):

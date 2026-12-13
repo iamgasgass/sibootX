@@ -1,12 +1,14 @@
 # siboot X for Node.js Lab
 
-siboot X 2.8.0 (`2.8.0-nodelab.1`) for [Node.js Lab](https://apps.apple.com/app/id1550710789),
+siboot X 2.9.0 (`2.9.0-nodelab.1`) for [Node.js Lab](https://apps.apple.com/app/id1550710789),
 free on the App Store: siboot X for a-Shell ([`../ashell`](../ashell#readme)) written again in
 JavaScript for Node.js Lab's Node 18, module for module, with the same page (iLoader X's tabs) in
 Node.js Lab's browser. Nothing from npm: one file, `sibootx.js`, and Node's own modules.
 
 It does what the a-Shell build does, with the same words on its page: pairing, iLoader X, SideStore,
-LiveContainer + SideStore, Madeira, AltStore or any IPA, My Apps and its refresh, App IDs, JIT,
+LiveContainer + SideStore, Madeira, AltStore or any IPA, My Apps and its refresh, App IDs, JIT (an app
+inside LiveContainer too, in one tap: Tools › JIT › In LiveContainer, or `node sibootx.js openjit lc APP`;
+[how](../ashell/README.md#whats-new-in-290)),
 certificates (SideStore's, imported, enterprise), sources, install options, anisette servers,
 switching from BariStore, storage, Reset, the report for GitHub, siboot 2.2.0's Mobile Data Mode
 (beta: on mobile data alone, the tunnel opened in Airplane Mode and kept; [how](../ashell/README.md#mobile-data-mode-beta)),
@@ -104,6 +106,7 @@ the same from Node.js Lab's terminal.
 | `node sibootx.js` | Opens siboot X (what `app.js` runs). With siboot X running, prints its page's address. |
 | `node sibootx.js refresh` | Refreshes every app siboot X installed (`refresh <bundle ID>`: one of them), in the running siboot X if there is one. |
 | `node sibootx.js openjit APP` | Enables JIT for an app (its name or bundle id) and opens it. |
+| `node sibootx.js openjit lc APP` | Opens an app inside LiveContainer with JIT at once (APP: its identifier, as Tools › JIT › In LiveContainer shows it). |
 | `node sibootx.js update` | Puts the published build in place of this one. |
 | `node sibootx.js log` | Prints siboot X's log, to share when something goes wrong. |
 | `node sibootx.js --version` | Its version. |

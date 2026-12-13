@@ -220,7 +220,7 @@ def forget_current():
     """siboot X's own files the switch replaces (the reset list): whatever was
     set up here before is gone, the downloads stay."""
     from . import enterprise, icons
-    for name in EXACT + ("signing-key.previous.der", "anisette-choice", "host.plist"):
+    for name in EXACT + ("signing-key.previous.der", "anisette-choice", "host.plist", "lc-apps.json"):
         try:
             os.remove(state.path(name))
         except OSError:

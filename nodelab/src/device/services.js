@@ -111,7 +111,7 @@ async function deviceValues(session) {
 // --- AFC --------------------------------------------------------------------
 
 const AFC_MAGIC = Buffer.from('CFA6LPAA');
-const OP_STATUS = 0x01, OP_DATA = 0x02, OP_REMOVE = 0x08, OP_MKDIR = 0x09;
+const OP_STATUS = 0x01, OP_DATA = 0x02, OP_READ_DIR = 0x03, OP_REMOVE = 0x08, OP_MKDIR = 0x09;
 const OP_OPEN = 0x0D, OP_OPEN_RESULT = 0x0E, OP_READ = 0x0F, OP_WRITE = 0x10, OP_CLOSE = 0x14;
 const READ = 1, WRITE_TRUNCATE = 3;
 const CHUNK = 1 << 20;
@@ -149,6 +149,12 @@ class Afc {
   }
 
   mkdir(path) { return this.op(OP_MKDIR, cpath(path)); }
+
+  /** The names in a folder, without . and .. */
+  async readDir(path) {
+    const body = await this.op(OP_READ_DIR, cpath(path));
+    return body.toString('utf8').split('\0').filter(n => n && n !== '.' && n !== '..');
+  }
   remove(path) { return this.op(OP_REMOVE, cpath(path)); }
 
   async fopen(path, mode) {

@@ -140,7 +140,7 @@ function sourcesHere(listed) {
 function forgetCurrent() {
   const enterprise = require('./enterprise');
   const icons = require('./icons');
-  for (const name of EXACT.concat(['signing-key.previous.der', 'anisette-choice', 'host.plist'])) {
+  for (const name of EXACT.concat(['signing-key.previous.der', 'anisette-choice', 'host.plist', 'lc-apps.json'])) {
     try { fs.unlinkSync(state.path(name)); } catch (e) { /* none */ }
   }
   try {

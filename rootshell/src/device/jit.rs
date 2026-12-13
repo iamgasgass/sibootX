@@ -354,24 +354,11 @@ impl AppService {
     }
 
     /// Launches the app, stopped at its first instruction when `stopped`
-    /// (apps served through brk must not run before the debugger is there);
-    /// returns its pid.
-    async fn launch(&mut self, bundle_id: &str, stopped: bool) -> Result<u64, String> {
-        let mut empty_plist = Vec::new();
-        plist::to_writer_xml(&mut empty_plist, &Value::Dictionary(Dictionary::new())).map_err(|e| e.to_string())?;
-        let input = d(vec![
-            ("applicationSpecifier", d(vec![("bundleIdentifier", d(vec![("_0", Xpc::String(bundle_id.into()))]))])),
-            ("options", d(vec![
-                ("arguments", Xpc::Array(vec![])),
-                ("environmentVariables", d(vec![])),
-                ("standardIOUsesPseudoterminals", Xpc::Bool(true)),
-                ("startStopped", Xpc::Bool(stopped)),
-                ("terminateExisting", Xpc::Bool(true)),
-                ("user", d(vec![("active", Xpc::Bool(true))])),
-                ("platformSpecificOptions", Xpc::Data(empty_plist)),
-            ])),
-            ("standardIOIdentifiers", d(vec![])),
-        ]);
+    /// (apps served through brk must not run before the debugger is there),
+    /// with `arguments` (LiveContainer's `-selected FOLDER`: the app it
+    /// runs); returns its pid.
+    async fn launch(&mut self, bundle_id: &str, stopped: bool, arguments: &[String]) -> Result<u64, String> {
+        let input = launch_input(bundle_id, stopped, arguments)?;
         let output = self.invoke("com.apple.coredevice.feature.launchapplication", input, "launch").await?;
         output.get("processToken").and_then(Value::as_dictionary).and_then(|t| t.get("processIdentifier"))
             .and_then(Value::as_unsigned_integer).ok_or_else(|| "the launch answer has no process id".into())
@@ -384,6 +371,26 @@ impl AppService {
         let output = self.invoke("com.apple.coredevice.feature.listprocesses", d(vec![]), "process list").await?;
         Ok(parse_processes(&output))
     }
+}
+
+/// What CoreDevice's launchapplication is asked: the app, and the options
+/// devicectl gives it (`arguments` among them).
+fn launch_input(bundle_id: &str, stopped: bool, arguments: &[String]) -> Result<Xpc, String> {
+    let mut empty_plist = Vec::new();
+    plist::to_writer_xml(&mut empty_plist, &Value::Dictionary(Dictionary::new())).map_err(|e| e.to_string())?;
+    Ok(d(vec![
+        ("applicationSpecifier", d(vec![("bundleIdentifier", d(vec![("_0", Xpc::String(bundle_id.into()))]))])),
+        ("options", d(vec![
+            ("arguments", Xpc::Array(arguments.iter().map(|a| Xpc::String(a.clone())).collect())),
+            ("environmentVariables", d(vec![])),
+            ("standardIOUsesPseudoterminals", Xpc::Bool(true)),
+            ("startStopped", Xpc::Bool(stopped)),
+            ("terminateExisting", Xpc::Bool(true)),
+            ("user", d(vec![("active", Xpc::Bool(true))])),
+            ("platformSpecificOptions", Xpc::Data(empty_plist)),
+        ])),
+        ("standardIOIdentifiers", d(vec![])),
+    ]))
 }
 
 /// The list CoreDevice answers: `processTokens`, each with
@@ -1089,18 +1096,19 @@ async fn watch_multitask(own: std::sync::Arc<Session>, main: std::rc::Rc<std::ce
 }
 
 /// Enables JIT for `bundle_id` (`name`: its display name) with `script`
-/// (`choose`) and starts it. A served app is served on a task of its own and
+/// (`choose`) and starts it with `arguments` (an app inside LiveContainer:
+/// LiveContainer with `-selected` and the app's folder, lcapps.rs). A served app is served on a task of its own and
 /// its own tunnel (`own`, as StikDebug's debug sessions have): siboot X's
 /// tasks may close theirs meanwhile. The task ends once the app runs.
 pub async fn enable(session: &Session, own: Option<std::sync::Arc<Session>>, bundle_id: &str, name: &str,
-                    script: &'static str, progress: &dyn Fn(String)) -> Result<String, String> {
+                    script: &'static str, arguments: &[String], progress: &dyn Fn(String)) -> Result<String, String> {
     logf!("jit: {bundle_id} with {script}");
     let served = script != DETACH;
     let on: &Session = own.as_deref().unwrap_or(session);
     progress(format!("Starting {name}"));
     // An app that is only attached and detached starts running: one started
     // stopped stayed frozen after the detach (owner: JITProbe hung).
-    let pid = AppService::open(on).await?.launch(bundle_id, served).await?;
+    let pid = AppService::open(on).await?.launch(bundle_id, served, arguments).await?;
     logf!("jit: {bundle_id} launched as pid {pid}");
     progress("Attaching the debugger".into());
     let mut gdb = Gdb::open(on).await?;
@@ -1125,6 +1133,20 @@ mod tests {
     use super::*;
 
     /// siboot 2.1.1: GitHub first, then jsDelivr's copy of the same path.
+    /// An app inside LiveContainer: LiveContainer launched with `-selected`
+    /// and the app's folder; any other app with no arguments.
+    #[test]
+    fn the_launch_carries_the_arguments() {
+        let args = |x: Xpc| match x.to_plist() {
+            Value::Dictionary(d) => d["options"].as_dictionary().unwrap()["arguments"].as_array().unwrap()
+                .iter().map(|v| v.as_string().unwrap().to_string()).collect::<Vec<_>>(),
+            _ => panic!("not a dictionary"),
+        };
+        let lc = launch_input("com.kdt.livecontainer", true, &["-selected".into(), "Emu.app".into()]).unwrap();
+        assert_eq!(args(lc), ["-selected", "Emu.app"]);
+        assert!(args(launch_input("com.example.app", false, &[]).unwrap()).is_empty());
+    }
+
     #[test]
     fn disk_image_mirrors() {
         assert_eq!(ddi_urls("Image.dmg"), [

@@ -4,6 +4,7 @@
     sibootx refresh        refresh the apps siboot X installed
     sibootx refresh ID     refresh one (its bundle ID)
     sibootx openjit APP    open APP with JIT
+    sibootx openjit lc APP open an app inside LiveContainer with JIT
     sibootx update         update siboot X
     sibootx log            print the log
     sibootx --version
@@ -41,6 +42,10 @@ sibootx refresh BUNDLE-ID
 sibootx openjit APP [script]
                  open APP with JIT
                  (its bundle id)
+sibootx openjit lc APP [script]
+                 open APP with JIT
+                 in LiveContainer
+                 (its identifier)
 sibootx update   update siboot X
 sibootx log      print the log
 sibootx --version"""
@@ -248,9 +253,9 @@ def main(argv, restarted=False, kept=None):
     if command in ("--version", "-V"):
         say("siboot X %s" % VERSION)
         return 0
-    known = {None: 1, "update": 1, "log": 1, "refresh": 2, "openjit": 3}
+    known = {None: 1, "update": 1, "log": 1, "refresh": 2, "openjit": 4 if argv[1:2] == ["lc"] else 3}
     if command in ("-h", "--help", "help") or command not in known or len(argv) > known[command] or \
-            (command == "openjit" and len(argv) < 2):
+            (command == "openjit" and len(argv) < (3 if argv[1:2] == ["lc"] else 2)):
         say(USAGE)
         return 0 if command in ("-h", "--help", "help") else 2
     if command == "log":
@@ -262,6 +267,8 @@ def main(argv, restarted=False, kept=None):
     if command == "refresh":
         only = argv[1] if len(argv) > 1 else None
         return refresh_there(there, only) if there else refresh(only)
+    if command == "openjit" and argv[1] == "lc":
+        return open_jit_lc(argv[2], argv[3] if len(argv) > 3 else None, there)
     if command == "openjit":
         return open_jit(argv[1], argv[2] if len(argv) > 2 else None, there)
     if command == "update":
@@ -402,6 +409,37 @@ def open_jit(name, script, there):
         app = app_mod.App()
         app.headless = True               # no page: Mobile Data Mode isn't offered
         if not app.spawn_task("jit", "JIT for %s" % shown, lambda a: a.enable_jit(bundle_id, shown, script)):
+            say("%s: siboot X is busy." % failing)
+            return 1
+        code = follow_here(app, failing)
+        for t in jit.serving():
+            t.join()
+        return code
+    finally:
+        loopback(False)
+
+
+def open_jit_lc(bundle_id, script, there):
+    """`sibootx openjit lc APP [script]`: an app inside LiveContainer, by its
+    identifier (Tools › JIT › In LiveContainer), opened with JIT at once: no
+    page, no LiveContainer screen."""
+    from . import app as app_mod, lcapps
+    from .device import jit
+    if script is not None and script not in jit.SCRIPTS:
+        say(USAGE)
+        return 2
+    bundle_id = bundle_id.strip()
+    shown = lcapps.name_of(bundle_id)
+    failing = "Can't open %s with JIT" % shown
+    if there:
+        return follow_there(there, {"action": "jit", "lc": True, "bundle_id": bundle_id, "name": shown,
+                                    "script": script or ""}, failing)
+    held.start()
+    loopback(True)
+    try:
+        app = app_mod.App()
+        app.headless = True               # no page: Mobile Data Mode isn't offered
+        if not app.spawn_task("jit", "JIT for %s" % shown, lambda a: a.enable_jit_lc(bundle_id, script)):
             say("%s: siboot X is busy." % failing)
             return 1
         code = follow_here(app, failing)
