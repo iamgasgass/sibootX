@@ -474,6 +474,74 @@ class Afc:
         pass
 
 
+class Certificates(unittest.TestCase):
+    """listAllDevelopmentCerts also has Xcode's "Apple Development"
+    certificates, which revokeDevelopmentCert refuses (7252)."""
+
+    def listed(self, leaf):
+        return [
+            {"serialNumber": "IOS1", "machineName": "SideStore", "certificatePlatform": "ios", "certContent": leaf},
+            {"serialNumber": "IOS2", "machineName": "AltStore", "certificateType": {"name": "iOS Development",
+                                                                                   "platform": "ios"}},
+            {"serialNumber": "XCODE", "name": "Apple Development: Someone",
+             "certificateType": {"name": "Apple Development"}},
+            {"serialNumber": "MAC", "certificatePlatform": "mac"},
+            {"serialNumber": "UNSAID", "machineName": "Old tool"},
+        ]
+
+    def test_only_ios_certificates_are_listed(self):
+        ident, _, _ = identity()
+        p = portal.Portal(None, None)
+        p.certificates = lambda team: self.listed(ident.leaf)
+        certs = p.certificate_list("T1", ident.key)
+        self.assertEqual(sorted(c.serial for c in certs), ["IOS1", "IOS2", "UNSAID"])
+        self.assertEqual(certs.apple_development, 2)
+        self.assertEqual([c.serial for c in certs if c.current], ["IOS1"])
+        self.assertEqual(p.certificate_with_key("T1", ident.key).serial, "IOS1")
+
+    def test_an_imported_xcode_certificate_still_signs(self):
+        """Only revoking is refused: one made from the key is found even when
+        it's Xcode's, so Import a certificate takes it."""
+        ident, _, _ = identity()
+        p = portal.Portal(None, None)
+        p.certificates = lambda team: [{"serialNumber": "XCODE", "name": "Apple Development: Someone",
+                                        "certificateType": {"name": "Apple Development"},
+                                        "certContent": ident.leaf}]
+        self.assertEqual(list(p.certificate_list("T1", ident.key)), [])
+        self.assertEqual(p.certificate_with_key("T1", ident.key).serial, "XCODE")
+
+    def test_a_full_team_says_what_was_left_out(self):
+        asked = []
+
+        class Full:
+            def certificate(self, team):
+                raise portal.PortalError("no room", portal.CERTS_FULL)
+
+            def certificate_list(self, team):
+                certs = portal.CertList([portal.CertSummary("IOS1", "SideStore", 0, False)])
+                certs.apple_development = 1
+                return certs
+
+        ctx = type("Ctx", (), {})()
+        ctx.team, ctx.portal = type("Team", (), {"id": "T1"})(), Full()
+        ctx.status = lambda text: None
+        ctx.ask = lambda title, message, options: asked.append((message, options)) or install.KEEP_IT
+        with self.assertRaises(install.InstallError):
+            install.certificate(ctx)
+        message, options = asked[0]
+        self.assertIn("Not listed: an Apple Development certificate, the kind Xcode makes", message)
+        self.assertEqual(len(options), 2)
+        self.assertIn("3 Apple Development certificates", install.left_out(3))
+
+    def test_iloaders_second_server_is_among_the_mac_ones(self):
+        from sibootx.apple import anisette
+        servers = anisette.SERVERS
+        self.assertIn("https://ani2.iloader.app", servers)
+        self.assertLess(servers.index("https://ani3.stikstore.app"), servers.index("https://ani2.iloader.app"))
+        self.assertLess(servers.index("https://ani2.iloader.app"), servers.index("https://ani.jkcoxson.com"))
+        self.assertIn("ani2.iloader.app", handoff.KEPT_HOSTS)
+
+
 def sign_in():
     return handoff.SignIn("a@b.c", "000123-45-6789", "ABCDE12345", "tok", 1900000000, b"\x01\x02\x03", "MACHINE-ID",
                           bytes([7] * 16), bytes([9] * 40), ["https://ani.example", "http://insecure.example"])
@@ -1371,7 +1439,7 @@ class Tools(unittest.TestCase):
     def test_sidestores_certificate(self):
         password = "pw"
         data = p12.pkcs12(self.cert.der, self.cert.key, password, "SideStore")
-        self.fake.certificate_list = lambda team, key=None: [portal.CertSummary("SERIALX", "SideStore", 0, True)]
+        self.fake.certificate_list = lambda team, key=None, ios_only=True: [portal.CertSummary("SERIALX", "SideStore", 0, True)]
         self.fake.certificate_with_key = lambda team, key: portal.Portal.certificate_with_key(self.fake, team, key)
         self.patch(portal, "signs_with", lambda key: False)
         used = []
@@ -1399,7 +1467,7 @@ class Tools(unittest.TestCase):
     def sidestore_answer(self, data, password):
         """use_certificate as the /certificate link runs it: the popup's
         message, then the task's result once it's said yes to."""
-        self.fake.certificate_list = lambda team, key=None: [portal.CertSummary("SERIALX", "SideStore", 0, True)]
+        self.fake.certificate_list = lambda team, key=None, ios_only=True: [portal.CertSummary("SERIALX", "SideStore", 0, True)]
         self.fake.certificate_with_key = lambda team, key: portal.Portal.certificate_with_key(self.fake, team, key)
         self.patch(portal, "signs_with", lambda key: False)
         self.patch(portal, "use_key", lambda key: None)
@@ -1443,7 +1511,7 @@ class Tools(unittest.TestCase):
     def test_a_certificate_imported_from_files(self):
         password = "exported"
         data = base64.b64encode(p12.pkcs12(self.cert.der, self.cert.key, password, "BariStore")).decode()
-        self.fake.certificate_list = lambda team, key=None: [portal.CertSummary("SERIALY", "iPad", 0, True)]
+        self.fake.certificate_list = lambda team, key=None, ios_only=True: [portal.CertSummary("SERIALY", "iPad", 0, True)]
         self.fake.certificate_with_key = lambda team, key: portal.Portal.certificate_with_key(self.fake, team, key)
         self.patch(portal, "signs_with", lambda key: False)
         used = []
@@ -1468,10 +1536,22 @@ class Tools(unittest.TestCase):
         with self.assertRaises(p12.P12Error):
             siboot.import_certificate(data, "wrong")
         # Another Apple ID's certificate: nothing changes.
-        self.fake.certificate_list = lambda team, key=None: []
+        self.fake.certificate_list = lambda team, key=None, ios_only=True: []
         with self.assertRaises(app_mod.Failure):
             siboot.import_certificate(data, password)
         self.assertEqual(len(used), 1)
+
+    def test_certificates_say_how_many_of_xcodes_are_left_out(self):
+        def listed(team, key=None, ios_only=True):
+            certs = portal.CertList([portal.CertSummary("SERIALY", "iPad", 0, True)])
+            certs.apple_development = 2
+            return certs
+        self.fake.certificate_list = listed
+        siboot = app_mod.App()
+        self.assertEqual(siboot.snapshot()["certs_xcode"], 0)
+        siboot.load_certs()
+        self.assertEqual([c["serial"] for c in siboot.snapshot()["certs"]], ["SERIALY"])
+        self.assertEqual(siboot.snapshot()["certs_xcode"], 2)
 
     def test_pairing_into_apps_and_developer_mode(self):
         self.on_device.append("com.example.feather")

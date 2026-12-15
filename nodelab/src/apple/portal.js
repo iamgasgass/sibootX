@@ -17,6 +17,19 @@ const MACHINE_NAME = 'siboot X';
 const CERTS_FULL = 7460;
 const FREE_APP_IDS = 10;
 
+/** Whether a certificate from listAllDevelopmentCerts is an iOS one, which revokeDevelopmentCert takes. The list
+ *  has the cross-platform "Apple Development" certificates Xcode makes too, whose type names no platform, and
+ *  Apple refuses to revoke those by serial ("There is no 'ios' certificate with serial number …", code 7252), as
+ *  isideload aa13fec and siboot found (2026-12-14). One that says nothing either way stays. */
+function iosCertificate(c) {
+  if (typeof c.certificatePlatform === 'string') return c.certificatePlatform.toLowerCase() === 'ios';
+  const kind = c.certificateType;
+  if (isDict(kind)) {
+    return typeof kind.platform === 'string' && kind.platform.toLowerCase() === 'ios';
+  }
+  return true;
+}
+
 class PortalError extends Error {
   constructor(message, code = 0) {
     super(code === 0 ? message : message + ' (Apple code ' + code + ')');
@@ -148,12 +161,18 @@ class Portal {
 
   async certificates(team) { return list(await this.call('listAllDevelopmentCerts', team), 'certificates'); }
 
-  /** The team's development certificates, newest expiry last; `current` on the one made from `key`. */
-  async certificateList(team, key = null) {
+  /** The team's iOS development certificates (`iosCertificate`; all of them when not `iosOnly`), newest expiry
+   *  last; `current` on the one made from `key`. `appleDevelopment` on the list: how many of Xcode's it left out. */
+  async certificateList(team, key = null, iosOnly = true) {
     key = key || loadKey();
     const modulus = key ? crypto.rsaPublicPkcs1(key) : null;
     const out = [];
+    out.appleDevelopment = 0;
     for (const c of await this.certificates(team)) {
+      if (iosOnly && !iosCertificate(c)) {
+        out.appleDevelopment += 1;
+        continue;
+      }
       const content = Buffer.isBuffer(c.certContent) ? c.certContent : Buffer.alloc(0);
       const info = certInfoOrNull(content);
       const expires = unix(c.expirationDate) || (info ? info.notAfter : 0);
@@ -165,7 +184,8 @@ class Portal {
     return out;
   }
 
-  async certificateWithKey(team, key) { return (await this.certificateList(team, key)).find(c => c.current) || null; }
+  /** Xcode's count too: siboot X can sign with an imported Apple Development certificate, only not revoke one. */
+  async certificateWithKey(team, key) { return (await this.certificateList(team, key, false)).find(c => c.current) || null; }
 
   async findOwn(team, key) {
     const modulus = crypto.rsaPublicPkcs1(key);
@@ -304,4 +324,4 @@ function useKey(key) {
 }
 
 module.exports = { MACHINE_NAME, CERTS_FULL, FREE_APP_IDS, PortalError, DevCert, Team, isFree, AppId, toAppId, cleanName,
-  spkiMatches, loadKey, loadOrCreateKey, buildCsr, CertSummary, Portal, signsWith, useKey };
+  spkiMatches, loadKey, loadOrCreateKey, buildCsr, CertSummary, iosCertificate, Portal, signsWith, useKey };

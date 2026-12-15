@@ -268,7 +268,7 @@ class App:
             "enterprise": None, "self_update": None,
             "run": self._run(catalog.ILOADERX), "task": None,
             "question": None, "next_id": 0, "pairing": None, "versions": None, "madeira_stable": None,
-            "apps": None, "certs": None, "targets": None, "app_ids": None, "app_ids_info": None, "jit_apps": None, "jit_txm": False,
+            "apps": None, "certs": None, "certs_xcode": 0, "targets": None, "app_ids": None, "app_ids_info": None, "jit_apps": None, "jit_txm": False,
             "lc_apps": None,
             "catalog": sources.cached_catalog(), "sources": sources.sources(), "refreshing": False,
         }
@@ -314,7 +314,7 @@ class App:
                 "choice": dict(choice, version=choice["version"].json() if choice["version"] else None),
                 "builds": builds, "custom": i["custom"], "run": i["run"], "task": i["task"],
                 "question": i["question"], "pairing": i["pairing"], "versions": versions, "apps": i["apps"],
-                "certs": i["certs"], "targets": i["targets"], "app_ids": i["app_ids"], "app_ids_info": i["app_ids_info"], "jit_apps": i["jit_apps"], "jit_txm": i["jit_txm"],
+                "certs": i["certs"], "certs_xcode": i["certs_xcode"], "targets": i["targets"], "app_ids": i["app_ids"], "app_ids_info": i["app_ids_info"], "jit_apps": i["jit_apps"], "jit_txm": i["jit_txm"],
                 "lc_apps": i["lc_apps"],
                 "sources": i["sources"], "suggested": sources.suggested(i["sources"]), "catalog": i["catalog"],
                 "refreshing": i["refreshing"], "updates": sources_updates(i["catalog"], entries),
@@ -1814,9 +1814,10 @@ class App:
         apple = self.apple()
         team = self.team(apple)
         self.status("Reading the certificates")
-        listed = [c.json() for c in self.portal(apple).certificate_list(team.id)]
+        certs = self.portal(apple).certificate_list(team.id)
         with self.lock:
-            self.i["certs"] = listed
+            self.i["certs"] = [c.json() for c in certs]
+            self.i["certs_xcode"] = getattr(certs, "apple_development", 0)
         return ""
 
     def use_certificate(self, data, password):
@@ -2254,6 +2255,7 @@ class App:
         with self.lock:
             self.i["account"] = {"email": "", "team": "", "team_name": "", "free": None}
             self.i["certs"] = self.i["app_ids"] = None
+            self.i["certs_xcode"] = 0
 
     # --- Settings: storage, reset (BariStore's Options) ---------------------------------------------
 

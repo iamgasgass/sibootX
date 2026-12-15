@@ -85,6 +85,13 @@ class Context {
 
 const date = unix => new Date(unix * 1000).toISOString().slice(0, 10);
 
+/** What the no-room prompt says of the certificates it can't offer: Xcode's, which Apple doesn't let siboot X
+ *  revoke (`portal.iosCertificate`). */
+function leftOut(n) {
+  return `Not listed: ${n === 1 ? 'an Apple Development certificate' : n + ' Apple Development certificates'}, ` +
+    "the kind Xcode makes, which Apple doesn't let siboot X revoke.";
+}
+
 /** The certificate siboot X signs with. When the account has no room for a
  * new one, the user picks one to revoke: none is revoked without asking. */
 async function certificate(ctx) {
@@ -95,8 +102,9 @@ async function certificate(ctx) {
   }
   const certs = await ctx.portal.certificateList(team);
   const labels = certs.map(c => `Revoke ${c.name}${c.expires ? ', until ' + date(c.expires) : ''} (…${c.serial.slice(-6)})`);
-  const pick = await ctx.ask('No room for another certificate',
-    "Revoke one so siboot X can make its own? Apps signed with it stop opening until they're signed again.", labels.concat([KEEP_IT]));
+  let message = "Revoke one so siboot X can make its own? Apps signed with it stop opening until they're signed again.";
+  if (certs.appleDevelopment) message += ' ' + leftOut(certs.appleDevelopment);
+  const pick = await ctx.ask('No room for another certificate', message, labels.concat([KEEP_IT]));
   if (!labels.includes(pick)) throw new InstallError('Stopped. Nothing was revoked.');
   const c = certs[labels.indexOf(pick)];
   ctx.status('Revoking the certificate');
@@ -462,5 +470,5 @@ async function refreshProfile(ctx, session, sh, entry) {
 
 module.exports = { INCREASED_MEMORY, INCREASED_MEMORY_ENTITLEMENT, OFF, REQUIRED, PREFERRED, SIDESTORE, SIDESTORE_LC, LIVECONTAINER,
   ALTSTORE, STIKSTORE, STORES, KEEP_IT, LIVECONTAINER_COPIES, InstallError, Options, customIdentifier, specialOf, Shared, Context,
-  date, certificate, shared, Prepared, newIdentifier, extensionIdentifier, appIdName, fewer, INTERMEDIATES, ROOTS, chain, sealPairing,
+  date, leftOut, certificate, shared, Prepared, newIdentifier, extensionIdentifier, appIdName, fewer, INTERMEDIATES, ROOTS, chain, sealPairing,
   appIdCost, sign, signedPath, install, FIELDS, Installed, installed, remember, save, now, refreshProfile };

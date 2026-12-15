@@ -266,6 +266,19 @@ uses, and LiveContainer2/3 copies from it).
   is never sent back to the page, and the log never holds an email, a password,
   a code or the page's key.
 
+## What's new in 2.9.1
+
+From siboot's latest (its ports from iLoader 2.4.4 and isideload):
+
+- **Certificates leave out Xcode's.** Apple's list of a team's certificates has the cross-platform
+  "Apple Development" ones Xcode makes too, and Apple refuses to revoke those by serial ("There is no
+  'ios' certificate with serial number …", code 7252). Tools › Certificates and the "No room for another
+  certificate" question now list only iOS certificates, so every Revoke they offer works, and say how
+  many of Xcode's they left out. A `.p12` of Xcode's imported in Tools › Certificates still signs: only
+  revoking one is refused.
+- **ani2.iloader.app**, iLoader's second anisette server (Apple's macOS library), among the servers
+  siboot X tries, after ani3.stikstore.app, and among those SideStore keeps when it's picked already.
+
 ## What's new in 2.9.0
 
 **JIT for an app inside LiveContainer**, in one tap. **Tools › JIT › In LiveContainer** reads
@@ -579,6 +592,13 @@ cd ashell && python3 -c "import sys; sys.path.insert(0, '.'); from sibootx impor
 
 ## What's been tested
 
+- **siboot X 2.9.1** (15 December 2026): Xcode's certificates left out. A team's list with iOS ones
+  (by `certificatePlatform` and by `certificateType`'s platform), an "Apple Development" one, a Mac one
+  and one that says nothing: the iOS ones and the last listed, 2 counted as left out, the one made from
+  the key marked; an imported Xcode certificate still found for signing; the no-room question says
+  "Not listed: an Apple Development certificate…" and offers only what it can revoke; Tools ›
+  Certificates shows the count. ani2.iloader.app among the macOS-library servers and those SideStore
+  keeps. 242 tests. Not yet run on an iPhone.
 - **siboot X 2.9.0** (13 December 2026): JIT for an app inside LiveContainer. LiveContainer's
   container in memory, as house_arrest vends it: its apps listed by name with the identifier LiveContainer
   gives them (its own one where it renames an app), hidden and locked apps and folders that aren't apps

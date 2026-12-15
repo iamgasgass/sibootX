@@ -48,6 +48,30 @@ pub struct CertSummary {
     pub current: bool,
 }
 
+/// `certificate_list`'s certificates, and how many it left out because Apple
+/// doesn't let siboot X revoke them (`apple_development`).
+#[derive(Clone, Debug, Default)]
+pub struct CertList {
+    pub certs: Vec<CertSummary>,
+    pub apple_development: usize,
+}
+
+/// Whether a certificate from listAllDevelopmentCerts is an iOS one, which
+/// revokeDevelopmentCert takes. The list has the cross-platform "Apple
+/// Development" certificates Xcode makes too, whose type names no platform,
+/// and Apple refuses to revoke those by serial ("There is no 'ios'
+/// certificate with serial number …", code 7252), as isideload aa13fec and
+/// siboot found (2026-12-14). One that says nothing either way stays.
+pub fn ios_certificate(c: &Dictionary) -> bool {
+    if let Some(Value::String(platform)) = c.get("certificatePlatform") {
+        return platform.eq_ignore_ascii_case("ios");
+    }
+    if let Some(Value::Dictionary(kind)) = c.get("certificateType") {
+        return matches!(kind.get("platform"), Some(Value::String(p)) if p.eq_ignore_ascii_case("ios"));
+    }
+    true
+}
+
 pub struct PortalError {
     pub code: i64,
     pub message: String,
@@ -71,6 +95,36 @@ pub struct Team {
     /// 10 App IDs a week, 7-day profiles, 3 apps on a device. Paid teams
     /// (the Apple Developer Program) have none of these limits.
     pub free: bool,
+}
+
+/// The team's certificates (only iOS ones when `ios_only`), newest expiry
+/// last, `current` on the one made from `key`.
+fn marked(listed: &[Dictionary], key: Option<&RsaPrivateKey>, ios_only: bool) -> CertList {
+    let modulus = key.and_then(|k| k.to_public_key().to_pkcs1_der().ok()).map(|d| d.as_bytes().to_vec());
+    let mut out = CertList::default();
+    for c in listed {
+        if ios_only && !ios_certificate(c) {
+            out.apple_development += 1;
+            continue;
+        }
+        let content = c.get("certContent").and_then(Value::as_data).unwrap_or(&[]);
+        let info = der::cert_info(content).ok();
+        let expires = match c.get("expirationDate") {
+            Some(Value::Date(t)) => std::time::SystemTime::from(*t).duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs()).unwrap_or(0),
+            _ => info.as_ref().map(|i| i.not_after).unwrap_or(0),
+        };
+        let current = match (&info, &modulus) {
+            (Some(i), Some(m)) => spki_matches(i.spki, m),
+            _ => false,
+        };
+        let name = [s(c, "machineName"), s(c, "name")].into_iter().find(|n| !n.is_empty())
+            .unwrap_or_else(|| "Unnamed".into());
+        let serial = Some(s(c, "serialNumber")).filter(|v| !v.is_empty()).unwrap_or_else(|| s(c, "serialNum"));
+        out.certs.push(CertSummary { serial, name, expires, current });
+    }
+    out.certs.sort_by_key(|c| c.expires);
+    out
 }
 
 /// Whether listTeams describes a free team, as AltSign reads it: a company
@@ -173,38 +227,17 @@ impl Portal<'_> {
         Ok(list(&r, "certificates").into_iter().cloned().collect())
     }
 
-    /// The team's development certificates, newest expiry last.
-    pub async fn certificate_list(&self, team: &str) -> Result<Vec<CertSummary>, PortalError> {
-        self.certificates_marked(team, load_key().as_ref()).await
+    /// The team's iOS development certificates (`ios_certificate`), newest
+    /// expiry last.
+    pub async fn certificate_list(&self, team: &str) -> Result<CertList, PortalError> {
+        Ok(marked(&self.certificates(team).await?, load_key().as_ref(), true))
     }
 
     /// The certificate Apple lists for the team that was made from `key`.
+    /// Xcode's count too: siboot X can sign with an imported Apple
+    /// Development certificate, only not revoke one.
     pub async fn certificate_with_key(&self, team: &str, key: &RsaPrivateKey) -> Result<Option<CertSummary>, PortalError> {
-        Ok(self.certificates_marked(team, Some(key)).await?.into_iter().find(|c| c.current))
-    }
-
-    /// The team's certificates, `current` on the one made from `key`.
-    async fn certificates_marked(&self, team: &str, key: Option<&RsaPrivateKey>) -> Result<Vec<CertSummary>, PortalError> {
-        let modulus = key.and_then(|k| k.to_public_key().to_pkcs1_der().ok()).map(|d| d.as_bytes().to_vec());
-        let mut out: Vec<CertSummary> = self.certificates(team).await?.iter().map(|c| {
-            let content = c.get("certContent").and_then(Value::as_data).unwrap_or(&[]);
-            let info = der::cert_info(content).ok();
-            let expires = match c.get("expirationDate") {
-                Some(Value::Date(t)) => std::time::SystemTime::from(*t).duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs()).unwrap_or(0),
-                _ => info.as_ref().map(|i| i.not_after).unwrap_or(0),
-            };
-            let current = match (&info, &modulus) {
-                (Some(i), Some(m)) => spki_matches(i.spki, m),
-                _ => false,
-            };
-            let name = [s(c, "machineName"), s(c, "name")].into_iter().find(|n| !n.is_empty())
-                .unwrap_or_else(|| "Unnamed".into());
-            let serial = Some(s(c, "serialNumber")).filter(|v| !v.is_empty()).unwrap_or_else(|| s(c, "serialNum"));
-            CertSummary { serial, name, expires, current }
-        }).collect();
-        out.sort_by_key(|c| c.expires);
-        Ok(out)
+        Ok(marked(&self.certificates(team).await?, Some(key), false).certs.into_iter().find(|c| c.current))
     }
 
     pub async fn revoke(&self, team: &str, serial: &str) -> Result<(), PortalError> {
@@ -480,6 +513,57 @@ mod tests {
         assert!(!is_free(&team("Individual", &["Apple Developer Program"])));
         assert!(!is_free(&team("Individual", &["Apple Developer Program", "Xcode Free Provisioning Program"])));
         assert!(!is_free(&team("Company/Organization", &[])));
+    }
+
+    fn cert(fields: &[(&str, Value)]) -> Dictionary {
+        fields.iter().map(|(k, v)| ((*k).to_string(), v.clone())).collect()
+    }
+
+    fn platform_type(name: &str, platform: Option<&str>) -> Value {
+        let mut kind = Dictionary::new();
+        kind.insert("name".into(), Value::String(name.into()));
+        if let Some(p) = platform {
+            kind.insert("platform".into(), Value::String(p.into()));
+        }
+        Value::Dictionary(kind)
+    }
+
+    /// listAllDevelopmentCerts also has Xcode's "Apple Development"
+    /// certificates, which revokeDevelopmentCert refuses (7252).
+    #[test]
+    fn only_ios_certificates_are_listed() {
+        let id = crate::sign::codesign::tests::identity();
+        let listed = vec![
+            cert(&[("serialNumber", Value::String("IOS1".into())), ("machineName", Value::String("SideStore".into())),
+                   ("certificatePlatform", Value::String("ios".into())), ("certContent", Value::Data(id.leaf.clone()))]),
+            cert(&[("serialNumber", Value::String("IOS2".into())), ("machineName", Value::String("AltStore".into())),
+                   ("certificateType", platform_type("iOS Development", Some("ios")))]),
+            cert(&[("serialNumber", Value::String("XCODE".into())), ("name", Value::String("Apple Development: Someone".into())),
+                   ("certificateType", platform_type("Apple Development", None)), ("certContent", Value::Data(id.leaf.clone()))]),
+            cert(&[("serialNumber", Value::String("MAC".into())), ("certificatePlatform", Value::String("mac".into()))]),
+            cert(&[("serialNumber", Value::String("UNSAID".into())), ("machineName", Value::String("Old tool".into()))]),
+        ];
+        let ios = marked(&listed, Some(&id.key), true);
+        let mut serials: Vec<&str> = ios.certs.iter().map(|c| c.serial.as_str()).collect();
+        serials.sort();
+        assert_eq!(serials, ["IOS1", "IOS2", "UNSAID"]);
+        assert_eq!(ios.apple_development, 2);
+        assert_eq!(ios.certs.iter().filter(|c| c.current).map(|c| c.serial.as_str()).collect::<Vec<_>>(), ["IOS1"]);
+        // Signing with an imported Xcode certificate still works: only
+        // revoking one is refused, so certificate_with_key looks at all.
+        let all = marked(&listed[2..3], Some(&id.key), false);
+        assert_eq!(all.apple_development, 0);
+        assert!(all.certs[0].current);
+        assert_eq!(crate::install::left_out(1),
+                   "Not listed: an Apple Development certificate, the kind Xcode makes, which Apple doesn't let siboot X revoke.");
+        assert!(crate::install::left_out(3).starts_with("Not listed: 3 Apple Development certificates,"));
+    }
+
+    #[test]
+    fn iloaders_second_server_is_among_the_mac_ones() {
+        let at = |s: &str| super::super::anisette::SERVERS.iter().position(|x| *x == s).unwrap();
+        assert!(at("https://ani3.stikstore.app") < at("https://ani2.iloader.app"));
+        assert!(at("https://ani2.iloader.app") < at("https://ani.jkcoxson.com"));
     }
 
     #[test]

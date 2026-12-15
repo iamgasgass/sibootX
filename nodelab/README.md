@@ -1,6 +1,6 @@
 # siboot X for Node.js Lab
 
-siboot X 2.9.0 (`2.9.0-nodelab.1`) for [Node.js Lab](https://apps.apple.com/app/id1550710789),
+siboot X 2.9.1 (`2.9.1-nodelab.1`) for [Node.js Lab](https://apps.apple.com/app/id1550710789),
 free on the App Store: siboot X for a-Shell ([`../ashell`](../ashell#readme)) written again in
 JavaScript for Node.js Lab's Node 18, module for module, with the same page (iLoader X's tabs) in
 Node.js Lab's browser. Nothing from npm: one file, `sibootx.js`, and Node's own modules.
@@ -9,7 +9,8 @@ It does what the a-Shell build does, with the same words on its page: pairing, i
 LiveContainer + SideStore, Madeira, AltStore or any IPA, My Apps and its refresh, App IDs, JIT (an app
 inside LiveContainer too, in one tap: Tools › JIT › In LiveContainer, or `node sibootx.js openjit lc APP`;
 [how](../ashell/README.md#whats-new-in-290)),
-certificates (SideStore's, imported, enterprise), sources, install options, anisette servers,
+certificates (SideStore's, imported, enterprise; Xcode's left out of the list, as Apple won't let them be
+revoked: [why](../ashell/README.md#whats-new-in-291)), sources, install options, anisette servers,
 switching from BariStore, storage, Reset, the report for GitHub, siboot 2.2.0's Mobile Data Mode
 (beta: on mobile data alone, the tunnel opened in Airplane Mode and kept; [how](../ashell/README.md#mobile-data-mode-beta)),
 and siboot 2.3.0's Loopback through WireGuard (siboot X is the WireGuard server at 127.0.0.1:51820;

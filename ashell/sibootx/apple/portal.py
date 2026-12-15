@@ -142,6 +142,30 @@ class CertSummary:
         return {"serial": self.serial, "name": self.name, "expires": self.expires, "current": self.current}
 
 
+class CertList(list):
+    """`certificate_list`'s certificates, and how many it left out because
+    Apple doesn't let siboot X revoke them (`apple_development`)."""
+
+    apple_development = 0
+
+
+def ios_certificate(c):
+    """Whether a certificate from listAllDevelopmentCerts is an iOS one, which
+    revokeDevelopmentCert takes. The list has the cross-platform "Apple
+    Development" certificates Xcode makes too, whose type names no platform,
+    and Apple refuses to revoke those by serial ("There is no 'ios' certificate
+    with serial number …", code 7252), as isideload aa13fec and siboot found
+    (2026-12-14). One that says nothing either way stays."""
+    platform = c.get("certificatePlatform")
+    if isinstance(platform, str):
+        return platform.lower() == "ios"
+    kind = c.get("certificateType")
+    if isinstance(kind, dict):
+        platform = kind.get("platform")
+        return isinstance(platform, str) and platform.lower() == "ios"
+    return True
+
+
 class Portal:
     def __init__(self, gs, account):
         self.gs, self.account = gs, account
@@ -199,13 +223,17 @@ class Portal:
     def certificates(self, team):
         return _list(self.call("listAllDevelopmentCerts", team), "certificates")
 
-    def certificate_list(self, team, key=None):
-        """The team's development certificates, newest expiry last; `current`
-        on the one made from `key` (siboot X's own when None)."""
+    def certificate_list(self, team, key=None, ios_only=True):
+        """The team's iOS development certificates (`ios_certificate`; all of
+        them when not `ios_only`), newest expiry last; `current` on the one
+        made from `key` (siboot X's own when None)."""
         key = key if key is not None else load_key()
         modulus = crypto.rsa_public_pkcs1(key) if key is not None else None
-        out = []
+        out = CertList()
         for c in self.certificates(team):
+            if ios_only and not ios_certificate(c):
+                out.apple_development += 1
+                continue
             content = c.get("certContent") if isinstance(c.get("certContent"), bytes) else b""
             try:
                 info = der.cert_info(content)
@@ -220,8 +248,9 @@ class Portal:
 
     def certificate_with_key(self, team, key):
         """The certificate Apple lists for the team that was made from `key`
-        (SideStore's, say), or None."""
-        return next((c for c in self.certificate_list(team, key) if c.current), None)
+        (SideStore's, say), or None. Xcode's count too: siboot X can sign with
+        an imported Apple Development certificate, only not revoke one."""
+        return next((c for c in self.certificate_list(team, key, ios_only=False) if c.current), None)
 
     def own_certificate(self, team):
         """The certificate siboot X signs with, while Apple still lists it;

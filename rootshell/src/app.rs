@@ -242,6 +242,8 @@ struct Inner {
     madeira_stable: Option<bool>,
     apps: Option<Vec<Json>>,
     certs: Option<Vec<portal::CertSummary>>,
+    /// How many of Xcode's certificates Tools › Certificates leaves out.
+    certs_xcode: usize,
     targets: Option<Vec<Json>>,
     app_ids: Option<Vec<Json>>,
     /// A free team's App IDs: {free, left, max}.
@@ -391,6 +393,7 @@ impl App {
             }),
             "apps": i.apps,
             "certs": i.certs,
+            "certs_xcode": i.certs_xcode,
             "targets": i.targets,
             "app_ids": i.app_ids,
             "app_ids_info": i.app_ids_info,
@@ -1588,7 +1591,9 @@ impl App {
         let team = self.team(&apple).await?;
         self.status("Reading the certificates");
         let list = portal::Portal { gs: &apple.0, account: &apple.1 }.certificate_list(&team.id).await.map_err(|e| e.to_string())?;
-        lock(&self.inner).certs = Some(list);
+        let mut i = lock(&self.inner);
+        i.certs = Some(list.certs);
+        i.certs_xcode = list.apple_development;
         Ok(String::new())
     }
 
@@ -2105,6 +2110,7 @@ impl App {
         let mut i = lock(&self.inner);
         i.account = AccountInfo::default();
         i.certs = None;
+        i.certs_xcode = 0;
         i.app_ids = None;
     }
 

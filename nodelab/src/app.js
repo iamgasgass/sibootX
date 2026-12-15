@@ -273,7 +273,7 @@ class App {
       enterprise: null, self_update: null,
       run: App.run(catalog.ILOADERX), task: null,
       question: null, next_id: 0, pairing: null, open: null, versions: null, madeira_stable: null,
-      apps: null, certs: null, targets: null, app_ids: null, app_ids_info: null, jit_apps: null, jit_txm: false, lc_apps: null,
+      apps: null, certs: null, certs_xcode: 0, targets: null, app_ids: null, app_ids_info: null, jit_apps: null, jit_txm: false, lc_apps: null,
       catalog: sources.cachedCatalog(), sources: sources.sources(), refreshing: false,
     };
     const record = flow.loadRecord();
@@ -313,7 +313,7 @@ class App {
       version: VERSION, app_name: host.appName(), boot: bootId(), device: { ...i.device }, account: { ...i.account },
       choice: { ...choice, version: choice.version ? choice.version.json() : null },
       builds, custom: i.custom, run: i.run, task: i.task, question: i.question, pairing: i.pairing, open: i.open,
-      versions, apps: i.apps, certs: i.certs, targets: i.targets, app_ids: i.app_ids, app_ids_info: i.app_ids_info,
+      versions, apps: i.apps, certs: i.certs, certs_xcode: i.certs_xcode, targets: i.targets, app_ids: i.app_ids, app_ids_info: i.app_ids_info,
       jit_apps: i.jit_apps, jit_txm: i.jit_txm, lc_apps: i.lc_apps, sources: i.sources, suggested: sources.suggested(i.sources),
       catalog: i.catalog, refreshing: i.refreshing, updates: sourcesUpdates(i.catalog, entries), tracks: trackOf,
       installed: entries.map(e => e.json()), downloads, settings: state.settings(), options: this.installOptions().json(),
@@ -1648,7 +1648,9 @@ class App {
     const apple = await this.apple();
     const team = await this.team(apple);
     this.status('Reading the certificates');
-    this.i.certs = (await this.portal(apple).certificateList(team.id)).map(c => c.json());
+    const certs = await this.portal(apple).certificateList(team.id);
+    this.i.certs = certs.map(c => c.json());
+    this.i.certs_xcode = certs.appleDevelopment || 0;
     return '';
   }
 
@@ -2018,6 +2020,7 @@ class App {
     for (const f of ['account.plist', 'team', 'anisette-server']) remove(state.path(f));
     this.i.account = { email: '', team: '', team_name: '', free: null };
     this.i.certs = this.i.app_ids = null;
+    this.i.certs_xcode = 0;
   }
 
   /** [cache, stored IPAs] in bytes. */

@@ -187,6 +187,13 @@ fn date(unix: u64) -> String {
     format!("{y}-{m:02}-{d:02}")
 }
 
+/// What the no-room prompt says of the certificates it can't offer: Xcode's,
+/// which Apple doesn't let siboot X revoke (`portal::ios_certificate`).
+pub fn left_out(n: usize) -> String {
+    let what = if n == 1 { "an Apple Development certificate".to_string() } else { format!("{n} Apple Development certificates") };
+    format!("Not listed: {what}, the kind Xcode makes, which Apple doesn't let siboot X revoke.")
+}
+
 /// What the user answers to stop rather than revoke a certificate.
 const KEEP_IT: &str = "Don't revoke anything";
 
@@ -197,15 +204,20 @@ pub async fn certificate(ctx: &Context<'_>) -> Result<DevCert, String> {
     let team = ctx.team.id.as_str();
     match ctx.portal.certificate(team).await {
         Err(e) if e.code == portal::CERTS_FULL => {
-            let certs = ctx.portal.certificate_list(team).await.map_err(|e| e.to_string())?;
+            let listed = ctx.portal.certificate_list(team).await.map_err(|e| e.to_string())?;
+            let certs = &listed.certs;
             let labels: Vec<String> = certs.iter().map(|c| {
                 let until = if c.expires > 0 { format!(", until {}", date(c.expires)) } else { String::new() };
                 format!("Revoke {}{until} (…{})", c.name, &c.serial[c.serial.len().saturating_sub(6)..])
             }).collect();
             let mut options = labels.clone();
             options.push(KEEP_IT.into());
-            let message = "Revoke one so siboot X can make its own? Apps signed with it stop opening until they're \
-                signed again.".to_string();
+            let mut message = "Revoke one so siboot X can make its own? Apps signed with it stop opening until \
+                they're signed again.".to_string();
+            if listed.apple_development > 0 {
+                message.push(' ');
+                message.push_str(&left_out(listed.apple_development));
+            }
             let pick = (ctx.ask)("No room for another certificate".into(), message, options).await;
             let Some(index) = pick.and_then(|p| labels.iter().position(|l| *l == p)) else {
                 return Err("Stopped. Nothing was revoked.".into());

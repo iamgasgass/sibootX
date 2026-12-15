@@ -148,6 +148,13 @@ class Context:
         self.ask, self.status, self.progress = ask, status, progress
 
 
+def left_out(n):
+    """What the no-room prompt says of the certificates it can't offer:
+    Xcode's, which Apple doesn't let siboot X revoke (`portal.ios_certificate`)."""
+    return "Not listed: %s, the kind Xcode makes, which Apple doesn't let siboot X revoke." % (
+        "an Apple Development certificate" if n == 1 else "%d Apple Development certificates" % n)
+
+
 def date(unix):
     return time.strftime("%Y-%m-%d", time.gmtime(unix))
 
@@ -167,6 +174,8 @@ def certificate(ctx):
               for c in certs]
     message = ("Revoke one so siboot X can make its own? Apps signed with it stop opening until they're signed "
                "again.")
+    if certs.apple_development:
+        message += " " + left_out(certs.apple_development)
     pick = ctx.ask("No room for another certificate", message, labels + [KEEP_IT])
     if pick not in labels:
         raise InstallError("Stopped. Nothing was revoked.")

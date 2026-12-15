@@ -61,8 +61,8 @@ const SIDESTORE_CLIENT_INFO: &str = "<MacBookPro18,3> <Mac OS X;26.6;25F84> <com
 const SIDESTORE_USER_AGENT: &str = "AuthKit/1 (Macintosh; OS X 26.6) (com.apple.akd/1.0)";
 /// Anisette hosts SideStore keeps when they're picked already: macOS-library
 /// servers, and lillq's pool.
-const KEPT_HOSTS: [&str; 6] = ["new.ani.sidestore.io", "mac-ani.jkcoxson.com", "ani.iloader.app", "ani3.stikstore.app",
-                               "ani.jkcoxson.com", "anisette.lillq.me"];
+const KEPT_HOSTS: [&str; 7] = ["new.ani.sidestore.io", "mac-ani.jkcoxson.com", "ani.iloader.app", "ani3.stikstore.app",
+                               "ani2.iloader.app", "ani.jkcoxson.com", "anisette.lillq.me"];
 /// Found only in SideStore binaries whose account importer asks for a
 /// password, which would re-ask on every launch for a plain file.
 const PROMPTING_IMPORTER: &[u8] = b"acctFileChecksum";

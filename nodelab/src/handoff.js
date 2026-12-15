@@ -14,7 +14,8 @@ const { ZipReader } = require('./sign/zip');
 const SIDESTORE_SERVER = 'https://new.ani.sidestore.io';
 const SIDESTORE_CLIENT_INFO = '<MacBookPro18,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>';
 const SIDESTORE_USER_AGENT = 'AuthKit/1 (Macintosh; OS X 26.6) (com.apple.akd/1.0)';
-const KEPT_HOSTS = ['new.ani.sidestore.io', 'mac-ani.jkcoxson.com', 'ani.iloader.app', 'ani3.stikstore.app', 'ani.jkcoxson.com', 'anisette.lillq.me'];
+const KEPT_HOSTS = ['new.ani.sidestore.io', 'mac-ani.jkcoxson.com', 'ani.iloader.app', 'ani3.stikstore.app', 'ani2.iloader.app',
+  'ani.jkcoxson.com', 'anisette.lillq.me'];
 const PROMPTING_IMPORTER = Buffer.from('acctFileChecksum');
 const MADEIRA_SIGNING_KEY = 'MadeiraSigningAccountVersion';
 const MADEIRA_SERVERS = 6;

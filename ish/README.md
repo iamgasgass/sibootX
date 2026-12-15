@@ -11,7 +11,8 @@
 > ([below](#whats-new-in-172)), 1.7.3 keeps the ports the iPhone's pairing service was seen on
 > ([below](#whats-new-in-173)), 1.7.4 waits for it in Airplane Mode instead of searching
 > ([below](#whats-new-in-174)), 1.8.0 opens an app inside LiveContainer with JIT in one tap
-> ([below](#whats-new-in-180)), and
+> ([below](#whats-new-in-180)), 1.8.1 leaves out the Xcode certificates Apple won't let it revoke
+> ([below](#whats-new-in-181)), and
 > keeps the iPhone through an install (a tunnel that goes is opened again and the upload goes on where it
 > stopped), with iLoader X 1.6's JIT ([below](#whats-new-in-140)).
 
@@ -168,6 +169,14 @@ that version, siboot X says so at start, answers DNS meanwhile, and resolves
 its own lookups through the servers the iPhone had
 ([`src/pairing/dnssd.rs`](../rootshell/src/pairing/dnssd.rs)). Set it back
 anyway: Settings › Wi-Fi › ⓘ › Configure DNS › **Automatic**.
+
+## What's new in 1.8.1
+
+As siboot X 2.9.1 for a-Shell ([details](../ashell/README.md#whats-new-in-291)): **Tools › Certificates
+and the "No room for another certificate" question list only iOS certificates**, and say how many of
+Xcode's "Apple Development" ones they left out, since Apple refuses to revoke those by serial (code
+7252); an imported one still signs. **ani2.iloader.app**, iLoader's second anisette server, is among
+the macOS-library servers.
 
 ## What's new in 1.8.0
 
@@ -604,6 +613,12 @@ cd root && ../ish/build/ish -r . /bin/sh -c '/bin/siboot-tests --test-threads=1 
 
 ## What's been tested
 
+- **siboot X 1.8.1 for iSH** (15 December 2026): as a-Shell's 2.9.1, Xcode's certificates left out of
+  the list and counted, the one made from the key marked, an imported Xcode certificate still found for
+  signing, the question's words; ani2.iloader.app among the macOS-library servers. 138 tests natively,
+  143 with `ish` natively and for i586 musl; the WebAssembly build checks clean. The page in Chromium at
+  390 px shows the count under the list, no errors.
+  Not yet run on an iPhone.
 - **siboot X 1.8.0 for iSH** (13 December 2026): JIT for an app inside LiveContainer, as a-Shell's
   2.9.0. Against an AFC service in memory: LiveContainer's apps listed (hidden, locked and not apps left
   out), one found in any case and read anew when its folder moved, a data container made once; the

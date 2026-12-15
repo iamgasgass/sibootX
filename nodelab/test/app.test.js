@@ -624,6 +624,56 @@ describe('Tools', { skip: !ident && 'openssl is needed for a certificate' }, () 
     }
     assert.strictEqual(used.length, 3);
   });
+
+  test("Xcode's Apple Development certificates are left out of the list, and counted", async () => {
+    const listed = [
+      { serialNumber: 'IOS1', machineName: 'SideStore', certificatePlatform: 'ios', certContent: cert.der },
+      { serialNumber: 'IOS2', machineName: 'AltStore', certificateType: { name: 'iOS Development', platform: 'ios' } },
+      { serialNumber: 'XCODE', name: 'Apple Development: Someone', certificateType: { name: 'Apple Development' } },
+      { serialNumber: 'MAC', certificatePlatform: 'mac' },
+      { serialNumber: 'UNSAID', machineName: 'Old tool' },
+    ];
+    const p = new portal.Portal(null, null);
+    p.certificates = async () => listed;
+    const certs = await p.certificateList('T1', cert.key);
+    assert.deepStrictEqual(certs.map(c => c.serial).sort(), ['IOS1', 'IOS2', 'UNSAID']);
+    assert.strictEqual(certs.appleDevelopment, 2);
+    assert.deepStrictEqual(certs.filter(c => c.current).map(c => c.serial), ['IOS1']);
+    // Only revoking one is refused: an imported Xcode certificate still signs.
+    p.certificates = async () => [{ serialNumber: 'XCODE', certificateType: { name: 'Apple Development' }, certContent: cert.der }];
+    assert.strictEqual((await p.certificateList('T1', cert.key)).length, 0);
+    assert.strictEqual((await p.certificateWithKey('T1', cert.key)).serial, 'XCODE');
+
+    fake.certificateList = async () => Object.assign([new portal.CertSummary('SERIALY', 'iPad', 0, true)], { appleDevelopment: 2 });
+    const siboot = new App();
+    assert.strictEqual(siboot.snapshot().certs_xcode, 0);
+    await siboot.loadCerts();
+    assert.deepStrictEqual(siboot.snapshot().certs.map(c => c.serial), ['SERIALY']);
+    assert.strictEqual(siboot.snapshot().certs_xcode, 2);
+  });
+
+  test('A full team says how many certificates it left out', async () => {
+    const asked = [];
+    const ctx = {
+      team: { id: 'T1' }, status() {},
+      portal: {
+        async certificate() { throw new portal.PortalError('no room', portal.CERTS_FULL); },
+        async certificateList() { return Object.assign([new portal.CertSummary('IOS1', 'SideStore', 0, false)], { appleDevelopment: 1 }); },
+      },
+      async ask(title, message, options) { asked.push([message, options]); return install.KEEP_IT; },
+    };
+    await assert.rejects(install.certificate(ctx), install.InstallError);
+    assert.ok(asked[0][0].includes('Not listed: an Apple Development certificate, the kind Xcode makes'));
+    assert.strictEqual(asked[0][1].length, 2);
+    assert.ok(install.leftOut(3).startsWith('Not listed: 3 Apple Development certificates,'));
+  });
+
+  test("iLoader's second anisette server is among the macOS-library ones", () => {
+    const at = u => anisette.SERVERS.indexOf(u);
+    assert.ok(at('https://ani3.stikstore.app') < at('https://ani2.iloader.app'));
+    assert.ok(at('https://ani2.iloader.app') < at('https://ani.jkcoxson.com'));
+    assert.ok(handoff.KEPT_HOSTS.includes('ani2.iloader.app'));
+  });
 });
 
 // ---------------------------------------------------------------- settings and housekeeping

@@ -1823,7 +1823,9 @@ function certsBody() {
   return [
     taskBox('certs'),
     card(h('div', {class: 'btns'}, secondary(certs ? 'Reload' : 'Load certificates', () => act('certs'), {disabled: busy()})),
-      certs && (certs.length ? h('div', {class: 'rows'}, certs.map(row)) : meta('No certificates.'))),
+      certs && (certs.length ? h('div', {class: 'rows'}, certs.map(row)) : meta('No certificates.')),
+      certs && S.certs_xcode > 0 && meta('Not listed: ' + (S.certs_xcode === 1 ? 'an Apple Development certificate'
+        : S.certs_xcode + ' Apple Development certificates') + ', the kind Xcode makes, which Apple doesn’t let siboot X revoke.')),
     card(sectionTitle('file', 'Import a certificate'),
       meta('A .p12 exported where it signs (siboot X or BariStore on your iPad, iLoader X, SideStore…): siboot X ' +
            'signs with it too, so neither revokes the other’s.'),
