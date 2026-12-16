@@ -75,17 +75,40 @@ class Options:
     for the app as it is; main_profile, the extensions signed with the app's
     App ID and profile, as SideStore's "Keep App Extensions (Use Main
     Profile)" and BariStore 1.3.4 sign them (one App ID for the whole app,
-    siboot X's way since its start), else an App ID and profile for each."""
+    siboot X's way since its start), else an App ID and profile for each.
 
-    def __init__(self, remove_extensions=False, increased_memory=True, icon="", app_id="", copy="", main_profile=True):
+    And what changes the app's Info.plist (bundle.apply_info_options): name,
+    the display name ("" keeps the app's own); any_device, UISupportedDevices
+    left out; file_sharing, the app's Documents in Files (UIFileSharingEnabled
+    and LSSupportsOpeningDocumentsInPlace); min_ios, its MinimumOSVersion
+    ("" keeps the app's own)."""
+
+    def __init__(self, remove_extensions=False, increased_memory=True, icon="", app_id="", copy="", main_profile=True,
+                 name="", any_device=False, file_sharing=False, min_ios=""):
         self.remove_extensions, self.increased_memory, self.icon = remove_extensions, increased_memory, icon
         self.app_id = app_id
         self.copy = copy if copy in LIVECONTAINER_COPIES else ""
         self.main_profile = main_profile
+        # Kept only when valid: one read back from an older or edited file is dropped, not refused.
+        try:
+            self.name = bundle.valid_name(name)
+        except ValueError:
+            self.name = ""
+        try:
+            self.min_ios = bundle.valid_min_ios(min_ios)
+        except ValueError:
+            self.min_ios = ""
+        self.any_device, self.file_sharing = any_device is True, file_sharing is True
 
     def json(self):
         return {"remove_extensions": self.remove_extensions, "increased_memory": self.increased_memory,
-                "icon": self.icon, "app_id": self.app_id, "copy": self.copy, "main_profile": self.main_profile}
+                "icon": self.icon, "app_id": self.app_id, "copy": self.copy, "main_profile": self.main_profile,
+                "name": self.name, "any_device": self.any_device, "file_sharing": self.file_sharing,
+                "min_ios": self.min_ios}
+
+    def edits_info(self):
+        """Whether these options change the app's Info.plist."""
+        return bool(self.name or self.any_device or self.file_sharing or self.min_ios)
 
     @classmethod
     def of(cls, d, defaults=None):
@@ -97,11 +120,27 @@ class Options:
             base[k] if isinstance(base.get(k), bool) else default
         text = lambda k: d.get(k) if isinstance(d.get(k), str) else ""
         return cls(flag("remove_extensions", False), flag("increased_memory", True), text("icon"), text("app_id"),
-                   text("copy"), flag("main_profile", True))
+                   text("copy"), flag("main_profile", True), text("name"), d.get("any_device") is True,
+                   d.get("file_sharing") is True, text("min_ios"))
 
     @classmethod
     def defaults(cls):
         return cls.of({}, state.settings())
+
+
+def apply_info(ipa, opts, status=None):
+    """The options that change the app's Info.plist (a name, every device,
+    Documents in Files, a minimum iOS), on the IPA as read, before signing:
+    siboot X's signing and an enterprise certificate's alike."""
+    if not opts.edits_info():
+        return
+    if status:
+        status("Changing the app's Info.plist")
+    try:
+        changes = bundle.apply_info_options(ipa, opts.name, opts.any_device, opts.file_sharing, opts.min_ios)
+    except (bundle.BundleError, ValueError, OverflowError) as e:
+        raise InstallError("The app's Info.plist can't be changed (%s)." % e)
+    log("install: Info.plist: %s" % ("; ".join(changes) or "nothing to change"))
 
 
 def custom_identifier(typed, team):
@@ -329,6 +368,7 @@ def sign(ctx, sh, ipa_path, build, record, opts=None):
         bundle.livecontainer_copy(ipa, opts.copy, team)
     if opts.remove_extensions:
         log("install: %d extension files left out" % ipa.drop_extensions())
+    apply_info(ipa, opts, ctx.status)
     main = ipa.main_app()
     bundles = ipa.bundles()
     if ipa.watch_apps:

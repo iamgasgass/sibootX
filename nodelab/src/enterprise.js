@@ -101,6 +101,7 @@ async function sign(ent, ipaPath, build, opts, status, progress) {
     bundle.livecontainerCopy(ipa, opts.copy, ent.team);
   }
   if (opts.removeExtensions) log(`install: ${ipa.dropExtensions()} extension files left out`);
+  install.applyInfo(ipa, opts, status);
   const main = ipa.mainApp();
   if (ipa.watchApps.length) log(`install: ${main.name}'s Apple Watch app left out (${ipa.watchApps.join(', ')})`);
   if (ipa.leftovers) log(`install: ${ipa.leftovers} file(s) macOS added to the IPA left out (__MACOSX, ._ files)`);

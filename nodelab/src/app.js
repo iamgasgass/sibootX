@@ -1575,8 +1575,17 @@ class App {
   setInstallOptions(patch) {
     if (!patch || typeof patch !== 'object' || Array.isArray(patch)) return;
     const o = { ...(this.i.options || {}) };
-    for (const k of ['remove_extensions', 'increased_memory', 'main_profile']) if (typeof patch[k] === 'boolean') o[k] = patch[k];
+    for (const k of ['remove_extensions', 'increased_memory', 'main_profile', 'any_device', 'file_sharing']) {
+      if (typeof patch[k] === 'boolean') o[k] = patch[k];
+    }
     for (const k of ['icon', 'app_id', 'copy']) if (typeof patch[k] === 'string') o[k] = patch[k];
+    try {
+      if (typeof patch.name === 'string') o.name = bundle.validName(patch.name);
+      if (typeof patch.min_ios === 'string') o.min_ios = bundle.validMinIos(patch.min_ios);
+    } catch (e) {
+      if (e instanceof bundle.BundleError) throw new Failure(e.message);
+      throw e;
+    }
     if (o.app_id) {
       const team = this.i.account.team;
       if (team) {

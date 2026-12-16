@@ -154,6 +154,102 @@ class Bundles(unittest.TestCase):
             self.assertEqual(read("Payload/A.app/res.txt"), b"resource" * 5000)
         helpers.rmtree(d)
 
+    def test_info_plist_options(self):
+        """The install options that change Info.plist: a display name (in
+        Info.plist and in each InfoPlist.strings that names one, binary or
+        UTF-16 text), UISupportedDevices left out of the app and its
+        extension, Documents in Files, and a minimum iOS (the extension's
+        lowered where it was higher, kept where lower). Signed: the changed
+        strings are sealed as they now are."""
+        utf16 = b"\xff\xfe" + '/* x */\n"CFBundleDisplayName" = "Vecchio";\n"CFBundleName" = "N";\n'.encode("utf-16-le")
+        files = [
+            ("Payload/A.app/Info.plist", info("com.a", "A", {"CFBundleDisplayName": "Old", "MinimumOSVersion": "18.0",
+                                                            "UISupportedDevices": ["iPhone17,1"]}), 0o644),
+            ("Payload/A.app/A", macho(0x8000), 0o755),
+            ("Payload/A.app/it.lproj/InfoPlist.strings", utf16, 0o644),
+            ("Payload/A.app/de.lproj/InfoPlist.strings",
+             plistlib.dumps({"CFBundleDisplayName": "Alt"}, fmt=plistlib.FMT_BINARY), 0o644),
+            ("Payload/A.app/fr.lproj/InfoPlist.strings", b'"NSCameraUsageDescription" = "x";', 0o644),
+            ("Payload/A.app/PlugIns/W.appex/Info.plist", info("com.a.w", "W", {"MinimumOSVersion": "18.2",
+                                                                              "UISupportedDevices": ["x"]}), 0o644),
+            ("Payload/A.app/PlugIns/W.appex/W", macho(0x8000), 0o755),
+            ("Payload/A.app/PlugIns/V.appex/Info.plist", info("com.a.v", "V", {"MinimumOSVersion": "15.0"}), 0o644),
+            ("Payload/A.app/PlugIns/V.appex/V", macho(0x8000), 0o755),
+        ]
+        d = scratch("infoplist")
+        src, out_path = os.path.join(d, "in.ipa"), os.path.join(d, "out.ipa")
+        make_ipa(src, files)
+        ipa = bundle.Ipa(src)
+        done = bundle.apply_info_options(ipa, "Nuovo \"nome\"", True, True, "17.0")
+        self.assertIn('named Nuovo "nome"', done)
+        self.assertEqual(ipa.main_app().name, 'Nuovo "nome"')
+        signing = lambda i: bundle.Signing(i, b"profile", {"application-identifier": "T." + i})
+        plan = bundle.Plan(self.id, {"Payload/A.app": signing("com.a.T"),
+                                     "Payload/A.app/PlugIns/W.appex": signing("com.a.T.w"),
+                                     "Payload/A.app/PlugIns/V.appex": signing("com.a.T.v")})
+        ipa.write(bundle.sign(ipa, plan, out_path))
+        with zipfile.ZipFile(out_path) as z:
+            main = plistlib.loads(z.read("Payload/A.app/Info.plist"))
+            self.assertEqual(main["CFBundleDisplayName"], 'Nuovo "nome"')
+            self.assertNotIn("UISupportedDevices", main)
+            self.assertIs(main["UIFileSharingEnabled"], True)
+            self.assertIs(main["LSSupportsOpeningDocumentsInPlace"], True)
+            self.assertEqual(main["MinimumOSVersion"], "17.0")
+            w = plistlib.loads(z.read("Payload/A.app/PlugIns/W.appex/Info.plist"))
+            self.assertEqual(w["MinimumOSVersion"], "17.0")
+            self.assertNotIn("UISupportedDevices", w)
+            self.assertNotIn("UIFileSharingEnabled", w)
+            v = plistlib.loads(z.read("Payload/A.app/PlugIns/V.appex/Info.plist"))
+            self.assertEqual(v["MinimumOSVersion"], "15.0")
+            it = z.read("Payload/A.app/it.lproj/InfoPlist.strings")
+            self.assertTrue(it.startswith(b"\xff\xfe"))
+            text = it[2:].decode("utf-16-le")
+            self.assertIn('"CFBundleDisplayName" = "Nuovo \\"nome\\"";', text)
+            self.assertIn('"CFBundleName" = "N";', text)
+            self.assertEqual(plistlib.loads(z.read("Payload/A.app/de.lproj/InfoPlist.strings")),
+                             {"CFBundleDisplayName": 'Nuovo "nome"'})
+            self.assertEqual(z.read("Payload/A.app/fr.lproj/InfoPlist.strings"), b'"NSCameraUsageDescription" = "x";')
+            res = plistlib.loads(z.read("Payload/A.app/_CodeSignature/CodeResources"))
+            self.assertEqual(res["files2"]["it.lproj/InfoPlist.strings"]["hash2"], hashlib.sha256(it).digest())
+        helpers.rmtree(d)
+
+    # Text InfoPlist.strings renamed; the Node.js Lab and iSH builds test the same.
+    STRINGS_VECTORS = [
+        ('"CFBundleDisplayName" = "Old";', '"CFBundleDisplayName" = "N \\"q\\" \\\\ ✓";'),
+        ('CFBundleDisplayName = Old;', '"CFBundleDisplayName" = "N \\"q\\" \\\\ ✓";'),
+        ('CFBundleDisplayName="a\\"b";\nX = "y";', '"CFBundleDisplayName" = "N \\"q\\" \\\\ ✓";\nX = "y";'),
+        ('/* c */ "CFBundleDisplayName"\t =\n "x" ;', '/* c */ "CFBundleDisplayName" = "N \\"q\\" \\\\ ✓";'),
+        ('MyCFBundleDisplayName = "x"; CFBundleDisplayName = "y";', 'MyCFBundleDisplayName = "x"; "CFBundleDisplayName" = "N \\"q\\" \\\\ ✓";'),
+        ('"CFBundleDisplayName" = "unterminated;', '"CFBundleDisplayName" = "N \\"q\\" \\\\ ✓";'),
+        ('CFBundleDisplayName = "a" "b";', None),
+        ('CFBundleDisplayName = ;', None),
+        ('"CFBundleDisplayName" = "é✓"; "CFBundleDisplayName" = z;', '"CFBundleDisplayName" = "N \\"q\\" \\\\ ✓"; "CFBundleDisplayName" = "N \\"q\\" \\\\ ✓";'),
+        ('CFBundleDisplayName_x = "a";', None),
+        ('"CFBundleDisplayName = "x";', '""CFBundleDisplayName" = "N \\"q\\" \\\\ ✓";'),
+        ('CFBundleDisplayName = "a\\\\";', '"CFBundleDisplayName" = "N \\"q\\" \\\\ ✓";'),
+        ('CFBundleDisplayName = "tail\\', None),
+    ]
+
+    def test_renamed_strings_vectors(self):
+        for given, wanted in self.STRINGS_VECTORS:
+            got = bundle.renamed_strings(given.encode(), 'N "q" \\ ✓')
+            self.assertEqual(None if got is None else got.decode(), wanted, given)
+
+    def test_info_plist_option_checks(self):
+        """What the page may type: a name of 64 characters at most, without
+        control characters; a minimum iOS such as 15.0 or 16.4.1."""
+        self.assertEqual(bundle.valid_name("  Mia app "), "Mia app")
+        self.assertEqual(bundle.valid_name("x" * 64), "x" * 64)
+        for bad in ("x" * 65, "a\nb", "a\tb"):
+            self.assertRaises(ValueError, bundle.valid_name, bad)
+        for good in ("", "15", "15.0", "16.4.1", " 17.0 "):
+            bundle.valid_min_ios(good)
+        for bad in ("15.", "v15", "15.0.0.1", "1.2.3a", "150"):
+            self.assertRaises(ValueError, bundle.valid_min_ios, bad)
+        self.assertLess(bundle.version_key("16.4"), bundle.version_key("16.10"))
+        self.assertIsNone(bundle.renamed_strings(b'"CFBundleName" = "x";', "N"))
+        self.assertEqual(bundle.renamed_strings(b"CFBundleDisplayName = Foo;", "N"), b'"CFBundleDisplayName" = "N";')
+
     def test_leaves_out_watch_apps_and_what_macos_added(self):
         """The Apple Watch app and macOS's AppleDouble files (one beside the
         app in Payload/, as in Nightflix's newest IPA) and __MACOSX/ are

@@ -64,7 +64,11 @@ pub const LIVECONTAINER_COPIES: [&str; 2] = ["LiveContainer2", "LiveContainer3"]
 /// app-icons/), "" keeps the app's own; `app_id`, an App ID the user typed
 /// or picked to reuse (with the team), "" for siboot X's own; `copy`,
 /// "LiveContainer2" or "LiveContainer3" made from LiveContainer as
-/// LiveContainer makes them, "" for the app as it is.
+/// LiveContainer makes them, "" for the app as it is. And what changes the
+/// app's Info.plist (`Ipa::apply_info_options`): `name`, the display name
+/// ("" keeps the app's own); `any_device`, UISupportedDevices left out;
+/// `file_sharing`, the app's Documents in Files; `min_ios`, its
+/// MinimumOSVersion ("" keeps the app's own).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Options {
@@ -78,12 +82,17 @@ pub struct Options {
     /// BariStore 1.3.4 sign them (one App ID for the whole app, siboot X's
     /// way since its start); off, an App ID and profile for each.
     pub main_profile: bool,
+    pub name: String,
+    pub any_device: bool,
+    pub file_sharing: bool,
+    pub min_ios: String,
 }
 
 impl Default for Options {
     fn default() -> Options {
         Options { remove_extensions: false, increased_memory: true, icon: String::new(), app_id: String::new(),
-                  copy: String::new(), main_profile: true }
+                  copy: String::new(), main_profile: true, name: String::new(), any_device: false, file_sharing: false,
+                  min_ios: String::new() }
     }
 }
 
@@ -94,11 +103,42 @@ impl Options {
         let flag = |k: &str, default: bool| d[k].as_bool().or_else(|| defaults[k].as_bool()).unwrap_or(default);
         let text = |k: &str| d[k].as_str().unwrap_or("").to_string();
         let copy = text("copy");
+        // Kept only when valid: one read back from an older or edited file is dropped, not refused.
         Options { remove_extensions: flag("remove_extensions", false), increased_memory: flag("increased_memory", true),
                   icon: text("icon"), app_id: text("app_id"),
                   copy: if LIVECONTAINER_COPIES.contains(&copy.as_str()) { copy } else { String::new() },
-                  main_profile: flag("main_profile", true) }
+                  main_profile: flag("main_profile", true), name: bundle::valid_name(&text("name")).unwrap_or_default(),
+                  any_device: d["any_device"].as_bool() == Some(true), file_sharing: d["file_sharing"].as_bool() == Some(true),
+                  min_ios: bundle::valid_min_ios(&text("min_ios")).unwrap_or_default() }
     }
+
+    /// The Info.plist options, each valid ("" or false for one that isn't,
+    /// as an older or edited installed.json may hold).
+    fn info_options(&self) -> (String, bool, bool, String) {
+        (bundle::valid_name(&self.name).unwrap_or_default(), self.any_device, self.file_sharing,
+         bundle::valid_min_ios(&self.min_ios).unwrap_or_default())
+    }
+
+    /// Whether these options change the app's Info.plist.
+    pub fn edits_info(&self) -> bool {
+        let (name, any_device, file_sharing, min_ios) = self.info_options();
+        !name.is_empty() || any_device || file_sharing || !min_ios.is_empty()
+    }
+}
+
+/// The options that change the app's Info.plist (a name, every device,
+/// Documents in Files, a minimum iOS), on the IPA as read, before signing:
+/// siboot X's signing and an enterprise certificate's alike.
+pub fn apply_info(ipa: &mut Ipa, opts: &Options, status: &dyn Fn(String)) -> Result<(), String> {
+    if !opts.edits_info() {
+        return Ok(());
+    }
+    status("Changing the app's Info.plist".into());
+    let (name, any_device, file_sharing, min_ios) = opts.info_options();
+    let changes = ipa.apply_info_options(&name, any_device, file_sharing, &min_ios)
+        .map_err(|e| format!("The app's Info.plist can't be changed ({e})."))?;
+    logf!("install: Info.plist: {}", if changes.is_empty() { "nothing to change".to_string() } else { changes.join("; ") });
+    Ok(())
 }
 
 /// An identifier typed for a custom App ID (BariStore's): letters, digits,
@@ -370,6 +410,7 @@ pub async fn sign(ctx: &Context<'_>, shared: &mut Shared, ipa_path: &Path, build
     if opts.remove_extensions {
         logf!("install: {} extension files left out", ipa.drop_extensions()?);
     }
+    apply_info(&mut ipa, opts, &|t| (ctx.status)(t))?;
     let main = ipa.main_app()?;
     let bundles = ipa.bundles()?;
     let special = special_of(&main, &bundles);
@@ -633,6 +674,7 @@ pub fn sign_enterprise(ent: &crate::enterprise::Enterprise, ipa_path: &Path, bui
     if opts.remove_extensions {
         logf!("install: {} extension files left out", ipa.drop_extensions()?);
     }
+    apply_info(&mut ipa, opts, status)?;
     let main = ipa.main_app()?;
     if !opts.icon.is_empty() {
         let picture = custom_icon(&opts.icon)
@@ -860,7 +902,16 @@ mod tests {
         let o = Options::of(&serde_json::json!({"remove_extensions": true, "icon": "x", "copy": "LiveContainer9"}),
                             &serde_json::json!({"increased_memory": false}));
         assert_eq!(o, Options { remove_extensions: true, increased_memory: false, icon: "x".into(), app_id: String::new(),
-                                copy: String::new(), main_profile: true });
+                                copy: String::new(), main_profile: true, ..Options::default() });
+        // The Info.plist options: kept when valid, dropped (not refused) when an edited file holds one that isn't.
+        let i = Options::of(&serde_json::json!({"name": " Mia ", "min_ios": "17.0", "any_device": true, "file_sharing": "yes"}),
+                            &serde_json::Value::Null);
+        assert_eq!((i.name.as_str(), i.min_ios.as_str(), i.any_device, i.file_sharing, i.edits_info()), ("Mia", "17.0", true, false, true));
+        let odd = Options::of(&serde_json::json!({"name": "x".repeat(70), "min_ios": "v17"}), &serde_json::Value::Null);
+        assert_eq!((odd.name.as_str(), odd.min_ios.as_str(), odd.edits_info()), ("", "", false));
+        let stored: Options = serde_json::from_str(r#"{"name": "a\nb", "min_ios": "17", "any_device": true}"#).unwrap();
+        assert_eq!(stored.info_options(), (String::new(), true, false, "17".to_string()));
+        assert!(!Options::default().edits_info());
         assert!(Options::of(&serde_json::Value::Null, &serde_json::Value::Null).increased_memory);
         assert!(!Options::of(&serde_json::json!({"main_profile": false}), &serde_json::Value::Null).main_profile);
         assert!(!Options::of(&serde_json::Value::Null, &serde_json::json!({"main_profile": false})).main_profile);

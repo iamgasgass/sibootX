@@ -309,7 +309,7 @@ class Ipa {
   static async readEntry(z, info) {
     const mode = modeOf(info);
     const symlink = (mode & 0o170000) === 0o120000;
-    const keepWhole = n => symlink || n.endsWith('.plist') || n.endsWith('.mobileprovision');
+    const keepWhole = n => symlink || n.endsWith('.plist') || n.endsWith('.mobileprovision') || n.endsWith(INFO_STRINGS);
     if (info.compressSize <= (4 << 20) && info.fileSize <= (16 << 20)) {
       // Small: read whole at once (synchronous, CRC checked).
       const data = z.read(info);
@@ -520,6 +520,157 @@ function livecontainerCopy(ipa, name, team) {
   ipa.writeInfo(app.dir, info);
 }
 
+// A bundle's localized Info.plist values (its display name among them), kept
+// whole as Info.plist is: the install options can rename the app there.
+const INFO_STRINGS = '.lproj/InfoPlist.strings';
+
+// What the install options may set: a display name of up to this many
+// characters, and a MinimumOSVersion such as 15.0 or 16.4.1.
+const NAME_LIMIT = 64;
+const MIN_IOS = /^[0-9]{1,2}(\.[0-9]{1,2}){0,2}$/;
+// CFBundleDisplayName = "…"; in a text .strings file (the key quoted or not, the value quoted or a bare word), in
+// ASCII terms the Python and Rust builds share.
+const DISPLAY_NAME = /("CFBundleDisplayName"|(?<![A-Za-z0-9_])CFBundleDisplayName(?![A-Za-z0-9_]))[ \t\r\n\f\v]*=[ \t\r\n\f\v]*("(?:[^"\\]|\\[\s\S])*"|[^; \t\r\n\f\v]+)[ \t\r\n\f\v]*;/g;
+
+/** The display name typed, trimmed: '' keeps the app's own. Throws for one
+ *  iOS can't show (too long, or with control characters). */
+const trimmed = s => s.replace(/^[ \t\n\r\v\f]+|[ \t\n\r\v\f]+$/g, '');   // ASCII whitespace, as the other builds trim
+
+function validName(name) {
+  const n = typeof name === 'string' ? trimmed(name) : '';
+  if (Array.from(n).length > NAME_LIMIT) throw new BundleError(`A name has ${NAME_LIMIT} characters at most.`);
+  if (/[\u0000-\u001f\u007f]/.test(n)) throw new BundleError("A name can't have line breaks or tabs.");
+  return n;
+}
+
+/** The MinimumOSVersion typed, trimmed: '' keeps the app's own. Throws when
+ *  it isn't a version such as 15.0 or 16.4.1. */
+function validMinIos(version) {
+  const v = typeof version === 'string' ? trimmed(version) : '';
+  if (v && !MIN_IOS.test(v)) throw new BundleError('A minimum iOS version looks like 15.0 or 16.4.1.');
+  return v;
+}
+
+/** A version as numbers for comparing (16.4 < 16.10); [] when unreadable (each part 1 to 9 ASCII digits). */
+function versionKey(v) {
+  const parts = String(v).split('.');
+  return parts.every(x => /^[0-9]{1,9}$/.test(x)) ? parts.map(Number) : [];
+}
+
+/** Python's comparison of two lists of numbers. */
+function compareKeys(a, b) {
+  for (let i = 0; i < Math.min(a.length, b.length); i++) if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
+  return a.length - b.length;
+}
+
+/** [text, encoding, bom] of a text .strings file, or null. */
+function decodeStrings(data) {
+  const starts = bytes => data.length >= bytes.length && bytes.every((x, i) => data[i] === x);
+  if (starts([0xef, 0xbb, 0xbf])) return utf8(data.subarray(3), Buffer.from([0xef, 0xbb, 0xbf]));
+  if (starts([0xff, 0xfe])) {
+    const body = data.subarray(2);
+    return body.length % 2 ? null : utf16(body.toString('utf16le'), 'utf16le', Buffer.from([0xff, 0xfe]));
+  }
+  if (starts([0xfe, 0xff])) {
+    const body = Buffer.from(data.subarray(2));
+    return body.length % 2 ? null : utf16(body.swap16().toString('utf16le'), 'utf16be', Buffer.from([0xfe, 0xff]));
+  }
+  return utf8(data, Buffer.alloc(0));
+}
+
+/** UTF-16 text, refused (null) with a lone surrogate, as Python's and Rust's decoders refuse it. */
+function utf16(t, encoding, bom) {
+  return /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(t) ? null : [t, encoding, bom];
+}
+
+function utf8(body, bom) {
+  const t = body.toString('utf8');
+  return Buffer.from(t, 'utf8').equals(body) ? [t, 'utf8', bom] : null;
+}
+
+function encodeStrings(text, encoding) {
+  if (encoding === 'utf16be') return Buffer.from(text, 'utf16le').swap16();
+  return Buffer.from(text, encoding);
+}
+
+/** `data`, an InfoPlist.strings (a binary or XML plist, or the text form in
+ *  UTF-8 or UTF-16), with its CFBundleDisplayName set to `name`; null when it
+ *  names no display name (nothing to change) or can't be read. */
+function renamedStrings(data, name) {
+  let at = 0;
+  while (at < data.length && [0x20, 0x09, 0x0a, 0x0d, 0x0b, 0x0c].includes(data[at])) at++;   // Python's bytes.lstrip()
+  const head = data.subarray(at, at + 16).toString('latin1');
+  const binary = data.subarray(0, 8).toString('latin1') === 'bplist00';
+  if (binary || head.startsWith('<?xml') || head.startsWith('<!DOCTYPE') || head.startsWith('<plist')) {
+    const d = plistDict(data);
+    if (!d || !Object.prototype.hasOwnProperty.call(d, 'CFBundleDisplayName')) return null;
+    d.CFBundleDisplayName = name;
+    return plist.dumps(d, { binary });
+  }
+  const decoded = decodeStrings(data);
+  if (!decoded) return null;
+  const [t, encoding, bom] = decoded;
+  const quoted = '"' + name.replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"';
+  let n = 0;
+  const out = t.replace(DISPLAY_NAME, () => { n++; return '"CFBundleDisplayName" = ' + quoted + ';'; });
+  if (!n) return null;
+  return Buffer.concat([bom, encodeStrings(out, encoding)]);
+}
+
+/** The install options that change Info.plist, before signing (every later
+ *  signing applies them again, being kept with the app): `name`, the app's
+ *  display name (its localized ones in InfoPlist.strings too, which iOS would
+ *  show first); `anyDevice`, UISupportedDevices left out of the app and its
+ *  extensions; `fileSharing`, the app's Documents in Files
+ *  (UIFileSharingEnabled, LSSupportsOpeningDocumentsInPlace); `minIos`, the
+ *  app's MinimumOSVersion (its extensions' too where theirs is higher).
+ *  Returns what was changed, for the log. Port of bundle.py's. */
+function applyInfoOptions(ipa, name = '', anyDevice = false, fileSharing = false, minIos = '') {
+  const app = ipa.mainApp();
+  const done = [];
+  for (const b of ipa.bundles()) {
+    if (b.kind === FRAMEWORK) continue;
+    const info = { ...b.info };
+    let changed = false;
+    const main = b.dir === app.dir;
+    if (main && name && info.CFBundleDisplayName !== name) { info.CFBundleDisplayName = name; changed = true; }
+    if (main && fileSharing) {
+      for (const key of ['UIFileSharingEnabled', 'LSSupportsOpeningDocumentsInPlace']) {
+        if (info[key] !== true) { info[key] = true; changed = true; }
+      }
+    }
+    if (anyDevice && Object.prototype.hasOwnProperty.call(info, 'UISupportedDevices')) {
+      delete info.UISupportedDevices;
+      changed = true;
+      done.push('UISupportedDevices out of ' + b.name);
+    }
+    if (minIos) {
+      const current = info.MinimumOSVersion;
+      if ((main && current !== minIos) ||
+          (!main && typeof current === 'string' && compareKeys(versionKey(current), versionKey(minIos)) > 0)) {
+        info.MinimumOSVersion = minIos;
+        changed = true;
+        done.push(`${b.name} needs iOS ${minIos}`);
+      }
+    }
+    if (changed) ipa.writeInfo(b.dir, info);
+  }
+  if (name) {
+    const prefix = app.dir + '/';
+    const paths = sorted([...ipa.files.keys()].filter(p => p.startsWith(prefix) && p.endsWith(INFO_STRINGS) &&
+      p.slice(prefix.length).split('/').length === 2));
+    for (const p of paths) {
+      const entry = ipa.files.get(p);
+      if (entry.symlink) continue;
+      const data = renamedStrings(entry.data, name);
+      if (data !== null) { ipa.put(p, data, entry.mode); done.push('named in ' + p.slice(prefix.length)); }
+    }
+    done.unshift('named ' + name);
+  }
+  if (fileSharing) done.push('Documents in Files');
+  return done;
+}
+
 /** Replaces the app's icon with `picture` (a square PNG): icon files at each size, named in Info.plist. */
 function replaceIcon(ipa, app, picture) {
   const icons = require('../icons');
@@ -672,4 +823,5 @@ function verify(ipa) {
 
 module.exports = { BundleError, Entry, APP, EXTENSION, FRAMEWORK, bundleKind, Bundle, Signing, Plan, archive, names, APPLE_DOUBLE,
   watchApp, macosLeftover, extensionCounts, Peek, peek, jitRequestsOf, icon, profilePlist, Packing, ICON_FILES, Ipa, COPY_LEAVES_OUT,
-  newUuid, livecontainerCopy, replaceIcon, sign, verify, byCodePoint };
+  newUuid, livecontainerCopy, replaceIcon, sign, verify, byCodePoint, INFO_STRINGS, NAME_LIMIT, validName, validMinIos,
+  versionKey, renamedStrings, applyInfoOptions };

@@ -135,9 +135,10 @@ test('options are kept with the app', () => {
   assert.strictEqual(install.customIdentifier('com.me.app', 'TEAM123456'), 'com.me.app.TEAM123456');
   assert.strictEqual(install.customIdentifier('com.me.app.TEAM123456', 'TEAM123456'), 'com.me.app.TEAM123456');
   for (const bad of ['app', '.com.me', 'com..me', 'com.me app', 'com.mè.app']) assert.throws(() => install.customIdentifier(bad, 'TEAM123456'), install.InstallError);
-  const e = new install.Installed({ bundle_id: 'a.b.T', options: { remove_extensions: true, icon: 'x.png' } });
+  const e = new install.Installed({ bundle_id: 'a.b.T', options: { remove_extensions: true, icon: 'x.png', name: 'Mia', any_device: true, min_ios: '17.0' } });
   const back = new install.Installed(JSON.parse(JSON.stringify(e.json())));
-  assert.deepStrictEqual(back.options.json(), { remove_extensions: true, increased_memory: true, icon: 'x.png', app_id: '', copy: '', main_profile: true });
+  assert.deepStrictEqual(back.options.json(), { remove_extensions: true, increased_memory: true, icon: 'x.png', app_id: '', copy: '', main_profile: true,
+    name: 'Mia', any_device: true, file_sharing: false, min_ios: '17.0' });
   const old = new install.Installed({ bundle_id: 'a.b.T' });
   assert.deepStrictEqual([old.options.removeExtensions, old.options.increasedMemory], [false, true]);
   state.saveSettings({ increased_memory: false });

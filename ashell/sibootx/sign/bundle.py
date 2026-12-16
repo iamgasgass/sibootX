@@ -7,6 +7,7 @@ into the signed IPA (`Packing`)."""
 import hashlib
 import os
 import plistlib
+import re
 import struct
 import zipfile
 import zlib
@@ -381,7 +382,8 @@ class Ipa:
                 first = codesign.read_head(f, info.file_size, head)
                 return Entry(first, mode, raw=info, streamed=info.file_size)
             name = info.filename
-            if symlink or codesign.is_macho(head) or name.endswith((".plist", ".mobileprovision")):
+            if symlink or codesign.is_macho(head) or name.endswith((".plist", ".mobileprovision")) or \
+                    name.endswith(INFO_STRINGS):
                 return Entry(head + f.read(), mode, symlink, raw=info)
             sha1, sha256 = hashlib.sha1(head), hashlib.sha256(head)
             while True:
@@ -599,6 +601,148 @@ def livecontainer_copy(ipa, name, team):
     ipa.files[new] = Entry(new_uuid(data), entry.mode)
     info["CFBundleExecutable"] = name
     ipa.write_info(app.dir, info)
+
+
+# A bundle's localized Info.plist values (its display name among them),
+# kept whole as Info.plist is: the install options can rename the app there.
+INFO_STRINGS = ".lproj/InfoPlist.strings"
+
+# What the install options may set: a display name of up to this many
+# characters, and a MinimumOSVersion such as 15.0 or 16.4.1.
+NAME_LIMIT = 64
+_PART = re.compile(r"^[0-9]{1,9}$")
+_MIN_IOS = re.compile(r"^[0-9]{1,2}(\.[0-9]{1,2}){0,2}$")
+# CFBundleDisplayName = "…"; in a text .strings file (the key quoted or not,
+# the value quoted or a bare word), in ASCII terms the JavaScript and Rust
+# builds share.
+_DISPLAY_NAME = re.compile(r'("CFBundleDisplayName"|(?<![A-Za-z0-9_])CFBundleDisplayName(?![A-Za-z0-9_]))[ \t\r\n\f\v]*='
+                           r'[ \t\r\n\f\v]*("(?:[^"\\]|\\[\s\S])*"|[^; \t\r\n\f\v]+)[ \t\r\n\f\v]*;')
+
+
+# What a typed option is trimmed of (ASCII whitespace, as in the other builds).
+_BLANK = " \t\n\r\x0b\x0c"
+
+
+def valid_name(name):
+    """The display name the user typed, trimmed: "" keeps the app's own.
+    Raises ValueError for one iOS can't show (too long, or with control
+    characters)."""
+    n = name.strip(_BLANK) if isinstance(name, str) else ""
+    if len(n) > NAME_LIMIT:
+        raise ValueError("A name has %d characters at most." % NAME_LIMIT)
+    if any(ord(c) < 32 or ord(c) == 127 for c in n):
+        raise ValueError("A name can't have line breaks or tabs.")
+    return n
+
+
+def valid_min_ios(version):
+    """The MinimumOSVersion typed, trimmed: "" keeps the app's own. Raises
+    ValueError when it isn't a version such as 15.0 or 16.4.1."""
+    v = version.strip(_BLANK) if isinstance(version, str) else ""
+    if v and not _MIN_IOS.match(v):
+        raise ValueError("A minimum iOS version looks like 15.0 or 16.4.1.")
+    return v
+
+
+def version_key(v):
+    """A version as numbers for comparing (16.4 < 16.10); [] when unreadable
+    (each part 1 to 9 ASCII digits)."""
+    parts = str(v).split(".")
+    if not all(_PART.match(x) for x in parts):
+        return []
+    return [int(x) for x in parts]
+
+
+def _decode_strings(data):
+    """[text, encoding, bom] of a text .strings file, or None."""
+    for bom, enc in ((b"\xef\xbb\xbf", "utf-8"), (b"\xff\xfe", "utf-16-le"), (b"\xfe\xff", "utf-16-be")):
+        if data.startswith(bom):
+            try:
+                return data[len(bom):].decode(enc), enc, bom
+            except UnicodeDecodeError:
+                return None
+    try:
+        return data.decode("utf-8"), "utf-8", b""
+    except UnicodeDecodeError:
+        return None
+
+
+def renamed_strings(data, name):
+    """`data`, an InfoPlist.strings (a binary or XML plist, or the text form
+    in UTF-8 or UTF-16), with its CFBundleDisplayName set to `name`; None
+    when it names no display name (nothing to change) or can't be read."""
+    if data.startswith(b"bplist00") or data.lstrip().startswith((b"<?xml", b"<!DOCTYPE", b"<plist")):
+        d = _plist(data)
+        if d is None or "CFBundleDisplayName" not in d:
+            return None
+        d["CFBundleDisplayName"] = name
+        binary = data.startswith(b"bplist00")
+        return plistlib.dumps(d, fmt=plistlib.FMT_BINARY if binary else plistlib.FMT_XML)
+    decoded = _decode_strings(data)
+    if decoded is None:
+        return None
+    text, enc, bom = decoded
+    quoted = '"%s"' % name.replace("\\", "\\\\").replace('"', '\\"')
+    out, n = _DISPLAY_NAME.subn(lambda m: '"CFBundleDisplayName" = %s;' % quoted, text)
+    if not n:
+        return None
+    return bom + out.encode(enc)
+
+
+def apply_info_options(ipa, name="", any_device=False, file_sharing=False, min_ios=""):
+    """The install options that change Info.plist, before signing (every
+    later signing applies them again, being kept with the app):
+    `name`, the app's display name (its localized ones in InfoPlist.strings
+    too, which iOS would show first); `any_device`, UISupportedDevices left
+    out of the app and its extensions (an app limited to some models installs
+    on every one); `file_sharing`, the app's Documents in Files and Finder
+    (UIFileSharingEnabled, LSSupportsOpeningDocumentsInPlace); `min_ios`,
+    the app's MinimumOSVersion (its extensions' too where theirs is higher).
+    Returns what was changed, for the log."""
+    app = ipa.main_app()
+    done = []
+    for b in ipa.bundles():
+        if b.kind == FRAMEWORK:
+            continue
+        info = dict(b.info)
+        changed = False
+        main = b.dir == app.dir
+        if main and name and info.get("CFBundleDisplayName") != name:
+            info["CFBundleDisplayName"] = name
+            changed = True
+        if main and file_sharing:
+            for key in ("UIFileSharingEnabled", "LSSupportsOpeningDocumentsInPlace"):
+                if info.get(key) is not True:
+                    info[key] = True
+                    changed = True
+        if any_device and "UISupportedDevices" in info:
+            del info["UISupportedDevices"]
+            changed = True
+            done.append("UISupportedDevices out of %s" % b.name)
+        if min_ios:
+            current = info.get("MinimumOSVersion")
+            if main and current != min_ios or not main and isinstance(current, str) and \
+                    version_key(current) > version_key(min_ios):
+                info["MinimumOSVersion"] = min_ios
+                changed = True
+                done.append("%s needs iOS %s" % (b.name, min_ios))
+        if changed:
+            ipa.write_info(b.dir, info)
+    if name:
+        prefix = app.dir + "/"
+        for path in sorted(p for p in ipa.files if p.startswith(prefix) and p.endswith(INFO_STRINGS)
+                           and p[len(prefix):].count("/") == 1):
+            entry = ipa.files[path]
+            if entry.symlink:
+                continue
+            data = renamed_strings(entry.data, name)
+            if data is not None:
+                ipa.put(path, data, entry.mode)
+                done.append("named in %s" % path[len(prefix):])
+        done.insert(0, "named %s" % name)
+    if file_sharing:
+        done.append("Documents in Files")
+    return done
 
 
 def replace_icon(ipa, app, picture):

@@ -31,15 +31,26 @@ const LIVECONTAINER_COPIES = ['LiveContainer2', 'LiveContainer3'];
 class InstallError extends Error {}
 
 /** What the user chose for an install, kept with the app so every later signing applies them. */
+/** What the user chose for an install, kept with the app so every later signing applies them; with what changes
+ *  the app's Info.plist (bundle.applyInfoOptions): name, the display name ('' keeps the app's own); anyDevice,
+ *  UISupportedDevices left out; fileSharing, the app's Documents in Files; minIos, its MinimumOSVersion. */
 class Options {
-  constructor(removeExtensions = false, increasedMemory = true, icon = '', appId = '', copy = '', mainProfile = true) {
+  constructor(removeExtensions = false, increasedMemory = true, icon = '', appId = '', copy = '', mainProfile = true,
+    name = '', anyDevice = false, fileSharing = false, minIos = '') {
     this.removeExtensions = removeExtensions; this.increasedMemory = increasedMemory; this.icon = icon;
     this.appId = appId; this.copy = LIVECONTAINER_COPIES.includes(copy) ? copy : ''; this.mainProfile = mainProfile;
+    // Kept only when valid: one read back from an older or edited file is dropped, not refused.
+    try { this.name = bundle.validName(name); } catch (e) { this.name = ''; }
+    try { this.minIos = bundle.validMinIos(minIos); } catch (e) { this.minIos = ''; }
+    this.anyDevice = anyDevice === true; this.fileSharing = fileSharing === true;
   }
   json() {
     return { remove_extensions: this.removeExtensions, increased_memory: this.increasedMemory, icon: this.icon,
-      app_id: this.appId, copy: this.copy, main_profile: this.mainProfile };
+      app_id: this.appId, copy: this.copy, main_profile: this.mainProfile, name: this.name, any_device: this.anyDevice,
+      file_sharing: this.fileSharing, min_ios: this.minIos };
   }
+  /** Whether these options change the app's Info.plist. */
+  editsInfo() { return Boolean(this.name || this.anyDevice || this.fileSharing || this.minIos); }
   /** From what the page or installed.json has; what's missing from `defaults` (Settings), else siboot X's. */
   static of(d, defaults = null) {
     d = d && typeof d === 'object' && !Array.isArray(d) ? d : {};
@@ -47,9 +58,22 @@ class Options {
     const flag = (k, dflt) => (typeof d[k] === 'boolean' ? d[k] : typeof base[k] === 'boolean' ? base[k] : dflt);
     const text = k => (typeof d[k] === 'string' ? d[k] : '');
     return new Options(flag('remove_extensions', false), flag('increased_memory', true), text('icon'), text('app_id'),
-      text('copy'), flag('main_profile', true));
+      text('copy'), flag('main_profile', true), text('name'), d.any_device === true, d.file_sharing === true, text('min_ios'));
   }
   static defaults() { return Options.of({}, state.settings()); }
+}
+
+/** The options that change the app's Info.plist (a name, every device, Documents in Files, a minimum iOS), on the
+ *  IPA as read, before signing: siboot X's signing and an enterprise certificate's alike. */
+function applyInfo(ipa, opts, status = null) {
+  if (!opts.editsInfo()) return;
+  if (status) status("Changing the app's Info.plist");
+  let changes;
+  try { changes = bundle.applyInfoOptions(ipa, opts.name, opts.anyDevice, opts.fileSharing, opts.minIos); } catch (e) {
+    if (e instanceof bundle.BundleError || e instanceof RangeError) throw new InstallError(`The app's Info.plist can't be changed (${e.message}).`);
+    throw e;
+  }
+  log('install: Info.plist: ' + (changes.join('; ') || 'nothing to change'));
 }
 
 /** The identifier the app gets: its own with the team after it. */
@@ -214,6 +238,7 @@ async function sign(ctx, sh, ipaPath, build, record, opts = null) {
     bundle.livecontainerCopy(ipa, opts.copy, team);
   }
   if (opts.removeExtensions) log(`install: ${ipa.dropExtensions()} extension files left out`);
+  applyInfo(ipa, opts, t => ctx.status(t));
   const main = ipa.mainApp();
   const bundles = ipa.bundles();
   if (ipa.watchApps.length) log(`install: ${main.name}'s Apple Watch app left out (${ipa.watchApps.join(', ')})`);
@@ -469,6 +494,6 @@ async function refreshProfile(ctx, session, sh, entry) {
 }
 
 module.exports = { INCREASED_MEMORY, INCREASED_MEMORY_ENTITLEMENT, OFF, REQUIRED, PREFERRED, SIDESTORE, SIDESTORE_LC, LIVECONTAINER,
-  ALTSTORE, STIKSTORE, STORES, KEEP_IT, LIVECONTAINER_COPIES, InstallError, Options, customIdentifier, specialOf, Shared, Context,
+  ALTSTORE, STIKSTORE, STORES, KEEP_IT, LIVECONTAINER_COPIES, InstallError, Options, applyInfo, customIdentifier, specialOf, Shared, Context,
   date, leftOut, certificate, shared, Prepared, newIdentifier, extensionIdentifier, appIdName, fewer, INTERMEDIATES, ROOTS, chain, sealPairing,
   appIdCost, sign, signedPath, install, FIELDS, Installed, installed, remember, save, now, refreshProfile };

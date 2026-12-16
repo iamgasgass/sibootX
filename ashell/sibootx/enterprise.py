@@ -143,6 +143,7 @@ def sign(ent, ipa_path, build, opts, status, progress):
         bundle.livecontainer_copy(ipa, opts.copy, ent.team)
     if opts.remove_extensions:
         log("install: %d extension files left out" % ipa.drop_extensions())
+    install.apply_info(ipa, opts, status)
     main = ipa.main_app()
     if ipa.watch_apps:
         log("install: %s's Apple Watch app left out (%s)" % (main.name, ", ".join(ipa.watch_apps)))

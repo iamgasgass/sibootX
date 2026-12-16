@@ -2145,7 +2145,7 @@ impl App {
         let Some(patch) = patch.as_object() else { return Ok(()) };
         let mut i = lock(&self.inner);
         let mut o = i.options.as_object().cloned().unwrap_or_default();
-        for k in ["remove_extensions", "increased_memory", "main_profile"] {
+        for k in ["remove_extensions", "increased_memory", "main_profile", "any_device", "file_sharing"] {
             if let Some(v) = patch.get(k).filter(|v| v.is_boolean()) {
                 o.insert(k.into(), v.clone());
             }
@@ -2154,6 +2154,12 @@ impl App {
             if let Some(v) = patch.get(k).filter(|v| v.is_string()) {
                 o.insert(k.into(), v.clone());
             }
+        }
+        if let Some(name) = patch.get("name").and_then(Json::as_str) {
+            o.insert("name".into(), Json::String(crate::sign::bundle::valid_name(name)?));
+        }
+        if let Some(min_ios) = patch.get("min_ios").and_then(Json::as_str) {
+            o.insert("min_ios".into(), Json::String(crate::sign::bundle::valid_min_ios(min_ios)?));
         }
         if let Some(id) = o.get("app_id").and_then(Json::as_str).filter(|id| !id.is_empty()) {
             if !i.account.team.is_empty() {

@@ -1717,17 +1717,25 @@ class App:
     def set_install_options(self, patch):
         """The Install tab's Install options for the next install: remove
         extensions, Increased Memory Limit, an icon of the user's, an App ID
-        typed or reused, a LiveContainer copy."""
+        typed or reused, a LiveContainer copy, and the Info.plist ones (a
+        name, every device, Documents in Files, a minimum iOS)."""
         if not isinstance(patch, dict):
             return
         with self.lock:
             o = dict(self.i.get("options") or {})
-            for k in ("remove_extensions", "increased_memory", "main_profile"):
+            for k in ("remove_extensions", "increased_memory", "main_profile", "any_device", "file_sharing"):
                 if isinstance(patch.get(k), bool):
                     o[k] = patch[k]
             for k in ("icon", "app_id", "copy"):
                 if isinstance(patch.get(k), str):
                     o[k] = patch[k]
+            try:
+                if isinstance(patch.get("name"), str):
+                    o["name"] = bundle.valid_name(patch["name"])
+                if isinstance(patch.get("min_ios"), str):
+                    o["min_ios"] = bundle.valid_min_ios(patch["min_ios"])
+            except ValueError as e:
+                raise Failure(str(e))
             if o.get("app_id"):
                 team = self.i["account"]["team"]
                 if team:

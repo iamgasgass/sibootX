@@ -125,6 +125,68 @@ test('the Watch app and what macOS added are left out', { skip: !canPy }, async 
   sameEntries(path.join(dir, 'watch-out.js.ipa'), path.join(dir, 'watch-out.ipa'));
 });
 
+test('the Info.plist install options change the app as the a-Shell build does', { skip: !canPy }, async () => {
+  peer();
+  const ipa = await bundle.Ipa.open(path.join(dir, 'infoplist.ipa'));
+  const done = bundle.applyInfoOptions(ipa, 'Nuovo "nome" ✓', true, true, '17.0');
+  assert.strictEqual(done[0], 'named Nuovo "nome" ✓');
+  assert.ok(done.includes('named in it.lproj/InfoPlist.strings') && done.includes('named in es.lproj/InfoPlist.strings'));
+  assert.strictEqual(ipa.mainApp().name, 'Nuovo "nome" ✓');
+  const signing = i => new bundle.Signing(i, Buffer.from('profile'), { 'application-identifier': 'T.' + i });
+  const ext = new bundle.Plan(identity(), { 'Payload/A.app': signing('com.a.T'), 'Payload/A.app/PlugIns/W.appex': signing('com.a.T.w') });
+  await ipa.write(await bundle.sign(ipa, ext, path.join(dir, 'infoplist-out.js.ipa'), () => {}, NOW));
+  sameEntries(path.join(dir, 'infoplist-out.js.ipa'), path.join(dir, 'infoplist-out.ipa'));
+  const z = new ZipReader(path.join(dir, 'infoplist-out.js.ipa'));
+  try {
+    const main = plist.loads(z.read('Payload/A.app/Info.plist'));
+    assert.strictEqual(main.CFBundleDisplayName, 'Nuovo "nome" ✓');
+    assert.ok(!('UISupportedDevices' in main));
+    assert.strictEqual(main.UIFileSharingEnabled, true);
+    assert.strictEqual(main.MinimumOSVersion, '17.0');
+    assert.strictEqual(plist.loads(z.read('Payload/A.app/PlugIns/W.appex/Info.plist')).MinimumOSVersion, '17.0');
+    assert.match(z.read('Payload/A.app/it.lproj/InfoPlist.strings').subarray(2).toString('utf16le'),
+      /"CFBundleDisplayName" = "Nuovo \\"nome\\" ✓";\n"CFBundleName" = "N";/);
+  } finally { z.close(); }
+});
+
+// Text InfoPlist.strings renamed, the same in the three builds (from the a-Shell build's).
+const STRINGS_VECTORS = [
+    ["\"CFBundleDisplayName\" = \"Old\";", "\"CFBundleDisplayName\" = \"N \\\"q\\\" \\\\ ✓\";"],
+    ["CFBundleDisplayName = Old;", "\"CFBundleDisplayName\" = \"N \\\"q\\\" \\\\ ✓\";"],
+    ["CFBundleDisplayName=\"a\\\"b\";\nX = \"y\";", "\"CFBundleDisplayName\" = \"N \\\"q\\\" \\\\ ✓\";\nX = \"y\";"],
+    ["/* c */ \"CFBundleDisplayName\"\t =\n \"x\" ;", "/* c */ \"CFBundleDisplayName\" = \"N \\\"q\\\" \\\\ ✓\";"],
+    ["MyCFBundleDisplayName = \"x\"; CFBundleDisplayName = \"y\";", "MyCFBundleDisplayName = \"x\"; \"CFBundleDisplayName\" = \"N \\\"q\\\" \\\\ ✓\";"],
+    ["\"CFBundleDisplayName\" = \"unterminated;", "\"CFBundleDisplayName\" = \"N \\\"q\\\" \\\\ ✓\";"],
+    ["CFBundleDisplayName = \"a\" \"b\";", null],
+    ["CFBundleDisplayName = ;", null],
+    ["\"CFBundleDisplayName\" = \"é✓\"; \"CFBundleDisplayName\" = z;", "\"CFBundleDisplayName\" = \"N \\\"q\\\" \\\\ ✓\"; \"CFBundleDisplayName\" = \"N \\\"q\\\" \\\\ ✓\";"],
+    ["CFBundleDisplayName_x = \"a\";", null],
+    ["\"CFBundleDisplayName = \"x\";", "\"\"CFBundleDisplayName\" = \"N \\\"q\\\" \\\\ ✓\";"],
+    ["CFBundleDisplayName = \"a\\\\\";", "\"CFBundleDisplayName\" = \"N \\\"q\\\" \\\\ ✓\";"],
+    ["CFBundleDisplayName = \"tail\\", null]];
+
+test('a text InfoPlist.strings is renamed as the a-Shell build renames it', () => {
+  for (const [given, wanted] of STRINGS_VECTORS) {
+    const got = bundle.renamedStrings(Buffer.from(given), "N \"q\" \\ ✓");
+    assert.strictEqual(got === null ? null : got.toString('utf8'), wanted, given);
+  }
+});
+
+test('the Info.plist options are checked as the page types them', () => {
+  assert.strictEqual(bundle.validName('  Mia app '), 'Mia app');
+  assert.strictEqual(bundle.validName('✓'.repeat(64)), '✓'.repeat(64));
+  for (const bad of ['x'.repeat(65), 'a\nb', 'a\tb']) assert.throws(() => bundle.validName(bad), bundle.BundleError);
+  for (const good of ['', '15', '15.0', '16.4.1', ' 17.0 ']) bundle.validMinIos(good);
+  for (const bad of ['15.', 'v15', '15.0.0.1', '1.2.3a', '150']) assert.throws(() => bundle.validMinIos(bad), bundle.BundleError);
+  assert.strictEqual(bundle.renamedStrings(Buffer.from('"CFBundleName" = "x";'), 'N'), null);
+  assert.strictEqual(String(bundle.renamedStrings(Buffer.from('CFBundleDisplayName = Foo;'), 'N')), '"CFBundleDisplayName" = "N";');
+  const install = require('../src/install');
+  const o = install.Options.of({ name: 'x'.repeat(70), min_ios: '17', any_device: 'yes', file_sharing: true });
+  assert.deepStrictEqual([o.name, o.minIos, o.anyDevice, o.fileSharing, o.editsInfo()], ['', '17', false, true, true]);
+  assert.deepStrictEqual(install.Options.of({}).json(), { remove_extensions: false, increased_memory: true, icon: '', app_id: '',
+    copy: '', main_profile: true, name: '', any_device: false, file_sharing: false, min_ios: '' });
+});
+
 test('peek, its counts and refusals; JIT requests; profiles; refusals while signing', { skip: !canPy }, async () => {
   peer();
   const p = bundle.peek(path.join(dir, 'peek.ipa'));

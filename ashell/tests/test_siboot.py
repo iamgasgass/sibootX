@@ -356,10 +356,16 @@ class Install(unittest.TestCase):
         for bad in ("app", ".com.me", "com..me", "com.me app", "com.mè.app"):
             with self.assertRaises(install.InstallError):
                 install.custom_identifier(bad, "TEAM123456")
-        e = install.Installed(bundle_id="a.b.T", options={"remove_extensions": True, "icon": "x.png"})
+        e = install.Installed(bundle_id="a.b.T", options={"remove_extensions": True, "icon": "x.png", "name": "Mia",
+                                                           "any_device": True, "min_ios": "17.0"})
         back = install.Installed(**json.loads(json.dumps(e.json())))
         self.assertEqual(back.options.json(), {"remove_extensions": True, "increased_memory": True, "icon": "x.png",
-                                               "app_id": "", "copy": "", "main_profile": True})
+                                               "app_id": "", "copy": "", "main_profile": True, "name": "Mia",
+                                               "any_device": True, "file_sharing": False, "min_ios": "17.0"})
+        # What an edited or older file holds that isn't valid is dropped, not refused.
+        odd = install.Options.of({"name": "x" * 70, "min_ios": "17", "any_device": "yes", "file_sharing": True})
+        self.assertEqual((odd.name, odd.min_ios, odd.any_device, odd.file_sharing, odd.edits_info()),
+                         ("", "17", False, True, True))
         old = install.Installed(bundle_id="a.b.T")     # a record from before options: siboot X's defaults
         self.assertEqual((old.options.remove_extensions, old.options.increased_memory), (False, True))
         state.save_settings({"increased_memory": False})

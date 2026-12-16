@@ -543,6 +543,83 @@ impl Ipa {
         self.write_info(&app.dir, &info)
     }
 
+    /// The install options that change Info.plist, before signing (every
+    /// later signing applies them again, being kept with the app): `name`,
+    /// the app's display name (its localized ones in InfoPlist.strings too,
+    /// which iOS would show first); `any_device`, UISupportedDevices left out
+    /// of the app and its extensions; `file_sharing`, the app's Documents in
+    /// Files (UIFileSharingEnabled, LSSupportsOpeningDocumentsInPlace);
+    /// `min_ios`, the app's MinimumOSVersion (its extensions' too where
+    /// theirs is higher). Returns what was changed, for the log. As the
+    /// a-Shell build's `apply_info_options`.
+    pub fn apply_info_options(&mut self, name: &str, any_device: bool, file_sharing: bool, min_ios: &str)
+        -> Result<Vec<String>, String> {
+        let app = self.main_app()?;
+        let mut done = Vec::new();
+        for b in self.bundles()? {
+            if b.kind == Kind::Framework {
+                continue;
+            }
+            let mut info = b.info.clone();
+            let mut changed = false;
+            let main = b.dir == app.dir;
+            if main && !name.is_empty() && info.get("CFBundleDisplayName").and_then(Value::as_string) != Some(name) {
+                info.insert("CFBundleDisplayName".into(), Value::String(name.to_string()));
+                changed = true;
+            }
+            if main && file_sharing {
+                for key in ["UIFileSharingEnabled", "LSSupportsOpeningDocumentsInPlace"] {
+                    if info.get(key).and_then(Value::as_boolean) != Some(true) {
+                        info.insert(key.into(), Value::Boolean(true));
+                        changed = true;
+                    }
+                }
+            }
+            if any_device && info.remove("UISupportedDevices").is_some() {
+                changed = true;
+                done.push(format!("UISupportedDevices out of {}", b.name));
+            }
+            if !min_ios.is_empty() {
+                let current = info.get("MinimumOSVersion");
+                let set = if main {
+                    current.and_then(Value::as_string) != Some(min_ios)
+                } else {
+                    current.and_then(Value::as_string).is_some_and(|c| version_key(c) > version_key(min_ios))
+                };
+                if set {
+                    info.insert("MinimumOSVersion".into(), Value::String(min_ios.to_string()));
+                    changed = true;
+                    done.push(format!("{} needs iOS {min_ios}", b.name));
+                }
+            }
+            if changed {
+                self.write_info(&b.dir, &info)?;
+            }
+        }
+        if !name.is_empty() {
+            let prefix = format!("{}/", app.dir);
+            let paths: Vec<String> = self.files.keys()
+                .filter(|p| p.starts_with(&prefix) && p.ends_with(INFO_STRINGS) && p[prefix.len()..].matches('/').count() == 1)
+                .cloned().collect();
+            for path in paths {
+                let entry = &self.files[&path];
+                if entry.symlink {
+                    continue;
+                }
+                let mode = entry.mode;
+                if let Some(data) = renamed_strings(&entry.data, name) {
+                    self.put(&path, data, mode);
+                    done.push(format!("named in {}", &path[prefix.len()..]));
+                }
+            }
+            done.insert(0, format!("named {name}"));
+        }
+        if file_sharing {
+            done.push("Documents in Files".into());
+        }
+        Ok(done)
+    }
+
     fn put(&mut self, path: &str, data: Vec<u8>, mode: u32) {
         self.set(path, Entry::new(data, mode, false, None));
     }
@@ -707,7 +784,8 @@ fn read_entry(zip: &mut zip::ZipArchive<Source>, i: usize) -> Result<(String, En
         }
         got += n;
     }
-    let keep = symlink || codesign::is_macho(&head[..got]) || name.ends_with(".plist") || name.ends_with(".mobileprovision");
+    let keep = symlink || codesign::is_macho(&head[..got]) || name.ends_with(".plist") || name.ends_with(".mobileprovision")
+        || name.ends_with(INFO_STRINGS);
     if keep {
         let mut data = Vec::with_capacity(f.size() as usize);
         data.extend_from_slice(&head[..got]);
@@ -907,6 +985,182 @@ fn code_directory_of(m: &[u8]) -> Option<&[u8]> {
     None
 }
 
+/// A bundle's localized Info.plist values (its display name among them),
+/// kept whole as Info.plist is: the install options can rename the app there.
+pub const INFO_STRINGS: &str = ".lproj/InfoPlist.strings";
+
+/// The longest display name the install options take, in characters.
+pub const NAME_LIMIT: usize = 64;
+
+/// What a typed option is trimmed of (ASCII whitespace, as in the other builds).
+fn trimmed(s: &str) -> &str {
+    s.trim_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c'))
+}
+
+/// The display name typed, trimmed: "" keeps the app's own. An error for one
+/// iOS can't show (too long, or with control characters).
+pub fn valid_name(name: &str) -> Result<String, String> {
+    let n = trimmed(name);
+    if n.chars().count() > NAME_LIMIT {
+        return Err(format!("A name has {NAME_LIMIT} characters at most."));
+    }
+    if n.chars().any(|c| c < ' ' || c == '\x7f') {
+        return Err("A name can't have line breaks or tabs.".into());
+    }
+    Ok(n.to_string())
+}
+
+/// The MinimumOSVersion typed, trimmed: "" keeps the app's own. An error
+/// when it isn't a version such as 15.0 or 16.4.1.
+pub fn valid_min_ios(version: &str) -> Result<String, String> {
+    let v = trimmed(version);
+    let parts: Vec<&str> = v.split('.').collect();
+    let ok = v.is_empty() || (parts.len() <= 3 && parts.iter().all(|p| (1..=2).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit())));
+    if !ok {
+        return Err("A minimum iOS version looks like 15.0 or 16.4.1.".into());
+    }
+    Ok(v.to_string())
+}
+
+/// A version as numbers for comparing (16.4 < 16.10); [] when unreadable
+/// (each part 1 to 9 ASCII digits).
+pub fn version_key(v: &str) -> Vec<u64> {
+    let parts: Vec<&str> = v.split('.').collect();
+    if parts.iter().all(|p| (1..=9).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit())) {
+        parts.iter().map(|p| p.parse().unwrap_or(0)).collect()
+    } else {
+        Vec::new()
+    }
+}
+
+/// How a text .strings file was written: its encoding and byte order mark.
+#[derive(Clone, Copy)]
+enum StringsEncoding {
+    Utf8,
+    Utf16Le,
+    Utf16Be,
+}
+
+/// [text, encoding, bom] of a text .strings file, or None.
+fn decode_strings(data: &[u8]) -> Option<(String, StringsEncoding, &'static [u8])> {
+    let utf16 = |body: &[u8], le: bool| -> Option<String> {
+        if body.len() % 2 != 0 {
+            return None;
+        }
+        let units: Vec<u16> = body.chunks(2)
+            .map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) }).collect();
+        String::from_utf16(&units).ok()
+    };
+    if let Some(body) = data.strip_prefix(b"\xef\xbb\xbf".as_slice()) {
+        return String::from_utf8(body.to_vec()).ok().map(|t| (t, StringsEncoding::Utf8, b"\xef\xbb\xbf".as_slice()));
+    }
+    if let Some(body) = data.strip_prefix(b"\xff\xfe".as_slice()) {
+        return utf16(body, true).map(|t| (t, StringsEncoding::Utf16Le, b"\xff\xfe".as_slice()));
+    }
+    if let Some(body) = data.strip_prefix(b"\xfe\xff".as_slice()) {
+        return utf16(body, false).map(|t| (t, StringsEncoding::Utf16Be, b"\xfe\xff".as_slice()));
+    }
+    String::from_utf8(data.to_vec()).ok().map(|t| (t, StringsEncoding::Utf8, b"".as_slice()))
+}
+
+fn encode_strings(text: &str, encoding: StringsEncoding) -> Vec<u8> {
+    match encoding {
+        StringsEncoding::Utf8 => text.as_bytes().to_vec(),
+        StringsEncoding::Utf16Le => text.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+        StringsEncoding::Utf16Be => text.encode_utf16().flat_map(u16::to_be_bytes).collect(),
+    }
+}
+
+const BLANK: [char; 6] = [' ', '\t', '\r', '\n', '\x0c', '\x0b'];
+const KEY: &str = "CFBundleDisplayName";
+
+fn is_word(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// The end of a `CFBundleDisplayName = value;` starting at `at`, as the
+/// a-Shell and Node.js Lab builds' expression matches one: the key quoted,
+/// or bare between non-word characters; the value quoted (with \-escapes)
+/// or a bare run without ';' or whitespace; blanks between.
+fn display_name_at(t: &[char], at: usize) -> Option<usize> {
+    let key: Vec<char> = KEY.chars().collect();
+    let starts = |i: usize, s: &[char]| t.len() >= i + s.len() && t[i..i + s.len()] == *s;
+    let mut i = if t.get(at) == Some(&'"') && starts(at + 1, &key) && t.get(at + 1 + key.len()) == Some(&'"') {
+        at + key.len() + 2
+    } else if starts(at, &key) && (at == 0 || !is_word(t[at - 1])) && t.get(at + key.len()).map_or(true, |c| !is_word(*c)) {
+        at + key.len()
+    } else {
+        return None;
+    };
+    let blanks = |mut i: usize| { while i < t.len() && BLANK.contains(&t[i]) { i += 1; } i };
+    i = blanks(i);
+    if t.get(i) != Some(&'=') {
+        return None;
+    }
+    i = blanks(i + 1);
+    let end_after = |j: usize| { let j = blanks(j); (t.get(j) == Some(&';')).then_some(j + 1) };
+    if t.get(i) == Some(&'"') {
+        let mut j = i + 1;
+        while j < t.len() && t[j] != '"' {
+            j += if t[j] == '\\' { 2 } else { 1 };
+        }
+        if j < t.len() {
+            if let Some(end) = end_after(j + 1) {
+                return Some(end);
+            }
+        }
+    }
+    let mut j = i;
+    while j < t.len() && t[j] != ';' && !BLANK.contains(&t[j]) {
+        j += 1;
+    }
+    if j == i {
+        return None;
+    }
+    end_after(j)
+}
+
+/// `data`, an InfoPlist.strings (a binary or XML plist, or the text form in
+/// UTF-8 or UTF-16), with its CFBundleDisplayName set to `name`; None when
+/// it names no display name (nothing to change) or can't be read.
+pub fn renamed_strings(data: &[u8], name: &str) -> Option<Vec<u8>> {
+    let lead = data.iter().take_while(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)).count();
+    let head = &data[lead..];
+    let binary = data.starts_with(b"bplist00");
+    if binary || head.starts_with(b"<?xml") || head.starts_with(b"<!DOCTYPE") || head.starts_with(b"<plist") {
+        let mut d = plist::from_bytes::<Value>(data).ok()?.into_dictionary()?;
+        d.get(KEY)?;
+        d.insert(KEY.into(), Value::String(name.to_string()));
+        let mut out = Vec::new();
+        let value = Value::Dictionary(d);
+        if binary { plist::to_writer_binary(&mut out, &value).ok()? } else { plist::to_writer_xml(&mut out, &value).ok()? }
+        return Some(out);
+    }
+    let (text, encoding, bom) = decode_strings(data)?;
+    let t: Vec<char> = text.chars().collect();
+    let quoted = format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""));
+    let (mut out, mut i, mut n) = (String::new(), 0, 0);
+    while i < t.len() {
+        match display_name_at(&t, i) {
+            Some(end) => {
+                out.push_str(&format!("\"{KEY}\" = {quoted};"));
+                i = end;
+                n += 1;
+            }
+            None => {
+                out.push(t[i]);
+                i += 1;
+            }
+        }
+    }
+    if n == 0 {
+        return None;
+    }
+    let mut bytes = bom.to_vec();
+    bytes.extend(encode_strings(&out, encoding));
+    Some(bytes)
+}
+
 #[cfg(test)]
 pub mod tests {
     use super::*;
@@ -952,6 +1206,143 @@ pub mod tests {
         b.read_to_end(&mut all).unwrap();
         assert_eq!(all, bytes[3..]);
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// Text InfoPlist.strings renamed as the a-Shell and Node.js Lab builds
+    /// rename them (vectors from the a-Shell build's).
+    #[test]
+    fn renamed_strings_vectors() {
+        let vectors: [(&str, Option<&str>); 13] = [
+            ("\"CFBundleDisplayName\" = \"Old\";", Some("\"CFBundleDisplayName\" = \"N \\\"q\\\" \\\\ ✓\";")),
+            ("CFBundleDisplayName = Old;", Some("\"CFBundleDisplayName\" = \"N \\\"q\\\" \\\\ ✓\";")),
+            ("CFBundleDisplayName=\"a\\\"b\";\nX = \"y\";", Some("\"CFBundleDisplayName\" = \"N \\\"q\\\" \\\\ ✓\";\nX = \"y\";")),
+            ("/* c */ \"CFBundleDisplayName\"\t =\n \"x\" ;", Some("/* c */ \"CFBundleDisplayName\" = \"N \\\"q\\\" \\\\ ✓\";")),
+            ("MyCFBundleDisplayName = \"x\"; CFBundleDisplayName = \"y\";", Some("MyCFBundleDisplayName = \"x\"; \"CFBundleDisplayName\" = \"N \\\"q\\\" \\\\ ✓\";")),
+            ("\"CFBundleDisplayName\" = \"unterminated;", Some("\"CFBundleDisplayName\" = \"N \\\"q\\\" \\\\ ✓\";")),
+            ("CFBundleDisplayName = \"a\" \"b\";", None),
+            ("CFBundleDisplayName = ;", None),
+            ("\"CFBundleDisplayName\" = \"é✓\"; \"CFBundleDisplayName\" = z;", Some("\"CFBundleDisplayName\" = \"N \\\"q\\\" \\\\ ✓\"; \"CFBundleDisplayName\" = \"N \\\"q\\\" \\\\ ✓\";")),
+            ("CFBundleDisplayName_x = \"a\";", None),
+            ("\"CFBundleDisplayName = \"x\";", Some("\"\"CFBundleDisplayName\" = \"N \\\"q\\\" \\\\ ✓\";")),
+            ("CFBundleDisplayName = \"a\\\\\";", Some("\"CFBundleDisplayName\" = \"N \\\"q\\\" \\\\ ✓\";")),
+            ("CFBundleDisplayName = \"tail\\", None),
+        ];
+        for (given, wanted) in vectors {
+            let got = renamed_strings(given.as_bytes(), "N \"q\" \\ ✓");
+            assert_eq!(got.as_deref().map(|b| std::str::from_utf8(b).unwrap()), wanted, "{given}");
+        }
+    }
+
+    /// The install options that change Info.plist: a display name (in
+    /// Info.plist and in each InfoPlist.strings that names one, binary or
+    /// UTF-16 text), UISupportedDevices left out of the app and its
+    /// extension, Documents in Files, a minimum iOS (the extension's lowered
+    /// where it was higher, kept where lower); then signed, the strings
+    /// sealed as they now are.
+    #[test]
+    fn info_plist_options() {
+        let s = |v: &str| Value::String(v.into());
+        let mut utf16 = vec![0xff, 0xfe];
+        utf16.extend("/* x */\n\"CFBundleDisplayName\" = \"Vecchio\";\n\"CFBundleName\" = \"N\";\n".encode_utf16().flat_map(u16::to_le_bytes));
+        let mut de = Vec::new();
+        let mut alt = Dictionary::new();
+        alt.insert("CFBundleDisplayName".into(), s("Alt"));
+        plist::to_writer_binary(&mut de, &Value::Dictionary(alt)).unwrap();
+        let files: Vec<(&str, Vec<u8>, u32)> = vec![
+            ("Payload/A.app/Info.plist", info("com.a", "A", &[("CFBundleDisplayName", s("Old")), ("MinimumOSVersion", s("18.0")),
+                                                              ("UISupportedDevices", Value::Array(vec![s("iPhone17,1")]))]), 0o644),
+            ("Payload/A.app/A", macho(0x8000), 0o755),
+            ("Payload/A.app/it.lproj/InfoPlist.strings", utf16.clone(), 0o644),
+            ("Payload/A.app/de.lproj/InfoPlist.strings", de, 0o644),
+            ("Payload/A.app/fr.lproj/InfoPlist.strings", b"\"NSCameraUsageDescription\" = \"x\";".to_vec(), 0o644),
+            ("Payload/A.app/PlugIns/W.appex/Info.plist", info("com.a.w", "W", &[("MinimumOSVersion", s("18.2")),
+                                                                              ("UISupportedDevices", Value::Array(vec![s("x")]))]), 0o644),
+            ("Payload/A.app/PlugIns/W.appex/W", macho(0x8000), 0o755),
+            ("Payload/A.app/PlugIns/V.appex/Info.plist", info("com.a.v", "V", &[("MinimumOSVersion", s("15.0"))]), 0o644),
+            ("Payload/A.app/PlugIns/V.appex/V", macho(0x8000), 0o755),
+        ];
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, data, mode) in &files {
+            let opts = zip::write::SimpleFileOptions::default().unix_permissions(*mode);
+            zip.start_file(*name, opts).unwrap();
+            zip.write_all(data).unwrap();
+        }
+        let dir = crate::state::scratch("infoplist");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (input, output) = (dir.join("in.ipa"), dir.join("out.ipa"));
+        std::fs::write(&input, zip.finish().unwrap().into_inner()).unwrap();
+        let mut ipa = Ipa::read(&input, &|_, _| {}).unwrap();
+        let done = ipa.apply_info_options("Nuovo \"nome\"", true, true, "17.0").unwrap();
+        assert_eq!(done[0], "named Nuovo \"nome\"");
+        assert_eq!(ipa.main_app().unwrap().name, "Nuovo \"nome\"");
+        let signing = |i: &str| {
+            let mut ent = Dictionary::new();
+            ent.insert("application-identifier".into(), Value::String(format!("T.{i}")));
+            Signing { new_id: i.into(), profile: b"profile".to_vec(), entitlements: ent }
+        };
+        let plan = Plan {
+            identity: identity(),
+            bundles: HashMap::from([("Payload/A.app".to_string(), signing("com.a.T")),
+                                    ("Payload/A.app/PlugIns/W.appex".to_string(), signing("com.a.T.w")),
+                                    ("Payload/A.app/PlugIns/V.appex".to_string(), signing("com.a.T.v"))]),
+            info_edits: HashMap::new(),
+            add_files: vec![],
+        };
+        sign(&mut ipa, &plan, &mut |_, _| {}).unwrap();
+        ipa.write(&output).unwrap();
+        let out = std::fs::read(&output).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut back = zip::ZipArchive::new(Cursor::new(&out[..])).unwrap();
+        let mut read = |name: &str| {
+            let mut data = Vec::new();
+            back.by_name(name).unwrap_or_else(|_| panic!("{name} missing")).read_to_end(&mut data).unwrap();
+            data
+        };
+        let dict = |b: Vec<u8>| plist::from_bytes::<Value>(&b).unwrap().into_dictionary().unwrap();
+        let main = dict(read("Payload/A.app/Info.plist"));
+        assert_eq!(main.get("CFBundleDisplayName").and_then(Value::as_string), Some("Nuovo \"nome\""));
+        assert!(main.get("UISupportedDevices").is_none());
+        assert_eq!(main.get("UIFileSharingEnabled").and_then(Value::as_boolean), Some(true));
+        assert_eq!(main.get("LSSupportsOpeningDocumentsInPlace").and_then(Value::as_boolean), Some(true));
+        assert_eq!(main.get("MinimumOSVersion").and_then(Value::as_string), Some("17.0"));
+        let w = dict(read("Payload/A.app/PlugIns/W.appex/Info.plist"));
+        assert_eq!(w.get("MinimumOSVersion").and_then(Value::as_string), Some("17.0"));
+        assert!(w.get("UISupportedDevices").is_none() && w.get("UIFileSharingEnabled").is_none());
+        let v = dict(read("Payload/A.app/PlugIns/V.appex/Info.plist"));
+        assert_eq!(v.get("MinimumOSVersion").and_then(Value::as_string), Some("15.0"));
+        let it = read("Payload/A.app/it.lproj/InfoPlist.strings");
+        assert_eq!(&it[..2], &[0xff, 0xfe]);
+        let units: Vec<u16> = it[2..].chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let text = String::from_utf16(&units).unwrap();
+        assert!(text.contains("\"CFBundleDisplayName\" = \"Nuovo \\\"nome\\\"\";"), "{text}");
+        assert!(text.contains("\"CFBundleName\" = \"N\";"));
+        assert_eq!(dict(read("Payload/A.app/de.lproj/InfoPlist.strings")).get("CFBundleDisplayName").and_then(Value::as_string),
+                   Some("Nuovo \"nome\""));
+        assert_eq!(read("Payload/A.app/fr.lproj/InfoPlist.strings"), b"\"NSCameraUsageDescription\" = \"x\";");
+        let res = dict(read("Payload/A.app/_CodeSignature/CodeResources"));
+        let hash2 = res.get("files2").and_then(Value::as_dictionary).and_then(|f| f.get("it.lproj/InfoPlist.strings"))
+            .and_then(Value::as_dictionary).and_then(|d| d.get("hash2")).and_then(Value::as_data).unwrap().to_vec();
+        assert_eq!(hash2, Sha256::digest(&it).to_vec());
+    }
+
+    /// What the page may type: a name of 64 characters at most, without
+    /// control characters; a minimum iOS such as 15.0 or 16.4.1.
+    #[test]
+    fn info_plist_option_checks() {
+        assert_eq!(valid_name("  Mia app ").unwrap(), "Mia app");
+        assert_eq!(valid_name(&"✓".repeat(64)).unwrap(), "✓".repeat(64));
+        for bad in ["x".repeat(65), "a\nb".into(), "a\tb".into()] {
+            assert!(valid_name(&bad).is_err(), "{bad}");
+        }
+        for good in ["", "15", "15.0", "16.4.1", " 17.0 "] {
+            assert!(valid_min_ios(good).is_ok(), "{good}");
+        }
+        for bad in ["15.", "v15", "15.0.0.1", "1.2.3a", "150"] {
+            assert!(valid_min_ios(bad).is_err(), "{bad}");
+        }
+        assert!(version_key("16.4") < version_key("16.10"));
+        assert!(version_key("x").is_empty() && version_key("1234567890").is_empty());
+        assert_eq!(renamed_strings(b"\"CFBundleName\" = \"x\";", "N"), None);
     }
 
     /// An app with a framework, a loose dylib and a resource, signed (the

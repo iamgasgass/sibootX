@@ -2,7 +2,7 @@
 directory and a fixed time. Writes there an identity (k.pem, c.der), the
 inputs (thin, fat, in.ipa, watch.ipa, peek.ipa) and what the Python port
 signs from them at that time (thin.py, fat.py, resigned.py, out.ipa,
-watch-out.ipa), so the JavaScript port's output can be compared byte for byte."""
+watch-out.ipa, infoplist-out.ipa), so the JavaScript port's output can be compared byte for byte."""
 import os
 import plistlib
 import shutil
@@ -72,6 +72,30 @@ make_ipa(os.path.join(d, "watch.ipa"), [
 ])
 ipa = bundle.Ipa(os.path.join(d, "watch.ipa"))
 ipa.write(bundle.sign(ipa, plan, os.path.join(d, "watch-out.ipa")))
+
+# The install options that change Info.plist (siboot X 2.10.0): a name (in
+# Info.plist and the InfoPlist.strings that name one), every device,
+# Documents in Files, a minimum iOS.
+utf16 = b"\xff\xfe" + '/* x */\n"CFBundleDisplayName" = "Vecchio";\n"CFBundleName" = "N";\n'.encode("utf-16-le")
+make_ipa(os.path.join(d, "infoplist.ipa"), [
+    ("Payload/A.app/Info.plist", info("com.a", "A", {"CFBundleDisplayName": "Old", "MinimumOSVersion": "18.0",
+                                                    "UISupportedDevices": ["iPhone17,1"]}), 0o644),
+    ("Payload/A.app/A", macho(0x8000), 0o755),
+    ("Payload/A.app/it.lproj/InfoPlist.strings", utf16, 0o644),
+    ("Payload/A.app/de.lproj/InfoPlist.strings", plistlib.dumps({"CFBundleDisplayName": "Alt"}, fmt=plistlib.FMT_BINARY),
+     0o644),
+    ("Payload/A.app/es.lproj/InfoPlist.strings", '\ufeffCFBundleDisplayName = "Viejo";'.encode("utf-8"), 0o644),
+    ("Payload/A.app/fr.lproj/InfoPlist.strings", b'"NSCameraUsageDescription" = "x";', 0o644),
+    ("Payload/A.app/PlugIns/W.appex/Info.plist", info("com.a.w", "W", {"MinimumOSVersion": "18.2",
+                                                                      "UISupportedDevices": ["x"]}), 0o644),
+    ("Payload/A.app/PlugIns/W.appex/W", macho(0x8000), 0o755),
+])
+ipa = bundle.Ipa(os.path.join(d, "infoplist.ipa"))
+bundle.apply_info_options(ipa, "Nuovo \"nome\" ✓", True, True, "17.0")
+ext = bundle.Plan(ident, {"Payload/A.app": bundle.Signing("com.a.T", b"profile", {"application-identifier": "T.com.a.T"}),
+                          "Payload/A.app/PlugIns/W.appex": bundle.Signing("com.a.T.w", b"profile",
+                                                                          {"application-identifier": "T.com.a.T.w"})})
+ipa.write(bundle.sign(ipa, ext, os.path.join(d, "infoplist-out.ipa")))
 
 make_ipa(os.path.join(d, "peek.ipa"), [
     ("Payload/A.app/Info.plist", info("com.a", "A", {"CFBundleDisplayName": "Ä", "CFBundleShortVersionString": "2.1"}), 0o644),

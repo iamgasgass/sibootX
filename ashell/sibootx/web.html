@@ -1477,14 +1477,16 @@ function advanced() {
 }
 
 /** The install options (BariStore's install sheet), for the next install, over Settings › Install options:
- *  remove extensions, Increased Memory Limit, an icon of the user's, an App ID typed or reused, a LiveContainer
- *  copy. Kept with the app: every later signing applies them. */
+ *  remove extensions, Increased Memory Limit, every device, Documents in Files, an icon of the user's, a name, a
+ *  minimum iOS, an App ID typed or reused, a LiveContainer copy. Kept with the app: every later signing applies them. */
 function installOptions() {
   const o = S.options || {}, b = buildOf(S.choice.build), running = S.run.running;
   const open = ui.options;
   const changed = [o.remove_extensions && 'no extensions', !o.remove_extensions && o.main_profile === false && 'App ID per extension',
                    o.increased_memory === false && 'no Increased Memory',
-                   o.icon && 'own icon', o.app_id && 'App ID ' + o.app_id, o.copy].filter(Boolean);
+                   o.icon && 'own icon', o.app_id && 'App ID ' + o.app_id, o.copy, o.name && 'named ' + o.name,
+                   o.any_device && 'every device', o.file_sharing && 'Documents in Files',
+                   o.min_ios && 'iOS ' + o.min_ios + '+'].filter(Boolean);
   const head = h('button', {class: 'section-toggle', type: 'button', 'aria-expanded': open ? 'true' : 'false',
     onclick: () => { ui.options = !open; render(); }}, sectionTitle('sliders', 'Install options',
       !open && changed.length ? h('span', {class: 'meta'}, changed.join(' · ')) : null), icon('chevron', 'chev muted'));
@@ -1499,7 +1501,11 @@ function installOptions() {
       'and profile: one App ID for the whole app. Off: an App ID for each extension.', o.main_profile !== false,
       v => set({main_profile: v}), running),
     toggleRow('increased_memory', 'Increased Memory Limit', 'Asked of Apple for the app (stores that renew their own ' +
-      'App ID never get it; Madeira always does).', o.increased_memory !== false, v => set({increased_memory: v}), running))];
+      'App ID never get it; Madeira always does).', o.increased_memory !== false, v => set({increased_memory: v}), running),
+    toggleRow('any_device', 'Every device', 'UISupportedDevices is left out: an app made for some models only installs ' +
+      'on this one too.', !!o.any_device, v => set({any_device: v}), running),
+    toggleRow('file_sharing', 'Documents in Files', 'The app’s Documents folder shows in Files (UIFileSharingEnabled, ' +
+      'LSSupportsOpeningDocumentsInPlace).', !!o.file_sharing, v => set({file_sharing: v}), running))];
   // The icon: a picture of the user's, or the app's own.
   kids.push(h('div', {class: 'subhead'}, 'Icon'), h('div', {class: 'iconrow'},
     o.icon ? h('img', {class: 'appicon big', src: 'api/icon?name=' + encodeURIComponent(o.icon), alt: ''})
@@ -1507,6 +1513,25 @@ function installOptions() {
     h('div', {class: 'btns'}, secondary(o.icon ? 'Change' : 'Choose a picture', async () => {
         const name = await pickIcon(); if (name) set({icon: name}); }, {small: true, disabled: running}),
       o.icon && secondary('App’s own', () => set({icon: ''}), {small: true, disabled: running}))));
+  // Info.plist: a name of the user's and a minimum iOS, each kept once Use is tapped ("" keeps the app's own).
+  const typed = k => (ui['typed_' + k] != null ? ui['typed_' + k] : (o[k] || ''));
+  const useText = async (k, said) => {
+    const v = typed(k).trim();
+    const j = await act('install_options', {options: {[k]: v}});
+    if (j.ok) { S.options[k] = v; ui['typed_' + k] = null; toast(said(v)); render(); }
+  };
+  kids.push(h('div', {class: 'subhead'}, 'Name'), h('div', {class: 'linkrow'}, textInput('opt_name', {
+      placeholder: 'The app’s own', value: typed('name'), maxlength: 64, autocapitalize: 'words', disabled: running,
+      oninput: e => { ui.typed_name = e.target.value; }}),
+    secondary('Use', () => useText('name', v => (v ? 'The next install is named ' + v + '.' : 'The app’s own name.')),
+      {small: true, disabled: running})),
+    meta('The name under its icon, in every language. Empty: the app’s own.'),
+    h('div', {class: 'subhead'}, 'Minimum iOS'), h('div', {class: 'linkrow'}, textInput('opt_min_ios', {
+      placeholder: 'The app’s own', value: typed('min_ios'), inputmode: 'decimal', maxlength: 8, disabled: running,
+      oninput: e => { ui.typed_min_ios = e.target.value; }}),
+    secondary('Use', () => useText('min_ios', v => (v ? 'The next install asks iOS ' + v + '.' : 'The app’s own minimum iOS.')),
+      {small: true, disabled: running})),
+    meta('For an app that asks a newer iOS than it needs, such as 17.0. Empty: the app’s own.'));
   // The App ID: siboot X's (the app's own id with the team), one typed, or one of the team's to reuse.
   const mode = ui.appIdMode || (o.app_id ? ((S.app_ids || []).some(a => a.identifier === o.app_id) ? 'reuse' : 'type') : 'own');
   kids.push(h('div', {class: 'subhead'}, 'App ID'),
@@ -1744,7 +1769,9 @@ function myAppsList() {
         meta('Its JIT-less mode signs apps with the certificate siboot X signs with.'),
         h('div', {class: 'btns'}, secondary('Give it the certificate', () => act('lc_certificate'), {small: true, icon: 'seal', disabled: busy()}))),
       trackPick(k),
-      meta([o.remove_extensions ? 'Extensions removed' : o.main_profile === false && 'App ID per extension', o.app_id && 'App ID ' + o.app_id, o.copy].filter(Boolean).join(' · ')));
+      meta([o.remove_extensions ? 'Extensions removed' : o.main_profile === false && 'App ID per extension', o.app_id && 'App ID ' + o.app_id, o.copy,
+            o.name && 'Named ' + o.name, o.any_device && 'Every device', o.file_sharing && 'Documents in Files',
+            o.min_ios && 'iOS ' + o.min_ios + '+'].filter(Boolean).join(' · ')));
   };
   return [
     taskBox('apps'),
