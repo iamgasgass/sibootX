@@ -213,6 +213,15 @@ async function action(app, r, web) {
         const only = typeof r.bundle_id === 'string' ? r.bundle_id : null;
         return task('apps', 'Refreshing', x => x.refresh(only));
       }
+      case 'profiles': return task('apps', 'Reading the profiles', x => x.loadProfiles());
+      case 'remove_profiles': {
+        const uuids = r.uuids === undefined || r.uuids === null ? null : r.uuids;
+        if (uuids !== null && (!Array.isArray(uuids) || !uuids.length || uuids.length > 500 ||
+            !uuids.every(u => typeof u === 'string' && u.length > 0 && u.length <= 100))) {
+          return { ok: false, message: 'Choose the profiles to remove.' };
+        }
+        return task('apps', 'Removing profiles', x => x.removeProfiles(uuids));
+      }
       case 'delete_app': { const bid = str(r, 'bundle_id'); return task('apps', 'Deleting', x => x.deleteApp(bid)); }
       case 'certs': return task('certs', 'Reading the certificates', x => x.loadCerts());
       case 'revoke': { const serial = str(r, 'serial'); return task('certs', 'Revoking', x => x.revoke(serial)); }

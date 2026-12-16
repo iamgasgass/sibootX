@@ -295,6 +295,13 @@ async function profiles(session) {
   return Array.isArray(reply.Payload) ? reply.Payload.filter(p => Buffer.isBuffer(p)) : [];
 }
 
+/** Removes the provisioning profile `uuid` (misagent Remove, as pymobiledevice3's and idevice's clients send
+ *  it): the apps it covers stop opening unless another profile covers them. */
+async function removeProfile(session, uuid) {
+  const reply = await using(session, MISAGENT, s => s.request({ MessageType: 'Remove', ProfileID: uuid, ProfileType: 'Provisioning' }));
+  if (reply.Status !== 0) throw new ServiceError("the iPhone didn't remove the profile (status " + repr(reply.Status) + ')');
+}
+
 /** User apps: bundle id, names, version, signer, entitlements. */
 async function installedApps(session) {
   return using(session, INSTALL, async s => {
@@ -338,5 +345,5 @@ async function appContainer(session, bundleId, documentsOnly) {
 }
 
 module.exports = { LOCKDOWN, AFC, INSTALL, HOUSE_ARREST, MISAGENT, HEARTBEAT, AMFI, ServiceError, ServiceConn, using,
-  heartbeat, developerMode, deviceValues, Afc, install, uninstall, installProfile, profiles, installedApps,
+  heartbeat, developerMode, deviceValues, Afc, install, uninstall, installProfile, profiles, removeProfile, installedApps,
   SHOW_DEVELOPER_MODE, TURN_ON_DEVELOPER_MODE, developerModeRequest, appContainer };

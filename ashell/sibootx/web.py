@@ -535,6 +535,14 @@ def action(app, r, web):
         if a == "refresh":
             only = r.get("bundle_id") if isinstance(r.get("bundle_id"), str) else None
             return task("apps", "Refreshing", lambda x: x.refresh(only))
+        if a == "profiles":
+            return task("apps", "Reading the profiles", lambda x: x.load_profiles())
+        if a == "remove_profiles":
+            uuids = r.get("uuids")
+            if uuids is not None and (not isinstance(uuids, list) or not uuids or len(uuids) > 500 or
+                                      not all(isinstance(u, str) and 0 < len(u) <= 100 for u in uuids)):
+                return {"ok": False, "message": "Choose the profiles to remove."}
+            return task("apps", "Removing profiles", lambda x: x.remove_profiles(uuids))
         if a == "delete_app":
             bid = _s(r, "bundle_id")
             return task("apps", "Deleting", lambda x: x.delete_app(bid))

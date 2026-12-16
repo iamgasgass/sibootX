@@ -478,6 +478,22 @@ async fn action(app: &App, r: &Value) -> Value {
             let only = r.get("bundle_id").and_then(Value::as_str).map(str::to_string);
             reply(app.spawn_task("apps", "Refreshing", move |app| async move { app.refresh(only).await }))
         }
+        "profiles" => reply(app.spawn_task("apps", "Reading the profiles", |app| async move { app.load_profiles().await })),
+        "remove_profiles" => {
+            let uuids = match r.get("uuids") {
+                None | Some(Value::Null) => None,
+                Some(Value::Array(list)) if !list.is_empty() && list.len() <= 500 => {
+                    let v: Vec<String> = list.iter().filter_map(Value::as_str)
+                        .filter(|u| !u.is_empty() && u.chars().count() <= 100).map(str::to_string).collect();
+                    if v.len() != list.len() {
+                        return json!({"ok": false, "message": "Choose the profiles to remove."});
+                    }
+                    Some(v)
+                }
+                _ => return json!({"ok": false, "message": "Choose the profiles to remove."}),
+            };
+            reply(app.spawn_task("apps", "Removing profiles", move |app| async move { app.remove_profiles(uuids).await }))
+        }
         "delete_app" => {
             let id = s(r, "bundle_id");
             reply(app.spawn_task("apps", "Deleting", move |app| async move { app.delete_app(&id).await }))

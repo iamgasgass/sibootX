@@ -466,6 +466,22 @@ pub async fn profiles(session: &Session) -> Result<Vec<Vec<u8>>, String> {
         .filter_map(|v| v.as_data().map(<[u8]>::to_vec)).collect())
 }
 
+/// Removes the provisioning profile `uuid` (misagent Remove, as
+/// pymobiledevice3's and idevice's clients send it): the apps it covers stop
+/// opening unless another profile covers them.
+pub async fn remove_profile(session: &Session, uuid: &str) -> Result<(), String> {
+    let mut s = ServiceConn::open(session, MISAGENT).await?;
+    let reply = s.request(&dict(&[
+        ("MessageType", Value::String("Remove".into())),
+        ("ProfileID", Value::String(uuid.into())),
+        ("ProfileType", Value::String("Provisioning".into())),
+    ])).await?;
+    match reply.get("Status").and_then(Value::as_unsigned_integer) {
+        Some(0) => Ok(()),
+        status => Err(format!("the device didn't remove the profile (status {status:?})")),
+    }
+}
+
 /// User apps: bundle id, names, version, signer, entitlements.
 pub async fn installed_apps(session: &Session) -> Result<Vec<Dictionary>, String> {
     let mut s = ServiceConn::open(session, INSTALL).await?;

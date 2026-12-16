@@ -192,6 +192,83 @@ class Catalog(unittest.TestCase):
 
 # ---------------------------------------------------------------- install
 
+class Profiles(unittest.TestCase):
+    """Tools › Sideloaded apps › Profiles: which of the iPhone's profiles can go."""
+    NOW = 1000000
+
+    @classmethod
+    def vector(cls):
+        def at(t):
+            return datetime.datetime.fromtimestamp(t, datetime.timezone.utc).replace(tzinfo=None)
+
+        def p(uuid, name, aid, expires, created=0, certs=(b"c1",)):
+            d = {"Name": name, "TeamIdentifier": ["T1"], "Entitlements": {"application-identifier": aid},
+                 "ExpirationDate": at(cls.NOW + expires), "CreationDate": at(created),
+                 "DeveloperCertificates": list(certs)}
+            if uuid:
+                d["UUID"] = uuid
+            return d
+        plists = [p("A", "Old app", "T1.com.gone.app", 100), p("B", "Live ended", "T1.com.live.app", -1),
+                  p("C", "Live old", "T1.com.live.app", 100, 10, [b"c1"]),
+                  p("D", "Live", "T1.com.live.app", 500, 20, [b"c1", b"c2"]),
+                  p("E", "Widget", "T1.com.live.app.widget", 50), p("F", "Wild", "T1.*", 100),
+                  p("G", "Live other", "T1.com.live.app", 400, 30, [b"c3"]),
+                  p("H", "Ent", "T1.com.ent.one", 100), p("", "No id", "T1.com.x", 100), "junk"]
+        apps = [{"bundle_id": "com.live.app", "name": "Live", "app_id": "T1.com.live.app"},
+                {"bundle_id": "com.other.bid", "name": "Other", "app_id": "T1.com.ent.one"}]
+        return plists, apps
+
+    def test_states_and_order(self):
+        plists, apps = self.vector()
+        rows = app_mod.profile_rows(plists, apps, self.NOW)
+        self.assertEqual([(r["uuid"], r["state"], r["removable"]) for r in rows], [
+            ("B", "expired", True), ("C", "replaced", True), ("A", "unused", True), ("E", "in use", False),
+            ("H", "in use", False), ("F", "wildcard", False), ("G", "in use", False), ("D", "in use", False)])
+        by = {r["uuid"]: r for r in rows}
+        self.assertEqual(by["F"]["apps"], ["Live", "Other"])
+        self.assertEqual(by["H"]["apps"], ["Other"])
+        self.assertEqual(by["E"]["apps"], ["Live"])
+        self.assertEqual(by["A"]["apps"], [])
+        self.assertEqual((by["D"]["app_id"], by["D"]["team"], by["D"]["expires"], by["D"]["created"]),
+                         ("com.live.app", "T1", self.NOW + 500, 20))
+        self.assertEqual(sorted(by["D"]), ["app_id", "apps", "created", "expires", "name", "removable", "state",
+                                           "team", "uuid"])
+
+    def test_removing(self):
+        plists, apps = self.vector()
+        a = app_mod.App.__new__(app_mod.App)
+        a.lock = threading.RLock()
+        a.i = {"profiles": None, "apps": []}
+        removed = []
+        a.device_for_tool = lambda: "session"
+        a.status = lambda t: None
+        installed = [{"CFBundleIdentifier": x["bundle_id"], "CFBundleName": x["name"],
+                      "Entitlements": {"application-identifier": x["app_id"]}} for x in apps]
+
+        def remove(session, uuid):
+            if uuid == "C":
+                raise services.ServiceError("the iPhone didn't remove the profile (status 1)")
+            removed.append(uuid)
+            plists[:] = [x for x in plists if not isinstance(x, dict) or x.get("UUID") != uuid]
+        with mock.patch.object(services, "installed_apps", lambda s: installed), \
+                mock.patch.object(services, "profiles", lambda s: [
+                    b"cms" + plistlib.dumps(x) + b"signature" for x in plists
+                    if isinstance(x, dict)]), \
+                mock.patch.object(services, "remove_profile", remove), \
+                mock.patch.object(install, "now", lambda: self.NOW):
+            self.assertEqual(a.load_profiles(), "")
+            self.assertEqual([r["uuid"] for r in a.i["profiles"] if r["removable"]], ["B", "C", "A"])
+            with self.assertRaises(app_mod.Failure) as e:
+                a.remove_profiles(None)
+            self.assertIn("Removed 2 of 3 profiles", str(e.exception))
+            self.assertEqual(removed, ["B", "A"])
+            self.assertEqual([r["uuid"] for r in a.i["profiles"]], ["C", "E", "H", "F", "G", "D"])
+            self.assertIsNone(a.i["apps"])
+            self.assertEqual(a.remove_profiles(["G"]), "Removed 1 profile.")
+            self.assertEqual([(r["uuid"], r["state"]) for r in a.i["profiles"]],
+                             [("C", "replaced"), ("E", "in use"), ("H", "in use"), ("F", "wildcard"), ("D", "in use")])
+
+
 class FakePortal:
     """The developer portal as a free team's: App IDs made on request, a
     group, a profile whose entitlements and dates are Apple's."""

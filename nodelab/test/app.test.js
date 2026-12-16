@@ -979,3 +979,71 @@ module.exports.main = async () => {
     } finally { delete process.env.SIBOOTX_DEVICE; }
   });
 });
+
+describe('Profiles', () => {
+  // ashell/tests/test_siboot.py: Profiles.
+  const NOW = 1000000;
+  const vector = () => {
+    const p = (uuid, name, aid, expires, created = 0, certs = [Buffer.from('c1')]) => {
+      const d = { Name: name, TeamIdentifier: ['T1'], Entitlements: { 'application-identifier': aid },
+        ExpirationDate: new Date((NOW + expires) * 1000), CreationDate: new Date(created * 1000), DeveloperCertificates: certs };
+      if (uuid) d.UUID = uuid;
+      return d;
+    };
+    const plists = [p('A', 'Old app', 'T1.com.gone.app', 100), p('B', 'Live ended', 'T1.com.live.app', -1),
+      p('C', 'Live old', 'T1.com.live.app', 100, 10, [Buffer.from('c1')]),
+      p('D', 'Live', 'T1.com.live.app', 500, 20, [Buffer.from('c1'), Buffer.from('c2')]),
+      p('E', 'Widget', 'T1.com.live.app.widget', 50), p('F', 'Wild', 'T1.*', 100),
+      p('G', 'Live other', 'T1.com.live.app', 400, 30, [Buffer.from('c3')]),
+      p('H', 'Ent', 'T1.com.ent.one', 100), p('', 'No id', 'T1.com.x', 100), 'junk'];
+    const apps = [{ bundle_id: 'com.live.app', name: 'Live', app_id: 'T1.com.live.app' },
+      { bundle_id: 'com.other.bid', name: 'Other', app_id: 'T1.com.ent.one' }];
+    return { plists, apps };
+  };
+
+  test('states and order', () => {
+    const { plists, apps } = vector();
+    const rows = appMod.profileRows(plists, apps, NOW);
+    assert.deepStrictEqual(rows.map(r => [r.uuid, r.state, r.removable]), [
+      ['B', 'expired', true], ['C', 'replaced', true], ['A', 'unused', true], ['E', 'in use', false],
+      ['H', 'in use', false], ['F', 'wildcard', false], ['G', 'in use', false], ['D', 'in use', false]]);
+    const by = Object.fromEntries(rows.map(r => [r.uuid, r]));
+    assert.deepStrictEqual(by.F.apps, ['Live', 'Other']);
+    assert.deepStrictEqual(by.H.apps, ['Other']);
+    assert.deepStrictEqual(by.E.apps, ['Live']);
+    assert.deepStrictEqual(by.A.apps, []);
+    assert.deepStrictEqual([by.D.app_id, by.D.team, by.D.expires, by.D.created], ['com.live.app', 'T1', NOW + 500, 20]);
+    assert.deepStrictEqual(Object.keys(by.D).sort(), ['app_id', 'apps', 'created', 'expires', 'name', 'removable', 'state', 'team', 'uuid']);
+  });
+
+  test('removing', async () => {
+    const patch = patcher();
+    try {
+      const { plists, apps } = vector();
+      const a = new App();
+      a.i.apps = [];
+      const removed = [];
+      patch(a, 'deviceForTool', async () => 'session');
+      patch(a, 'status', () => {});
+      patch(install, 'now', () => NOW);
+      patch(services, 'installedApps', async () => apps.map(x => ({ CFBundleIdentifier: x.bundle_id, CFBundleName: x.name,
+        Entitlements: { 'application-identifier': x.app_id } })));
+      patch(services, 'profiles', async () => plists.filter(x => typeof x === 'object').map(x =>
+        Buffer.concat([Buffer.from('cms'), plist.dumpsXml(x), Buffer.from('signature')])));
+      patch(services, 'removeProfile', async (s, uuid) => {
+        if (uuid === 'C') throw new services.ServiceError("the iPhone didn't remove the profile (status 1)");
+        removed.push(uuid);
+        plists.splice(0, plists.length, ...plists.filter(x => typeof x !== 'object' || x.UUID !== uuid));
+      });
+      assert.strictEqual(await a.loadProfiles(), '');
+      assert.deepStrictEqual(a.i.profiles.filter(r => r.removable).map(r => r.uuid), ['B', 'C', 'A']);
+      await assert.rejects(a.removeProfiles(null), /Removed 2 of 3 profiles/);
+      assert.deepStrictEqual(removed, ['B', 'A']);
+      assert.deepStrictEqual(a.i.profiles.map(r => r.uuid), ['C', 'E', 'H', 'F', 'G', 'D']);
+      assert.strictEqual(a.i.apps, null);
+      assert.strictEqual(await a.removeProfiles(['G']), 'Removed 1 profile.');
+      assert.deepStrictEqual(a.i.profiles.map(r => [r.uuid, r.state]),
+        [['C', 'replaced'], ['E', 'in use'], ['H', 'in use'], ['F', 'wildcard'], ['D', 'in use']]);
+    } finally { patch.restore(); }
+  });
+});

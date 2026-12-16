@@ -313,6 +313,20 @@ def profiles(session):
     return [bytes(p) for p in payload if isinstance(p, bytes)] if isinstance(payload, list) else []
 
 
+def remove_profile(session, uuid):
+    """Removes the provisioning profile `uuid` (misagent Remove, as
+    pymobiledevice3's and idevice's clients send it): the apps it covers stop
+    opening unless another profile covers them."""
+    s = ServiceConn.open(session, MISAGENT)
+    try:
+        reply = s.request({"MessageType": "Remove", "ProfileID": uuid, "ProfileType": "Provisioning"})
+    finally:
+        s.close()
+    status = reply.get("Status")
+    if status != 0:
+        raise ServiceError("the iPhone didn't remove the profile (status %r)" % (status,))
+
+
 def installed_apps(session):
     """User apps: bundle id, names, version, signer, entitlements."""
     s = ServiceConn.open(session, INSTALL)

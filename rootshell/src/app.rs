@@ -241,6 +241,8 @@ struct Inner {
     versions: Option<(String, Result<Vec<Release>, String>)>,
     madeira_stable: Option<bool>,
     apps: Option<Vec<Json>>,
+    /// Tools › Sideloaded apps › Profiles, once read (`profile_rows`).
+    profiles: Option<Vec<Json>>,
     certs: Option<Vec<portal::CertSummary>>,
     /// How many of Xcode's certificates Tools › Certificates leaves out.
     certs_xcode: usize,
@@ -392,6 +394,7 @@ impl App {
                 Err(e) => json!({"key": k, "error": e}),
             }),
             "apps": i.apps,
+            "profiles": i.profiles,
             "certs": i.certs,
             "certs_xcode": i.certs_xcode,
             "targets": i.targets,
@@ -1385,6 +1388,7 @@ impl App {
         {
             let mut i = lock(&self.inner);
             i.apps = None;
+            i.profiles = None;
             i.targets = None;
             i.jit_apps = None;
             // New App IDs, maybe: My Apps › App IDs reads them again.
@@ -1448,6 +1452,81 @@ impl App {
         list.sort_by_key(|a| (a["expires"].as_u64().unwrap_or(u64::MAX), a["name"].as_str().unwrap_or("").to_string()));
         lock(&self.inner).apps = Some(list);
         Ok(String::new())
+    }
+
+    /// The apps and profiles read last are no longer what the iPhone has.
+    fn forget_apps(&self) {
+        let mut i = lock(&self.inner);
+        i.apps = None;
+        i.profiles = None;
+    }
+
+    /// Tools › Sideloaded apps › Profiles: every provisioning profile on the
+    /// iPhone, with the apps it covers and whether it can go (`profile_rows`).
+    /// A free Apple ID leaves one behind for each app deleted on the Home
+    /// Screen and for each week's refresh, and expired ones stay too.
+    pub async fn load_profiles(&self) -> Result<String, String> {
+        let s = self.device_for_tool().await?;
+        self.status("Reading the iPhone's profiles");
+        let apps = services::installed_apps(&s).await?;
+        if apps.is_empty() {
+            return Err("The iPhone listed no apps, so siboot X can't tell which profiles they use.".into());
+        }
+        let mut plists = Vec::new();
+        for p in services::profiles(&s).await? {
+            match crate::sign::bundle::profile_plist(&p) {
+                Ok(d) => plists.push(d),
+                Err(e) => logf!("profiles: one can't be read ({e})"),
+            }
+        }
+        let on_device: Vec<ProfileApp> = apps.iter().map(|a| ProfileApp {
+            bundle_id: text(a, "CFBundleIdentifier"),
+            name: display_name(a),
+            app_id: a.get("Entitlements").and_then(Value::as_dictionary)
+                .map(|e| text(e, "application-identifier")).unwrap_or_default(),
+        }).collect();
+        let list = profile_rows(&plists, &on_device, install::now() as i64);
+        lock(&self.inner).profiles = Some(list);
+        Ok(String::new())
+    }
+
+    /// Removes these profiles (misagent Remove), then reads the list again.
+    /// `uuids` None removes every one `profile_rows` says can go.
+    pub async fn remove_profiles(&self, uuids: Option<Vec<String>>) -> Result<String, String> {
+        let uuids = match uuids {
+            Some(u) => u,
+            None => {
+                self.load_profiles().await?;
+                let gone: Vec<String> = lock(&self.inner).profiles.iter().flatten()
+                    .filter(|p| p["removable"] == json!(true))
+                    .filter_map(|p| p["uuid"].as_str().map(str::to_string)).collect();
+                if gone.is_empty() {
+                    return Ok("No profile to remove.".into());
+                }
+                gone
+            }
+        };
+        let s = self.device_for_tool().await?;
+        let mut done = 0;
+        let mut failed = Vec::new();
+        for (n, uuid) in uuids.iter().enumerate() {
+            self.status(format!("Removing profile {} of {}", n + 1, uuids.len()));
+            match services::remove_profile(&s, uuid).await {
+                Ok(()) => done += 1,
+                Err(e) => {
+                    logf!("profiles: {uuid} not removed: {e}");
+                    failed.push(e);
+                }
+            }
+        }
+        lock(&self.inner).apps = None;
+        if self.load_profiles().await.is_err() {
+            lock(&self.inner).profiles = None;
+        }
+        if let Some(first) = failed.first() {
+            return Err(format!("Removed {done} of {} profiles: {first}", uuids.len()));
+        }
+        Ok(format!("Removed {done} profile{}.", if done == 1 { "" } else { "s" }))
     }
 
     /// Refreshes apps siboot X installed: a new profile when it's signed with
@@ -1539,7 +1618,7 @@ impl App {
         }
         // Read again, so the list shows the new days.
         if self.load_apps().await.is_err() {
-            lock(&self.inner).apps = None;
+            self.forget_apps();
         }
         if !failed.is_empty() {
             return Err(format!("Refreshed {} of {}. {}", done.len(), done.len() + failed.len(), failed.join(" ")));
@@ -1580,6 +1659,7 @@ impl App {
         {
             let mut i = lock(&self.inner);
             i.apps = None;
+            i.profiles = None;
             i.app_ids = None;
         }
         Ok("Deleted.".into())
@@ -2132,6 +2212,7 @@ impl App {
         i.device = DeviceInfo::default();
         i.targets = None;
         i.apps = None;
+        i.profiles = None;
         i.jit_apps = None;
         i.lc_apps = None;
     }
@@ -2218,7 +2299,7 @@ impl App {
         let (name, memory_wanted) = (e.name.clone(), e.options.increased_memory);
         resigned(e, &prepared, signer.team());
         if self.load_apps().await.is_err() {
-            lock(&self.inner).apps = None;
+            self.forget_apps();
         }
         let memory = if memory_wanted && !prepared.increased_memory && !prepared.store && prepared.build != Some(Build::Madeira) {
             " Apple didn't add Increased Memory Limit to its profile."
@@ -2769,7 +2850,7 @@ impl App {
                 }
             }
         }
-        lock(&self.inner).apps = None;
+        self.forget_apps();
         if !failed.is_empty() {
             return Err(format!("Updated {done} of {total}. {}", failed.join(" ")));
         }
@@ -3074,6 +3155,113 @@ fn sources_updates(catalog: &[sources::App], installed: &[Installed]) -> Vec<Jso
 /// Apps deleted on the Home Screen are forgotten when the iPhone's list is
 /// read (BariStore's, as AltStore does): no refresh installs them again. An
 /// empty list is no answer (the iPhone always lists some apps).
+/// An app on the iPhone, as `profile_rows` matches profiles to it.
+struct ProfileApp {
+    bundle_id: String,
+    name: String,
+    /// Its application-identifier entitlement.
+    app_id: String,
+}
+
+const PROFILE_REMOVABLE: [&str; 3] = ["expired", "unused", "replaced"];
+
+/// A plist date as Unix time (0 when there is none).
+fn unix_of(v: Option<&Value>) -> i64 {
+    match v {
+        Some(Value::Date(d)) => match std::time::SystemTime::from(*d).duration_since(std::time::UNIX_EPOCH) {
+            Ok(t) => t.as_secs() as i64,
+            Err(e) => -(e.duration().as_secs_f64().ceil() as i64),
+        },
+        _ => 0,
+    }
+}
+
+/// The iPhone's provisioning profiles as Tools lists them (profile_rows in
+/// app.py): `plists` are the profiles' plists, `apps` the apps on the iPhone.
+/// A profile covers an app when its application-identifier is the app's or
+/// one of its extensions', names the app or one of its extensions, or is a
+/// wildcard the app's bundle identifier starts with. Its state: expired (it
+/// has ended), unused (no app on the iPhone uses it), replaced (another
+/// profile for the same identifier ends later and lists every certificate
+/// this one lists), wildcard (kept while valid), in use. The first three can
+/// go (`removable`). Removable ones come first, then by the day they end.
+fn profile_rows(plists: &[Dictionary], apps: &[ProfileApp], now: i64) -> Vec<Json> {
+    struct Row {
+        uuid: String,
+        name: String,
+        app_id: String,
+        full: String,
+        team: String,
+        expires: i64,
+        created: i64,
+        certs: std::collections::BTreeSet<Vec<u8>>,
+    }
+    let mut rows = Vec::new();
+    for p in plists {
+        let uuid = text(p, "UUID");
+        if uuid.is_empty() {
+            continue;
+        }
+        let full = p.get("Entitlements").and_then(Value::as_dictionary)
+            .map(|e| text(e, "application-identifier")).unwrap_or_default();
+        let team = p.get("TeamIdentifier").and_then(Value::as_array).and_then(|t| t.first())
+            .and_then(Value::as_string).unwrap_or("").to_string();
+        let ident = match full.strip_prefix(&format!("{team}.")) {
+            Some(rest) if !team.is_empty() => rest.to_string(),
+            _ => full.split_once('.').map(|(_, rest)| rest.to_string()).unwrap_or_else(|| full.clone()),
+        };
+        let certs = p.get("DeveloperCertificates").and_then(Value::as_array).into_iter().flatten()
+            .filter_map(|c| c.as_data().map(<[u8]>::to_vec)).collect();
+        rows.push(Row { uuid, name: text(p, "Name"), app_id: ident, full, team,
+            expires: unix_of(p.get("ExpirationDate")), created: unix_of(p.get("CreationDate")), certs });
+    }
+    let covers = |r: &Row, a: &ProfileApp| {
+        if r.full.is_empty() {
+            return false;
+        }
+        if !a.app_id.is_empty() && (r.full == a.app_id || r.full.starts_with(&format!("{}.", a.app_id))) {
+            return true;
+        }
+        if a.bundle_id.is_empty() {
+            return false;
+        }
+        match r.app_id.strip_suffix('*') {
+            Some(w) => a.bundle_id.starts_with(w),
+            None => r.app_id == a.bundle_id || r.app_id.starts_with(&format!("{}.", a.bundle_id)),
+        }
+    };
+    let mut out: Vec<(bool, i64, String, String, Json)> = Vec::new();
+    for (k, r) in rows.iter().enumerate() {
+        let users: Vec<&ProfileApp> = apps.iter().filter(|a| covers(r, a)).collect();
+        let state = if r.expires <= now {
+            "expired"
+        } else if r.app_id.ends_with('*') {
+            "wildcard"
+        } else if users.is_empty() {
+            "unused"
+        } else if rows.iter().enumerate().any(|(j, q)| j != k && q.full == r.full && q.expires > now
+            && r.certs.is_subset(&q.certs)
+            && (q.expires, q.created, q.uuid.as_str()) > (r.expires, r.created, r.uuid.as_str())) {
+            "replaced"
+        } else {
+            "in use"
+        };
+        let mut names: Vec<String> = Vec::new();
+        for a in users {
+            if !names.contains(&a.name) {
+                names.push(a.name.clone());
+            }
+        }
+        let removable = PROFILE_REMOVABLE.contains(&state);
+        out.push((!removable, r.expires, r.name.clone(), r.uuid.clone(), json!({
+            "uuid": r.uuid, "name": r.name, "app_id": r.app_id, "team": r.team, "expires": r.expires,
+            "created": r.created, "apps": names, "state": state, "removable": removable,
+        })));
+    }
+    out.sort_by(|a, b| (a.0, a.1, &a.2, &a.3).cmp(&(b.0, b.1, &b.2, &b.3)));
+    out.into_iter().map(|x| x.4).collect()
+}
+
 fn forget_missing(entries: Vec<Installed>, on_device: &[String]) -> Vec<Installed> {
     if on_device.is_empty() {
         return entries;
@@ -3170,6 +3358,50 @@ pub fn boot_id() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ashell/tests/test_siboot.py: Profiles.
+    #[test]
+    fn profile_states_and_order() {
+        const NOW: i64 = 1_000_000;
+        let at = |t: i64| Value::Date(plist::Date::from(std::time::UNIX_EPOCH + Duration::from_secs(t as u64)));
+        let p = |uuid: &str, name: &str, aid: &str, expires: i64, created: i64, certs: &[&[u8]]| {
+            let mut d = Dictionary::new();
+            if !uuid.is_empty() {
+                d.insert("UUID".into(), Value::String(uuid.into()));
+            }
+            d.insert("Name".into(), Value::String(name.into()));
+            d.insert("TeamIdentifier".into(), Value::Array(vec![Value::String("T1".into())]));
+            let mut e = Dictionary::new();
+            e.insert("application-identifier".into(), Value::String(aid.into()));
+            d.insert("Entitlements".into(), Value::Dictionary(e));
+            d.insert("ExpirationDate".into(), at(NOW + expires));
+            d.insert("CreationDate".into(), at(created));
+            d.insert("DeveloperCertificates".into(), Value::Array(certs.iter().map(|c| Value::Data(c.to_vec())).collect()));
+            d
+        };
+        let c1: &[&[u8]] = &[b"c1"];
+        let plists = vec![p("A", "Old app", "T1.com.gone.app", 100, 0, c1), p("B", "Live ended", "T1.com.live.app", -1, 0, c1),
+            p("C", "Live old", "T1.com.live.app", 100, 10, c1), p("D", "Live", "T1.com.live.app", 500, 20, &[b"c1", b"c2"]),
+            p("E", "Widget", "T1.com.live.app.widget", 50, 0, c1), p("F", "Wild", "T1.*", 100, 0, c1),
+            p("G", "Live other", "T1.com.live.app", 400, 30, &[b"c3"]), p("H", "Ent", "T1.com.ent.one", 100, 0, c1),
+            p("", "No id", "T1.com.x", 100, 0, c1)];
+        let app = |b: &str, n: &str, a: &str| ProfileApp { bundle_id: b.into(), name: n.into(), app_id: a.into() };
+        let apps = [app("com.live.app", "Live", "T1.com.live.app"), app("com.other.bid", "Other", "T1.com.ent.one")];
+        let rows = profile_rows(&plists, &apps, NOW);
+        let got: Vec<(String, String, bool)> = rows.iter().map(|r| (r["uuid"].as_str().unwrap().into(),
+            r["state"].as_str().unwrap().into(), r["removable"].as_bool().unwrap())).collect();
+        let want: Vec<(String, String, bool)> = [("B", "expired", true), ("C", "replaced", true), ("A", "unused", true),
+            ("E", "in use", false), ("H", "in use", false), ("F", "wildcard", false), ("G", "in use", false),
+            ("D", "in use", false)].iter().map(|(u, s, r)| (u.to_string(), s.to_string(), *r)).collect();
+        assert_eq!(got, want);
+        let by = |u: &str| rows.iter().find(|r| r["uuid"] == u).unwrap().clone();
+        assert_eq!(by("F")["apps"], json!(["Live", "Other"]));
+        assert_eq!(by("H")["apps"], json!(["Other"]));
+        assert_eq!(by("E")["apps"], json!(["Live"]));
+        assert_eq!(by("A")["apps"], json!([]));
+        assert_eq!(by("D"), json!({"uuid": "D", "name": "Live", "app_id": "com.live.app", "team": "T1",
+            "expires": NOW + 500, "created": 20, "apps": ["Live"], "state": "in use", "removable": false}));
+    }
 
     fn listed(id: &str, versions: &[(&str, &str, &str)]) -> sources::App {
         serde_json::from_value(json!({

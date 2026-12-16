@@ -273,7 +273,7 @@ class App {
       enterprise: null, self_update: null,
       run: App.run(catalog.ILOADERX), task: null,
       question: null, next_id: 0, pairing: null, open: null, versions: null, madeira_stable: null,
-      apps: null, certs: null, certs_xcode: 0, targets: null, app_ids: null, app_ids_info: null, jit_apps: null, jit_txm: false, lc_apps: null,
+      apps: null, profiles: null, certs: null, certs_xcode: 0, targets: null, app_ids: null, app_ids_info: null, jit_apps: null, jit_txm: false, lc_apps: null,
       catalog: sources.cachedCatalog(), sources: sources.sources(), refreshing: false,
     };
     const record = flow.loadRecord();
@@ -313,7 +313,7 @@ class App {
       version: VERSION, app_name: host.appName(), boot: bootId(), device: { ...i.device }, account: { ...i.account },
       choice: { ...choice, version: choice.version ? choice.version.json() : null },
       builds, custom: i.custom, run: i.run, task: i.task, question: i.question, pairing: i.pairing, open: i.open,
-      versions, apps: i.apps, certs: i.certs, certs_xcode: i.certs_xcode, targets: i.targets, app_ids: i.app_ids, app_ids_info: i.app_ids_info,
+      versions, apps: i.apps, profiles: i.profiles, certs: i.certs, certs_xcode: i.certs_xcode, targets: i.targets, app_ids: i.app_ids, app_ids_info: i.app_ids_info,
       jit_apps: i.jit_apps, jit_txm: i.jit_txm, lc_apps: i.lc_apps, sources: i.sources, suggested: sources.suggested(i.sources),
       catalog: i.catalog, refreshing: i.refreshing, updates: sourcesUpdates(i.catalog, entries), tracks: trackOf,
       installed: entries.map(e => e.json()), downloads, settings: state.settings(), options: this.installOptions().json(),
@@ -1206,7 +1206,7 @@ class App {
       notes.push("Apple didn't add Increased Memory Limit to its profile.");
     }
     // New App IDs, maybe: My Apps › App IDs reads them again.
-    this.i.apps = this.i.targets = this.i.jit_apps = this.i.app_ids = null;
+    this.i.apps = this.i.profiles = this.i.targets = this.i.jit_apps = this.i.app_ids = null;
     this.setStep('finish', DONE);
     if (release !== null) log(`install: ${catalog.NAMES[build]} ${release.version} installed as ${prepared.bundleId}`);
     let lcCertificate = null;
@@ -1257,6 +1257,50 @@ class App {
     listed.sort((x, y) => x.expires - y.expires || (x.name < y.name ? -1 : x.name > y.name ? 1 : 0));
     this.i.apps = listed;
     return '';
+  }
+
+  /** Tools › Sideloaded apps › Profiles: every provisioning profile on the iPhone, with the apps it covers and
+   *  whether it can go (`profileRows`). A free Apple ID leaves one behind for each app deleted on the Home
+   *  Screen and for each week's refresh, and expired ones stay too. */
+  async loadProfiles() {
+    const s = await this.deviceForTool();
+    this.status("Reading the iPhone's profiles");
+    const apps = await services.installedApps(s);
+    if (!apps.length) throw new Failure("The iPhone listed no apps, so siboot X can't tell which profiles they use.");
+    const plists = [];
+    for (const p of await services.profiles(s)) {
+      try { plists.push(bundle.profilePlist(p)); } catch (e) { log(`profiles: one can't be read (${e.message})`); }
+    }
+    this.i.profiles = profileRows(plists, apps.map(a => ({ bundle_id: text(a, 'CFBundleIdentifier'), name: displayName(a),
+      app_id: text(a.Entitlements, 'application-identifier') })), install.now());
+    return '';
+  }
+
+  /** Removes these profiles (misagent Remove), then reads the list again. `uuids` null removes every one
+   *  `profileRows` says can go. */
+  async removeProfiles(uuids) {
+    if (uuids === null) {
+      await this.loadProfiles();
+      uuids = (this.i.profiles || []).filter(p => p.removable).map(p => p.uuid);
+      if (!uuids.length) return 'No profile to remove.';
+    }
+    const s = await this.deviceForTool();
+    let done = 0;
+    const failed = [];
+    for (let n = 0; n < uuids.length; n++) {
+      this.status(`Removing profile ${n + 1} of ${uuids.length}`);
+      try {
+        await services.removeProfile(s, uuids[n]);
+        done++;
+      } catch (e) {
+        log(`profiles: ${uuids[n]} not removed: ${e.message}`);
+        failed.push(e.message);
+      }
+    }
+    this.i.apps = null;
+    try { await this.loadProfiles(); } catch (e) { this.i.profiles = null; }
+    if (failed.length) throw new Failure(`Removed ${done} of ${uuids.length} profiles: ${failed[0]}`);
+    return `Removed ${done} profile${done === 1 ? '' : 's'}.`;
   }
 
   /** Refreshes apps siboot X installed: a new profile when it's signed with the
@@ -1313,7 +1357,7 @@ class App {
       }
     }
     // Read again, so the list shows the new days.
-    try { await this.loadApps(); } catch (e) { this.i.apps = null; }
+    try { await this.loadApps(); } catch (e) { this.i.apps = this.i.profiles = null; }
     if (!failed.length) {
       const old = moved.length ? ` Delete the old ${moved.length === 1 ? 'copy' : 'copies'} of ${moved.join(', ')}.` : '';
       if (ent !== null && !done.length) {
@@ -1509,7 +1553,7 @@ class App {
       remove(old);
       if (old.endsWith('.ipa')) remove(old.slice(0, -4) + '.json');
     }
-    this.i.apps = null;
+    this.i.apps = this.i.profiles = null;
     return `${e.name} is updated to ${v.version}.${moved ? ' Delete its old copy.' : ''}`;
   }
 
@@ -1629,7 +1673,7 @@ class App {
     [prepared, opts] = await this.installOrAsk(session, prepared, opts, ent, o => sign(e.ipa, catalog.fromKey(e.build), o));
     e.options = opts;
     resigned(e, prepared, sign.team);
-    try { await this.loadApps(); } catch (err) { this.i.apps = null; }
+    try { await this.loadApps(); } catch (err) { this.i.apps = this.i.profiles = null; }
     const memory = e.options.increasedMemory && !prepared.increasedMemory && !install.STORES.includes(prepared.special)
       && prepared.build !== catalog.MADEIRA ? " Apple didn't add Increased Memory Limit to its profile." : '';
     return `${e.name} is signed again.${moved ? ' Delete its old copy.' : ''}${memory}`;
@@ -1648,7 +1692,7 @@ class App {
     this.status('Deleting the app');
     await services.uninstall(s, bundleId);
     install.save(install.installed().filter(e => e.bundle_id !== bundleId));
-    this.i.apps = this.i.app_ids = null;
+    this.i.apps = this.i.profiles = this.i.app_ids = null;
     return 'Deleted.';
   }
 
@@ -2169,7 +2213,7 @@ class App {
     await this.dropSession();
     for (const f of [flow.recordPath(), state.path('device-port'), state.path(lcapps.SAVED)]) remove(f);
     this.i.device = { paired: false, name: '', udid: '', model: '', ios: '', devmode: null, vpn: null, via: null, mobile: null };
-    this.i.targets = this.i.apps = this.i.jit_apps = this.i.lc_apps = null;
+    this.i.targets = this.i.apps = this.i.profiles = this.i.jit_apps = this.i.lc_apps = null;
   }
 
   async developerMode(turnOn) {
@@ -2297,6 +2341,72 @@ function jitRequestsOf(bundleId) {
 
 /** Apps deleted on the Home Screen are forgotten when the iPhone's list is
  *  read (BariStore's, as AltStore does). An empty list is no answer. */
+const PROFILE_REMOVABLE = ['expired', 'unused', 'replaced'];
+
+/** Strings in code point order, as Python compares them. */
+function cmpText(a, b) {
+  const x = Array.from(a), y = Array.from(b);
+  for (let i = 0; i < Math.min(x.length, y.length); i++) {
+    const d = x[i].codePointAt(0) - y[i].codePointAt(0);
+    if (d) return d;
+  }
+  return x.length - y.length;
+}
+
+/** The iPhone's provisioning profiles as Tools lists them (profile_rows in app.py): `plists` are the profiles'
+ *  plists, `apps` the apps on the iPhone ({bundle_id, name, app_id}). A profile covers an app when its
+ *  application-identifier is the app's or one of its extensions', names the app or one of its extensions, or is
+ *  a wildcard the app's bundle identifier starts with. Its state: expired (it has ended), unused (no app on the
+ *  iPhone uses it), replaced (another profile for the same identifier ends later and lists every certificate
+ *  this one lists), wildcard (kept while valid), in use. The first three can go (`removable`). Removable ones
+ *  come first, then by the day they end. */
+function profileRows(plists, apps, now) {
+  const rows = [];
+  for (const p of plists) {
+    if (!p || typeof p !== 'object' || Array.isArray(p) || Buffer.isBuffer(p) || p instanceof Date) continue;
+    const uuid = text(p, 'UUID');
+    if (!uuid) continue;
+    const ents = p.Entitlements && typeof p.Entitlements === 'object' && !Array.isArray(p.Entitlements) &&
+      !Buffer.isBuffer(p.Entitlements) && !(p.Entitlements instanceof Date) ? p.Entitlements : {};
+    const full = text(ents, 'application-identifier');
+    const teams = Array.isArray(p.TeamIdentifier) ? p.TeamIdentifier : [];
+    const team = teams.length && typeof teams[0] === 'string' ? teams[0] : '';
+    let ident;
+    if (team && full.startsWith(team + '.')) ident = full.slice(team.length + 1);
+    else ident = full.includes('.') ? full.slice(full.indexOf('.') + 1) : full;
+    const certs = Array.isArray(p.DeveloperCertificates) ? p.DeveloperCertificates : [];
+    rows.push({ uuid, name: text(p, 'Name'), app_id: ident, full, team, expires: unixOf(p.ExpirationDate),
+      created: unixOf(p.CreationDate), certs: new Set(certs.filter(c => Buffer.isBuffer(c)).map(c => c.toString('hex'))) });
+  }
+  const covers = (r, a) => {
+    const bid = a.bundle_id, aid = a.app_id;
+    if (!r.full) return false;
+    if (aid && (r.full === aid || r.full.startsWith(aid + '.'))) return true;
+    if (!bid) return false;
+    if (r.app_id.endsWith('*')) return bid.startsWith(r.app_id.slice(0, -1));
+    return r.app_id === bid || r.app_id.startsWith(bid + '.');
+  };
+  const newer = (q, r) => (q.expires - r.expires || q.created - r.created || cmpText(q.uuid, r.uuid)) > 0;
+  const subset = (a, b) => [...a].every(c => b.has(c));
+  const out = [];
+  for (const r of rows) {
+    const users = apps.filter(a => covers(r, a));
+    let st;
+    if (r.expires <= now) st = 'expired';
+    else if (r.app_id.endsWith('*')) st = 'wildcard';
+    else if (!users.length) st = 'unused';
+    else if (rows.some(q => q !== r && q.full === r.full && q.expires > now && subset(r.certs, q.certs) && newer(q, r))) st = 'replaced';
+    else st = 'in use';
+    const names = [];
+    for (const a of users) if (!names.includes(a.name)) names.push(a.name);
+    out.push({ uuid: r.uuid, name: r.name, app_id: r.app_id, team: r.team, expires: r.expires, created: r.created,
+      apps: names, state: st, removable: PROFILE_REMOVABLE.includes(st) });
+  }
+  out.sort((x, y) => (x.removable === y.removable ? 0 : x.removable ? -1 : 1) || x.expires - y.expires ||
+    cmpText(x.name, y.name) || cmpText(x.uuid, y.uuid));
+  return out;
+}
+
 function forgetMissing(entries, onDevice) {
   if (!onDevice.length) return entries;
   const kept = entries.filter(e => onDevice.includes(e.bundle_id));
@@ -2416,5 +2526,5 @@ function labelAppIds(ids, apps, entries) {
 module.exports = { STEPS, PENDING, ACTIVE, WAITING, DONE, FAILED, DEVMODE_OFF, NO_DEVICE, BUSY, PAIRING_NEEDS_WIFI,
   WAITING_LOOPBACK, routeGuide, Failure, Cancelled,
   NotPairedYet, bounded, words, bootId, displayName, stepsFor, signFailure, day, savedTeam, offer, tracks, sourcesUpdates,
-  percentEncode, livecontainerCertificateUrl, App, certificateOnly, jitRequestsOf, forgetMissing, SIGNING_WORDS, resigned,
+  percentEncode, livecontainerCertificateUrl, App, certificateOnly, jitRequestsOf, forgetMissing, profileRows, SIGNING_WORDS, resigned,
   markTask, stoppedTask, ipaFiles, storedIpas, removeIpas, jitTarget, labelAppIds };

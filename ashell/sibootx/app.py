@@ -268,7 +268,7 @@ class App:
             "enterprise": None, "self_update": None,
             "run": self._run(catalog.ILOADERX), "task": None,
             "question": None, "next_id": 0, "pairing": None, "versions": None, "madeira_stable": None,
-            "apps": None, "certs": None, "certs_xcode": 0, "targets": None, "app_ids": None, "app_ids_info": None, "jit_apps": None, "jit_txm": False,
+            "apps": None, "profiles": None, "certs": None, "certs_xcode": 0, "targets": None, "app_ids": None, "app_ids_info": None, "jit_apps": None, "jit_txm": False,
             "lc_apps": None,
             "catalog": sources.cached_catalog(), "sources": sources.sources(), "refreshing": False,
         }
@@ -313,7 +313,7 @@ class App:
                 "account": dict(i["account"]),
                 "choice": dict(choice, version=choice["version"].json() if choice["version"] else None),
                 "builds": builds, "custom": i["custom"], "run": i["run"], "task": i["task"],
-                "question": i["question"], "pairing": i["pairing"], "versions": versions, "apps": i["apps"],
+                "question": i["question"], "pairing": i["pairing"], "versions": versions, "apps": i["apps"], "profiles": i["profiles"],
                 "certs": i["certs"], "certs_xcode": i["certs_xcode"], "targets": i["targets"], "app_ids": i["app_ids"], "app_ids_info": i["app_ids_info"], "jit_apps": i["jit_apps"], "jit_txm": i["jit_txm"],
                 "lc_apps": i["lc_apps"],
                 "sources": i["sources"], "suggested": sources.suggested(i["sources"]), "catalog": i["catalog"],
@@ -1305,7 +1305,7 @@ class App:
             notes.append("Apple didn't add Increased Memory Limit to its profile.")
         with self.lock:
             # New App IDs, maybe: My Apps › App IDs reads them again.
-            self.i["apps"] = self.i["targets"] = self.i["jit_apps"] = self.i["app_ids"] = None
+            self.i["apps"] = self.i["profiles"] = self.i["targets"] = self.i["jit_apps"] = self.i["app_ids"] = None
         self.set_step("finish", DONE)
         if release is not None:
             log("install: %s %s installed as %s" % (catalog.NAMES[build], release.version, prepared.bundle_id))
@@ -1363,6 +1363,59 @@ class App:
         with self.lock:
             self.i["apps"] = listed
         return ""
+
+    def load_profiles(self):
+        """Tools › Sideloaded apps › Profiles: every provisioning profile on the
+        iPhone, with the apps it covers and whether it can go (`profile_rows`).
+        A free Apple ID leaves one behind for each app deleted on the Home
+        Screen and for each week's refresh, and expired ones stay too."""
+        s = self.device_for_tool()
+        self.status("Reading the iPhone's profiles")
+        apps = services.installed_apps(s)
+        if not apps:
+            raise Failure("The iPhone listed no apps, so siboot X can't tell which profiles they use.")
+        plists = []
+        for p in services.profiles(s):
+            try:
+                plists.append(bundle.profile_plist(p))
+            except Exception as e:
+                log("profiles: one can't be read (%s)" % e)
+        listed = profile_rows(plists, [{"bundle_id": _text(a, "CFBundleIdentifier"), "name": display_name(a),
+                                        "app_id": _text(a.get("Entitlements"), "application-identifier")}
+                                       for a in apps], install.now())
+        with self.lock:
+            self.i["profiles"] = listed
+        return ""
+
+    def remove_profiles(self, uuids):
+        """Removes these profiles (misagent Remove), then reads the list again.
+        `uuids` None removes every one `profile_rows` says can go."""
+        if uuids is None:
+            self.load_profiles()
+            with self.lock:
+                uuids = [p["uuid"] for p in self.i["profiles"] or [] if p["removable"]]
+            if not uuids:
+                return "No profile to remove."
+        s = self.device_for_tool()
+        done, failed = 0, []
+        for n, uuid in enumerate(uuids):
+            self.status("Removing profile %d of %d" % (n + 1, len(uuids)))
+            try:
+                services.remove_profile(s, uuid)
+                done += 1
+            except Exception as e:
+                log("profiles: %s not removed: %s" % (uuid, e))
+                failed.append(str(e))
+        with self.lock:
+            self.i["apps"] = None
+        try:
+            self.load_profiles()
+        except Exception:
+            with self.lock:
+                self.i["profiles"] = None
+        if failed:
+            raise Failure("Removed %d of %d profiles: %s" % (done, len(uuids), failed[0]))
+        return "Removed %d profile%s." % (done, "" if done == 1 else "s")
 
     def refresh(self, only=None):
         """Refreshes apps siboot X installed: a new profile when it's signed with
@@ -1423,7 +1476,7 @@ class App:
             self.load_apps()
         except Exception:
             with self.lock:
-                self.i["apps"] = None
+                self.i["apps"] = self.i["profiles"] = None
         if not failed:
             old = " Delete the old %s of %s." % ("copy" if len(moved) == 1 else "copies", ", ".join(moved)) \
                 if moved else ""
@@ -1641,7 +1694,7 @@ class App:
                 except OSError:
                     pass
         with self.lock:
-            self.i["apps"] = None
+            self.i["apps"] = self.i["profiles"] = None
         return "%s is updated to %s.%s" % (e.name, v["version"], " Delete its old copy." if moved else "")
 
     def set_channel(self, bundle_id, channel):
@@ -1788,7 +1841,7 @@ class App:
             self.load_apps()
         except Exception:
             with self.lock:
-                self.i["apps"] = None
+                self.i["apps"] = self.i["profiles"] = None
         memory = " Apple didn't add Increased Memory Limit to its profile." \
             if e.options.increased_memory and not prepared.increased_memory and prepared.special not in install.STORES \
             and prepared.build != catalog.MADEIRA else ""
@@ -1814,7 +1867,7 @@ class App:
         services.uninstall(s, bundle_id)
         install.save([e for e in install.installed() if e.bundle_id != bundle_id])
         with self.lock:
-            self.i["apps"] = self.i["app_ids"] = None
+            self.i["apps"] = self.i["profiles"] = self.i["app_ids"] = None
         return "Deleted."
 
     def load_certs(self):
@@ -2454,7 +2507,7 @@ class App:
         with self.lock:
             self.i["device"] = {"paired": False, "name": "", "udid": "", "model": "", "ios": "", "devmode": None,
                                 "vpn": None, "via": None, "mobile": None}
-            self.i["targets"] = self.i["apps"] = self.i["jit_apps"] = self.i["lc_apps"] = None
+            self.i["targets"] = self.i["apps"] = self.i["profiles"] = self.i["jit_apps"] = self.i["lc_apps"] = None
 
     def developer_mode(self, turn_on):
         s = self.device_for_tool()
@@ -2555,6 +2608,85 @@ def jit_requests_of(bundle_id):
     (codesign.jit_requests), else none known."""
     e = next((x for x in install.installed() if x.bundle_id == bundle_id), None)
     return e.jit_requests if e is not None else []
+
+
+PROFILE_REMOVABLE = ("expired", "unused", "replaced")
+
+
+def profile_rows(plists, apps, now):
+    """The iPhone's provisioning profiles as Tools lists them: `plists` are
+    the profiles' plists, `apps` the apps on the iPhone ({bundle_id, name,
+    app_id}). A profile covers an app when its application-identifier is the
+    app's or one of its extensions' (an extension's identifier starts with
+    its app's), names the app or one of its extensions, or is a wildcard the
+    app's bundle identifier starts with. Its state:
+      expired  — it has ended: it lets nothing open;
+      unused   — no app on the iPhone uses it (the app was deleted);
+      replaced — another profile for the same identifier ends later and lists
+                 every certificate this one lists, so the app opens without it;
+      wildcard — a wildcard profile still valid: kept, it may cover apps later;
+      in use   — an app opens with it.
+    The first three can go (`removable`). Removable ones come first, then by
+    the day they end."""
+    rows = []
+    for p in plists:
+        if not isinstance(p, dict):
+            continue
+        uuid = _text(p, "UUID")
+        if not uuid:
+            continue
+        ents = p.get("Entitlements") if isinstance(p.get("Entitlements"), dict) else {}
+        full = _text(ents, "application-identifier")
+        teams = p.get("TeamIdentifier") if isinstance(p.get("TeamIdentifier"), list) else []
+        team = teams[0] if teams and isinstance(teams[0], str) else ""
+        if team and full.startswith(team + "."):
+            ident = full[len(team) + 1:]
+        else:
+            ident = full.split(".", 1)[1] if "." in full else full
+        certs = p.get("DeveloperCertificates") if isinstance(p.get("DeveloperCertificates"), list) else []
+        rows.append({"uuid": uuid, "name": _text(p, "Name"), "app_id": ident, "full": full, "team": team,
+                     "expires": install._unix(p.get("ExpirationDate")),
+                     "created": install._unix(p.get("CreationDate")),
+                     "certs": set(bytes(c) for c in certs if isinstance(c, (bytes, bytearray)))})
+
+    def covers(r, a):
+        bid, aid = a["bundle_id"], a["app_id"]
+        if not r["full"]:
+            return False
+        if aid and (r["full"] == aid or r["full"].startswith(aid + ".")):
+            return True
+        if not bid:
+            return False
+        if r["app_id"].endswith("*"):
+            return bid.startswith(r["app_id"][:-1])
+        return r["app_id"] == bid or r["app_id"].startswith(bid + ".")
+
+    def newer(q, r):
+        return (q["expires"], q["created"], q["uuid"]) > (r["expires"], r["created"], r["uuid"])
+
+    out = []
+    for r in rows:
+        users = [a for a in apps if covers(r, a)]
+        if r["expires"] <= now:
+            st = "expired"
+        elif r["app_id"].endswith("*"):
+            st = "wildcard"
+        elif not users:
+            st = "unused"
+        elif any(q is not r and q["full"] == r["full"] and q["expires"] > now and r["certs"] <= q["certs"] and
+                 newer(q, r) for q in rows):
+            st = "replaced"
+        else:
+            st = "in use"
+        names = []
+        for a in users:
+            if a["name"] not in names:
+                names.append(a["name"])
+        out.append({"uuid": r["uuid"], "name": r["name"], "app_id": r["app_id"], "team": r["team"],
+                    "expires": r["expires"], "created": r["created"], "apps": names, "state": st,
+                    "removable": st in PROFILE_REMOVABLE})
+    out.sort(key=lambda x: (not x["removable"], x["expires"], x["name"], x["uuid"]))
+    return out
 
 
 def forget_missing(entries, on_device):
