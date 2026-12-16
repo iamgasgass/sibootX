@@ -1,6 +1,6 @@
 # siboot X for Node.js Lab
 
-siboot X 2.9.1 (`2.9.1-nodelab.1`) for [Node.js Lab](https://apps.apple.com/app/id1550710789),
+siboot X 2.10.0 (`2.10.0-nodelab.1`) for [Node.js Lab](https://apps.apple.com/app/id1550710789),
 free on the App Store: siboot X for a-Shell ([`../ashell`](../ashell#readme)) written again in
 JavaScript for Node.js Lab's Node 18, module for module, with the same page (iLoader X's tabs) in
 Node.js Lab's browser. Nothing from npm: one file, `sibootx.js`, and Node's own modules.
@@ -15,7 +15,9 @@ switching from BariStore, storage, Reset, the report for GitHub, siboot 2.2.0's 
 (beta: on mobile data alone, the tunnel opened in Airplane Mode and kept; [how](../ashell/README.md#mobile-data-mode-beta)),
 and siboot 2.3.0's Loopback through WireGuard (siboot X is the WireGuard server at 127.0.0.1:51820;
 [how](../ashell/README.md#loopback-wireguard)), or Loopback in Clash Mi, Mobile Data Mode included
-([how](../ashell/README.md#loopback-clash-mi)). What it hands iLoader X after the
+([how](../ashell/README.md#loopback-clash-mi)), other iPhones on the same Wi-Fi in Tools › Devices,
+the Info.plist install options, Profiles and `node sibootx.js install IPA [--lc]`
+([how](../ashell/README.md#whats-new-in-2100)). What it hands iLoader X after the
 install (the pairing file and the certificate) is in the [main README](../README.md#what-it-is).
 
 ## How to use it

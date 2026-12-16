@@ -266,6 +266,58 @@ uses, and LiveContainer2/3 copies from it).
   is never sent back to the page, and the log never holds an email, a password,
   a code or the page's key.
 
+## What's new in 2.10.0
+
+**Other iPhones on the same Wi-Fi: Tools › Devices.** siboot X installs on another iPhone too, the
+way a Mac reaches a paired iPhone over Wi-Fi, from the same app, with no second copy, file or port.
+Its two tabs, **This iPhone** and **Other devices**, show each iPhone: its name, model, iOS and UDID,
+the address it answered at (and how it was learned: pairing, the network or typed, and when), its
+pairing file (kept, and when), when it was last reached, and the apps siboot X installed on it with
+the days they have left. **Use this iPhone**, on either tab, picks what the tunnel, the Install
+tab, My Apps and Tools work on, and a chip at the top of every tab says which one it is.
+
+- **Pair another iPhone**: siboot X announces itself on the Wi-Fi, and the other iPhone shows **Pair
+  with siboot X** in Settings › Privacy & Security › Developer Mode, as this one does. The iPhone that
+  pairs is told apart by the address it connects from, so its pairing is kept for it, in
+  `devices/<UDID>/`, and this iPhone's stays where it always was. **Pair at an address** announces to
+  an address typed too, for networks that drop what's announced to all.
+- **Found by itself.** Each iPhone publishes `_remotepairing._tcp` with its RemotePairing identifier;
+  siboot X asks the Wi-Fi for those services (mDNS, as unicast answers to this app's own port) and
+  recognizes a paired iPhone by its identifier, so when its address changes it's found again with no
+  one typing anything: first at its last address and port, then by its identifier, then across the
+  ports its pairing service uses. **Look on this Wi-Fi** lists what answers, paired or not.
+- **The address, typed**, still works (**Address…**: Settings › Wi-Fi › ⓘ on the other iPhone): it's
+  kept and knocked on at once, to say whether it answers there.
+- **Forget** takes another iPhone's pairing and lists away (its apps stay on it); **Export pairing
+  file** shares the pairing file of the iPhone in use.
+- What isn't an iPhone's is shared: the Apple ID, the team and its certificate, the downloads, the
+  sources. My Apps and its refresh, Profiles, JIT and LiveContainer's apps work on the iPhone in use.
+  An app installed on another iPhone opens there, so **Open** is left out for it; on this one, Open,
+  LiveContainer and the page's Host check are as they were.
+
+**More install options** (Install › Install options, and Settings › Install options for every install),
+applied to the app's Info.plist before it's signed, by siboot X's signing and an enterprise certificate's
+alike:
+
+- **A name**: CFBundleDisplayName, and each `InfoPlist.strings` that names the app (binary, XML, or
+  UTF-8/UTF-16 text), so the Home Screen shows it in every language.
+- **Every device**: UISupportedDevices left out, so an app made for some models installs on this one.
+- **Documents in Files**: UIFileSharingEnabled and LSSupportsOpeningDocumentsInPlace, so the app's
+  Documents folder shows in Files.
+- **Minimum iOS**: the app's MinimumOSVersion, its extensions' lowered with it where theirs is higher.
+
+**Profiles: Tools › Sideloaded apps › Profiles.** Every provisioning profile on the iPhone (misagent),
+with the apps it covers, and which can go: expired, used by no app on the iPhone, or replaced by a newer
+one for the same identifier with the same certificates. With a free account, the profiles of apps
+deleted long ago stay on the iPhone: **Remove** takes one away, **Remove the unneeded** all of them.
+A wildcard profile stays while it's valid.
+
+**`sibootx install IPA [--lc]`**: an IPA from the command line, by its https link or a file, signed and
+installed as the Install tab's Custom, with the install options kept; `--lc` hands it to LiveContainer
+instead (a link LiveContainer downloads itself, a file siboot X serves it). Through the running siboot X
+when there is one, else without the page: a question the install asks is said in one line, as
+`sibootx refresh` does. It can be typed in siboot X's own window too (quotes keep a path's spaces).
+
 ## What's new in 2.9.1
 
 From siboot's latest (its ports from iLoader 2.4.4 and isideload):
@@ -592,6 +644,16 @@ cd ashell && python3 -c "import sys; sys.path.insert(0, '.'); from sibootx impor
 
 ## What's been tested
 
+- **siboot X 2.10.0** (16 December 2026): other iPhones on the same Wi-Fi. The list and the selection
+  (a UDID that isn't listed, or has no pairing, refused; the iPhone in use kept while its pairing is
+  missing, so an install never falls back to this one), each iPhone's files apart, an address typed
+  and learned (the saved port dropped when it changes), Forget; a stand-in RemotePairing responder on
+  127.0.0.1 found by its identifier among others, the knock at the saved port first, a moved iPhone
+  found again by its identifier; the pairing peer told apart by its address and its record placed for
+  it. The Info.plist options on a built IPA (the name in binary, XML and UTF-16 `InfoPlist.strings`,
+  UISupportedDevices, Files, MinimumOSVersion with an extension's); the profiles that can go (expired,
+  unused, replaced; a wildcard kept); `sibootx install` with a link, a file and `--lc`. 273 tests
+  passed (11 skipped). The page in Chromium at 390 px: Tools › Devices, both tabs, the chip, no errors.
 - **siboot X 2.9.1** (15 December 2026): Xcode's certificates left out. A team's list with iOS ones
   (by `certificatePlatform` and by `certificateType`'s platform), an "Apple Development" one, a Mac one
   and one that says nothing: the iOS ones and the last listed, 2 counted as left out, the one made from
