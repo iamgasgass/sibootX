@@ -526,6 +526,19 @@ pub unsafe fn rootshell_socket_bonjour_lookup(_kind: *const u8, _kind_len: i32, 
     ETIMEDOUT
 }
 
+/// Where a connection taken by a listener came from (IPv4), or None: the
+/// iPhone that paired connects from its Wi-Fi address, which tells another
+/// iPhone (Tools › Devices) from this one.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn peer_address(fd: i32) -> Option<[u8; 4]> {
+    let table = lock();
+    let Some(Socket { entry: Entry::Stream(st), .. }) = table.get(&fd) else { return None };
+    match st.peer_addr().ok()? {
+        SocketAddr::V4(v4) => Some(v4.ip().octets()),
+        SocketAddr::V6(v6) => v6.ip().to_ipv4_mapped().map(|a| a.octets()),
+    }
+}
+
 /// The address this device sends from toward `ip` (a connected UDP
 /// socket's own address; nothing is sent): in iSH, the iPhone's Wi-Fi
 /// address toward a network on Wi-Fi, which a program can't read from

@@ -795,12 +795,19 @@ pub struct Installed {
     pub ext_ids: Vec<String>,
 }
 
+/// The selected iPhone's list (Tools › Devices).
 fn registry() -> PathBuf {
-    state::path("installed.json")
+    crate::devices::path("installed.json")
 }
 
 pub fn installed() -> Vec<Installed> {
     std::fs::read(registry()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+/// `udid`'s list ("" is this iPhone's).
+pub fn installed_for(udid: &str) -> Vec<Installed> {
+    std::fs::read(crate::devices::path_for("installed.json", udid)).ok()
+        .and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
 
 pub fn remember(entry: Installed) {

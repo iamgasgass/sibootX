@@ -34,6 +34,14 @@ pub mod keepalive;
 pub use native::{local_address_toward, readable, ready};
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::nap;
+#[cfg(not(target_arch = "wasm32"))]
+pub use native::peer_address;
+
+/// rootshell tells its programs no peer address.
+#[cfg(target_arch = "wasm32")]
+pub fn peer_address(_fd: i32) -> Option<[u8; 4]> {
+    None
+}
 /// Sleeps the one thread (rootshell has no other way).
 #[cfg(target_arch = "wasm32")]
 pub fn nap(d: std::time::Duration) {

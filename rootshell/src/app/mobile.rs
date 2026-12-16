@@ -322,6 +322,15 @@ impl App {
     /// shows how far (`progress`).
     pub(super) async fn dial(&self, record: &PairingRecord, kept: bool, progress: &dyn Fn(u32))
                              -> Result<Session, OpenError> {
+        if session::remote().is_some() {
+            // Another iPhone, over Wi-Fi: no loopback, and Mobile Data Mode is this iPhone's.
+            self.check_route().await.map_err(|e| OpenError::NoVpn(e.into()))?;
+            let (host, port) = session::endpoint_dial(progress, false, false).await?;
+            return match rt::time::timeout(Duration::from_secs(45), Session::open_at(record, &host, port)).await {
+                Ok(opened) => opened,
+                Err(_) => Err(OpenError::NoVpn(session::NO_ROUTE.into())),
+            };
+        }
         let mut unknown = false;
         for attempt in 1..=3 {
             let again = kept && attempt == 1 && self.mobile_on();

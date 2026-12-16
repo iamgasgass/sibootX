@@ -3,6 +3,12 @@
 //! own server, device/wireguard.rs, or LocalDevVPN) loops 10.7.0.1 back to the
 //! device's own RemotePairing service (port 49152, or another dynamic port,
 //! which Bonjour names: rootshell may browse `_remotepairing._tcp`).
+//!
+//! Another iPhone on the same Wi-Fi (crate::devices) is reached at its own
+//! address, without the loopback: at the address it last answered at, else
+//! found on the network by its RemotePairing identifier (mdns::browse: its
+//! `_remotepairing._tcp` service, asked for through the Wi-Fi's broadcast
+//! address), so an address that changed is found again by itself.
 
 use std::collections::BTreeMap;
 use std::net::Ipv6Addr;
@@ -121,6 +127,25 @@ pub const REFUSED_MAYBE_MOBILE: &str = "The iPhone's pairing port refused the co
 /// What a pair-verify that couldn't reach the device adds.
 pub const NO_ANSWER: &str = "is the loopback on?";
 
+/// Another iPhone, without Wi-Fi here.
+pub const REMOTE_NEEDS_WIFI: &str = "The other iPhone is reached over Wi-Fi: join the Wi-Fi it's on, then try again.";
+
+/// Another iPhone, not at its address nor anywhere on the network.
+pub fn remote_not_found(name: &str) -> String {
+    format!("{name} doesn't answer on this Wi-Fi. Check that it's on the same Wi-Fi, unlocked, with Developer Mode \
+             on, or type its address (Settings › Wi-Fi › ⓘ) in Tools › Devices.")
+}
+
+/// The selected other iPhone, or None for this one.
+pub fn remote() -> Option<crate::devices::Device> {
+    let udid = crate::devices::current();
+    if udid.is_empty() { None } else { crate::devices::find(&udid) }
+}
+
+pub fn remote_name(d: &crate::devices::Device) -> String {
+    if d.name.is_empty() { "The other iPhone".into() } else { d.name.clone() }
+}
+
 /// Wi-Fi (as siboot X started) and the loopback, or which one is missing.
 /// The loopback hands every IPv4 packet for 10.7.0.1 back to the device with
 /// source and destination address swapped, ports unchanged (LocalDevVPN's
@@ -137,10 +162,23 @@ pub async fn route() -> Result<(), &'static str> {
     route_logged(true).await
 }
 
-/// `route` without its log lines, for the page's tunnel dot, which asks
-/// every 30 seconds.
-pub async fn route_quietly() -> Result<(), &'static str> {
-    route_logged(false).await
+/// `route` for whichever iPhone is selected: another one (Tools › Devices)
+/// takes this one's Wi-Fi alone, no loopback. Without `log`, for the page's
+/// tunnel dot, which asks every 30 seconds.
+pub async fn route_selected(log: bool) -> Result<(), &'static str> {
+    if override_endpoint().is_none() {
+        if let Some(other) = remote() {
+            let links = crate::netlinks::links();
+            if links.wifi == Some(false) || (!links.online && WIFI.get().copied().flatten() == Some(false)) {
+                if log {
+                    logf!("device: {} needs Wi-Fi ({})", other.udid, links.summary());
+                }
+                return Err(REMOTE_NEEDS_WIFI);
+            }
+            return Ok(());
+        }
+    }
+    route_logged(log).await
 }
 
 async fn route_logged(log: bool) -> Result<(), &'static str> {
@@ -324,13 +362,13 @@ pub fn searching() -> Option<u32> {
 }
 
 fn save_port(port: u16) {
-    let _ = std::fs::write(state::path("device-port"), port.to_string());
+    let _ = state::write_private(&crate::devices::path("device-port"), port.to_string().as_bytes());
     let mut seen = seen_ports();
     seen.retain(|p| *p != port);
     seen.insert(0, port);
     seen.truncate(PORTS_KEPT);
     let text: Vec<String> = seen.iter().map(u16::to_string).collect();
-    let _ = std::fs::write(state::path(PORTS_FILE), text.join("\n") + "\n");
+    let _ = state::write_private(&crate::devices::path(PORTS_FILE), (text.join("\n") + "\n").as_bytes());
 }
 
 /// The ports the pairing service was found on, latest first: iOS picks one
@@ -341,7 +379,7 @@ pub const PORTS_FILE: &str = "device-ports";
 const PORTS_KEPT: usize = 6;
 
 fn seen_ports() -> Vec<u16> {
-    std::fs::read_to_string(state::path(PORTS_FILE)).unwrap_or_default()
+    std::fs::read_to_string(crate::devices::path(PORTS_FILE)).unwrap_or_default()
         .lines().filter_map(|l| l.trim().parse().ok()).filter(|p| *p != PAIRING_PORT).collect()
 }
 
@@ -390,6 +428,9 @@ pub async fn endpoint_dial(progress: &dyn Fn(u32), stop_at_refusal: bool, airpla
                            -> Result<(String, u16), OpenError> {
     if let Some(e) = override_endpoint() {
         return Ok(e);
+    }
+    if let Some(other) = remote() {
+        return find_remote(&other, progress).await;
     }
     let saved = std::fs::read_to_string(state::path("device-port")).ok()
         .and_then(|s| s.trim().parse::<u16>().ok()).filter(|p| *p != PAIRING_PORT);
@@ -517,6 +558,159 @@ pub async fn endpoint_dial(progress: &dyn Fn(u32), stop_at_refusal: bool, airpla
             }
             if results.iter().all(|(_, k)| *k == Knock::Silent) {
                 return Err(OpenError::NoVpn(NO_ROUTE.into()));
+            }
+        }
+        Err(OpenError::Failed(NOT_FOUND.into()))
+    }
+}
+
+/// The selected iPhone's saved port, when it wasn't 49152.
+fn saved_port() -> Option<u16> {
+    std::fs::read_to_string(crate::devices::path("device-port")).ok()
+        .and_then(|s| s.trim().parse::<u16>().ok()).filter(|p| *p != PAIRING_PORT)
+}
+
+/// Tests: what `browse` finds (None: the network's answer), and addresses a
+/// knock finds silent without dialing them (a test's LAN addresses).
+#[cfg(test)]
+pub static FAKE_BROWSE: std::sync::Mutex<Option<Vec<crate::mdns::Service>>> = std::sync::Mutex::new(None);
+#[cfg(test)]
+pub static FAKE_SILENT: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+/// Tests: a LAN address and port that answer as the RemotePairing service.
+#[cfg(test)]
+pub static FAKE_ANSWERS: std::sync::Mutex<Vec<(String, u16)>> = std::sync::Mutex::new(Vec::new());
+
+/// RemotePairing services on this Wi-Fi (mdns::browse), on a thread of its
+/// own where it blocks.
+pub async fn browse(wait: Duration, ask: Vec<String>) -> Vec<crate::mdns::Service> {
+    #[cfg(test)]
+    if let Some(found) = FAKE_BROWSE.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        return found;
+    }
+    #[cfg(feature = "ish")]
+    return crate::rt::block_in_place(move || crate::mdns::browse(wait, &ask));
+    #[cfg(not(feature = "ish"))]
+    crate::mdns::browse(wait, &ask)
+}
+
+/// `knock`, or silent for a test's address.
+async fn knock_at(host: &str, port: u16, answer: Duration) -> Knock {
+    #[cfg(test)]
+    {
+        if FAKE_ANSWERS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(h, p)| h == host && *p == port) {
+            return Knock::Answered;
+        }
+        if FAKE_SILENT.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|h| h == host) {
+            return Knock::Silent;
+        }
+    }
+    knock(host, port, answer).await
+}
+
+/// What a knock on another iPhone's address found (Tools › Devices › an
+/// address typed): "answered", "closed" or "silent".
+pub async fn knock_word(host: &str, port: u16) -> &'static str {
+    match knock_at(host, port, Duration::from_secs(3)).await {
+        Knock::Answered => "answered",
+        Knock::Closed => "closed",
+        Knock::Silent => "silent",
+    }
+}
+
+/// Another iPhone's pairing service: at the address it last answered at
+/// (its saved port, then 49152), else wherever the network says its
+/// identifier is now (the address is kept: a changed one is found again by
+/// itself), else the other dynamic ports at the address it has when it
+/// answers there at all.
+async fn find_remote(other: &crate::devices::Device, progress: &dyn Fn(u32)) -> Result<(String, u16), OpenError> {
+    let (name, udid, ip) = (remote_name(other), other.udid.clone(), other.ip.clone());
+    let mut reachable = false;
+    let mut tried: Vec<(String, u16)> = Vec::new();
+    if !ip.is_empty() {
+        let saved = saved_port();
+        for port in saved.into_iter().chain([PAIRING_PORT]) {
+            let k = knock_at(&ip, port, Duration::from_secs(5)).await;
+            if k == Knock::Answered {
+                if port == PAIRING_PORT && saved.is_some() {
+                    let _ = std::fs::remove_file(crate::devices::path("device-port"));
+                }
+                crate::devices::seen(&udid);
+                return Ok((ip, port));
+            }
+            reachable |= k == Knock::Closed;
+            tried.push((ip.clone(), port));
+        }
+        logf!("device: {udid} doesn't answer at {ip}; looking for it on the network");
+    }
+    if !other.identifier.is_empty() {
+        let ask = if ip.is_empty() { Vec::new() } else { vec![ip.clone()] };
+        for svc in browse(Duration::from_millis(1500), ask).await {
+            if svc.identifier != other.identifier || tried.contains(&(svc.ip.clone(), svc.port)) {
+                continue;
+            }
+            if knock_at(&svc.ip, svc.port, Duration::from_secs(5)).await == Knock::Answered {
+                logf!("device: {udid} answers at {}:{} (mDNS)", svc.ip, svc.port);
+                if svc.ip != ip && crate::devices::valid_ipv4(&svc.ip) {
+                    let _ = crate::devices::note_ip(&udid, &svc.ip, "network");
+                }
+                if svc.port != PAIRING_PORT {
+                    save_port(svc.port);
+                } else {
+                    let _ = std::fs::remove_file(crate::devices::path("device-port"));
+                }
+                crate::devices::seen(&udid);
+                return Ok((svc.ip, svc.port));
+            }
+            tried.push((svc.ip, svc.port));
+        }
+    }
+    if ip.is_empty() || !reachable {
+        return Err(OpenError::NoVpn(remote_not_found(&name)));
+    }
+    logf!("device: {udid} answers at {ip}, but not on its pairing port; searching the other dynamic ports");
+    let ports: Vec<u16> = (PAIRING_PORT + 1..=u16::MAX)
+        .filter(|p| *p != 62078 && !tried.contains(&(ip.clone(), *p))).collect();
+    #[cfg(feature = "ish")]
+    {
+        use super::sweep::Found;
+        let Ok(host) = ip.parse::<std::net::Ipv4Addr>() else { return Err(OpenError::NoVpn(remote_not_found(&name))) };
+        let search = super::sweep::start(host.octets(), ports);
+        let mut shown = None;
+        let found = loop {
+            if let Some(found) = search.result() {
+                break found;
+            }
+            let pct = search.pct();
+            if shown != Some(pct) {
+                shown = Some(pct);
+                progress(pct);
+            }
+            rt::time::sleep(Duration::from_millis(250)).await;
+        };
+        match found {
+            Found::Port(port) => {
+                save_port(port);
+                crate::devices::seen(&udid);
+                Ok((ip, port))
+            }
+            Found::NoRoute => Err(OpenError::NoVpn(remote_not_found(&name))),
+            Found::Nothing => Err(OpenError::Failed(NOT_FOUND.into())),
+        }
+    }
+    #[cfg(not(feature = "ish"))]
+    {
+        let _ = progress;
+        let started = std::time::Instant::now();
+        for chunk in ports.chunks(32) {
+            if started.elapsed() > Duration::from_secs(90) {
+                break;
+            }
+            let probes = chunk.iter().map(|&p| { let ip = ip.clone(); async move { (p, knock(&ip, p, Duration::from_millis(300)).await) } });
+            let results = futures_util::future::join_all(probes).await;
+            if let Some((port, _)) = results.iter().find(|(_, k)| *k == Knock::Answered) {
+                save_port(*port);
+                crate::devices::seen(&udid);
+                return Ok((ip, *port));
             }
         }
         Err(OpenError::Failed(NOT_FOUND.into()))
@@ -835,5 +1029,99 @@ mod ports {
         assert_eq!(nearest_first(vec![49153, 49154], None), vec![49153, 49154]);
         let _ = std::fs::remove_file(state::path(PORTS_FILE));
         let _ = std::fs::remove_file(state::path("device-port"));
+    }
+}
+
+/// Another iPhone on the same Wi-Fi (Tools › Devices), as the a-Shell
+/// build's tests/test_devices.py: found again by its identifier, said not to
+/// answer when it's nowhere, and reached on Wi-Fi alone.
+#[cfg(test)]
+mod other_iphones {
+    use super::*;
+    use crate::devices::{self, tests::{clean, paired, UDID}};
+    use crate::mdns::Service;
+    use crate::netlinks::{self, Links};
+
+    /// A stand-in RemotePairing service: answers a knock as the iPhone does.
+    fn service() -> u16 {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut c in listener.incoming().flatten() {
+                let mut buf = [0u8; 64];
+                if c.read(&mut buf).unwrap_or(0) > 0 {
+                    let _ = c.write_all(b"RPPairing\x00\x00");
+                }
+            }
+        });
+        port
+    }
+
+    fn fake(browse: Option<Vec<Service>>, silent: &[&str]) {
+        *FAKE_BROWSE.lock().unwrap() = browse;
+        *FAKE_SILENT.lock().unwrap() = silent.iter().map(|s| s.to_string()).collect();
+    }
+
+    #[test]
+    fn found_again_by_its_identifier_or_said_not_to_answer() {
+        let _home = state::test_home();
+        clean();
+        let port = service();
+        paired(UDID, "192.168.1.50", "ID-OTHER", "Other");
+        devices::select(UDID).unwrap();
+        // Its old address answers no more; the network says where it is now.
+        fake(Some(vec![
+            Service { identifier: "ID-ELSE".into(), ip: "127.0.0.1".into(), port: 1, instance: "x".into() },
+            Service { identifier: "ID-OTHER".into(), ip: "127.0.0.1".into(), port, instance: "y".into() },
+        ]), &["192.168.1.50"]);
+        let r = rt::block_on(endpoint());
+        assert_eq!(r.ok(), Some(("127.0.0.1".to_string(), port)));
+        // Not a LAN address (a test's): kept as it was; the port is the one found.
+        assert_eq!(devices::find(UDID).unwrap().ip, "192.168.1.50");
+        assert_eq!(std::fs::read_to_string(devices::path("device-port")).unwrap(), port.to_string());
+        assert!(devices::find(UDID).unwrap().seen > 0);
+        // A new LAN address is kept (how: the network), and the saved port goes with the old one.
+        let moved = Service { identifier: "ID-OTHER".into(), ip: "192.168.1.77".into(), port: 49152, instance: "y".into() };
+        fake(Some(vec![moved]), &["192.168.1.50"]);
+        *FAKE_ANSWERS.lock().unwrap() = vec![("192.168.1.77".into(), 49152)];
+        let r = rt::block_on(endpoint());
+        *FAKE_ANSWERS.lock().unwrap() = Vec::new();
+        assert_eq!(r.ok(), Some(("192.168.1.77".to_string(), 49152)));
+        let d = devices::find(UDID).unwrap();
+        assert_eq!((d.ip.as_str(), d.how.as_str()), ("192.168.1.77", "network"));
+        assert!(!devices::path("device-port").exists());
+        // Back at the old one, which answers no more: the network doesn't know it either.
+        devices::note_ip(UDID, "192.168.1.50", "typed").unwrap();
+        fake(Some(vec![Service { identifier: "ID-OTHER".into(), ip: "192.168.1.88".into(), port: 49152,
+                                 instance: "y".into() }]), &["192.168.1.50", "192.168.1.88"]);
+        let r = rt::block_on(endpoint());
+        assert!(matches!(&r, Err(OpenError::NoVpn(why)) if why.contains("Other doesn't answer on this Wi-Fi")), "{r:?}");
+        // Nowhere on the network either: said in words, not a sweep of a silent address.
+        fake(Some(Vec::new()), &["192.168.1.50"]);
+        let r = rt::block_on(endpoint());
+        assert!(matches!(&r, Err(OpenError::NoVpn(why)) if why.contains("type its address")), "{r:?}");
+        fake(None, &[]);
+        clean();
+    }
+
+    #[test]
+    fn the_route_to_another_iphone_is_wifi_alone() {
+        let _home = state::test_home();
+        clean();
+        paired(UDID, "192.168.1.50", "ID-1", "Other");
+        devices::select(UDID).unwrap();
+        *FAKE_VPN.lock().unwrap() = Some(false);
+        netlinks::fake(Some(Links { online: true, wifi: Some(true), addr: None }));
+        assert_eq!(rt::block_on(route_selected(false)), Ok(()));
+        netlinks::fake(Some(Links { online: true, wifi: Some(false), addr: None }));
+        assert_eq!(rt::block_on(route_selected(false)), Err(REMOTE_NEEDS_WIFI));
+        // This iPhone again: the loopback decides.
+        devices::select("").unwrap();
+        netlinks::fake(Some(Links { online: true, wifi: Some(true), addr: None }));
+        assert_eq!(rt::block_on(route_selected(false)), Err(NO_VPN));
+        netlinks::fake(None);
+        *FAKE_VPN.lock().unwrap() = None;
+        clean();
     }
 }

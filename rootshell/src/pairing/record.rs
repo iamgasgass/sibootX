@@ -131,8 +131,17 @@ pub fn plist_xml(d: &Dictionary) -> Vec<u8> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+
+    /// A pairing with another iPhone, for tests.
+    pub fn record_for(udid: &str, identifier: &str, name: &str) -> PairingRecord {
+        PairingRecord {
+            host: HostIdentity::generate(),
+            peer: Peer { udid: udid.into(), identifier: identifier.into(), name: name.into(), model: "iPhone15,2".into(),
+                         alt_irk: vec![0x6b; 16], public_key: vec![0x70; 32] },
+        }
+    }
 
     #[test]
     fn record_roundtrip() {

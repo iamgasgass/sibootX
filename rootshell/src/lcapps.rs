@@ -192,7 +192,7 @@ struct Saved {
 /// LiveContainer's apps as last read (the ones still whole), with its
 /// identifier; None when they never were.
 pub fn saved() -> Option<(String, Vec<LcApp>)> {
-    let d: Saved = serde_json::from_slice(&std::fs::read(state::path(SAVED)).ok()?).ok()?;
+    let d: Saved = serde_json::from_slice(&std::fs::read(crate::devices::path(SAVED)).ok()?).ok()?;
     Some((d.lc, d.apps.into_iter().filter_map(|a| serde_json::from_value(a).ok()).collect()))
 }
 
@@ -200,7 +200,7 @@ pub fn save(lc: &str, apps: &[LcApp]) {
     let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let d = Saved { lc: lc.into(), apps: apps.iter().filter_map(|a| serde_json::to_value(a).ok()).collect(), at };
     if let Ok(data) = serde_json::to_vec(&d) {
-        let _ = state::write_private(&state::path(SAVED), &data);
+        let _ = state::write_private(&crate::devices::path(SAVED), &data);
     }
 }
 

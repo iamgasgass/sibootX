@@ -63,20 +63,38 @@ pub enum Event {
 }
 
 /// The pairing: idevice's RemotePairing file (what iLoader X reads),
-/// plus what siboot X keeps about the iPhone it paired with.
+/// plus what siboot X keeps about the iPhone it paired with. The selected
+/// iPhone's (Tools › Devices: crate::devices).
 pub fn record_path() -> std::path::PathBuf {
-    state::path("rp_pairing_file.plist")
+    crate::devices::path(crate::devices::PAIRING)
+}
+
+/// `udid`'s pairing file ("" is this iPhone's).
+pub fn record_path_for(udid: &str) -> std::path::PathBuf {
+    crate::devices::path_for(crate::devices::PAIRING, udid)
 }
 
 pub fn load_record() -> Option<PairingRecord> {
     PairingRecord::from_bytes(&std::fs::read(record_path()).ok()?)
 }
 
+pub fn load_record_for(udid: &str) -> Option<PairingRecord> {
+    PairingRecord::from_bytes(&std::fs::read(record_path_for(udid)).ok()?)
+}
+
 pub fn new_code() -> String {
     format!("{:06}", rand::random::<u32>() % 1_000_000)
 }
 
-pub async fn run(events: mpsc::UnboundedSender<Event>) -> Result<PairingRecord, String> {
+/// Where a pairing is kept, told the record and the address the iPhone
+/// connected from (None when that can't be told).
+pub type Place<'a> = &'a dyn Fn(&PairingRecord, Option<std::net::Ipv4Addr>) -> Result<std::path::PathBuf, String>;
+
+/// Pairs, announced to `target` as well (another iPhone's address: Tools ›
+/// Devices), the record kept where `place` says (`record_path` for the
+/// selected iPhone); the record and where the iPhone connected from.
+pub async fn run_with(events: mpsc::UnboundedSender<Event>, target: Option<[u8; 4]>, place: Place<'_>)
+                      -> Result<(PairingRecord, Option<std::net::Ipv4Addr>), String> {
     // A fresh host identity for every pairing, as siboot 2.0.0 makes one:
     // the iPhone doesn't list again a host whose identity it already holds
     // (an earlier try, or an imported pairing file), and tapping an entry it
@@ -99,10 +117,10 @@ pub async fn run(events: mpsc::UnboundedSender<Event>) -> Result<PairingRecord, 
     };
     let listener = TcpListener::bind_network(port).map_err(|e| format!("cannot listen for the device: {e}"))?;
     let label = format!("sibootx-{}", &identity.identifier.to_lowercase().replace('-', "")[..8]);
-    let mut advert = mdns::Advert::start(mdns::Announcement {
+    let mut advert = mdns::Advert::start_to(mdns::Announcement {
         service: format!("{}.local", host::SERVICE_TYPE), instance: identity.identifier.clone(),
         host: format!("{label}.local"), addresses, port, txt: host::txt_records(&identity, DISPLAY_NAME),
-    }).map_err(|e| if cfg!(feature = "ish") {
+    }, target).map_err(|e| if cfg!(feature = "ish") {
         format!("Couldn't announce \"Pair with siboot X\" to Settings from iSH ({e}). Check Wi-Fi, or import a \
                  pairing file instead: Tools › Pairing › Import pairing file.")
     } else {
@@ -150,8 +168,9 @@ pub async fn run(events: mpsc::UnboundedSender<Event>) -> Result<PairingRecord, 
         }
         let Ok(accepted) = accepted else { continue };
         let stream = accepted.map_err(|e| e.to_string())?;
+        let from = stream.peer_ip();
         attempt += 1;
-        logf!("pair: connection {attempt}");
+        logf!("pair: connection {attempt}{}", from.map(|ip| format!(" from {ip}")).unwrap_or_default());
         let log = |line: String| logf!("pair: {line}");
         let events_for_code = events.clone();
         let issue = move || async move {
@@ -165,13 +184,14 @@ pub async fn run(events: mpsc::UnboundedSender<Event>) -> Result<PairingRecord, 
         match rt::time::timeout(WAIT_FOR_CODE, conversation).await {
             Ok(Ok(peer)) => {
                 let record = PairingRecord { host: identity.clone(), peer };
-                state::write_private(&record_path(), &record.to_xml())
+                let kept = place(&record, from)?;
+                state::write_private(&kept, &record.to_xml())
                     .map_err(|e| format!("paired, but the record could not be saved: {e}"))?;
                 logf!("pair: paired with {} ({})", record.peer.name, record.peer.model);
                 let _ = events.send(Event::Paired { name: record.peer.name.clone() });
                 osc::notify("Paired", "Go back to Safari: siboot X goes on.");
                 drop(advert);
-                return Ok(record);
+                return Ok((record, from));
             }
             Ok(Err(PairError::WrongCode)) => {
                 logf!("pair: wrong code on try {attempt}");

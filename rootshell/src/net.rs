@@ -30,6 +30,11 @@ fn opened(fd: i32, connected: rs::Result<()>) -> io::Result<TcpStream> {
 }
 
 impl TcpStream {
+    /// Where it came from, as IPv4 (a pairing iPhone's address), when that can be told.
+    pub fn peer_ip(&self) -> Option<std::net::Ipv4Addr> {
+        rs::peer_address(self.sock.fd).map(std::net::Ipv4Addr::from)
+    }
+
     /// To a host name or an address literal.
     pub async fn connect(host: &str, port: u16) -> io::Result<TcpStream> {
         let fd = rs::socket(rs::SOCK_STREAM).map_err(Errno::io)?;

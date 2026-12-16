@@ -18,7 +18,7 @@ use crate::device::{jit, services, session::{self, OpenError, Session}};
 use crate::handoff::{self, SignIn};
 use crate::install::{self, Installed};
 use crate::pairing::{flow, record::PairingRecord};
-use crate::{lcapps, logf, rt, sources, state};
+use crate::{devices, lcapps, logf, rt, sources, state};
 
 mod mobile;
 use mobile::Need;
@@ -90,6 +90,11 @@ fn loopback_info() -> Json {
 
 /// An install's guide for a route check that failed (session::route).
 fn route_guide(why: &str) -> Guide {
+    if session::remote().is_some() {
+        return Guide { title: "Reach the other iPhone".into(), action: None,
+                       steps: vec!["Keep both iPhones on the same Wi-Fi.".into(), "Unlock the other iPhone.".into(),
+                                   "Tap Install again.".into()] };
+    }
     if why == session::MOBILE_DATA_WIREGUARD {
         return Guide { title: "Join Wi-Fi".into(), action: None,
                        steps: vec!["Join Wi-Fi: WireGuard stops in Airplane Mode, so Mobile Data Mode can't use it.".into(),
@@ -118,6 +123,9 @@ pub struct Done {
     pub open: Option<String>,
     /// LiveContainer's certificate import link, for its JIT-less mode.
     pub lc_certificate: Option<String>,
+    /// Installed on another iPhone (Tools › Devices): its name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
 }
 
 /// The Install tab's run.
@@ -267,6 +275,8 @@ struct Inner {
     self_update: Option<String>,
     /// The enterprise certificate in use (Settings › Signing), as the page shows it.
     enterprise: Option<Json>,
+    /// Tools › Devices › Look on this Wi-Fi: what answered, once looked.
+    discovered: Option<Vec<Json>>,
     /// Mobile Data Mode, as the page shows it, and what the user started
     /// (app/mobile.rs).
     mobile: mobile::View,
@@ -371,7 +381,7 @@ impl App {
         let updates = sources_updates(&i.catalog, &installed);
         let tracks: serde_json::Map<String, Json> = installed.iter()
             .map(|e| (e.bundle_id.clone(), json!(tracks(&i.catalog, e)))).collect();
-        json!({
+        let mut out = json!({
             "version": env!("CARGO_PKG_VERSION"),
             "boot": boot_id(),
             "loopback": loopback_info(),
@@ -420,7 +430,11 @@ impl App {
             "anisette_added": anisette::added(),
             "settings": state::settings(),
             "options": install_options(&i.options),
-        })
+        });
+        // Tools › Devices (beside: the macro's recursion has its limit).
+        out["devices"] = devices_view();
+        out["discovered"] = json!(i.discovered);
+        out
     }
 
     // ------------------------------------------------------------ popups
@@ -619,7 +633,7 @@ impl App {
         }
         let app = self.clone();
         rt::spawn(async move {
-            let route = session::route_quietly().await;
+            let route = session::route_selected(false).await;
             app.note_route(&route);
         });
     }
@@ -632,7 +646,7 @@ impl App {
     }
 
     async fn check_route(&self) -> Result<(), &'static str> {
-        let route = session::route().await;
+        let route = session::route_selected(true).await;
         self.note_route(&route);
         route
     }
@@ -673,6 +687,12 @@ impl App {
             d.name = field("DeviceName", "DeviceName").unwrap_or_else(|| record.peer.name.clone());
             d.model = field("ProductType", "ProductType").unwrap_or_else(|| record.peer.model.clone());
             d.ios = field("ProductVersion", "OSVersion").unwrap_or_default();
+            if let Some(other) = session::remote() {
+                // Tools › Devices shows what the tunnel said last.
+                let _ = devices::remember(&other.udid, devices::Fields {
+                    name: Some(&d.name), model: Some(&d.model), ios: Some(&d.ios), seen: Some(devices::unix_now()),
+                    ..Default::default() });
+            }
         }
         *guard = Some(s.clone());
         Ok(s)
@@ -777,13 +797,23 @@ impl App {
     /// A new pairing: announced to Settings, the code shown when it asks,
     /// or a pairing file picked on the page.
     async fn pair_now(&self) -> Result<PairingRecord, String> {
+        match session::remote() {
+            Some(other) => self.pair_with(true, &other.ip).await,
+            None => self.pair_with(false, "").await,
+        }
+    }
+
+    /// `other`: another iPhone on this Wi-Fi (Tools › Devices), announced
+    /// to at `ip` too when it's given; it's kept apart (`place_pairing`) and
+    /// selected once paired.
+    async fn pair_with(&self, other: bool, ip: &str) -> Result<PairingRecord, String> {
         // A pairing file needs no network (iSH): only pairing with Settings
         // needs Wi-Fi, so that's said when it's asked for.
-        let import = cfg!(feature = "ish");
+        let import = cfg!(feature = "ish") && !other;
         if !import {
             self.pairing_network()?;
         }
-        let answer = self.ask(pairing_question()).await;
+        let answer = self.ask(if other { other_pairing_question() } else { pairing_question() }).await;
         if let Some(data) = answer.as_ref().and_then(|a| a.get("import")).and_then(Json::as_str) {
             return self.import_pairing(data);
         }
@@ -827,11 +857,27 @@ impl App {
                 }
             }
         });
-        let result = flow::run(tx).await;
+        let target = ip.parse::<std::net::Ipv4Addr>().ok().map(|a| a.octets());
+        let placed = std::cell::RefCell::new(String::new());
+        let place = |r: &PairingRecord, from: Option<std::net::Ipv4Addr>| {
+            if !other {
+                return Ok(flow::record_path());
+            }
+            let (path, udid) = place_pairing(r, from)?;
+            *placed.borrow_mut() = udid;
+            Ok(path)
+        };
+        let result = flow::run_with(tx, target, &place).await;
         let _ = watcher.await;
         lock(&self.inner).pairing = None;
-        let record = result?;
+        let (record, _) = result?;
         *self.session.lock().await = None;
+        if other {
+            let udid = placed.borrow().clone();
+            devices::select(&udid)?;
+            self.device_changed().await;
+            return Ok(record);
+        }
         {
             let mut i = lock(&self.inner);
             i.device.paired = true;
@@ -841,6 +887,115 @@ impl App {
             i.targets = None;
         }
         Ok(record)
+    }
+
+    /// Another iPhone selected (or this one again): its tunnel, its lists
+    /// and what the header shows start over.
+    async fn device_changed(&self) {
+        *self.session.lock().await = None;
+        {
+            let mut i = lock(&self.inner);
+            i.device = device_at_rest();
+            i.apps = None;
+            i.profiles = None;
+            i.targets = None;
+            i.jit_apps = None;
+            i.lc_apps = None;
+        }
+        self.check_network();
+    }
+
+    // --- Tools › Devices (siboot 2.10.0) ----------------------------------------------------------
+
+    /// This iPhone (""), or another one paired: what the tunnel, the Install
+    /// tab, My Apps and Tools work on.
+    pub async fn select_device(&self, udid: &str) -> Result<(), String> {
+        if self.busy() || lock(&self.inner).run.running {
+            return Err("siboot X is busy. Try again when it’s done.".into());
+        }
+        devices::select(udid)?;
+        logf!("devices: {} selected", if udid.is_empty() { "this iPhone" } else { udid });
+        self.device_changed().await;
+        Ok(())
+    }
+
+    /// Tools › Devices › Pair another iPhone; at `ip` too when typed.
+    pub async fn pair_other(&self, ip: &str) -> Result<String, String> {
+        let ip = ip.trim();
+        if !ip.is_empty() && !devices::valid_ipv4(ip) {
+            return Err("Type the other iPhone's Wi-Fi address, like 192.168.1.42 (Settings › Wi-Fi › ⓘ).".into());
+        }
+        let record = self.pair_with(true, ip).await?;
+        if devices::current().is_empty() {
+            return Ok("This iPhone paired: it's selected.".into());
+        }
+        Ok(format!("Paired with {}. It's selected: installs and tools work on it now.",
+                   if record.peer.name.is_empty() { "it" } else { &record.peer.name }))
+    }
+
+    /// Tools › Devices › Look on this Wi-Fi: the RemotePairing services that
+    /// answer (session::browse). A paired iPhone is recognized by its
+    /// identifier, and the address it has now is kept.
+    pub async fn find_devices(&self) -> Result<String, String> {
+        if crate::netlinks::links().wifi == Some(false) {
+            return Err("Join Wi-Fi first: siboot X looks for iPhones on it.".into());
+        }
+        self.status("Looking for iPhones on this Wi-Fi");
+        let known = devices::listed();
+        let ask: Vec<String> = known.iter().filter(|d| !d.ip.is_empty()).map(|d| d.ip.clone()).collect();
+        let found = session::browse(Duration::from_secs(2), ask).await;
+        let own: Vec<String> = crate::mdns::own_addresses().0.iter().map(|a| std::net::Ipv4Addr::from(*a).to_string()).collect();
+        let this = flow::load_record_for("");
+        let (listed, moved) = discovered(&found, &known, &own, this.as_ref().map(|r| r.peer.identifier.as_str()));
+        let others = listed.iter().filter(|x| x["this"] != json!(true)).count();
+        lock(&self.inner).discovered = Some(listed);
+        if !moved.is_empty() {
+            *self.session.lock().await = None;
+        }
+        if others == 0 {
+            return Ok("No other iPhone answered on this Wi-Fi. A locked iPhone may not: unlock it and look again.".into());
+        }
+        let text = format!("{others} other iPhone{} on this Wi-Fi.", if others == 1 { "" } else { "s" });
+        Ok(if moved.is_empty() { text } else { format!("{text} New address for {}.", moved.join(", ")) })
+    }
+
+    /// Tools › Devices › an iPhone's address, typed (Settings › Wi-Fi › ⓘ on
+    /// it): kept, then knocked on to say whether it answers there.
+    pub async fn set_device_ip(&self, udid: &str, ip: &str) -> Result<String, String> {
+        let ip = ip.trim();
+        let d = devices::find(udid).ok_or("That iPhone is no longer in the list.")?;
+        if !devices::valid_ipv4(ip) {
+            return Err("Type a Wi-Fi address like 192.168.1.42 (Settings › Wi-Fi › ⓘ on the other iPhone).".into());
+        }
+        devices::note_ip(udid, ip, "typed")?;
+        if devices::current() == udid {
+            *self.session.lock().await = None;
+        }
+        let name = if d.name.is_empty() { "The iPhone".to_string() } else { d.name };
+        self.status(format!("Knocking at {ip}"));
+        Ok(match session::knock_word(ip, session::PAIRING_PORT).await {
+            "answered" => format!("{name} answers at {ip}."),
+            "closed" => format!("Kept. Something answers at {ip}; siboot X looks for {name}'s pairing service there when \
+                                 it connects."),
+            _ => format!("Kept, but nothing answers at {ip} yet: check that {name} is on this Wi-Fi and unlocked."),
+        })
+    }
+
+    /// Tools › Devices › Forget: another iPhone's pairing and lists go (the
+    /// apps stay on it); this iPhone is selected when it was.
+    pub async fn forget_device(&self, udid: &str) -> Result<(), String> {
+        if self.busy() || lock(&self.inner).run.running {
+            return Err("siboot X is busy. Try again when it’s done.".into());
+        }
+        let was = devices::current() == udid;
+        if !devices::forget(udid) {
+            return Err("That iPhone is no longer in the list.".into());
+        }
+        logf!("devices: forgot {udid}");
+        if was {
+            self.device_changed().await;
+        }
+        Ok(())
     }
 
     // ------------------------------------------------------------ Apple
@@ -1273,7 +1428,11 @@ impl App {
                     self.set_step("connect", StepState::Pending);
                 }
                 Some(Err(OpenError::NoVpn(why) | OpenError::RefusedOnMobileData(why))) => return Err(fail(why)),
-                Some(Err(e)) => return Err(fail(format!("Couldn't reach this iPhone ({e}). Check Loopback and try again."))),
+                Some(Err(e)) => return Err(fail(match session::remote() {
+                    Some(other) => format!("Couldn't reach {} ({e}). Keep both iPhones on the same Wi-Fi and try again.",
+                                           session::remote_name(&other)),
+                    None => format!("Couldn't reach this iPhone ({e}). Check Loopback and try again."),
+                })),
                 None => unreachable!(),
             }
         };
@@ -1431,6 +1590,15 @@ impl App {
         if let Some(r) = &release {
             logf!("install: {} {} installed as {}", build.name(), r.version, prepared.bundle_id);
         }
+        if let Some(other) = session::remote() {
+            // On another iPhone: it's opened (and LiveContainer given its certificate) there, not from here.
+            let name = session::remote_name(&other);
+            let mut notes = notes;
+            notes.push(format!("Installed on {name}: open it there{}.", if first {
+                ", after trusting it in Settings › General › VPN & Device Management" } else { "" }));
+            return Ok(Done { title: format!("{} is installed on {name}", prepared.name), notes, trust: first, open: None,
+                             lc_certificate: None, device: Some(name) });
+        }
         let lc_certificate = (prepared.build == Some(Build::LiveContainer) || prepared.original_id == "com.kdt.livecontainer")
             .then(|| signer.p12().map_err(|e| logf!("install: no certificate link for LiveContainer: {e}")).ok()).flatten()
             .map(|(p12, password)| livecontainer_certificate_url(&p12, &password));
@@ -1440,6 +1608,7 @@ impl App {
             trust: first,
             open: prepared.build.and_then(Build::url_scheme).map(str::to_string),
             lc_certificate,
+            device: None,
         })
     }
 
@@ -2237,6 +2406,13 @@ impl App {
 
     pub async fn forget_pairing(&self) {
         *self.session.lock().await = None;
+        let udid = devices::current();
+        if !udid.is_empty() {
+            // Another iPhone: it leaves the list with its files; this iPhone is selected again.
+            devices::forget(&udid);
+            self.device_changed().await;
+            return;
+        }
         let _ = std::fs::remove_file(flow::record_path());
         let _ = std::fs::remove_file(state::path("device-port"));
         let _ = std::fs::remove_file(state::path(crate::device::session::PORTS_FILE));
@@ -2459,7 +2635,12 @@ impl App {
         for name in RESET {
             let _ = std::fs::remove_file(state::path(name));
         }
-        let _ = std::fs::remove_file(flow::record_path());
+        let _ = std::fs::remove_file(flow::record_path_for(""));
+        // Other iPhones too (Tools › Devices): their pairings, lists and the selection.
+        for name in [devices::TARGET, devices::REGISTRY] {
+            let _ = std::fs::remove_file(state::path(name));
+        }
+        state::remove_tree(&state::path(devices::DIR));
         state::remove_tree(&catalog::downloads_dir());
         forget_extra_files();
         {
@@ -3020,6 +3201,10 @@ impl App {
     /// preferences, read through house_arrest: a development-signed app's
     /// container).
     async fn lc_sources(&self) -> Result<Vec<String>, String> {
+        if session::remote().is_some() {
+            // This iPhone's LiveContainer takes the app; the selected iPhone's isn't the one to read.
+            return Err("another iPhone is selected".into());
+        }
         let s = self.device_for_tool().await?;
         let lc = self.lc_id(&s).await?;
         let mut afc = services::app_container(&s, &lc, false).await?;
@@ -3108,13 +3293,7 @@ impl App {
 
 /// What the page shows at the start (and after a switch), from what's kept.
 fn fresh_inner() -> Inner {
-    let mut i = Inner::default();
-    if let Some(r) = flow::load_record() {
-        i.device.paired = true;
-        i.device.udid = r.peer.udid.clone();
-        i.device.name = r.peer.name.clone();
-        i.device.model = r.peer.model.clone();
-    }
+    let mut i = Inner { device: device_at_rest(), ..Inner::default() };
     if let Some(a) = gsa::Account::load() {
         i.account.email = a.email;
     }
@@ -3128,6 +3307,109 @@ fn fresh_inner() -> Inner {
     i.enterprise = crate::enterprise::load().map(|e| e.json());
     i.run.steps = steps_for(Build::ILoaderX);
     i
+}
+
+/// What's known of the selected iPhone before a tunnel says more: its
+/// pairing file's, and for another iPhone what Tools › Devices noted.
+fn device_at_rest() -> DeviceInfo {
+    let mut d = DeviceInfo::default();
+    if let Some(r) = flow::load_record() {
+        d.paired = true;
+        d.udid = r.peer.udid.clone();
+        d.name = r.peer.name.clone();
+        d.model = r.peer.model.clone();
+    }
+    if let Some(other) = session::remote() {
+        let or = |a: &mut String, b: &str| if a.is_empty() { *a = b.to_string() };
+        or(&mut d.udid, &other.udid);
+        or(&mut d.name, &other.name);
+        or(&mut d.model, &other.model);
+        d.ios = other.ios;
+    }
+    d
+}
+
+/// Tools › Devices: this iPhone and the others paired, each with its
+/// pairing, address and the apps siboot X installed on it (days left).
+fn devices_view() -> Json {
+    let now = install::now();
+    let apps = |udid: &str| {
+        let mut list: Vec<(u64, String, Json)> = install::installed_for(udid).into_iter().map(|e| {
+            let days = (e.expires > 0).then(|| e.expires.saturating_sub(now) / 86400);
+            (e.expires, e.name.clone(), json!({"bundle_id": e.bundle_id, "name": e.name, "expires": e.expires, "days": days}))
+        }).collect();
+        list.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        list.into_iter().map(|(_, _, j)| j).collect::<Vec<Json>>()
+    };
+    let this = flow::load_record_for("");
+    let others: Vec<Json> = devices::listed().into_iter().map(|d| {
+        let mut j = json!(d);
+        j["paired"] = json!(devices::has_pairing(&d.udid));
+        j["apps"] = json!(apps(&d.udid));
+        j
+    }).collect();
+    json!({
+        "target": devices::current(),
+        "this": {
+            "udid": this.as_ref().map(|r| r.peer.udid.clone()).unwrap_or_default(),
+            "name": this.as_ref().map(|r| r.peer.name.clone()).unwrap_or_default(),
+            "model": this.as_ref().map(|r| r.peer.model.clone()).unwrap_or_default(),
+            "paired": this.is_some(), "apps": apps(""),
+        },
+        "others": others,
+    })
+}
+
+/// What Look on this Wi-Fi found, for the page, and the iPhones it found at
+/// a new address (kept): each service with the paired iPhone it is, by its
+/// identifier, and whether it's this iPhone (one of its own addresses, or
+/// this iPhone's own identifier).
+fn discovered(found: &[crate::mdns::Service], known: &[devices::Device], own: &[String], this: Option<&str>)
+              -> (Vec<Json>, Vec<String>) {
+    let (mut listed, mut moved) = (Vec::new(), Vec::new());
+    for svc in found {
+        let d = known.iter().find(|x| !svc.identifier.is_empty() && x.identifier == svc.identifier);
+        let mine = own.contains(&svc.ip) || (!svc.identifier.is_empty() && this == Some(svc.identifier.as_str()));
+        if let Some(d) = d.filter(|d| d.ip != svc.ip && devices::valid_ipv4(&svc.ip)) {
+            let _ = devices::note_ip(&d.udid, &svc.ip, "network");
+            moved.push(if d.name.is_empty() { d.udid.clone() } else { d.name.clone() });
+        }
+        listed.push(json!({"identifier": svc.identifier, "ip": svc.ip, "port": svc.port,
+                           "udid": d.map(|d| d.udid.clone()).unwrap_or_default(),
+                           "name": d.map(|d| d.name.clone()).unwrap_or_default(), "this": mine}));
+    }
+    (listed, moved)
+}
+
+/// Where another iPhone's pairing is kept (flow::run_with's `place`): this
+/// iPhone's own place when it was this iPhone that paired (it connected
+/// from one of its own addresses), else devices/<UDID>/, with the iPhone
+/// noted in the list (name, model, identifier, address). The path and the
+/// UDID it's kept under ("" for this iPhone).
+fn place_pairing(record: &PairingRecord, from: Option<std::net::Ipv4Addr>) -> Result<(std::path::PathBuf, String), String> {
+    let own: Vec<std::net::Ipv4Addr> = crate::mdns::own_addresses().0.into_iter().map(std::net::Ipv4Addr::from).collect();
+    place_pairing_among(record, from, &own)
+}
+
+fn place_pairing_among(record: &PairingRecord, from: Option<std::net::Ipv4Addr>, own: &[std::net::Ipv4Addr])
+                       -> Result<(std::path::PathBuf, String), String> {
+    let Some(ip) = from.filter(|ip| !ip.is_loopback() && !ip.is_unspecified() && !own.contains(ip)) else {
+        logf!("devices: this iPhone paired; kept as this iPhone's pairing");
+        return Ok((flow::record_path_for(""), String::new()));
+    };
+    let key = if devices::valid_udid(&record.peer.udid) { record.peer.udid.clone() } else { record.peer.identifier.clone() };
+    if !devices::valid_udid(&key) {
+        return Err("The other iPhone didn't say who it is: pair it again.".into());
+    }
+    devices::remember(&key, devices::Fields {
+        name: Some(&record.peer.name), model: Some(&record.peer.model), identifier: Some(&record.peer.identifier),
+        paired_at: Some(devices::unix_now()), ..Default::default() })?;
+    let ip = ip.to_string();
+    if devices::valid_ipv4(&ip) {
+        devices::note_ip(&key, &ip, "pairing")?;
+    }
+    logf!("devices: paired {} ({key}) at {ip}", record.peer.name);
+    Ok((flow::record_path_for(&key), key))
 }
 
 /// The team saved for the signed-in Apple ID: id, name, free.
@@ -3337,6 +3619,26 @@ fn host_info() -> Json {
 /// for pairable hosts on the local link only (it never browsed the DNS
 /// search domain siboot X served on an iPhone, 2026-12-01). So in iSH the one
 /// way is a pairing file made by an app that may announce, imported here.
+/// Tools › Devices › Pair another iPhone: the other iPhone's Settings
+/// pairs, this one shows the code.
+fn other_pairing_question() -> Question {
+    Question {
+        kind: "pairing".into(), title: "Pair another iPhone".into(), button: "Start pairing".into(),
+        steps: vec![
+            "Keep both iPhones on the same Wi-Fi, and this one in front.".into(),
+            "Tap Start pairing, then on the other iPhone open Settings › Privacy & Security › Developer Mode.".into(),
+            "Tap Pair with siboot X at the bottom, and enter its passcode.".into(),
+            "Enter the code this page shows.".into(),
+        ],
+        notes: vec![
+            "Not listed there? Type the other iPhone's address (Settings › Wi-Fi › ⓘ) in Tools › Devices and pair \
+             from there: some networks drop what siboot X announces to all.".into(),
+            "siboot X keeps its address and finds it again when it changes.".into(),
+        ],
+        ..Default::default()
+    }
+}
+
 fn pairing_question() -> Question {
     // In iSH as in a-Shell (siboot 2.0.0): "Pair with siboot X" reaches
     // Settings by unicast and broadcast (mdns.rs `ways`), and a pairing file
@@ -3403,6 +3705,62 @@ pub fn boot_id() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ashell/tests/test_devices.py: another iPhone's pairing kept apart,
+    /// this one's in its place; what Look on this Wi-Fi found; the page's view.
+    #[test]
+    fn other_iphones_pairing_view_and_the_wifi() {
+        use crate::devices::tests::{clean, paired, UDID};
+        let _home = state::test_home();
+        clean();
+        let r = crate::pairing::record::tests::record_for(UDID, "5F2C1A4E-BEEF", "Other");
+        let own = ["192.168.1.127".parse().unwrap()];
+        let (path, udid) = place_pairing_among(&r, Some("192.168.1.50".parse().unwrap()), &own).unwrap();
+        assert_eq!((path, udid.as_str()), (flow::record_path_for(UDID), UDID));
+        let d = devices::find(UDID).unwrap();
+        assert_eq!((d.name.as_str(), d.model.as_str(), d.identifier.as_str(), d.ip.as_str(), d.how.as_str()),
+                   ("Other", "iPhone15,2", "5F2C1A4E-BEEF", "192.168.1.50", "pairing"));
+        assert!(d.paired_at > 0);
+        // This iPhone pairing itself connects from its own address: kept as this iPhone's.
+        for from in [Some("192.168.1.127".parse().unwrap()), Some("127.0.0.1".parse().unwrap()), None] {
+            assert_eq!(place_pairing_among(&r, from, &own).unwrap(), (state::path(devices::PAIRING), String::new()));
+        }
+        let nameless = crate::pairing::record::tests::record_for("", "", "");
+        assert!(place_pairing_among(&nameless, Some("192.168.1.51".parse().unwrap()), &own).is_err());
+        clean();
+
+        paired(UDID, "192.168.1.50", "ID-11111111", "Kid's iPhone");
+        let _ = devices::remember(UDID, devices::Fields { ios: Some("27.1"), ..Default::default() });
+        devices::select(UDID).unwrap();
+        install::save(&[Installed { bundle_id: "com.kid.app".into(), name: "Kid app".into(),
+                                    expires: install::now() + 5 * 86400 + 60, ..Default::default() }]);
+        let v = devices_view();
+        assert_eq!(v["target"], UDID);
+        assert_eq!(v["others"][0]["name"], "Kid's iPhone");
+        assert_eq!(v["others"][0]["ios"], "27.1");
+        assert_eq!(v["others"][0]["paired"], true);
+        assert_eq!(v["others"][0]["apps"][0]["days"], 5);
+        assert_eq!(v["this"]["paired"], false);
+        let d = device_at_rest();
+        assert_eq!((d.udid.as_str(), d.name.as_str(), d.ios.as_str(), d.paired), (UDID, "Kid's iPhone", "27.1", true));
+        assert_eq!(route_guide("x").title, "Reach the other iPhone");
+
+        let found = vec![
+            crate::mdns::Service { identifier: "ID-11111111".into(), ip: "192.168.1.70".into(), port: 49152, instance: "a".into() },
+            crate::mdns::Service { identifier: "ME".into(), ip: "192.168.1.127".into(), port: 49152, instance: "b".into() },
+            crate::mdns::Service { identifier: "STRANGER".into(), ip: "192.168.1.90".into(), port: 49152, instance: "c".into() },
+        ];
+        let (listed, moved) = discovered(&found, &devices::listed(), &["192.168.1.127".into()], None);
+        assert_eq!(moved, ["Kid's iPhone"]);
+        assert_eq!(listed.iter().map(|x| (x["ip"].as_str().unwrap(), x["udid"].as_str().unwrap(), x["this"] == true))
+                   .collect::<Vec<_>>(),
+                   [("192.168.1.70", UDID, false), ("192.168.1.127", "", true), ("192.168.1.90", "", false)]);
+        let d = devices::find(UDID).unwrap();
+        assert_eq!((d.ip.as_str(), d.how.as_str()), ("192.168.1.70", "network"));
+        devices::select("").unwrap();
+        assert_eq!(route_guide(session::NO_VPN).title, if cfg!(target_arch = "wasm32") { "Connect LocalDevVPN" } else { "Turn on Loopback" });
+        clean();
+    }
 
     /// ashell/tests/test_siboot.py: Profiles.
     #[test]

@@ -110,11 +110,15 @@ pub struct Advert {
     #[cfg_attr(feature = "ish", allow(dead_code))]
     socket: UdpSocket,
     announcement: Announcement,
+    /// Another iPhone's address (Tools › Devices), announced to as well: a
+    /// network that drops broadcasts still carries a unicast.
+    target: Option<[u8; 4]>,
 }
 
 impl Advert {
-    pub fn start(announcement: Announcement) -> std::io::Result<Advert> {
-        let advert = Advert { socket: UdpSocket::bind(0)?, announcement };
+    /// Announced, and to `target` too when there's one.
+    pub fn start_to(announcement: Announcement, target: Option<[u8; 4]>) -> std::io::Result<Advert> {
+        let advert = Advert { socket: UdpSocket::bind(0)?, announcement, target };
         #[cfg(feature = "ish")]
         ways::log_ways(&advert.announcement.addresses);
         advert.announce()?;
@@ -143,13 +147,24 @@ impl Advert {
 
     #[cfg(not(feature = "ish"))]
     fn send(&self, packet: &[u8]) -> std::io::Result<()> {
+        self.send_target(packet);
         self.socket.send_to(packet, GROUP, PORT)
     }
 
     /// In iSH, as siboot 2.0.0 does in a-Shell (`ways.rs` below).
     #[cfg(feature = "ish")]
     fn send(&self, packet: &[u8]) -> std::io::Result<()> {
+        self.send_target(packet);
         ways::send(&self.announcement.addresses, packet)
+    }
+
+    fn send_target(&self, packet: &[u8]) {
+        if let Some(t) = self.target {
+            let to = std::net::Ipv4Addr::from(t).to_string();
+            if let Err(e) = self.socket.send_to(packet, &to, PORT) {
+                logf!("pair: to {to}:{PORT}: {e}");
+            }
+        }
     }
 }
 
@@ -435,6 +450,157 @@ pub fn advertised_ports(wait: Duration) -> Vec<u16> {
     ports
 }
 
+/// One RemotePairing service found on the network (`browse`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Service {
+    /// What its TXT record publishes: the identifier the iPhone paired with.
+    pub identifier: String,
+    pub ip: String,
+    pub port: u16,
+    pub instance: String,
+}
+
+/// A TXT record's key=value strings (keys in lower case, the first of each kept).
+pub fn txt_entries(rdata: &[u8]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut i = 0;
+    while i < rdata.len() {
+        let n = rdata[i] as usize;
+        let entry = String::from_utf8_lossy(rdata.get(i + 1..(i + 1 + n).min(rdata.len())).unwrap_or(&[])).into_owned();
+        i += 1 + n;
+        let (k, v) = entry.split_once('=').map_or((entry.as_str(), ""), |(k, v)| (k, v));
+        let k = k.to_lowercase();
+        if !k.is_empty() && !out.iter().any(|(x, _)| *x == k) {
+            out.push((k, v.to_string()));
+        }
+    }
+    out
+}
+
+/// Every RemotePairing service (`_remotepairing._tcp`) that answers on this
+/// Wi-Fi, each iPhone once (a-Shell's session.browse). The question goes as
+/// a legacy unicast one (from a port other than 5353, so each answers to
+/// it) to the Wi-Fi's broadcast address and to each address in `ask`. An
+/// iPhone's address is its A record's when it gives one, else where its
+/// answer came from; its identifier is what its TXT record publishes, the
+/// one it paired with. [] without Wi-Fi.
+#[cfg(feature = "ish")]
+pub fn browse(wait: Duration, ask: &[String]) -> Vec<Service> {
+    let (own, _) = own_addresses();
+    let mut dests: Vec<String> = own.first()
+        .map(|a| vec![std::net::Ipv4Addr::new(a[0], a[1], a[2], 255).to_string()]).unwrap_or_default();
+    for ip in ask {
+        if !ip.is_empty() && !dests.contains(ip) {
+            dests.push(ip.clone());
+        }
+    }
+    browse_at(&dests, PORT, wait)
+}
+
+/// rootshell's Bonjour (`_remotepairing._tcp` is declared): instances with
+/// their addresses and ports, but no TXT, so no identifier.
+#[cfg(not(feature = "ish"))]
+pub fn browse(wait: Duration, _ask: &[String]) -> Vec<Service> {
+    let Ok(found) = crate::rootshell::bonjour_lookup("_remotepairing._tcp", wait.as_millis().clamp(500, 10_000) as u32)
+        else { return Vec::new() };
+    let mut out: Vec<Service> = Vec::new();
+    for (instance, _, port, addrs) in found {
+        let Some(ip) = addrs.iter().find(|a| a.parse::<std::net::Ipv4Addr>().is_ok()) else { continue };
+        if port != 0 && !out.iter().any(|s| s.ip == *ip) {
+            out.push(Service { identifier: String::new(), ip: ip.clone(), port, instance });
+        }
+    }
+    out
+}
+
+/// `browse`'s question to `dests` on `port` (tests: a stand-in responder's).
+#[cfg_attr(not(feature = "ish"), allow(dead_code))]
+pub fn browse_at(dests: &[String], port: u16, wait: Duration) -> Vec<Service> {
+    const SERVICE: &str = "_remotepairing._tcp.local";
+    if dests.is_empty() {
+        return Vec::new();
+    }
+    let Ok(socket) = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)) else { return Vec::new() };
+    let _ = socket.set_broadcast(true);
+    let question = |owner: &str, kinds: &[u16], to: &[String]| {
+        let mut q = vec![0, 0, 0, 0, 0, kinds.len() as u8, 0, 0, 0, 0, 0, 0];
+        for k in kinds {
+            q.extend(name(owner));
+            q.extend_from_slice(&k.to_be_bytes());
+            q.extend_from_slice(&1u16.to_be_bytes());
+        }
+        for d in to {
+            if let Err(e) = socket.send_to(&q, (d.as_str(), port)) {
+                logf!("device: mDNS question to {d}: {e}");
+            }
+        }
+    };
+    question(SERVICE, &[PTR], dests);
+    // instance: (from, port, host, txt)
+    let mut found: Vec<(String, String, u16, String, Option<Vec<(String, String)>>)> = Vec::new();
+    let mut hosts: Vec<(String, String)> = Vec::new();
+    let (mut end, mut asked) = (std::time::Instant::now() + wait, false);
+    let mut buf = [0u8; 9000];
+    loop {
+        let left = end.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            let missing: Vec<(String, String)> = found.iter().filter(|f| f.2 == 0 || f.4.is_none())
+                .map(|f| (f.0.clone(), f.1.clone())).collect();
+            if asked || missing.is_empty() {
+                break;
+            }
+            // A PTR answer without its SRV and TXT: asked of the iPhone that answered.
+            for (instance, from) in missing {
+                question(&instance, &[SRV, TXT], &[from]);
+            }
+            (end, asked) = (std::time::Instant::now() + wait, true);
+            continue;
+        }
+        let _ = socket.set_read_timeout(Some(left.max(Duration::from_millis(1))));
+        let Ok((n, from)) = socket.recv_from(&mut buf) else { continue };
+        let from = from.ip().to_string();
+        let msg = &buf[..n];
+        let entry = |found: &mut Vec<(String, String, u16, String, Option<Vec<(String, String)>>)>, owner: &str| -> usize {
+            if let Some(i) = found.iter().position(|f| f.0 == owner) {
+                return i;
+            }
+            found.push((owner.to_string(), from.clone(), 0, String::new(), None));
+            found.len() - 1
+        };
+        for (owner, kind, at, rdata) in records(msg) {
+            if kind == PTR && owner == SERVICE {
+                if let Some((target, _)) = read_name(msg, at) {
+                    entry(&mut found, &target.to_lowercase());
+                }
+            } else if kind == SRV && owner.ends_with(&format!(".{SERVICE}")) && rdata.len() >= 7 {
+                let i = entry(&mut found, &owner);
+                found[i].2 = u16::from_be_bytes([rdata[4], rdata[5]]);
+                found[i].3 = read_name(msg, at + 6).map(|(h, _)| h.to_lowercase()).unwrap_or_default();
+            } else if kind == TXT && owner.ends_with(&format!(".{SERVICE}")) {
+                let i = entry(&mut found, &owner);
+                found[i].4 = Some(txt_entries(rdata));
+            } else if kind == A && rdata.len() == 4 {
+                hosts.retain(|(h, _)| *h != owner);
+                hosts.push((owner.clone(), std::net::Ipv4Addr::new(rdata[0], rdata[1], rdata[2], rdata[3]).to_string()));
+            }
+        }
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut out: Vec<Service> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for (instance, from, port, host, txt) in found {
+        let identifier = txt.unwrap_or_default().into_iter().find(|(k, _)| k == "identifier").map(|(_, v)| v).unwrap_or_default();
+        let ip = hosts.iter().find(|(h, _)| *h == host).map_or(from, |(_, ip)| ip.clone());
+        let key = if identifier.is_empty() { ip.clone() } else { identifier.clone() };
+        if port == 0 || seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        out.push(Service { identifier, ip, port, instance });
+    }
+    out
+}
+
 /// A question only this run asks, sent to the mDNS group from a socket on
 /// 5353 (shared with mDNSResponder): the group sends it back to this
 /// device too, from the device's own address.
@@ -472,6 +638,79 @@ fn bonjour_addresses() -> Vec<[u8; 4]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stand-in mDNSResponder (the a-Shell build's tests/test_devices.py):
+    /// answers a PTR question for _remotepairing._tcp with PTR, SRV, TXT and
+    /// A records, or only the PTR (`split`), then SRV and TXT when asked for
+    /// the instance. The questions it got.
+    fn responder(identifier: &'static str, ip: [u8; 4], service_port: u16, split: bool)
+                 -> (u16, std::sync::Arc<std::sync::Mutex<Vec<Vec<(String, u16)>>>>) {
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = sock.local_addr().unwrap().port();
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        std::thread::spawn(move || {
+            let (instance, host) = ("a1b2c3d4e5f6._remotepairing._tcp.local", "Other-iPhone.local");
+            let mut buf = [0u8; 9000];
+            while let Ok((n, from)) = sock.recv_from(&mut buf) {
+                let msg = &buf[..n];
+                let mut questions = Vec::new();
+                let mut at = 12;
+                for _ in 0..u16::from_be_bytes([msg[4], msg[5]]) {
+                    let (q, next) = read_name(msg, at).unwrap();
+                    questions.push((q, u16::from_be_bytes([msg[next], msg[next + 1]])));
+                    at = next + 4;
+                }
+                let mut txt = Vec::new();
+                for e in [format!("identifier={identifier}"), "authTag=AAAA".into(), "ver=26".into()] {
+                    txt.push(e.len() as u8);
+                    txt.extend_from_slice(e.as_bytes());
+                }
+                let mut srv = vec![0, 0, 0, 0];
+                srv.extend_from_slice(&service_port.to_be_bytes());
+                srv.extend(name(host));
+                let mut records = Vec::new();
+                if questions.iter().any(|q| q.1 == PTR) {
+                    records.push(record("_remotepairing._tcp.local", PTR, &name(instance), 120, false));
+                    if !split {
+                        records.push(record(instance, SRV, &srv, 120, true));
+                        records.push(record(instance, TXT, &txt, 120, true));
+                        records.push(record(host, A, &ip, 120, true));
+                    }
+                } else {
+                    records.push(record(instance, SRV, &srv, 120, true));
+                    records.push(record(instance, TXT, &txt, 120, true));
+                }
+                seen.lock().unwrap().push(questions);
+                let mut out = vec![0, 0, 0x84, 0, 0, 0];
+                out.extend_from_slice(&(records.len() as u16).to_be_bytes());
+                out.extend_from_slice(&[0, 0, 0, 0]);
+                for r in records {
+                    out.extend(r);
+                }
+                let _ = sock.send_to(&out, from);
+            }
+        });
+        (port, asked)
+    }
+
+    #[test]
+    fn browse_finds_services_with_their_identifier() {
+        let (port, _) = responder("5F2C1A4E-BEEF", [192, 168, 1, 50], 49152, false);
+        let found = browse_at(&["127.0.0.1".into()], port, Duration::from_millis(500));
+        assert_eq!(found, vec![Service { identifier: "5F2C1A4E-BEEF".into(), ip: "192.168.1.50".into(), port: 49152,
+                                         instance: "a1b2c3d4e5f6._remotepairing._tcp.local".into() }]);
+        // Only the PTR at first: SRV and TXT asked of the one that answered, its address where it answered from.
+        let (port, asked) = responder("ID-2", [192, 168, 1, 60], 50111, true);
+        let found = browse_at(&["127.0.0.1".into()], port, Duration::from_millis(400));
+        assert_eq!(found.iter().map(|s| (s.identifier.as_str(), s.ip.as_str(), s.port)).collect::<Vec<_>>(),
+                   [("ID-2", "127.0.0.1", 50111)]);
+        let instance = "a1b2c3d4e5f6._remotepairing._tcp.local".to_string();
+        assert_eq!(asked.lock().unwrap()[1], vec![(instance.clone(), SRV), (instance, TXT)]);
+        assert!(browse_at(&[], port, Duration::from_millis(100)).is_empty());
+        assert_eq!(txt_entries(b"\x0eidentifier=ABC\x03x=1\x0fIDENTIFIER=late\x04flag"),
+                   vec![("identifier".to_string(), "ABC".to_string()), ("x".into(), "1".into()), ("flag".into(), "".into())]);
+    }
 
     /// An answer as mDNSResponder gives it, names compressed: the PTR's
     /// instance and the SRV's port are read.
@@ -628,10 +867,10 @@ mod tests {
     #[test]
     fn announcements_go_to_the_group() {
         let before = crate::rootshell::multicast_sent();
-        let advert = Advert::start(Announcement {
+        let advert = Advert::start_to(Announcement {
             service: "_remotepairing-pairable-host._tcp.local".into(), instance: "X".into(), host: "h.local".into(),
             addresses: vec![[10, 0, 0, 2]], port: 1, txt: vec![],
-        }).unwrap();
+        }, None).unwrap();
         drop(advert);
         assert!(crate::rootshell::multicast_sent() >= before + 5);
     }

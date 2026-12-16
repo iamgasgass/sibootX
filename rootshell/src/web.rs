@@ -484,6 +484,23 @@ async fn action(app: &App, r: &Value) -> Value {
             let only = r.get("bundle_id").and_then(Value::as_str).map(str::to_string);
             reply(app.spawn_task("apps", "Refreshing", move |app| async move { app.refresh(only).await }))
         }
+        "select_device" => match app.select_device(&s(r, "udid")).await {
+            Ok(()) => json!({"ok": true}),
+            Err(e) => json!({"ok": false, "message": e}),
+        },
+        "forget_device" => match app.forget_device(&s(r, "udid")).await {
+            Ok(()) => json!({"ok": true}),
+            Err(e) => json!({"ok": false, "message": e}),
+        },
+        "pair_other" => {
+            let ip = s(r, "ip");
+            reply(app.spawn_task("devices", "Pairing another iPhone", move |app| async move { app.pair_other(&ip).await }))
+        }
+        "find_devices" => reply(app.spawn_task("devices", "Looking on this Wi-Fi", |app| async move { app.find_devices().await })),
+        "device_ip" => {
+            let (udid, ip) = (s(r, "udid"), s(r, "ip"));
+            reply(app.spawn_task("devices", "Checking the address", move |app| async move { app.set_device_ip(&udid, &ip).await }))
+        }
         "profiles" => reply(app.spawn_task("apps", "Reading the profiles", |app| async move { app.load_profiles().await })),
         "remove_profiles" => {
             let uuids = match r.get("uuids") {

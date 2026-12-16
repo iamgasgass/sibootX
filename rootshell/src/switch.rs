@@ -53,7 +53,8 @@ const EXACT: [&str; 10] = ["account.plist", "anisette-server", "team", "signing-
 
 /// Where a file of the switch is kept here.
 fn kept_as(name: &str) -> PathBuf {
-    if name == "pairing.plist" { crate::pairing::flow::record_path() } else { state::path(name) }
+    // This iPhone's, whichever iPhone Tools › Devices has selected.
+    if name == "pairing.plist" { crate::pairing::flow::record_path_for("") } else { state::path(name) }
 }
 
 fn allowed(name: &str) -> bool {
