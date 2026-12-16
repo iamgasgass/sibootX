@@ -1065,7 +1065,7 @@ class Run(unittest.TestCase):
         with open(self.ipa, "wb") as f:
             f.write(ipa_bytes("com.SideStore.SideStore"))
         patch(app_mod.session_mod, "route", lambda: None)
-        patch(app_mod.flow, "load_record", lambda: self.rec)
+        patch(app_mod.flow, "load_record", lambda udid=None: self.rec)
         patch(app_mod.App, "device", lambda a: Session())
         patch(app_mod.App, "apple", lambda a: (None, None))
         patch(app_mod.App, "team", lambda a, apple: portal.Team("TEAM123456", "Test", "", True))
@@ -1643,7 +1643,7 @@ class Tools(unittest.TestCase):
             {"CFBundleIdentifier": "com.other", "CFBundleDisplayName": "Notes"}])
         written = []
         self.patch(handoff, "write_into", lambda s, target, bid, rec: written.append((target.name, bid)))
-        self.patch(app_mod.flow, "load_record", lambda: record())
+        self.patch(app_mod.flow, "load_record", lambda udid=None: record())
         siboot = app_mod.App()
         t = self.task(siboot, "pairing", lambda a: a.load_targets())
         self.assertEqual(siboot.snapshot()["targets"], [{"target": "Feather", "bundle_id": "com.example.feather",
@@ -2003,7 +2003,7 @@ class InLiveContainer(unittest.TestCase):
                 mock.patch.object(app_mod.App, "lc_id", lambda self, s: "com.kdt.livecontainer"), \
                 mock.patch.object(services, "app_container", lambda s, bid, docs: calls.setdefault(
                     "vended", (bid, docs)) and Afc(files)), \
-                mock.patch.object(app_mod.flow, "load_record", lambda: None), \
+                mock.patch.object(app_mod.flow, "load_record", lambda udid=None: None), \
                 mock.patch.object(jit, "has_txm", lambda facts: True), \
                 mock.patch.object(jit, "enable", lambda s, own, bid, name, progress, script, arguments=():
                                   calls.update(enable=(s, bid, name, script, list(arguments))) or "started"):
@@ -2492,7 +2492,7 @@ class MobileDataMode(unittest.TestCase):
         self.patch(services, "developer_mode", developer_mode)
         self.patch(services, "device_values", lambda s: {})
         self.rec = record()
-        self.patch(app_mod.flow, "load_record", lambda: self.rec)
+        self.patch(app_mod.flow, "load_record", lambda udid=None: self.rec)
         # The install's other steps, stood in for as Run does.
         self.ipa = os.path.join(scratch("mobile"), "SideStore.ipa")
         with open(self.ipa, "wb") as f:

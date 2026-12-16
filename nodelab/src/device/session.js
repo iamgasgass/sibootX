@@ -15,12 +15,19 @@
 // mobiledata.js; siboot 2.2.0) has the user turn on. WireGuard stops in
 // Airplane Mode (the app pauses with no network), so Mobile Data Mode works
 // only through LocalDevVPN.
+//
+// Another iPhone on the same Wi-Fi (devices.js) is reached at its own address,
+// without the loopback: at the address it last answered at, else found on the
+// network by its RemotePairing identifier (`browse`: its `_remotepairing._tcp`
+// service, asked for through the Wi-Fi's broadcast address), so an address
+// that changed is found again by itself.
 
 const fs = require('fs');
 const net = require('net');
 const dgram = require('dgram');
 const crypto = require('crypto');
 const state = require('../state');
+const devices = require('../devices');
 const { line: log } = require('../log');
 const mdns = require('../pairing/mdns');
 const netinfo = require('../pairing/netinfo');
@@ -52,6 +59,9 @@ const NO_ANSWER = 'The device stopped answering. Turn Loopback off and on, then 
 const NOT_FOUND = "The device's pairing service does not answer. Restart the device, then try again.";
 const MOVED = "The device's pairing service moved. Try again.";
 const SEARCHING = "Looking for the device's pairing service (%d%%).";
+const REMOTE_NEEDS_WIFI = "%s is reached over Wi-Fi: join the Wi-Fi it's on, then try again.";
+const REMOTE_NOT_FOUND = "%s doesn't answer on this Wi-Fi. Check that it's on the same Wi-Fi, unlocked, with Developer " +
+  'Mode on, or type its address (Settings › Wi-Fi › ⓘ) in Tools › Devices.';
 
 class OpenError extends Error {}
 /** The loopback doesn't answer, or the iPhone is on mobile data alone: the message says which. */
@@ -153,6 +163,13 @@ function notUpWhy() {
   return NO_VPN;
 }
 
+/** The selected other iPhone ({udid, name, ip, identifier…}), or null for this one. */
+function remote() {
+  const udid = devices.current();
+  return udid ? devices.find(udid) : null;
+}
+function remoteName(d) { return (d && d.name) || 'The other iPhone'; }
+
 /** null when the device can be reached through the loopback, else why not:
  *  NO_VPN (WIREGUARD_TAKEN when WireGuard is on but another app holds its
  *  port), or MOBILE_DATA on mobile data without Wi-Fi (the loopback answers
@@ -161,6 +178,16 @@ function notUpWhy() {
  *  mobile data (Airplane Mode), the loopback alone decides. */
 async function route() {
   if (overrideEndpoint()) return null;
+  const other = module.exports.remote();
+  if (other) {
+    // Another iPhone: this one's Wi-Fi is all it takes (no loopback).
+    const links = await netinfo.links();
+    if (links.known && !links.wifi) {
+      log('device: ' + other.udid + ' needs Wi-Fi (' + links.summary() + ')');
+      return REMOTE_NEEDS_WIFI.replace('%s', remoteName(other));
+    }
+    return null;
+  }
   if (!await module.exports.vpnUp()) return module.exports.notUpWhy();
   const links = await netinfo.links();
   if (links.mobileOnly) {
@@ -193,12 +220,15 @@ async function knock(host, port, answerSec) {
   }
 }
 
+/** The selected iPhone's pairing service's port when it wasn't 49152. */
 function savedPort() {
-  const p = parseInt(state.readText('device-port').trim(), 10);
+  let text = '';
+  try { text = fs.readFileSync(devices.path('device-port'), 'utf8'); } catch (e) { return null; }
+  const p = /^\s*\d+\s*$/.test(text) ? parseInt(text, 10) : NaN;
   return p !== PAIRING_PORT && p > 0 && p < 65536 ? p : null;
 }
-function savePort(port) { try { state.writePrivate(state.path('device-port'), String(port)); } catch (e) { /* next time */ } }
-function forgetPort() { try { fs.unlinkSync(state.path('device-port')); } catch (e) { /* none */ } }
+function savePort(port) { try { state.writePrivate(devices.path('device-port'), String(port)); } catch (e) { /* next time */ } }
+function forgetPort() { try { fs.unlinkSync(devices.path('device-port')); } catch (e) { /* none */ } }
 
 const SERVICE = '_remotepairing._tcp.local';
 
@@ -254,9 +284,115 @@ async function advertisedPorts(waitSec = 1.0) {
   return ports;
 }
 
-/** Where the RemotePairing service answers, looked for once for everyone who asks meanwhile. */
+/** A TXT record's key=value strings, as an object (keys in lower case, the first of each kept). */
+function txt(rdata) {
+  const out = {};
+  let i = 0;
+  while (i < rdata.length) {
+    const n = rdata[i];
+    const entry = rdata.subarray(i + 1, i + 1 + n).toString('utf8');
+    i += 1 + n;
+    const eq = entry.indexOf('=');
+    const k = (eq < 0 ? entry : entry.slice(0, eq)).toLowerCase();
+    if (k && !Object.prototype.hasOwnProperty.call(out, k)) out[k] = eq < 0 ? '' : entry.slice(eq + 1);
+  }
+  return out;
+}
+
+/** Every RemotePairing service (`_remotepairing._tcp`) that answers on this
+ *  Wi-Fi: [{identifier, ip, port, instance}], each iPhone once. The question
+ *  goes as a legacy unicast one (from a port other than 5353, so each answers
+ *  to it) to the Wi-Fi's broadcast address and to each address in `ask`. An
+ *  iPhone's address is its A record's when it gives one, else where its
+ *  answer came from; its identifier is what its TXT record publishes, the one
+ *  it paired with. [] without Wi-Fi. */
+async function browse(waitSec = 1.5, ask = []) {
+  const wifi = (await netinfo.discover()).wifi;
+  if (!wifi) return [];
+  const dests = [];
+  for (const ip of [wifi.broadcast, ...ask]) if (ip && !dests.includes(ip)) dests.push(ip);
+  const found = new Map();    // instance: {from, port, host, txt}
+  const hosts = new Map();    // host name: IPv4
+  const entry = (owner, from) => {
+    if (!found.has(owner)) found.set(owner, { from, port: 0, host: '', txt: null });
+    return found.get(owner);
+  };
+  const s = dgram.createSocket('udp4');
+  try {
+    await new Promise((resolve, reject) => { s.once('error', reject); s.bind(0, '0.0.0.0', resolve); });
+    try { s.setBroadcast(true); } catch (e) { /* unicast still goes */ }
+    const question = (owner, kinds, to) => {
+      const parts = [mdns.header(0, 0, 0, kinds.length)];
+      for (const k of kinds) {
+        const q = Buffer.alloc(4); q.writeUInt16BE(k, 0); q.writeUInt16BE(1, 2);
+        parts.push(mdns.name(owner), q);
+      }
+      const packet = Buffer.concat(parts);
+      for (const d of to) s.send(packet, mdns.PORT, d, e => { if (e) log('device: mDNS question to ' + d + ': ' + (e.code || e.message)); });
+    };
+    const packets = [];
+    let wake = null;
+    s.on('message', (p, rinfo) => { packets.push([p, rinfo.address]); if (wake) wake(); });
+    s.on('error', () => {});
+    question(SERVICE, [mdns.PTR], dests);
+    let end = Date.now() + waitSec * 1000, asked = false;
+    for (;;) {
+      if (!packets.length) {
+        const left = end - Date.now();
+        if (left <= 0) {
+          const missing = [...found].filter(([, f]) => !f.port || f.txt === null);
+          if (asked || !missing.length) break;
+          // A PTR answer without its SRV and TXT: asked of the iPhone that answered.
+          for (const [instance, f] of missing) question(instance, [mdns.SRV, mdns.TXT], [f.from]);
+          end = Date.now() + waitSec * 1000; asked = true;
+          continue;
+        }
+        await new Promise(r => { const t = setTimeout(r, left); wake = () => { clearTimeout(t); r(); }; });
+        wake = null;
+        continue;
+      }
+      const [packet, from] = packets.shift();
+      let records;
+      try { [, , records] = mdns.parse(packet); } catch (e) { continue; }
+      for (const [, ownerRaw, kind, , , rdata, target] of records) {
+        const owner = ownerRaw.toLowerCase();
+        if (kind === mdns.PTR && owner === SERVICE && target) entry(target.toLowerCase(), from);
+        else if (kind === mdns.SRV && owner.endsWith('.' + SERVICE) && rdata.length >= 7) {
+          const f = entry(owner, from);
+          f.port = rdata.readUInt16BE(4);
+          f.host = (target || '').toLowerCase();
+        } else if (kind === mdns.TXT && owner.endsWith('.' + SERVICE)) entry(owner, from).txt = txt(rdata);
+        else if (kind === mdns.A && rdata.length === 4) hosts.set(owner, [...rdata].join('.'));
+      }
+    }
+  } catch (e) {
+    log('device: mDNS browse: ' + (e.code || e.message));
+  } finally {
+    try { s.close(); } catch (e) { /* closed */ }
+  }
+  const out = [], seen = new Set();
+  for (const instance of [...found.keys()].sort()) {
+    const f = found.get(instance);
+    const identifier = (f.txt || {}).identifier || '';
+    const ip = hosts.get(f.host) || f.from;
+    const key = identifier || ip;
+    if (!f.port || seen.has(key)) continue;
+    seen.add(key);
+    out.push({ identifier, ip, port: f.port, instance });
+  }
+  return out;
+}
+
+/** This iPhone's own IPv4 addresses (an answer from one is its own). */
+async function ownAddresses() {
+  try { return new Set((await netinfo.discover()).inets.map(([, a]) => a)); } catch (e) { return new Set(); }
+}
+
+/** Where the RemotePairing service answers, looked for once for everyone who
+ *  asks meanwhile. `other`: another iPhone, looked for at its own address (findRemote). */
 class Search {
-  constructor() {
+  constructor(other = null) {
+    this.other = other;
     this.pct = null;
     this.result = this.error = null;
     this.promise = this.run();
@@ -268,6 +404,7 @@ class Search {
     } finally { this.done = true; }
   }
   async find() {
+    if (this.other) return this.findRemote(this.other);
     const tried = [], saved = savedPort();
     for (const port of [saved, PAIRING_PORT].filter(Boolean)) {
       const k = await knock(LOOPBACK, port, 5);
@@ -307,6 +444,58 @@ class Search {
     savePort(found);
     return [LOOPBACK, found];
   }
+
+  /** Another iPhone's pairing service: at the address it last answered at
+   *  (its saved port, then 49152), else wherever the network says its
+   *  identifier is now (the address is kept: a changed one is found again by
+   *  itself), else the other dynamic ports at the address it has when it
+   *  answers there at all. */
+  async findRemote(other) {
+    const name = remoteName(other), udid = other.udid;
+    const ip = other.ip || '';
+    const tried = [];
+    let reachable = false;
+    const was = (h, p) => tried.some(([a, b]) => a === h && b === p);
+    const seen = () => { try { devices.remember(udid, { seen: Math.floor(Date.now() / 1000) }); } catch (e) { /* kept next time */ } };
+    if (ip) {
+      for (const port of [savedPort(), PAIRING_PORT].filter(Boolean)) {
+        const k = await module.exports.knock(ip, port, 5);
+        if (k === ANSWERED) {
+          if (port === PAIRING_PORT && port !== savedPort()) forgetPort();
+          seen();
+          return [ip, port];
+        }
+        reachable = reachable || k === CLOSED;
+        tried.push([ip, port]);
+      }
+      log('device: ' + udid + " doesn't answer at " + ip + '; looking for it on the network');
+    }
+    if (other.identifier) {
+      for (const svc of await module.exports.browse(1.5, ip ? [ip] : [])) {
+        if (svc.identifier !== other.identifier || was(svc.ip, svc.port)) continue;
+        if (await module.exports.knock(svc.ip, svc.port, 5) === ANSWERED) {
+          log('device: ' + udid + ' answers at ' + svc.ip + ':' + svc.port + ' (mDNS)');
+          if (svc.ip !== ip && devices.validIpv4(svc.ip)) devices.noteIp(udid, svc.ip, 'network');
+          if (svc.port !== PAIRING_PORT) savePort(svc.port); else forgetPort();
+          seen();
+          return [svc.ip, svc.port];
+        }
+        tried.push([svc.ip, svc.port]);
+      }
+    }
+    if (!ip || !reachable) throw new NoRoute(REMOTE_NOT_FOUND.replace('%s', name));
+    log('device: ' + udid + ' answers at ' + ip + ', but not on its pairing port; searching the other dynamic ports');
+    const started = Date.now();
+    const ports = [];
+    for (let p = PAIRING_PORT + 1; p < 65536; p++) if (p !== 62078 && !was(ip, p)) ports.push(p);
+    this.pct = 0;
+    const found = await sweep(ports, pct => { this.pct = pct; }, 64, 250, 2.0, ip);
+    log('device: searched ' + ports.length + ' ports at ' + ip + ' in ' + Math.round((Date.now() - started) / 1000) + ' s');
+    if (found === null) throw new OpenError(NOT_FOUND);
+    savePort(found);
+    seen();
+    return [ip, found];
+  }
 }
 
 let search = null;
@@ -319,7 +508,9 @@ let search = null;
 async function endpoint(progress = () => {}, wait = true) {
   const e = overrideEndpoint();
   if (e) return e;
-  if (!search || search.done) search = new Search();
+  const other = module.exports.remote();
+  const same = search && ((search.other || {}).udid || '') === ((other || {}).udid || '');
+  if (!search || search.done || !same) search = new Search(other);
   const s = search;
   let shown = null;
   while (!s.done) {
@@ -342,12 +533,12 @@ function searching() { return search && !search.done ? search.pct : null; }
  *  `rate` a second; one that accepts is asked the handshake. Those that got
  *  no answer in `wait` seconds are tried again at the end, slower. Throws
  *  NoRoute when no port answered at all. */
-async function sweep(ports, progress, window = 64, rate = 250, waitSec = 2.0) {
+async function sweep(ports, progress, window = 64, rate = 250, waitSec = 2.0, host = null) {
   const total = ports.length, answered = [false];
   const accepted = async (batch, win, r, offset) => {
     const silent = [];
     const found = await connects(batch, win, r, waitSec, silent, answered,
-      n => progress(Math.min(99, Math.floor((offset + n) * 100 / Math.max(total, 1)))));
+      n => progress(Math.min(99, Math.floor((offset + n) * 100 / Math.max(total, 1)))), host);
     return [found, silent];
   };
   let [found, silent] = await accepted(ports, window, rate, 0);
@@ -362,7 +553,8 @@ async function sweep(ports, progress, window = 64, rate = 250, waitSec = 2.0) {
 /** Opens connections to `ports`; the first that accepts and answers the
  *  handshake is returned (null when none does). `silent` gets those that did
  *  not answer, answered[0] turns true when any did. */
-function connects(ports, window, rate, waitSec, silent, answered, done) {
+function connects(ports, window, rate, waitSec, silent, answered, done, host = null) {
+  host = host || LOOPBACK;
   return new Promise(resolve => {
     let next = 0, active = 0, finished = 0, settled = false, knocking = 0;
     const accepted = [];
@@ -372,7 +564,7 @@ function connects(ports, window, rate, waitSec, silent, answered, done) {
       while (accepted.length && !settled) {
         const port = accepted.shift();
         knocking++;
-        knock(LOOPBACK, port, 3).then(k => {
+        knock(host, port, 3).then(k => {
           knocking--;
           if (k === ANSWERED) finish(port);
           else check();
@@ -386,7 +578,7 @@ function connects(ports, window, rate, waitSec, silent, answered, done) {
     };
     const start = port => {
       active++;
-      const s = net.connect({ host: LOOPBACK, port });
+      const s = net.connect({ host, port });
       let over = false;
       const end = kind => {
         if (over) return;
@@ -571,7 +763,8 @@ class Session {
 }
 
 module.exports = { LOOPBACK, PAIRING_PORT, WIREGUARD, LOCALDEVVPN, NO_VPN, NO_ROUTE, WIREGUARD_TAKEN, MOBILE_DATA,
-  MOBILE_DATA_WIREGUARD, REFUSED_ON_MOBILE_DATA, NO_ANSWER, NOT_FOUND, MOVED, SEARCHING, OpenError, NoRoute,
+  MOBILE_DATA_WIREGUARD, REFUSED_ON_MOBILE_DATA, NO_ANSWER, NOT_FOUND, MOVED, SEARCHING, REMOTE_NEEDS_WIFI,
+  REMOTE_NOT_FOUND, remote, remoteName, browse, ownAddresses, txt, Search, OpenError, NoRoute,
   RefusedOnMobileData, Searching, NotPaired, hostUuid, overrideEndpoint, tcpEcho, vpnUp, loopbackKind, notUpWhy, route,
   knock, ANSWERED, CLOSED, SILENT, advertisedPorts, endpoint, searching, sweep, Tunnel, Session, savedPort, savePort,
   forgetPort };

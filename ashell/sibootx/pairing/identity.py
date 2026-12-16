@@ -77,6 +77,7 @@ class PairingRecord:
 
     def __init__(self, host, peer):
         self.host, self.peer = host, peer
+        self.ip = ""        # where the device connected from as it paired (flow.run); not kept in the file
 
     @classmethod
     def from_bytes(cls, data):

@@ -23,10 +23,11 @@ const LOCAL_NETWORK_WAIT = 20;
 const CANCELLED = 'Pairing cancelled.';
 const LOCAL_NETWORK = APP_NAME + ' may not use the local network: turn it on in Settings › Privacy & Security › Local Network.';
 
-function recordPath() { return state.path('pairing.plist'); }
+/** The selected iPhone's pairing file (devices.path), or `udid`'s. */
+function recordPath(udid = null) { return require('../devices').path('pairing.plist', udid); }
 
-function loadRecord() {
-  try { return identity.PairingRecord.fromBytes(fs.readFileSync(recordPath())); } catch (e) { return null; }
+function loadRecord(udid = null) {
+  try { return identity.PairingRecord.fromBytes(fs.readFileSync(recordPath(udid))); } catch (e) { return null; }
 }
 
 class Failed extends Error {}
@@ -36,9 +37,12 @@ function why(error) {
   return error;
 }
 
-/** Pairs; resolves to the PairingRecord. onEvent(kind, value): ['waiting',
- * null], ['code', [code, attempt]], ['wrong', triesLeft], ['paired', name],
- * ['suspended', seconds]. `cancelled` (util.Event): the page's Cancel. */
+/** Pairs; resolves to the PairingRecord, with `ip`: where the device
+ * connected from. onEvent(kind, value): ['waiting', null], ['code', [code,
+ * attempt]], ['wrong', triesLeft], ['paired', name], ['suspended', seconds].
+ * `cancelled` (util.Event): the page's Cancel. options.target: another
+ * iPhone's address, announced to as well; options.where(record, ip): the
+ * file the record is kept in (the selected iPhone's by default). */
 async function run(onEvent, cancelled = null, options = {}) {
   let wrong = 0;
   let done;
@@ -55,7 +59,7 @@ async function run(onEvent, cancelled = null, options = {}) {
   };
   ann = new announcer.Announcer(options.dir || state.home(), { name: DISPLAY_NAME, wayIds: options.ways || ways.DEFAULT,
     netInfo: options.netInfo || null, onState, onLog: l => log('pair: ' + l),
-    onSuspend: s => onEvent('suspended', Math.floor(s)) });
+    onSuspend: s => onEvent('suspended', Math.floor(s)), target: options.target || null });
   if (!(await ann.start())) throw new Failed(why(ann.error));
   const started = Date.now();
   try {
@@ -71,9 +75,11 @@ async function run(onEvent, cancelled = null, options = {}) {
       if (waited > WAIT_FOR_DEVICE && ann.state === 'announcing') throw new Failed('Settings did not connect within 10 minutes');
     }
     if (ann.state === 'paired' && ann.record) {
-      state.writePrivate(recordPath(), ann.record.toXml());
-      onEvent('paired', ann.record.peer.name);
-      return ann.record;
+      const record = ann.record;
+      record.ip = ann.peerIp;
+      state.writePrivate(options.where ? options.where(record, record.ip) : recordPath(), record.toXml());
+      onEvent('paired', record.peer.name);
+      return record;
     }
     if (wrong >= TRIES) throw new Failed('Pairing failed after three tries');
     throw new Failed(ann.error ? why(ann.error) : 'pairing stopped');

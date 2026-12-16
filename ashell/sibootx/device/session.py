@@ -13,7 +13,13 @@ connection but iOS refuses every new one, so that is said at once, before any
 port is knocked on. In Airplane Mode the device takes them again, which
 Mobile Data Mode (app.py, mobiledata.py; siboot 2.2.0) has the user turn on.
 WireGuard stops in Airplane Mode (the app pauses with no network), so Mobile
-Data Mode works only through LocalDevVPN."""
+Data Mode works only through LocalDevVPN.
+
+Another iPhone on the same Wi-Fi (devices.py) is reached at its own address,
+without the loopback: at the address it last answered at, else found on the
+network by its RemotePairing identifier (`browse`: its `_remotepairing._tcp`
+service, asked for through the Wi-Fi's broadcast address, which a-Shell may
+send to), so an address that changed is found again by itself."""
 
 import errno
 import json
@@ -26,7 +32,7 @@ import threading
 import time
 import uuid
 
-from .. import state
+from .. import devices, state
 from ..log import line as log
 from ..pairing import mdns, netinfo
 from . import rppairing, tls_psk, wireguard, xpc
@@ -53,6 +59,9 @@ NO_ANSWER = "The device stopped answering. Turn Loopback off and on, then try ag
 NOT_FOUND = "The device's pairing service does not answer. Restart the device, then try again."
 MOVED = "The device's pairing service moved. Try again."
 SEARCHING = "Looking for the device's pairing service (%d%%)."
+REMOTE_NEEDS_WIFI = "%s is reached over Wi-Fi: join the Wi-Fi it's on, then try again."
+REMOTE_NOT_FOUND = ("%s doesn't answer on this Wi-Fi. Check that it's on the same Wi-Fi, unlocked, with Developer "
+                    "Mode on, or type its address (Settings › Wi-Fi › ⓘ) in Tools › Devices.")
 
 
 class OpenError(Exception):
@@ -171,6 +180,17 @@ def not_up_why():
     return NO_VPN
 
 
+def remote():
+    """The selected other iPhone ({udid, name, ip, identifier…}), or None
+    for this one."""
+    udid = devices.current()
+    return devices.find(udid) if udid else None
+
+
+def remote_name(d):
+    return d.get("name") or "The other iPhone"
+
+
 def route():
     """None when the device can be reached through the loopback, else why
     not: NO_VPN (WIREGUARD_TAKEN when WireGuard is on but another app holds
@@ -179,6 +199,14 @@ def route():
     WireGuard, which Mobile Data Mode can't use). With neither Wi-Fi nor
     mobile data (Airplane Mode), the loopback alone decides."""
     if override_endpoint():
+        return None
+    other = remote()
+    if other is not None:
+        # Another iPhone: this one's Wi-Fi is all it takes (no loopback).
+        links = netinfo.links()
+        if links.known and not links.wifi:
+            log("device: %s needs Wi-Fi (%s)" % (other["udid"], links.summary()))
+            return REMOTE_NEEDS_WIFI % remote_name(other)
         return None
     if not vpn_up():
         return not_up_why()
@@ -225,23 +253,25 @@ def knock(host, port, answer):
 
 
 def _saved_port():
+    """The selected iPhone's pairing service's port when it wasn't 49152."""
     try:
-        p = int(state.read_text("device-port").strip())
+        with open(devices.path("device-port"), encoding="utf-8") as f:
+            p = int(f.read().strip())
         return p if p != PAIRING_PORT and 0 < p < 65536 else None
-    except ValueError:
+    except (OSError, ValueError, UnicodeDecodeError):
         return None
 
 
 def _save_port(port):
     try:
-        state.write_private(state.path("device-port"), str(port))
+        state.write_private(devices.path("device-port"), str(port))
     except OSError:
         pass
 
 
 def _forget_port():
     try:
-        os.remove(state.path("device-port"))
+        os.remove(devices.path("device-port"))
     except OSError:
         pass
 
@@ -305,12 +335,123 @@ def advertised_ports(wait=1.0):
     return ports
 
 
+def _txt(rdata):
+    """A TXT record's key=value strings, as a dict."""
+    out, i = {}, 0
+    while i < len(rdata):
+        n = rdata[i]
+        entry = rdata[i + 1:i + 1 + n].decode("utf-8", "replace")
+        i += 1 + n
+        k, eq, v = entry.partition("=")
+        if k and k.lower() not in out:
+            out[k.lower()] = v if eq else ""
+    return out
+
+
+def browse(wait=1.5, ask=()):
+    """Every RemotePairing service (`_remotepairing._tcp`) that answers on
+    this Wi-Fi: [{identifier, ip, port, instance}], each iPhone once. The
+    question goes as a legacy unicast one (from a port other than 5353, so
+    each answers to it) to the Wi-Fi's broadcast address, which every
+    mDNSResponder on the network takes, and to each address in `ask`. An
+    iPhone's address is its A record's when it gives one, else where its
+    answer came from; its identifier is what its TXT record publishes, the
+    one it paired with (pymobiledevice3 matches its pairing records the
+    same way). [] without Wi-Fi."""
+    wifi = netinfo.discover()["wifi"]
+    if not wifi:
+        return []
+    dests = []
+    for ip in [wifi.get("broadcast")] + list(ask):
+        if ip and (ip, mdns.PORT) not in dests:
+            dests.append((ip, mdns.PORT))
+    found = {}         # instance: {"from", "port", "host", "txt"}
+    hosts = {}         # host name: IPv4
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        s.bind(("0.0.0.0", 0))
+
+        def question(owner, kinds, to):
+            q = mdns.header(0, flags=0, questions=len(kinds))
+            for k in kinds:
+                q += mdns.name(owner) + struct.pack(">HH", k, 1)
+            for d in to:
+                try:
+                    s.sendto(q, d)
+                except OSError as e:
+                    log("device: mDNS question to %s: %s" % (d[0], e))
+
+        question(SERVICE, (mdns.PTR,), dests)
+        end, asked = time.monotonic() + wait, False
+        while True:
+            left = end - time.monotonic()
+            if left <= 0:
+                missing = [(i, f) for i, f in found.items() if not f["port"] or f["txt"] is None]
+                if asked or not missing:
+                    break
+                # A PTR answer without its SRV and TXT: asked of the iPhone that answered.
+                for instance, f in missing:
+                    question(instance, (mdns.SRV, mdns.TXT), [(f["from"], mdns.PORT)])
+                end, asked = time.monotonic() + wait, True
+                continue
+            s.settimeout(left)
+            try:
+                packet, sender = s.recvfrom(9000)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                _, _, records = mdns.parse(packet)
+            except (struct.error, IndexError, UnicodeDecodeError, ValueError):
+                continue
+            for _, owner, kind, _, _, rdata, target in records:
+                owner = owner.lower()
+                if kind == mdns.PTR and owner == SERVICE and target:
+                    found.setdefault(target.lower(), {"from": sender[0], "port": 0, "host": "", "txt": None})
+                elif kind == mdns.SRV and owner.endswith("." + SERVICE) and len(rdata) >= 7:
+                    f = found.setdefault(owner, {"from": sender[0], "port": 0, "host": "", "txt": None})
+                    f["port"] = struct.unpack(">H", rdata[4:6])[0]
+                    f["host"] = (target or "").lower()
+                elif kind == mdns.TXT and owner.endswith("." + SERVICE):
+                    f = found.setdefault(owner, {"from": sender[0], "port": 0, "host": "", "txt": None})
+                    f["txt"] = _txt(rdata)
+                elif kind == mdns.A and len(rdata) == 4:
+                    hosts[owner] = socket.inet_ntoa(rdata)
+    except OSError as e:
+        log("device: mDNS browse: %s" % e)
+    finally:
+        s.close()
+    out, seen = [], set()
+    for instance in sorted(found):
+        f = found[instance]
+        identifier = (f["txt"] or {}).get("identifier", "")
+        ip = hosts.get(f["host"]) or f["from"]
+        key = identifier or ip
+        if not f["port"] or key in seen:
+            continue
+        seen.add(key)
+        out.append({"identifier": identifier, "ip": ip, "port": f["port"], "instance": instance})
+    return out
+
+
+def own_addresses():
+    """This iPhone's own IPv4 addresses (an answer from one is its own)."""
+    try:
+        return {addr for _, addr in netinfo.discover()["inets"]}
+    except Exception:
+        return set()
+
+
 class _Search:
     """Where the RemotePairing service answers, looked for once for everyone
     who asks meanwhile (the page's checks and a task used to search side by
-    side: one's knocks crossed the other's)."""
+    side: one's knocks crossed the other's). `other`: another iPhone, looked
+    for at its own address (`_find_remote`)."""
 
-    def __init__(self):
+    def __init__(self, other=None):
+        self.other = other
         self.done = threading.Event()
         self.pct = None             # how far the search of the dynamic ports is
         self.result = self.error = None
@@ -326,6 +467,8 @@ class _Search:
             self.done.set()
 
     def _find(self):
+        if self.other is not None:
+            return self._find_remote(self.other)
         tried, saved = [], _saved_port()
         for port in [p for p in (saved, PAIRING_PORT) if p]:
             k = knock(LOOPBACK, port, 5)
@@ -362,6 +505,54 @@ class _Search:
         _save_port(found)
         return LOOPBACK, found
 
+    def _find_remote(self, other):
+        """Another iPhone's pairing service: at the address it last answered
+        at (its saved port, then 49152), else wherever the network says its
+        identifier is now (the address is kept: a changed one is found
+        again by itself), else the other dynamic ports at the address it
+        has when it answers there at all."""
+        name, udid = remote_name(other), other["udid"]
+        ip, reachable, tried = other.get("ip") or "", False, []
+        if ip:
+            for port in [p for p in (_saved_port(), PAIRING_PORT) if p]:
+                k = knock(ip, port, 5)
+                if k == ANSWERED:
+                    if port == PAIRING_PORT and port != _saved_port():
+                        _forget_port()
+                    devices.remember(udid, seen=int(time.time()))
+                    return ip, port
+                reachable = reachable or k == CLOSED
+                tried.append((ip, port))
+            log("device: %s doesn't answer at %s; looking for it on the network" % (udid, ip))
+        if other.get("identifier"):
+            for svc in browse(ask=[ip] if ip else ()):
+                if svc["identifier"] != other["identifier"] or (svc["ip"], svc["port"]) in tried:
+                    continue
+                if knock(svc["ip"], svc["port"], 5) == ANSWERED:
+                    log("device: %s answers at %s:%d (mDNS)" % (udid, svc["ip"], svc["port"]))
+                    if svc["ip"] != ip and devices.valid_ipv4(svc["ip"]):
+                        devices.note_ip(udid, svc["ip"], "network")
+                    if svc["port"] != PAIRING_PORT:
+                        _save_port(svc["port"])
+                    else:
+                        _forget_port()
+                    devices.remember(udid, seen=int(time.time()))
+                    return svc["ip"], svc["port"]
+                tried.append((svc["ip"], svc["port"]))
+        if not ip or not reachable:
+            raise NoRoute(REMOTE_NOT_FOUND % name)
+        log("device: %s answers at %s, but not on its pairing port; searching the other dynamic ports" % (udid, ip))
+        started = time.monotonic()
+        ports = [p for p in range(PAIRING_PORT + 1, 65536) if p != 62078 and (ip, p) not in tried]
+        self.pct = 0
+        found = _sweep(ports, self._progress, host=ip)
+        log("device: searched %d ports at %s in %.0f s" % (len(ports), ip, time.monotonic() - started))
+        if found is None:
+            raise OpenError(NOT_FOUND)
+        _save_port(found)
+        devices.remember(udid, seen=int(time.time()))
+        return ip, found
+
     def _progress(self, pct):
         self.pct = pct
 
@@ -383,10 +574,12 @@ def endpoint(progress=lambda pct: None, wait=True):
     if e:
         return e
     global _search
+    other = remote()
     with _search_lock:
         s = _search
-        if s is None or s.done.is_set():
-            s = _search = _Search()
+        same = s is not None and (s.other or {}).get("udid") == (other or {}).get("udid")
+        if s is None or s.done.is_set() or not same:
+            s = _search = _Search(other)
             threading.Thread(target=s.run, daemon=True, name="device-search").start()
     shown = None
     while not s.done.wait(0.25):
@@ -408,8 +601,8 @@ def searching():
     return s.pct if s is not None and not s.done.is_set() else None
 
 
-def _sweep(ports, progress, window=64, rate=250, wait=2.0):
-    """The first of `ports` (on 10.7.0.1) that answers as the RemotePairing
+def _sweep(ports, progress, window=64, rate=250, wait=2.0, host=None):
+    """The first of `ports` (on `host`: 10.7.0.1, or another iPhone's address) that answers as the RemotePairing
     service, or None. Connections are opened without waiting for each,
     `window` at a time and at most `rate` a second (iOS answers at most a few
     hundred connections to closed ports a second); one that accepts is asked
@@ -419,12 +612,13 @@ def _sweep(ports, progress, window=64, rate=250, wait=2.0):
     most of them (a user's log: the search ended with "Join Wi-Fi and connect
     LocalDevVPN" though both were on)."""
     total, answered = len(ports), [False]
+    host = host or LOOPBACK
 
     def accepted(batch, window, rate, offset):
         silent = []
         for port in _connects(batch, window, rate, wait, silent, answered,
-                              lambda n: progress(min(99, (offset + n) * 100 // max(total, 1)))):
-            if knock(LOOPBACK, port, 3) == ANSWERED:
+                              lambda n: progress(min(99, (offset + n) * 100 // max(total, 1))), host):
+            if knock(host, port, 3) == ANSWERED:
                 return port, silent
         return None, silent
 
@@ -437,9 +631,10 @@ def _sweep(ports, progress, window=64, rate=250, wait=2.0):
     return found
 
 
-def _connects(ports, window, rate, wait, silent, answered, done):
+def _connects(ports, window, rate, wait, silent, answered, done, host=None):
     """Yields the ports that accept a connection; `silent` gets those that
     did not answer, `answered[0]` turns True when any did."""
+    host = host or LOOPBACK
     sel = selectors.DefaultSelector()
     pending = {}
     left = iter(ports)
@@ -456,7 +651,7 @@ def _connects(ports, window, rate, wait, silent, answered, done):
                 started += 1
                 s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                 s.setblocking(False)
-                err = s.connect_ex((LOOPBACK, port))
+                err = s.connect_ex((host, port))
                 if err not in (0, errno.EINPROGRESS, errno.EAGAIN, errno.EWOULDBLOCK):
                     s.close()
                     finished += 1

@@ -121,6 +121,12 @@ a { color: var(--accent); text-decoration: none; }
          display: grid; place-items: center; padding: 0; }
 .round .icon { width: 21px; height: 21px; transition: transform .5s var(--ease); }
 .round:active .icon { transform: rotate(60deg); }
+.topbar .end { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.target { display: inline-flex; align-items: center; gap: 5px; max-width: 190px; height: 32px; padding: 0 11px;
+          border-radius: 16px; border: 1px solid var(--hairline); background: var(--control); color: var(--accent);
+          font-size: 14px; font-weight: 600; }
+.target .icon { width: 17px; height: 17px; flex: none; }
+.target span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .back { display: inline-flex; align-items: center; gap: 2px; background: none; border: 0; color: var(--accent);
         font-size: 17px; padding: 6px 8px 6px 0; }
 .back .icon { width: 22px; height: 22px; stroke-width: 2.2; transition: transform .25s var(--ease); }
@@ -748,6 +754,7 @@ const ART = {iloaderx: 'AppLogo', sidestore: 'SideStoreLogo', livecontainer: 'Li
              madeira: 'MadeiraLogo', altstore: 'AltStoreLogo', custom: 'DownloadsLogo'};
 const TOOLS = [
   {id: 'pairing', title: 'Pairing', art: 'PairingLogo'},
+  {id: 'devices', title: 'Devices', art: 'DevicesLogo'},
   {id: 'jit', title: 'JIT', art: 'JITLogo'},
   {id: 'certs', title: 'Certificates', art: 'CertsLogo'},
   {id: 'entitlements', title: 'Entitlements', art: 'EntitlementsLogo'},
@@ -983,38 +990,39 @@ function render() {
   const jobs = [];
   const fill = (name, sig, build) => jobs.push([slots[name], sig, build]);
   if (r === 'install') {
-    fill('top', 'top', topBar);
-    fill('header', J([S.device, S.run.running]), installHeader);
+    fill('top', targetSig(), topBar);
+    fill('header', J([S.device, S.run.running, (S.devices || {}).target]), installHeader);
     fill('app', J([S.choice, S.builds, S.custom, S.run.running, taskFor('install'), taskFor('lc'), ui.picker, ui.upload, busy()]), appCard);
-    fill('req', J([S.device.vpn, S.run.running]), requirement);
+    fill('req', J([S.device.vpn, S.device.via, S.run.running, (S.devices || {}).target]), requirement);
     fill('surface', J([S.run, S.choice, S.custom, busy(), !!ui.upload, S.builds, ui.runPopup]), surface);
     fill('options', J([ui.options, ui.appIdMode, S.options, S.choice, S.custom, S.app_ids, S.account.team, S.run.running, busy()]), installOptions);
     fill('advanced', J([ui.advanced, S.choice, S.versions, S.builds, S.run.running]), advanced);
     fill('footer', 'footer', () => h('p', {class: 'footer'}, 'by iamgasgass'));
   } else if (r === 'myapps') {
-    fill('top', 'top', topBar);
+    fill('top', targetSig(), topBar);
     fill('header', J(myApps()), myAppsHeader);
     fill('body', J([S.task, S.run.running, S.device.paired, S.apps, S.installed, S.catalog.length, S.updates, S.tracks, S.self_update, ui.appOpen, ui.myTab, S.app_ids, S.app_ids_info, S.account.email, busy()]), myAppsBody);
   } else if (r === 'tools') {
-    fill('top', 'top', topBar);
+    fill('top', targetSig(), topBar);
     fill('title', 'title', () => h('h1', {class: 'page-title'}, 'Tools'));
     fill('grid', J([S.updates.length]), toolGrid);
   } else if (r === 'about') {
-    fill('top', 'top', topBar);
+    fill('top', targetSig(), topBar);
     fill('header', 'header', () => brand('SibootLogo', 'siboot X', null, 'iLoader X, from a terminal'));
     fill('body', J([S.version, taskFor('about'), busy()]), aboutBody);
     fill('footer', 'footer', () => h('p', {class: 'footer'}, 'by iamgasgass'));
   } else if (r.startsWith('tools/sources/')) {
     const key = r.slice('tools/sources/'.length);
-    fill('top', 'back', () => topBar('Sources', 'tools/sources'));
+    fill('top', 'back' + targetSig(), () => topBar('Sources', 'tools/sources'));
     fill('header', J([key, S.catalog.some(a => a.key === key)]), () => sourceAppHeader(key));
     fill('body', J([key, S.catalog, S.installed, S.task, busy()]), () => sourceAppBody(key));
   } else {
     const tool = TOOLS.find(t => r === 'tools/' + t.id);
-    fill('top', 'back', () => topBar('Tools', 'tools'));
+    fill('top', 'back' + targetSig(), () => topBar('Tools', 'tools'));
     fill('header', tool.id, () => brand(tool.art, tool.title));
     fill('body', J([S.task, S.run.running, S.device, S.account, S[dataOf(tool.id)], S.installed, S.sources,
-                    S.suggested, S.catalog, S.updates, S.refreshing, ui.appId, [...ui.caps]]), TOOL_BODIES[tool.id]);
+                    S.suggested, S.catalog, S.updates, S.refreshing, ui.appId, [...ui.caps], S.discovered, ui.devTab,
+                    (S.devices || {}).target]), TOOL_BODIES[tool.id]);
   }
   const dirty = jobs.filter(([el, sig]) => el._sig !== sig);
   if (dirty.length) {
@@ -1026,7 +1034,7 @@ function render() {
 }
 
 const dataOf = id => ({apps: 'apps', certs: 'certs', pairing: 'targets', jit: 'jit_apps', entitlements: 'app_ids',
-                       sources: 'catalog'})[id];
+                       sources: 'catalog', devices: 'devices'})[id];
 
 /** A tool's list is read when its page opens, once, when that needs no question. */
 function autoload(r) {
@@ -1046,8 +1054,25 @@ function autoload(r) {
 function topBar(backLabel, backRoute) {
   return h('div', {class: 'topbar'},
     backLabel ? h('button', {class: 'back', type: 'button', onclick: () => go(backRoute)}, icon('back'), backLabel) : h('span'),
-    h('button', {class: 'round', type: 'button', 'aria-label': 'Settings', onclick: openSettings}, icon('gear')));
+    h('div', {class: 'end'}, targetChip(),
+      h('button', {class: 'round', type: 'button', 'aria-label': 'Settings', onclick: openSettings}, icon('gear'))));
 }
+
+/** The iPhone siboot X works on (Tools › Devices), once there's another to pick: this one or the one selected. */
+function selectedOther() {
+  const v = S.devices;
+  return v && v.target ? v.others.find(o => o.udid === v.target) || null : null;
+}
+function targetChip() {
+  const v = S.devices;
+  if (!v || !v.others.length || ui.route === 'tools/devices') return null;
+  const o = selectedOther();
+  return h('button', {class: 'target', type: 'button', 'aria-label': 'Working on ' + (o ? o.name || 'another iPhone' : 'this iPhone'),
+                      onclick: () => { ui.devTab = o ? 'others' : 'this'; go('tools/devices'); }},
+    icon(o ? 'wifi' : 'phone'), h('span', null, o ? o.name || 'Other iPhone' : 'This iPhone'));
+}
+const targetSig = () => 'top' + JSON.stringify(S.devices ? [ui.route === 'tools/devices', S.devices.target,
+  S.devices.others.map(o => [o.udid, o.name])] : null);
 
 // ---------------------------------------------------------------- tab bar
 
@@ -1144,6 +1169,15 @@ function switchTab(t) {
 function installHeader() {
   const d = S.device;
   let dot;
+  const other = selectedOther();
+  if (other) {
+    const name = d.name || other.name || 'The other iPhone';
+    if (!d.paired) dot = dotLine(name + ' · pair it again', 'warning');
+    else if (d.vpn === true) dot = dotLine(name + (d.ios ? ' · iOS ' + d.ios : '') + ' · over Wi-Fi', 'positive');
+    else if (d.vpn === false) dot = dotLine(name + ' · not on this Wi-Fi', 'negative');
+    else dot = dotLine(name + ' · over Wi-Fi', 'muted');
+    return brand('SibootLogo', 'siboot X', dot);
+  }
   if (d.vpn === true && d.mobile) dot = dotLine('On mobile data', 'warning');
   else if (d.vpn === true) dot = dotLine(d.paired && d.name ? d.name + (d.ios ? ' · iOS ' + d.ios : '') : S.loopback ? 'Loopback on' : 'Tunnel connected', 'positive');
   else if (d.vpn === false) dot = dotLine(S.loopback ? 'Loopback off' : 'Tunnel off', 'negative');
@@ -1233,6 +1267,12 @@ function upload(file) {
 
 function requirement() {
   if (S.run.running || S.device.vpn !== false) return null;
+  const other = selectedOther();
+  if (other) return card(h('div', {class: 'req'}, icon('wifi', 'negative'), h('div', {class: 'text'},
+    h('div', {class: 'strong'}, 'Keep both iPhones on the same Wi-Fi'),
+    meta('siboot X reaches ' + (other.name || 'the other iPhone') + ' over Wi-Fi. Unlock it, then check again.'),
+    h('div', {class: 'btns'}, secondary('Check again', () => act('check', null, true), {small: true, icon: 'refresh'}),
+      secondary('Devices', () => { ui.devTab = 'others'; go('tools/devices'); }, {small: true, icon: 'phone'})))));
   const again = h('button', {class: 'linkish', type: 'button', onclick: () => act('check', null, true)}, icon('refresh'), 'Check again');
   if (!S.loopback) {
     return card(h('div', {class: 'req'}, icon('warn', 'negative'), h('div', {class: 'text'},
@@ -1637,7 +1677,7 @@ function taskBox(tool) {
   if (!t || (!t.running && !t.error && !t.result)) return null;
   const dismiss = () => { S.task = null; render(); act('dismiss'); };
   if (t.running) {
-    const stoppable = ['pairing', 'jit', 'install', 'about', 'lc'].includes(tool);
+    const stoppable = ['pairing', 'jit', 'install', 'about', 'lc', 'devices'].includes(tool);
     return h('div', {class: 'task', 'data-k': 'task'}, h('div', {class: 'line'}, spinner(), h('div', {class: 'grow text'},
       h('div', {class: 'strong'}, t.title), t.status && h('div', {class: 'meta'}, t.status)),
       stoppable && secondary('Cancel', () => act('cancel_task'), {small: true})), t.progress != null && bar(t.progress));
@@ -1850,6 +1890,102 @@ function pairingBody() {
   ];
 }
 
+/** How an iPhone's address was learnt (siboot X keeps the last). */
+const HOW_IP = {pairing: 'from pairing', network: 'found on this Wi-Fi', typed: 'typed'};
+function agoText(unix) {
+  if (!unix) return '';
+  const s = Math.max(0, Date.now() / 1000 - unix);
+  if (s < 90) return 'just now';
+  if (s < 5400) return Math.round(s / 60) + ' min ago';
+  if (s < 129600) return Math.round(s / 3600) + ' h ago';
+  return fmtDate(unix);
+}
+/** The apps siboot X installed on an iPhone, with the days they have left. */
+function deviceApps(apps) {
+  if (!apps.length) return meta('No apps installed by siboot X yet.');
+  return h('div', {class: 'rows'}, apps.map(a => {
+    const e = a.expires ? expiry(a.expires) : {text: 'Expiry unknown', tone: 'muted'};
+    const days = a.days == null ? '' : a.days === 0 ? (e.tone === 'negative' ? 'expired' : 'under a day')
+      : a.days + (a.days === 1 ? ' day' : ' days');
+    return h('div', {class: 'row', 'data-k': a.bundle_id},
+      h('div', {class: 'grow text'}, h('div', {class: 'strong ellipsis'}, a.name || a.bundle_id),
+        h('div', {class: 'meta ellipsis'}, a.bundle_id)),
+      h('span', {class: 'meta ' + e.tone}, days || e.text));
+  }));
+}
+function typeAddress(o) {
+  localPopup({art: 'DevicesLogo', title: o ? 'Address of ' + (o.name || 'the iPhone') : 'Pair at an address',
+    message: (o ? 'Its Wi-Fi address' : 'The other iPhone’s Wi-Fi address') + ': on it, Settings › Wi-Fi › ⓘ › IP Address.',
+    input: {type: 'text', placeholder: '192.168.1.42', value: o ? o.ip || '' : '', inputmode: 'decimal'},
+    ok: o ? 'Keep' : 'Start pairing',
+    onok: v => {
+      const ip = (v || '').trim();
+      if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) return toast('Type an address like 192.168.1.42.', true);
+      return o ? act('device_ip', {udid: o.udid, ip}) : act('pair_other', {ip});
+    }});
+}
+function devicesBody() {
+  const v = S.devices, target = v.target;
+  const tab = ui.devTab || (target ? 'others' : 'this');
+  const seg = segmented([['this', 'This iPhone'], ['others', 'Other devices' + (v.others.length ? ' (' + v.others.length + ')' : '')]],
+                        tab, t => { ui.devTab = t; render(); });
+  const inUse = on => on && h('span', {class: 'badge'}, 'In use');
+  const exportIt = async () => { const j = await act('export_pairing'); if (j.ok && j.file) offerFile(j.file); };
+  if (tab === 'this') {
+    const t = v.this;
+    return [
+      seg, taskBox('devices'),
+      card(sectionTitle('phone', t.name || 'This iPhone', inUse(!target)),
+        t.paired ? h('div', {class: 'rows'}, kv('Model', t.model), kv('UDID', t.udid), kv('Reached', 'Through Loopback'))
+                 : meta('Not paired yet: siboot X pairs it the first time you install.'),
+        h('div', {class: 'btns'},
+          target ? primary('Use this iPhone', () => act('select_device', {udid: ''}), {icon: 'phone', disabled: busy()})
+                 : t.paired && secondary('Export pairing file', exportIt, {icon: 'share'}))),
+      card(sectionTitle('apps', 'Installed by siboot X'), deviceApps(t.apps)),
+    ];
+  }
+  const found = (S.discovered || []).filter(x => !x.this);
+  const row = o => {
+    const on = o.udid === target;
+    const addr = o.ip ? o.ip + (HOW_IP[o.how] ? ' · ' + HOW_IP[o.how] : '') + (o.ip_at ? ' · ' + agoText(o.ip_at) : '') : 'Not known yet';
+    return card(h('div', {'data-k': 'dev:' + o.udid},
+      sectionTitle('wifi', o.name || 'iPhone', inUse(on)),
+      h('div', {class: 'rows'},
+        kv('Model', o.model), kv('iOS', o.ios), kv('UDID', o.udid), kv('Address', addr),
+        kv('Pairing', o.paired ? 'Kept' + (o.paired_at ? ' · ' + fmtDate(o.paired_at) : '') : 'Missing: pair it again'),
+        kv('Last connected', o.seen ? agoText(o.seen) : 'Not yet')),
+      h('p', {class: 'meta strong', style: 'margin: 14px 0 6px'}, 'Installed by siboot X'),
+      deviceApps(o.apps),
+      h('div', {class: 'btns'},
+        !on && o.paired && primary('Use this iPhone', () => act('select_device', {udid: o.udid}), {icon: 'wifi', disabled: busy()}),
+        on && o.paired && secondary('Export pairing file', exportIt, {icon: 'share'}),
+        !o.paired && primary('Pair again', () => act('pair_other', {ip: o.ip || ''}), {icon: 'link', disabled: busy()}),
+        secondary('Address…', () => typeAddress(o), {icon: 'link', disabled: busy()}),
+        secondary('Forget', () => localPopup({title: 'Forget ' + (o.name || 'this iPhone') + '?', ok: 'Forget', danger: true,
+          message: 'Its pairing file and siboot X’s list of its apps go. The apps stay on it.',
+          onok: () => act('forget_device', {udid: o.udid})}), {danger: true, disabled: busy()}))));
+  };
+  return [
+    seg, taskBox('devices'),
+    card(sectionTitle('wifi', 'Other iPhones'),
+      meta('siboot X installs on another iPhone on this Wi-Fi too, once paired. It finds it again by itself when its address ' +
+           'changes; a typed address works where the network hides it.'),
+      h('div', {class: 'btns'},
+        primary('Pair another iPhone', () => act('pair_other', {ip: ''}), {icon: 'plus', disabled: busy()}),
+        secondary('Pair at an address', () => typeAddress(null), {icon: 'link', disabled: busy()}),
+        secondary('Look on this Wi-Fi', () => act('find_devices'), {icon: 'refresh', disabled: busy()}))),
+    S.discovered && card(sectionTitle('list', 'On this Wi-Fi'),
+      found.length ? h('div', {class: 'rows'}, found.map(x => h('div', {class: 'row', 'data-k': 'f:' + x.identifier + x.ip},
+        h('div', {class: 'grow text'}, h('div', {class: 'strong ellipsis'}, x.name || 'An iPhone not paired with siboot X'),
+          h('div', {class: 'meta ellipsis'}, x.ip + (x.port ? ':' + x.port : ''))),
+        x.udid ? (x.udid === target ? h('span', {class: 'badge'}, 'In use')
+                  : secondary('Use', () => act('select_device', {udid: x.udid}), {small: true, disabled: busy()}))
+               : secondary('Pair', () => act('pair_other', {ip: x.ip}), {small: true, disabled: busy()}))))
+      : meta('No other iPhone answered. A locked iPhone may not: unlock it and look again.')),
+    v.others.length ? v.others.map(row) : card(meta('No other iPhone paired yet.')),
+  ];
+}
+
 const JIT_NAMES = {universal: 'Universal', legacy: 'Legacy', geode: 'Geode', macios: 'maciOS'};
 /** The app's JIT script on an iPhone with TXM, as iLoader X offers it: Universal, Legacy, Geode and maciOS answer the
  *  app's JIT requests while it runs (an emulator, LiveContainer's apps). Auto: StikDebug's lists, else what siboot X
@@ -2000,7 +2136,7 @@ function sourceAppBody(key) {
   ];
 }
 
-const TOOL_BODIES = {apps: appsBody, certs: certsBody, pairing: pairingBody, jit: jitBody,
+const TOOL_BODIES = {apps: appsBody, certs: certsBody, pairing: pairingBody, devices: devicesBody, jit: jitBody,
                      entitlements: entitlementsBody, sources: sourcesBody};
 
 // -------------------------------------------------------------------- About
@@ -2137,6 +2273,7 @@ function settingsBody() {
     card(sectionTitle('phone', 'iPhone'),
       h('div', {class: 'rows'},
         kv('Paired', d.paired ? d.name || 'Yes' : 'No'),
+        selectedOther() ? kv('Reached', d.vpn == null ? 'Over Wi-Fi · not checked' : d.vpn ? 'Over Wi-Fi' : 'Not on this Wi-Fi') :
         S.loopback ? kv('Loopback', d.vpn == null ? 'Not checked' : d.vpn ? 'On' : 'Off')
                    : kv('LocalDevVPN', d.vpn == null ? 'Not checked' : d.vpn ? 'Connected' : 'Off'),
         S.mobile && (d.mobile || S.mobile.on) && kv('Mobile Data Mode', S.mobile.on ? 'On (beta)' : 'Offered when you start something'),

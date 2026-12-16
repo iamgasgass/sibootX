@@ -1,0 +1,183 @@
+"""The iPhones siboot X works on (siboot 2.10.0): this iPhone, through the
+loopback as always, and other iPhones on the same Wi-Fi, each reached at its
+own address the way a Mac reaches a paired iPhone over Wi-Fi.
+
+One of them is selected at a time (`current`, kept in `device-target`): the
+tunnel, the Install tab, My Apps and Tools all work on it. What belongs to an
+iPhone is kept apart for each one (`path`): its pairing file, the port its
+pairing service answered on, the apps siboot X installed on it and its
+LiveContainer's apps. This iPhone's stay where they always were, so nothing
+moves for whoever never pairs another one; another iPhone's are in
+devices/<UDID>/. What isn't an iPhone's (the Apple ID, the team, the
+certificate, the downloads, the sources) is shared.
+
+The list (devices.json) has, for each other iPhone, what pairing and the
+tunnel told: its name, model, iOS, UDID, its RemotePairing identifier (what
+its `_remotepairing._tcp` service publishes, how it's recognized on the
+network: session.browse) and the last address it answered at, with when and
+how that address was learned (pairing, the network, or typed)."""
+
+import json
+import os
+import re
+import time
+
+from . import state
+
+TARGET = "device-target"
+REGISTRY = "devices.json"
+DIR = "devices"
+# An iPhone's own files: each other iPhone has its own in devices/<UDID>/.
+PER_DEVICE = ("pairing.plist", "device-port", "installed.json", "lc-apps.json")
+HOW = ("pairing", "network", "typed")
+
+_UDID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,63}$")
+_FIELDS = ("name", "model", "ios", "identifier", "ip", "ip_at", "how", "seen", "paired_at")
+
+
+def valid_udid(udid):
+    return isinstance(udid, str) and bool(_UDID.match(udid))
+
+
+def valid_ipv4(ip):
+    """A LAN IPv4 address another iPhone can have: four decimal numbers,
+    none past 255, without leading zeros; not 0.x, the loopback (127.x),
+    multicast or the reserved range (224 and up)."""
+    if not isinstance(ip, str):
+        return False
+    parts = ip.split(".")
+    if len(parts) != 4:
+        return False
+    nums = []
+    for p in parts:
+        if not p or len(p) > 3 or not all("0" <= c <= "9" for c in p) or (len(p) > 1 and p[0] == "0"):
+            return False
+        nums.append(int(p))
+    return all(n <= 255 for n in nums) and nums[0] not in (0, 127) and nums[0] < 224
+
+
+def folder(udid):
+    return os.path.join(state.home(), DIR, udid)
+
+
+def _read_registry():
+    try:
+        with open(state.path(REGISTRY), "rb") as f:
+            raw = json.load(f)
+    except (OSError, ValueError):
+        return []
+    out = []
+    for d in raw if isinstance(raw, list) else []:
+        if not isinstance(d, dict) or not valid_udid(d.get("udid")) or any(x["udid"] == d["udid"] for x in out):
+            continue
+        e = {"udid": d["udid"]}
+        for k in _FIELDS:
+            v = d.get(k)
+            if k in ("ip_at", "seen", "paired_at"):
+                e[k] = v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else 0
+            else:
+                e[k] = v if isinstance(v, str) else ""
+        if e["ip"] and not valid_ipv4(e["ip"]):
+            e["ip"] = ""
+        if e["how"] not in HOW:
+            e["how"] = ""
+        out.append(e)
+    return out
+
+
+def _write_registry(entries):
+    state.write_private(state.path(REGISTRY), json.dumps(entries, indent=2))
+
+
+def listed():
+    """The other iPhones, in the order they were paired."""
+    return _read_registry()
+
+
+def find(udid):
+    return next((d for d in _read_registry() if d["udid"] == udid), None)
+
+
+def has_pairing(udid):
+    return valid_udid(udid) and os.path.isfile(os.path.join(folder(udid), "pairing.plist"))
+
+
+def current():
+    """The selected iPhone's UDID, or "" for this one. One no longer in the
+    list (forgotten) leaves this iPhone selected. One whose pairing file is
+    gone (the iPhone refused it, an install dropped it) stays selected, so
+    what comes next pairs it again rather than working on this iPhone."""
+    udid = state.read_text(TARGET).strip()
+    if not udid or not valid_udid(udid) or find(udid) is None:
+        return ""
+    return udid
+
+
+def select(udid):
+    """Selects another iPhone by its UDID, or this one with ""."""
+    if not udid:
+        try:
+            os.remove(state.path(TARGET))
+        except OSError:
+            pass
+        return ""
+    if not valid_udid(udid) or find(udid) is None or not has_pairing(udid):
+        raise ValueError("siboot X has no pairing for that iPhone.")
+    state.write_private(state.path(TARGET), udid)
+    return udid
+
+
+def path(name, udid=None):
+    """Where the selected iPhone's (or `udid`'s; "" is this one) file `name`
+    is: this iPhone's stay in siboot X's folder."""
+    if udid is None:
+        udid = current()
+    return os.path.join(folder(udid), name) if udid else state.path(name)
+
+
+def remember(udid, **fields):
+    """Notes what's known of another iPhone (pairing, the tunnel, the
+    network); it's added to the list the first time."""
+    if not valid_udid(udid):
+        raise ValueError("not a UDID: %r" % (udid,))
+    entries = _read_registry()
+    e = next((d for d in entries if d["udid"] == udid), None)
+    if e is None:
+        e = dict({k: "" for k in _FIELDS}, udid=udid, ip_at=0, seen=0, paired_at=0)
+        entries.append(e)
+    for k, v in fields.items():
+        if k not in _FIELDS:
+            raise KeyError(k)
+        if k == "ip" and v and not valid_ipv4(v):
+            raise ValueError("not a LAN IPv4 address: %r" % (v,))
+        e[k] = v
+    _write_registry(entries)
+    return dict(e)
+
+
+def note_ip(udid, ip, how):
+    """Another iPhone's address, as `how` learned it; its saved port goes
+    with an address that changed (iOS may give its pairing service another)."""
+    e = find(udid)
+    if e is None:
+        return
+    if e["ip"] != ip:
+        try:
+            os.remove(path("device-port", udid))
+        except OSError:
+            pass
+    remember(udid, ip=ip, ip_at=int(time.time()), how=how)
+
+
+def forget(udid):
+    """Another iPhone gone from the list, with its files; this iPhone is
+    selected again when it was the selected one."""
+    entries = _read_registry()
+    if not any(d["udid"] == udid for d in entries):
+        return False
+    if state.read_text(TARGET).strip() == udid:
+        select("")
+    _write_registry([d for d in entries if d["udid"] != udid])
+    if valid_udid(udid):
+        state.remove_tree(folder(udid))
+    return True

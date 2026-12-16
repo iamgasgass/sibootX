@@ -141,7 +141,7 @@ async function giveContainer(afc, folder, bundleId) {
 /** LiveContainer's apps as last read: {lc, apps, at}, or null. */
 function saved() {
   let d;
-  try { d = JSON.parse(fs.readFileSync(state.path(SAVED), 'utf8')); } catch (e) { return null; }
+  try { d = JSON.parse(fs.readFileSync(require('./devices').path(SAVED), 'utf8')); } catch (e) { return null; }
   if (!isDict(d) || !Array.isArray(d.apps)) return null;
   d.apps = d.apps.filter(a => isDict(a) && typeof a.bundle_id === 'string' && typeof a.folder === 'string'
     && typeof a.name === 'string');
@@ -150,7 +150,7 @@ function saved() {
 
 function save(lc, apps) {
   const d = { lc, apps, at: Math.floor(Date.now() / 1000) };
-  state.writePrivate(state.path(SAVED), JSON.stringify(d));
+  state.writePrivate(require('./devices').path(SAVED), JSON.stringify(d));
   return d;
 }
 

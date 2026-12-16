@@ -82,8 +82,8 @@ def _read_name(p, i):
 
 def parse(p):
     """(flags, questions [(name, type, class)], records [(section, owner, type,
-    class, ttl, rdata, target)]); target: the name a PTR points to, else
-    None."""
+    class, ttl, rdata, target)]); target: the name a PTR points to, or the
+    host an SRV names, else None."""
     _, flags, qd, an, ns, ar = struct.unpack(">HHHHHH", p[:12])
     i = 12
     questions = []
@@ -98,7 +98,8 @@ def parse(p):
             n, i = _read_name(p, i)
             t, c, ttl, ln = struct.unpack(">HHIH", p[i:i + 10])
             i += 10
-            records.append((section, n, t, c, ttl, p[i:i + ln], _read_name(p, i)[0] if t == PTR else None))
+            target = _read_name(p, i)[0] if t == PTR else _read_name(p, i + 6)[0] if t == SRV and ln >= 7 else None
+            records.append((section, n, t, c, ttl, p[i:i + ln], target))
             i += ln
     return flags, questions, records
 

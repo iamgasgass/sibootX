@@ -20,10 +20,13 @@ const WAYS = {
   'bc-subnet-connect': ['the same through a connected socket', { family: 4, dest: 'subnet', broadcast: true, connect: true }],
   uni6: ["unicast to en0's IPv6 link-local address", { family: 6, dest: 'v6-link' }],
   'uni6-global': ["unicast to each of en0's other IPv6 addresses", { family: 6, dest: 'v6-global' }],
+  'uni-target': ["unicast to another iPhone's Wi-Fi IPv4 address (pairing it: Tools › Devices)", { family: 4, dest: 'target' }],
 };
 
-// One name, three independent paths: one that a network refuses does not matter.
+// One name, three independent paths: one that a network refuses does not matter. Another iPhone on the Wi-Fi gets
+// the subnet's broadcast too, and, when its address is typed (a network that drops broadcasts), a unicast of its own.
 const DEFAULT = ['uni-wifi', 'bc-subnet', 'uni6'];
+const TARGET = 'uni-target';
 
 function errText(e) {
   if (!e) return '';
@@ -32,8 +35,9 @@ function errText(e) {
 
 /** This device's Wi-Fi as `netinfo.discover()` found it. */
 class Net {
-  constructor(info) {
+  constructor(info, target = null) {
     const wifi = (info && info.wifi) || {};
+    this.target = target || null;
     this.ip = wifi.addr || null;
     this.broadcast = wifi.broadcast || null;
     this.iface = wifi.iface || 'en0';
@@ -55,6 +59,7 @@ class Way {
     const d = this.spec.dest, n = this.net;
     if (d === 'wifi') return n.ip ? [[n.ip, mdns.PORT]] : [];
     if (d === 'subnet') return n.broadcast ? [[n.broadcast, mdns.PORT]] : [];
+    if (d === 'target') return n.target ? [[n.target, mdns.PORT]] : [];
     if (d === 'v6-link') return n.v6 ? [[n.v6 + '%' + n.iface, mdns.PORT]] : [];
     return n.v6Global.map(a => [a, mdns.PORT]);
   }
@@ -116,4 +121,4 @@ class Way {
   }
 }
 
-module.exports = { WAYS, DEFAULT, Net, Way, errText };
+module.exports = { WAYS, DEFAULT, TARGET, Net, Way, errText };

@@ -22,7 +22,7 @@ import random
 import time
 import uuid
 
-from . import state
+from . import devices, state
 from .log import line as log
 
 APPS = "/Documents/Applications"
@@ -156,7 +156,7 @@ def _write(afc, path, d):
 def saved():
     """LiveContainer's apps as last read: {"lc", "apps", "at"}, or None."""
     try:
-        with open(state.path(SAVED), "rb") as f:
+        with open(devices.path(SAVED), "rb") as f:
             d = json.load(f)
     except (OSError, ValueError):
         return None
@@ -169,7 +169,7 @@ def saved():
 
 def save(lc, apps):
     d = {"lc": lc, "apps": apps, "at": int(time.time())}
-    state.write_private(state.path(SAVED), json.dumps(d))
+    state.write_private(devices.path(SAVED), json.dumps(d))
     return d
 
 

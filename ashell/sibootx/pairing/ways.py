@@ -44,11 +44,16 @@ WAYS = {
                           dict(family=4, dest="subnet", broadcast=True, bound_if=True)),
     "uni6": ("unicast to en0's IPv6 link-local address", dict(family=6, dest="v6-link")),
     "uni6-global": ("unicast to each of en0's other IPv6 addresses", dict(family=6, dest="v6-global")),
+    "uni-target": ("unicast to another iPhone's Wi-Fi IPv4 address (pairing it: Tools › Devices)",
+                   dict(family=4, dest="target")),
 }
 
 # What siboot X announces through: one name, three independent paths, so
-# one that a network refuses does not matter.
+# one that a network refuses does not matter. Another iPhone on the Wi-Fi
+# gets the subnet's broadcast too, and, when its address is typed (a network
+# that drops broadcasts), a unicast of its own (`uni-target`).
 DEFAULT = ("uni-wifi", "bc-subnet", "uni6")
+TARGET = "uni-target"
 
 
 def err_text(e):
@@ -60,8 +65,9 @@ def err_text(e):
 class Net:
     """This device's Wi-Fi as `netinfo.discover()` found it."""
 
-    def __init__(self, info):
+    def __init__(self, info, target=None):
         wifi = info.get("wifi") or {}
+        self.target = target
         self.ip = wifi.get("addr")
         self.broadcast = wifi.get("broadcast")
         self.iface = wifi.get("iface") or "en0"
@@ -88,6 +94,8 @@ class Way:
             return [(n.ip, mdns.PORT)] if n.ip else []
         if d == "subnet":
             return [(n.broadcast, mdns.PORT)] if n.broadcast else []
+        if d == "target":
+            return [(n.target, mdns.PORT)] if n.target else []
         if d == "v6-link":
             return [(n.v6, mdns.PORT, 0, n.ifindex)] if n.v6 and n.ifindex else []
         return [(a, mdns.PORT, 0, 0) for a in n.v6_global]

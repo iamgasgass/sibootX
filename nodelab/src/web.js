@@ -46,7 +46,7 @@ const CSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-i
   "frame-ancestors 'none'";
 // iLoader X's art.
 const ART = ['SibootLogo', 'AppLogo', 'SideStoreLogo', 'LiveContainerLogo', 'MadeiraLogo', 'AltStoreLogo', 'AppsLogo',
-  'CertsLogo', 'EntitlementsLogo', 'JITLogo', 'PairingLogo', 'SourcesLogo', 'DownloadsLogo'];
+  'CertsLogo', 'EntitlementsLogo', 'JITLogo', 'PairingLogo', 'SourcesLogo', 'DownloadsLogo', 'DevicesLogo'];
 const HEAD_WAIT = 15;       // a request's head must come this soon (browsers open connections ahead of need)
 const BODY_WAIT = 60;       // an upload that sends nothing for this long has stopped
 // Links siboot X may hand to iOS (`open_url`): the apps it installs and hands over to, Shortcuts and web pages
@@ -217,6 +217,14 @@ async function action(app, r, web) {
       case 'refresh': {
         const only = typeof r.bundle_id === 'string' ? r.bundle_id : null;
         return task('apps', 'Refreshing', x => x.refresh(only));
+      }
+      case 'select_device': await app.selectDevice(str(r, 'udid')); return ok;
+      case 'forget_device': await app.forgetDevice(str(r, 'udid')); return ok;
+      case 'pair_other': { const ip = str(r, 'ip'); return task('devices', 'Pairing another iPhone', x => x.pairOther(ip)); }
+      case 'find_devices': return task('devices', 'Looking on this Wi-Fi', x => x.findDevices());
+      case 'device_ip': {
+        const udid = str(r, 'udid'), ip = str(r, 'ip');
+        return task('devices', 'Checking the address', x => x.setDeviceIp(udid, ip));
       }
       case 'profiles': return task('apps', 'Reading the profiles', x => x.loadProfiles());
       case 'remove_profiles': {

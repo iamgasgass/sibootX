@@ -452,11 +452,12 @@ class Installed {
   }
 }
 
-const registry = () => state.path('installed.json');
+/** The selected iPhone's list (devices.path), or `udid`'s. */
+const registry = (udid = null) => require('./devices').path('installed.json', udid);
 
-function installed() {
+function installed(udid = null) {
   let raw;
-  try { raw = JSON.parse(fs.readFileSync(registry(), 'utf8')); } catch (e) { return []; }
+  try { raw = JSON.parse(fs.readFileSync(registry(udid), 'utf8')); } catch (e) { return []; }
   return Array.isArray(raw) ? raw.filter(d => d && typeof d === 'object' && !Array.isArray(d)).map(d => new Installed(d)) : [];
 }
 

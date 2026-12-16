@@ -59,8 +59,11 @@ async function listen(prefer = null, onConnection = () => {}) {
  * onSuspend(seconds). */
 class Announcer {
   constructor(dataDir, { name = 'siboot X', wayIds = ways.DEFAULT, ttl = 120, interval = 3.0, onState = null,
-    onLog = null, netInfo = null, onSuspend = null } = {}) {
+    onLog = null, netInfo = null, onSuspend = null, target = null } = {}) {
     this.dir = dataDir; this.name = name; this.wayIds = [...wayIds]; this.ttl = ttl; this.interval = interval;
+    this.target = target || null;     // another iPhone's address, announced to as well (ways.TARGET)
+    if (this.target && !this.wayIds.includes(ways.TARGET)) this.wayIds.push(ways.TARGET);
+    this.peerIp = '';                 // where the device that paired connected from
     this.onState = onState || (() => {}); this.log = onLog || (() => {}); this.onSuspend = onSuspend || (() => {});
     this.info = netInfo;
     this.state = 'starting'; this.code = ''; this.tries = 0; this.peer = null; this.record = null; this.error = '';
@@ -73,7 +76,7 @@ class Announcer {
 
   set(state, text = '') { this.state = state; try { this.onState(state, text); } catch (e) { this.log('state handler: ' + e.message); } }
 
-  async netNow() { return new ways.Net(this.info || await netinfo.discover()); }
+  async netNow() { return new ways.Net(this.info || await netinfo.discover(), this.target); }
 
   // -- start ------------------------------------------------------------------
 
@@ -220,13 +223,14 @@ class Announcer {
 
   connection(socket) {
     if (this.stopped) { socket.destroy(); return; }
-    this.log('the device connected from ' + socket.remoteAddress);
+    const ip = peerAddress(socket.remoteAddress);
+    this.log('the device connected from ' + ip);
     this.set('connected');
     socket.setNoDelay(true);
     const conn = new sock.Conn(socket);
     this.sessions.add(socket);
     const h = new host.PairableHost(conn, this.identity, this.name, this.log);
-    h.accept(() => this.issue()).then(peer => this.paired(peer), e => {
+    h.accept(() => this.issue()).then(peer => this.paired(peer, ip), e => {
       if (e instanceof host.WrongCode) {
         this.log('wrong code typed on the device; the next try gets a new one');
         this.set('wrong');
@@ -240,8 +244,9 @@ class Announcer {
     });
   }
 
-  paired(peer) {
+  paired(peer, ip = '') {
     this.peer = peer;
+    this.peerIp = ip;
     this.record = new identity.PairingRecord(this.identity, peer);
     this.log('paired with ' + peer.name + ' (' + peer.model + ') in ' + (nowSec() - this.started).toFixed(1) + ' s');
     this.set('paired', peer.name);
@@ -307,4 +312,10 @@ class Announcer {
   }
 }
 
-module.exports = { FAST_FOR, SERVICE, newCode, listen, Announcer };
+/** A connecting device's address as plain IPv4 when it is one (the dual-stack listener gives ::ffff:a.b.c.d). */
+function peerAddress(addr) {
+  addr = String(addr || '').split('%')[0];
+  return addr.toLowerCase().startsWith('::ffff:') && addr.includes('.') ? addr.slice(7) : addr;
+}
+
+module.exports = { FAST_FOR, SERVICE, newCode, listen, Announcer, peerAddress };

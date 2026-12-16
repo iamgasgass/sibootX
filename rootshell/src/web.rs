@@ -52,6 +52,7 @@ const ART: &[(&str, &[u8])] = &[
     ("PairingLogo", include_bytes!("../assets/art/PairingLogo.png")),
     ("SourcesLogo", include_bytes!("../assets/art/SourcesLogo.png")),
     ("DownloadsLogo", include_bytes!("../assets/art/DownloadsLogo.png")),
+    ("DevicesLogo", include_bytes!("../assets/art/DevicesLogo.png")),
 ];
 /// A request's head must come this soon (Safari opens connections ahead of
 /// need and may never use them).

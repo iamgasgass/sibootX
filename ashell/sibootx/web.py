@@ -50,7 +50,7 @@ CSP = ("default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline
        "frame-ancestors 'none'")
 # iLoader X's art.
 ART = ("SibootLogo", "AppLogo", "SideStoreLogo", "LiveContainerLogo", "MadeiraLogo", "AltStoreLogo", "AppsLogo",
-       "CertsLogo", "EntitlementsLogo", "JITLogo", "PairingLogo", "SourcesLogo", "DownloadsLogo")
+       "CertsLogo", "EntitlementsLogo", "JITLogo", "PairingLogo", "SourcesLogo", "DownloadsLogo", "DevicesLogo")
 HEAD_WAIT = 15      # a request's head must come this soon (browsers open connections ahead of need)
 BODY_WAIT = 60      # an upload that sends nothing for this long has stopped
 PIECE = 4 << 20
@@ -539,6 +539,20 @@ def action(app, r, web):
         if a == "refresh":
             only = r.get("bundle_id") if isinstance(r.get("bundle_id"), str) else None
             return task("apps", "Refreshing", lambda x: x.refresh(only))
+        if a == "select_device":
+            app.select_device(_s(r, "udid"))
+            return ok
+        if a == "forget_device":
+            app.forget_device(_s(r, "udid"))
+            return ok
+        if a == "pair_other":
+            ip = _s(r, "ip")
+            return task("devices", "Pairing another iPhone", lambda x: x.pair_other(ip))
+        if a == "find_devices":
+            return task("devices", "Looking on this Wi-Fi", lambda x: x.find_devices())
+        if a == "device_ip":
+            udid, ip = _s(r, "udid"), _s(r, "ip")
+            return task("devices", "Checking the address", lambda x: x.set_device_ip(udid, ip))
         if a == "profiles":
             return task("apps", "Reading the profiles", lambda x: x.load_profiles())
         if a == "remove_profiles":

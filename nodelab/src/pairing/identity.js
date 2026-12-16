@@ -53,7 +53,8 @@ class Peer {
 
 /** Our host identity and the device it paired with (pairing.plist). */
 class PairingRecord {
-  constructor(host, peer) { this.host = host; this.peer = peer; }
+  // ip: where the device connected from as it paired (flow.run); not kept in the file.
+  constructor(host, peer) { this.host = host; this.peer = peer; this.ip = ''; }
   static fromBytes(data) {
     let d;
     try { d = plist.loads(data); } catch (e) { return null; }

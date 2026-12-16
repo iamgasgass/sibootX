@@ -18,6 +18,7 @@ const { AsyncLocalStorage } = require('async_hooks');
 const { VERSION } = require('./index');
 const host = require('./host');
 const catalog = require('./catalog');
+const devices = require('./devices');
 const enterprise = require('./enterprise');
 const handoff = require('./handoff');
 const held = require('./held');
@@ -61,6 +62,10 @@ const WAITING_LOOPBACK = 'Waiting for Loopback…';
 
 /** An install's guide for a route check that failed (session.route). */
 function routeGuide(why) {
+  if (sessionMod.remote() !== null) {
+    return { title: 'Reach the other iPhone', action: null, steps: [
+      'Keep both iPhones on the same Wi-Fi.', 'Unlock the other iPhone.', 'Tap Install again.'] };
+  }
   if (why === sessionMod.MOBILE_DATA_WIREGUARD) {
     return { title: 'Join Wi-Fi', action: null, steps: [
       "Join Wi-Fi: WireGuard stops in Airplane Mode, so Mobile Data Mode can't use it.", 'Tap Install again.'] };
@@ -274,10 +279,10 @@ class App {
       run: App.run(catalog.ILOADERX), task: null,
       question: null, next_id: 0, pairing: null, open: null, versions: null, madeira_stable: null,
       apps: null, profiles: null, certs: null, certs_xcode: 0, targets: null, app_ids: null, app_ids_info: null, jit_apps: null, jit_txm: false, lc_apps: null,
+      discovered: null,
       catalog: sources.cachedCatalog(), sources: sources.sources(), refreshing: false,
     };
-    const record = flow.loadRecord();
-    if (record !== null) Object.assign(i.device, { paired: true, udid: record.peer.udid, name: record.peer.name, model: record.peer.model });
+    Object.assign(i.device, App.deviceAtRest());
     const ent = enterprise.load();
     i.enterprise = ent ? ent.json() : null;
     const account = gsa.Account.load();
@@ -285,6 +290,33 @@ class App {
     const team = savedTeam();
     if (team) Object.assign(i.account, { team: team[0], team_name: team[1], free: team[2] });
     return i;
+  }
+
+  /** What's known of the selected iPhone before a tunnel says more: its
+   *  pairing file's, and for another iPhone what Tools › Devices noted. */
+  static deviceAtRest() {
+    const d = { paired: false, name: '', udid: '', model: '', ios: '' };
+    const record = flow.loadRecord();
+    if (record !== null) Object.assign(d, { paired: true, udid: record.peer.udid, name: record.peer.name, model: record.peer.model });
+    const other = sessionMod.remote();
+    if (other !== null) {
+      Object.assign(d, { udid: d.udid || other.udid, name: d.name || other.name, model: d.model || other.model, ios: other.ios });
+    }
+    return d;
+  }
+
+  /** Tools › Devices: this iPhone and the others paired, each with its
+   *  pairing, address and the apps siboot X installed on it (days left). */
+  devicesView() {
+    const now = install.now();
+    const apps = udid => install.installed(udid).map(e => ({ bundle_id: e.bundle_id, name: e.name, expires: e.expires,
+      days: e.expires ? Math.max(0, Math.floor((e.expires - now) / 86400)) : null }))
+      .sort((a, b) => (a.expires || 0) - (b.expires || 0) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    const record = flow.loadRecord('');
+    const thisOne = { udid: record ? record.peer.udid : '', name: record ? record.peer.name : '',
+      model: record ? record.peer.model : '', paired: record !== null, apps: apps('') };
+    const others = devices.listed().map(d => ({ ...d, paired: devices.hasPairing(d.udid), apps: apps(d.udid) }));
+    return { target: devices.current(), this: thisOne, others };
   }
 
   static run(build) {
@@ -313,7 +345,7 @@ class App {
       version: VERSION, app_name: host.appName(), boot: bootId(), device: { ...i.device }, account: { ...i.account },
       choice: { ...choice, version: choice.version ? choice.version.json() : null },
       builds, custom: i.custom, run: i.run, task: i.task, question: i.question, pairing: i.pairing, open: i.open,
-      versions, apps: i.apps, profiles: i.profiles, certs: i.certs, certs_xcode: i.certs_xcode, targets: i.targets, app_ids: i.app_ids, app_ids_info: i.app_ids_info,
+      versions, apps: i.apps, profiles: i.profiles, devices: this.devicesView(), discovered: i.discovered, certs: i.certs, certs_xcode: i.certs_xcode, targets: i.targets, app_ids: i.app_ids, app_ids_info: i.app_ids_info,
       jit_apps: i.jit_apps, jit_txm: i.jit_txm, lc_apps: i.lc_apps, sources: i.sources, suggested: sources.suggested(i.sources),
       catalog: i.catalog, refreshing: i.refreshing, updates: sourcesUpdates(i.catalog, entries), tracks: trackOf,
       installed: entries.map(e => e.json()), downloads, settings: state.settings(), options: this.installOptions().json(),
@@ -519,7 +551,8 @@ class App {
    *  WireGuard, which stops in Airplane Mode). */
   noteRoute(why) {
     const up = why === null || why === sessionMod.MOBILE_DATA || why === sessionMod.MOBILE_DATA_WIREGUARD;
-    const via = up && !sessionMod.overrideEndpoint() ? sessionMod.loopbackKind() : null;
+    const via = sessionMod.remote() !== null ? (up ? 'lan' : null)
+      : up && !sessionMod.overrideEndpoint() ? sessionMod.loopbackKind() : null;
     Object.assign(this.i.device, { vpn: up, via, mobile: why === sessionMod.MOBILE_DATA });
     return why;
   }
@@ -532,7 +565,7 @@ class App {
   /** Turn on Loopback's Check again: one quick try, then the whole route
    *  check when it answers. Why not, or null. */
   async checkLoopback() {
-    if (!sessionMod.overrideEndpoint() && !(await sessionMod.vpnUp(1, true))) {
+    if (!sessionMod.overrideEndpoint() && sessionMod.remote() === null && !(await sessionMod.vpnUp(1, true))) {
       return this.noteRoute(sessionMod.notUpWhy());
     }
     return this.noteRoute(await sessionMod.route());
@@ -564,7 +597,7 @@ class App {
    *  popup while the loopback doesn't answer. Elsewhere (a page's own load,
    *  `sibootx refresh` without the page) the route check says so instead. */
   async ensureLoopback() {
-    if (sessionMod.overrideEndpoint() || !this.mobile.canAsk()) return;
+    if (sessionMod.overrideEndpoint() || sessionMod.remote() !== null || !this.mobile.canAsk()) return;
     if (await sessionMod.vpnUp()) return;
     await this.waitForLoopback(this.mobile.action().cancelled);
   }
@@ -606,6 +639,14 @@ class App {
       Object.assign(this.i.device, { devmode: dm, paired: true, udid: field('UniqueDeviceID', 'UniqueDeviceID') || s.udid,
         name: field('DeviceName', 'DeviceName') || record.peer.name, model: field('ProductType', 'ProductType') || record.peer.model,
         ios: field('ProductVersion', 'OSVersion') });
+      const other = sessionMod.remote();
+      if (other !== null) {
+        // Tools › Devices shows what the tunnel said last.
+        const d = this.i.device;
+        try {
+          devices.remember(other.udid, { name: d.name, model: d.model, ios: d.ios, seen: Math.floor(Date.now() / 1000) });
+        } catch (e) { log('devices: ' + e.message); }
+      }
       // What JIT's choice needs (TXM or not): the model and iOS, as RSD says them.
       this.facts = { ProductType: props.ProductType, OSVersion: props.OSVersion };
       this.session = s;
@@ -619,6 +660,11 @@ class App {
    *  route check and the dial. `kept`: the tunnel kept from Airplane Mode has
    *  closed. */
   async dial(record, wait = true, kept = false) {
+    if (sessionMod.remote() !== null) {
+      // Another iPhone, over Wi-Fi: no loopback, and Mobile Data Mode is this iPhone's.
+      await this.checkRoute();
+      return this.openSession(record, wait);
+    }
     for (let attempt = 1; attempt <= 2; attempt++) {
       await this.ensureLoopback();
       await this.mobile.prepare(kept && attempt === 1 && this.mobile.on);
@@ -684,15 +730,27 @@ class App {
     }
   }
 
-  async pairNow() {
+  /** `other`: another iPhone on this Wi-Fi (Tools › Devices), announced to
+   *  at `ip` too when it's given; it's kept apart (placePairing) and selected
+   *  once paired. */
+  async pairNow(other = false, ip = '') {
     await this.pairingNetwork();
-    const go = (await this.ask('pairing', 'Pair this iPhone', { button: 'Start pairing', steps: [
-      'Tap Start pairing, then open Settings › Privacy & Security › Developer Mode.',
-      'Tap Pair with siboot X at the bottom.',
-      "Enter your passcode, then siboot X's code.",
-      `Come back to ${host.appName()}.`], notes: [
-      'No Developer Mode in Settings? It appears once pairing starts.',
-      "A Picture in Picture keeps siboot X running while you're in Settings, and shows the code."] })) === true;
+    const go = (other
+      ? await this.ask('pairing', 'Pair another iPhone', { button: 'Start pairing', steps: [
+        'Keep both iPhones on the same Wi-Fi, and this one in front.',
+        'Tap Start pairing, then on the other iPhone open Settings › Privacy & Security › Developer Mode.',
+        'Tap Pair with siboot X at the bottom, and enter its passcode.',
+        'Enter the code this page shows.'], notes: [
+        "Not listed there? Type the other iPhone's address (Settings › Wi-Fi › ⓘ) in Tools › Devices " +
+        'and pair from there: some networks drop what siboot X announces to all.',
+        'siboot X keeps its address and finds it again when it changes.'] })
+      : await this.ask('pairing', 'Pair this iPhone', { button: 'Start pairing', steps: [
+        'Tap Start pairing, then open Settings › Privacy & Security › Developer Mode.',
+        'Tap Pair with siboot X at the bottom.',
+        "Enter your passcode, then siboot X's code.",
+        `Come back to ${host.appName()}.`], notes: [
+        'No Developer Mode in Settings? It appears once pairing starts.',
+        "A Picture in Picture keeps siboot X running while you're in Settings, and shows the code."] })) === true;
     if (!go) throw new Cancelled('Pairing cancelled.');
     const release = require('./awake').hold();
     const onEvent = (kind, value) => {
@@ -715,9 +773,12 @@ class App {
       }
     };
     let record;
+    const placed = {};
+    const own = other ? await sessionMod.ownAddresses() : new Set();
     try {
       const store = this.local.getStore();
-      record = await flow.run(onEvent, store ? store.cancel : null);
+      record = await flow.run(onEvent, store ? store.cancel : null, { target: ip || null,
+        where: other ? (r, at) => App.placePairing(r, at, placed, own) : null });
     } catch (e) {
       if (e instanceof flow.Failed) throw e.message === flow.CANCELLED ? new Cancelled(e.message) : new Failure(e.message);
       throw e;
@@ -726,9 +787,122 @@ class App {
       release();
     }
     await this.dropSession();
+    if (other) {
+      devices.select(placed.udid || '');
+      await this.deviceChanged();
+      return record;
+    }
     Object.assign(this.i.device, { paired: true, udid: record.peer.udid, name: record.peer.name, model: record.peer.model });
     this.i.targets = null;
     return record;
+  }
+
+  /** Where another iPhone's pairing is kept (flow.run's `where`): this
+   *  iPhone's own place when it was this iPhone that paired (it connected
+   *  from one of its own addresses, `own`), else devices/<UDID>/, with the
+   *  iPhone noted in the list (name, model, identifier, address). */
+  static placePairing(record, ip, placed, own = new Set()) {
+    if (!ip || ip.startsWith('127.') || ip === '::1' || own.has(ip)) {
+      log("devices: this iPhone paired; kept as this iPhone's pairing");
+      placed.udid = '';
+      return flow.recordPath('');
+    }
+    const key = devices.validUdid(record.peer.udid) ? record.peer.udid : record.peer.identifier;
+    if (!devices.validUdid(key)) throw new flow.Failed("The other iPhone didn't say who it is: pair it again.");
+    devices.remember(key, { name: record.peer.name, model: record.peer.model, identifier: record.peer.identifier,
+      paired_at: Math.floor(Date.now() / 1000) });
+    if (devices.validIpv4(ip)) devices.noteIp(key, ip, 'pairing');
+    log(`devices: paired ${record.peer.name} (${key}) at ${ip}`);
+    placed.udid = key;
+    return flow.recordPath(key);
+  }
+
+  /** Another iPhone selected (or this one again): its tunnel, its lists and
+   *  what the header shows start over. */
+  async deviceChanged() {
+    await this.dropSession();
+    Object.assign(this.i.device, App.deviceAtRest(), { devmode: null, vpn: null, via: null, mobile: null });
+    this.i.apps = this.i.profiles = this.i.targets = this.i.jit_apps = this.i.lc_apps = null;
+    this.checkNetwork();
+  }
+
+  // --- Tools › Devices (siboot 2.10.0) ----------------------------------------------------------
+
+  /** This iPhone (''), or another one paired: what the tunnel, the Install
+   *  tab, My Apps and Tools work on. */
+  async selectDevice(udid) {
+    if (this.busy()) throw new Failure(BUSY);
+    try { devices.select(udid); } catch (e) { throw new Failure(e.message); }
+    log('devices: ' + (udid || 'this iPhone') + ' selected');
+    await this.deviceChanged();
+  }
+
+  /** Tools › Devices › Pair another iPhone; at `ip` too when typed. */
+  async pairOther(ip = '') {
+    ip = (ip || '').trim();
+    if (ip && !devices.validIpv4(ip)) {
+      throw new Failure("Type the other iPhone's Wi-Fi address, like 192.168.1.42 (Settings › Wi-Fi › ⓘ).");
+    }
+    const record = await this.pairNow(true, ip);
+    if (!devices.current()) return "This iPhone paired: it's selected.";
+    return `Paired with ${record.peer.name || 'it'}. It's selected: installs and tools work on it now.`;
+  }
+
+  /** Tools › Devices › Look on this Wi-Fi: the RemotePairing services that
+   *  answer (session.browse). A paired iPhone is recognized by its
+   *  identifier, and the address it has now is kept. */
+  async findDevices() {
+    const links = await netinfo.links();
+    if (links.known && !links.wifi) throw new Failure('Join Wi-Fi first: siboot X looks for iPhones on it.');
+    this.status('Looking for iPhones on this Wi-Fi');
+    const known = devices.listed();
+    const found = await sessionMod.browse(2.0, known.filter(d => d.ip).map(d => d.ip));
+    const own = await sessionMod.ownAddresses();
+    const thisOne = flow.loadRecord('');
+    const listed = [], moved = [];
+    for (const svc of found) {
+      const d = known.find(x => svc.identifier && x.identifier === svc.identifier) || null;
+      const mine = own.has(svc.ip) || (thisOne !== null && !!svc.identifier && svc.identifier === thisOne.peer.identifier);
+      if (d && svc.ip !== d.ip && devices.validIpv4(svc.ip)) {
+        devices.noteIp(d.udid, svc.ip, 'network');
+        moved.push(d.name || d.udid);
+      }
+      listed.push({ identifier: svc.identifier, ip: svc.ip, port: svc.port, udid: d ? d.udid : '', name: d ? d.name : '',
+        this: !!mine });
+    }
+    this.i.discovered = listed;
+    if (moved.length) await this.dropSession();
+    const others = listed.filter(x => !x.this);
+    if (!others.length) return 'No other iPhone answered on this Wi-Fi. A locked iPhone may not: unlock it and look again.';
+    const text = `${others.length} other iPhone${others.length === 1 ? '' : 's'} on this Wi-Fi.`;
+    return text + (moved.length ? ` New address for ${moved.join(', ')}.` : '');
+  }
+
+  /** Tools › Devices › an iPhone's address, typed (Settings › Wi-Fi › ⓘ on
+   *  it): kept, then knocked on to say whether it answers there. */
+  async setDeviceIp(udid, ip) {
+    ip = (ip || '').trim();
+    const d = devices.find(udid);
+    if (!d) throw new Failure('That iPhone is no longer in the list.');
+    if (!devices.validIpv4(ip)) throw new Failure('Type a Wi-Fi address like 192.168.1.42 (Settings › Wi-Fi › ⓘ on the other iPhone).');
+    devices.noteIp(udid, ip, 'typed');
+    if (devices.current() === udid) await this.dropSession();
+    const name = d.name || 'The iPhone';
+    this.status('Knocking at ' + ip);
+    const k = await sessionMod.knock(ip, sessionMod.PAIRING_PORT, 3);
+    if (k === sessionMod.ANSWERED) return `${name} answers at ${ip}.`;
+    if (k === sessionMod.CLOSED) return `Kept. Something answers at ${ip}; siboot X looks for ${name}'s pairing service there when it connects.`;
+    return `Kept, but nothing answers at ${ip} yet: check that ${name} is on this Wi-Fi and unlocked.`;
+  }
+
+  /** Tools › Devices › Forget: another iPhone's pairing and lists go (the
+   *  apps stay on it); this iPhone is selected when it was. */
+  async forgetDevice(udid) {
+    if (this.busy()) throw new Failure(BUSY);
+    const was = devices.current() === udid;
+    if (!devices.forget(udid)) throw new Failure('That iPhone is no longer in the list.');
+    log('devices: forgot ' + udid);
+    if (was) await this.deviceChanged();
   }
 
   // ------------------------------------------------------------ Apple
@@ -1093,7 +1267,8 @@ class App {
     for (;;) {
       if (flow.loadRecord() === null) {
         this.setStep('pair', WAITING);
-        await this.pairNow();
+        const other = sessionMod.remote();
+        await this.pairNow(other !== null, (other || {}).ip || '');
         pairedNow = true;
       }
       this.setStep('pair', DONE);
@@ -1115,6 +1290,10 @@ class App {
         continue;
       }
       if (last instanceof sessionMod.NoRoute) throw new Failure(last.message);
+      const other = sessionMod.remote();
+      if (other !== null) {
+        throw new Failure(`Couldn't reach ${sessionMod.remoteName(other)} (${last.message}). Keep both iPhones on the same Wi-Fi and try again.`);
+      }
       throw new Failure(`Couldn't reach this iPhone (${last.message}). Check Loopback and try again.`);
     }
     const { devmode, ios } = this.i.device;
@@ -1244,6 +1423,13 @@ class App {
           lcCertificate = livecontainerCertificateUrl(p12.pkcs12(sh.cert.der, sh.cert.key, sh.cert.machineId, 'siboot X'), sh.cert.machineId);
         }
       } catch (e) { log('install: no certificate link for LiveContainer: ' + e.message); }
+    }
+    const other = sessionMod.remote();
+    if (other !== null) {
+      // On another iPhone: it's opened (and LiveContainer given its certificate) there, not from here.
+      const name = sessionMod.remoteName(other);
+      notes.push(`Installed on ${name}: open it there${first ? ', after trusting it in Settings › General › VPN & Device Management' : ''}.`);
+      return { title: `${prepared.name} is installed on ${name}`, notes, trust: first, open: null, lc_certificate: null, device: name };
     }
     return { title: `${prepared.name} is installed`, notes, trust: first,
       open: prepared.build ? catalog.URL_SCHEMES[prepared.build] || null : null, lc_certificate: lcCertificate };
@@ -1424,6 +1610,8 @@ class App {
   /** The AltSources LiveContainer lists (LCAltStoreSourceURLs in its
    *  preferences, read through house_arrest). */
   async lcSources() {
+    // This iPhone's LiveContainer takes the app; the selected iPhone's isn't the one to read.
+    if (sessionMod.remote() !== null) throw new Error('another iPhone is selected');
     const s = await this.deviceForTool();
     const lc = await this.lcId(s);
     const afc = await services.appContainer(s, lc, false);
@@ -1883,7 +2071,8 @@ class App {
   async pairAgain() {
     await this.pairingNetwork();
     await this.checkRoute();
-    const record = await this.pairNow();
+    const other = sessionMod.remote();
+    const record = await this.pairNow(other !== null, (other || {}).ip || '');
     return `Paired with ${record.peer.name}.`;
   }
 
@@ -2154,7 +2343,10 @@ class App {
     for (const name of ['account.plist', 'team', 'pairing.plist', 'installed.json', 'catalog.json', 'sources.json',
       'settings.json', 'signing-key.der', 'signing-key.previous.der', 'anisette-server', 'anisette-choice', 'host-uuid',
       'device-port', 'welcomed', 'live.json', 'task-running', 'signed.ipa', 'host.plist', lcapps.SAVED]) remove(state.path(name));
-    remove(flow.recordPath());
+    remove(flow.recordPath(''));
+    // Other iPhones too (Tools › Devices): their pairings, lists and the selection.
+    for (const name of [devices.TARGET, devices.REGISTRY]) remove(state.path(name));
+    state.removeTree(state.path(devices.DIR));
     state.removeTree(catalog.downloadsDir());
     enterprise.forget();
     state.removeTree(require('./icons').customDir());
@@ -2245,7 +2437,14 @@ class App {
 
   async forgetPairing() {
     await this.dropSession();
-    for (const f of [flow.recordPath(), state.path('device-port'), state.path(lcapps.SAVED)]) remove(f);
+    const udid = devices.current();
+    if (udid) {
+      // Another iPhone: it leaves the list with its files; this iPhone is selected again.
+      devices.forget(udid);
+      await this.deviceChanged();
+      return;
+    }
+    for (const f of [flow.recordPath(), devices.path('device-port'), devices.path(lcapps.SAVED)]) remove(f);
     this.i.device = { paired: false, name: '', udid: '', model: '', ios: '', devmode: null, vpn: null, via: null, mobile: null };
     this.i.targets = this.i.apps = this.i.profiles = this.i.jit_apps = this.i.lc_apps = null;
   }

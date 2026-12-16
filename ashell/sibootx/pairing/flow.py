@@ -24,13 +24,15 @@ LOCAL_NETWORK = "%s may not use the local network: turn it on in Settings › Pr
     ashell.app_name()
 
 
-def record_path():
-    return state.path("pairing.plist")
+def record_path(udid=None):
+    """The selected iPhone's pairing file (devices.path), or `udid`'s."""
+    from .. import devices
+    return devices.path("pairing.plist", udid)
 
 
-def load_record():
+def load_record(udid=None):
     try:
-        with open(record_path(), "rb") as f:
+        with open(record_path(udid), "rb") as f:
             return identity.PairingRecord.from_bytes(f.read())
     except OSError:
         return None
@@ -40,8 +42,11 @@ class Failed(Exception):
     pass
 
 
-def run(on_event, cancelled=None):
-    """Pairs; the PairingRecord. `on_event(kind, value)`: ("waiting", None),
+def run(on_event, cancelled=None, target=None, where=None):
+    """Pairs; the PairingRecord, with `ip`: where the device connected from.
+    `target`: another iPhone's address, announced to as well. `where(record,
+    ip)`: the file the record is kept in (the selected iPhone's by
+    default). `on_event(kind, value)`: ("waiting", None),
     ("code", (code, attempt)), ("wrong", tries_left), ("paired", name),
     ("suspended", seconds): iOS stopped a-Shell that long (no Picture in
     Picture played), announced again since. `cancelled` (an Event): the
@@ -64,7 +69,7 @@ def run(on_event, cancelled=None):
 
     ann = announcer.Announcer(state.home(), DISPLAY_NAME, ways.DEFAULT, on_state=on_state,
                               on_log=lambda line: log("pair: %s" % line),
-                              on_suspend=lambda seconds: on_event("suspended", int(seconds)))
+                              on_suspend=lambda seconds: on_event("suspended", int(seconds)), target=target)
     if not ann.start():
         raise Failed(_why(ann.error))
     try:
@@ -80,9 +85,11 @@ def run(on_event, cancelled=None):
             if waited > WAIT_FOR_DEVICE and ann.state == "announcing":
                 raise Failed("Settings did not connect within 10 minutes")
         if ann.state == "paired" and ann.record:
-            state.write_private(record_path(), ann.record.to_xml())
-            on_event("paired", ann.record.peer.name)
-            return ann.record
+            record = ann.record
+            record.ip = ann.peer_ip
+            state.write_private(where(record, record.ip) if where else record_path(), record.to_xml())
+            on_event("paired", record.peer.name)
+            return record
         if seen["wrong"] >= TRIES:
             raise Failed("Pairing failed after three tries")
         raise Failed(_why(ann.error) if ann.error else "pairing stopped")

@@ -72,13 +72,20 @@ def listen(prefer=None):
     raise OSError("cannot listen: %s" % ways.err_text(last))
 
 
+def peer_address(addr):
+    """A connecting device's address as plain IPv4 when it is one (the
+    dual-stack listener gives ::ffff:a.b.c.d)."""
+    addr = str(addr or "").split("%")[0]
+    return addr[7:] if addr.lower().startswith("::ffff:") and "." in addr else addr
+
+
 class Announcer:
     """state: starting → announcing → connected → code → paired, or failed /
     stopped. Callbacks: on_state(state, text), on_log(text),
     on_suspend(seconds) (a-Shell was stopped that long)."""
 
     def __init__(self, data_dir, name="siboot X", way_ids=ways.DEFAULT, ttl=120, interval=3.0,
-                 on_state=None, on_log=None, net_info=None, on_suspend=None):
+                 on_state=None, on_log=None, net_info=None, on_suspend=None, target=None):
         self.dir = data_dir
         self.name = name
         self.way_ids = list(way_ids)
@@ -88,6 +95,10 @@ class Announcer:
         self.log = on_log or (lambda text: None)
         self.on_suspend = on_suspend or (lambda seconds: None)
         self.info = net_info
+        self.target = target        # another iPhone's address, announced to as well (ways.TARGET)
+        if target and ways.TARGET not in self.way_ids:
+            self.way_ids.append(ways.TARGET)
+        self.peer_ip = ""           # where the device that paired connected from
         self.state = "starting"
         self.code = ""
         self.tries = 0
@@ -115,7 +126,7 @@ class Announcer:
     def start(self):
         os.makedirs(self.dir, exist_ok=True)
         self.sweep()
-        net = ways.Net(self.info or netinfo.discover())
+        net = ways.Net(self.info or netinfo.discover(), self.target)
         if not net.ip:
             self.error = "no Wi-Fi IPv4 address: join Wi-Fi"
             self._set("failed", self.error)
@@ -198,9 +209,10 @@ class Announcer:
                 if got is None:
                     continue
                 conn, addr = got
-                self.log("the device connected from %s" % addr[0])
+                ip = peer_address(addr[0])
+                self.log("the device connected from %s" % ip)
                 self._set("connected")
-                threading.Thread(target=self._session, args=(conn,), daemon=True).start()
+                threading.Thread(target=self._session, args=(conn, ip), daemon=True).start()
         finally:
             self._close()
 
@@ -228,7 +240,7 @@ class Announcer:
         """Every socket made again: the same name and identity, on the same
         port while it's free, announced every second again. False when it
         can't be yet (no Wi-Fi): tried again 3 s later."""
-        net = ways.Net(self.info or netinfo.discover())
+        net = ways.Net(self.info or netinfo.discover(), self.target)
         fresh = self._open_ways(net) if net.ip else []
         if not fresh:
             self.log("can't announce again yet: %s" % ("no way opens" if net.ip else "no Wi-Fi IPv4 address"))
@@ -259,7 +271,7 @@ class Announcer:
         self._set("code", self.code)
         return self.code
 
-    def _session(self, conn):
+    def _session(self, conn, ip=""):
         conn.setblocking(True)
         conn.settimeout(300)
         h = host.PairableHost(conn, self.identity, self.name, self.log)
@@ -273,15 +285,16 @@ class Announcer:
             if self.state in ("connected", "code"):
                 self._set("announcing")
         else:
-            self._paired(peer)
+            self._paired(peer, ip)
         finally:
             try:
                 conn.close()
             except OSError:
                 pass
 
-    def _paired(self, peer):
+    def _paired(self, peer, ip=""):
         self.peer = peer
+        self.peer_ip = ip
         self.record = identity.PairingRecord(self.identity, peer)
         self.log("paired with %s (%s) in %.1f s" % (peer.name, peer.model, time.time() - self.started))
         self._set("paired", peer.name)

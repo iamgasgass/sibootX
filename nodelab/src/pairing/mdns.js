@@ -123,7 +123,9 @@ function parse(p) {
       const t = p.readUInt16BE(i), c = p.readUInt16BE(i + 2), ttl = p.readUInt32BE(i + 4), ln = p.readUInt16BE(i + 8);
       i += 10;
       if (i + ln > p.length) throw new RangeError('record runs past the packet');
-      records.push([section, n, t, c, ttl, p.subarray(i, i + ln), t === PTR ? readName(p, i)[0] : null]);
+      // target: the name a PTR points to, or the host an SRV names.
+      records.push([section, n, t, c, ttl, p.subarray(i, i + ln),
+        t === PTR ? readName(p, i)[0] : t === SRV && ln >= 7 ? readName(p, i + 6)[0] : null]);
       i += ln;
     }
   }

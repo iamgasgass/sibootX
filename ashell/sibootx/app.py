@@ -16,7 +16,8 @@ import threading
 import time
 import traceback
 
-from . import VERSION, ashell, catalog, enterprise, handoff, held, install, lcapps, loopback, mobiledata, sources, state, \
+from . import VERSION, ashell, catalog, devices, enterprise, handoff, held, install, lcapps, loopback, mobiledata, sources, \
+    state, \
     switch
 from .apple import anisette, gsa, portal as portal_mod
 from .device import jit, services, session as session_mod, tcp, tls_psk, xpc
@@ -39,6 +40,9 @@ WAITING_LOOPBACK = "Waiting for Loopback…"
 
 def route_guide(why):
     """An install's guide for a route check that failed (session.route)."""
+    if session_mod.remote() is not None:
+        return {"title": "Reach the other iPhone", "action": None, "steps": [
+            "Keep both iPhones on the same Wi-Fi.", "Unlock the other iPhone.", "Tap Install again."]}
     if why == session_mod.MOBILE_DATA_WIREGUARD:
         return {"title": "Join Wi-Fi", "action": None, "steps": [
             "Join Wi-Fi: WireGuard stops in Airplane Mode, so Mobile Data Mode can't use it.", "Tap Install again."]}
@@ -269,13 +273,10 @@ class App:
             "run": self._run(catalog.ILOADERX), "task": None,
             "question": None, "next_id": 0, "pairing": None, "versions": None, "madeira_stable": None,
             "apps": None, "profiles": None, "certs": None, "certs_xcode": 0, "targets": None, "app_ids": None, "app_ids_info": None, "jit_apps": None, "jit_txm": False,
-            "lc_apps": None,
+            "lc_apps": None, "discovered": None,
             "catalog": sources.cached_catalog(), "sources": sources.sources(), "refreshing": False,
         }
-        record = flow.load_record()
-        if record is not None:
-            i["device"].update(paired=True, udid=record.peer.udid, name=record.peer.name,
-                                    model=record.peer.model)
+        i["device"].update(self._device_at_rest())
         ent = enterprise.load()
         i["enterprise"] = ent.json() if ent else None
         account = gsa.Account.load()
@@ -285,6 +286,37 @@ class App:
         if team:
             i["account"].update(team=team[0], team_name=team[1], free=team[2])
         return i
+
+    @staticmethod
+    def _device_at_rest():
+        """What's known of the selected iPhone before a tunnel says more: its
+        pairing file's, and for another iPhone what Tools › Devices noted."""
+        d = {"paired": False, "name": "", "udid": "", "model": "", "ios": ""}
+        record = flow.load_record()
+        if record is not None:
+            d.update(paired=True, udid=record.peer.udid, name=record.peer.name, model=record.peer.model)
+        other = session_mod.remote()
+        if other is not None:
+            d.update(udid=d["udid"] or other["udid"], name=d["name"] or other["name"],
+                     model=d["model"] or other["model"], ios=other["ios"])
+        return d
+
+    def devices_view(self):
+        """Tools › Devices: this iPhone and the others paired, each with its
+        pairing, address and the apps siboot X installed on it (days left)."""
+        now = install.now()
+
+        def apps(udid):
+            return sorted(({"bundle_id": e.bundle_id, "name": e.name, "expires": e.expires,
+                            "days": max(0, (e.expires - now) // 86400) if e.expires else None}
+                           for e in install.installed(udid)), key=lambda a: (a["expires"] or 0, a["name"]))
+        record = flow.load_record("")
+        this = {"udid": record.peer.udid if record else "", "name": record.peer.name if record else "",
+                "model": record.peer.model if record else "", "paired": record is not None, "apps": apps("")}
+        others = []
+        for d in devices.listed():
+            others.append(dict(d, paired=devices.has_pairing(d["udid"]), apps=apps(d["udid"])))
+        return {"target": devices.current(), "this": this, "others": others}
 
     @staticmethod
     def _run(build):
@@ -314,6 +346,7 @@ class App:
                 "choice": dict(choice, version=choice["version"].json() if choice["version"] else None),
                 "builds": builds, "custom": i["custom"], "run": i["run"], "task": i["task"],
                 "question": i["question"], "pairing": i["pairing"], "versions": versions, "apps": i["apps"], "profiles": i["profiles"],
+                "devices": self.devices_view(), "discovered": i["discovered"],
                 "certs": i["certs"], "certs_xcode": i["certs_xcode"], "targets": i["targets"], "app_ids": i["app_ids"], "app_ids_info": i["app_ids_info"], "jit_apps": i["jit_apps"], "jit_txm": i["jit_txm"],
                 "lc_apps": i["lc_apps"],
                 "sources": i["sources"], "suggested": sources.suggested(i["sources"]), "catalog": i["catalog"],
@@ -561,7 +594,10 @@ class App:
         mobile data too, where only Mobile Data Mode opens a tunnel (not
         through WireGuard, which stops in Airplane Mode)."""
         up = why in (None, session_mod.MOBILE_DATA, session_mod.MOBILE_DATA_WIREGUARD)
-        via = session_mod.loopback_kind() if up and not session_mod.override_endpoint() else None
+        if session_mod.remote() is not None:
+            via = "lan" if up else None
+        else:
+            via = session_mod.loopback_kind() if up and not session_mod.override_endpoint() else None
         with self.lock:
             self.i["device"].update(vpn=up, via=via, mobile=why == session_mod.MOBILE_DATA)
         return why
@@ -574,7 +610,8 @@ class App:
     def check_loopback(self):
         """Turn on Loopback's Check again: one quick try, then the whole
         route check when it answers. Why not, or None."""
-        if not session_mod.override_endpoint() and not session_mod.vpn_up(tries=1, quiet=True):
+        if not session_mod.override_endpoint() and session_mod.remote() is None and \
+                not session_mod.vpn_up(tries=1, quiet=True):
             return self.note_route(session_mod.not_up_why())
         return self.note_route(session_mod.route())
 
@@ -605,7 +642,7 @@ class App:
         Loopback popup while the loopback doesn't answer. Elsewhere (a page's
         own load, `sibootx refresh` without the page) the route check says
         so instead."""
-        if session_mod.override_endpoint() or not self.mobile.can_ask():
+        if session_mod.override_endpoint() or session_mod.remote() is not None or not self.mobile.can_ask():
             return
         if session_mod.vpn_up():
             return
@@ -659,6 +696,15 @@ class App:
                          name=field("DeviceName", "DeviceName") or record.peer.name,
                          model=field("ProductType", "ProductType") or record.peer.model,
                          ios=field("ProductVersion", "OSVersion"))
+                seen = dict(d)
+            other = session_mod.remote()
+            if other is not None:
+                # Tools › Devices shows what the tunnel said last.
+                try:
+                    devices.remember(other["udid"], name=seen["name"], model=seen["model"], ios=seen["ios"],
+                                     seen=int(time.time()))
+                except (OSError, ValueError) as e:
+                    log("devices: %s" % e)
             # What JIT's choice needs (TXM or not): the model and iOS, as RSD says them.
             self.facts = {k: s.properties.get(k) for k in ("ProductType", "OSVersion")}
             self.session = s
@@ -672,6 +718,10 @@ class App:
         first (`mobile.prepare`), and once more when mobile data came back
         between the route check and the dial. `kept`: the tunnel kept from
         Airplane Mode has closed."""
+        if session_mod.remote() is not None:
+            # Another iPhone, over Wi-Fi: no loopback, and Mobile Data Mode is this iPhone's.
+            self.check_route()
+            return self._open_session(record, wait)
         for attempt in (1, 2):
             self.ensure_loopback()
             self.mobile.prepare(again=kept and attempt == 1 and self.mobile.on)
@@ -727,18 +777,30 @@ class App:
                 "Join Wi-Fi and keep Loopback on.", "Try again. siboot X pairs this iPhone once; after "
                 "that, Mobile Data Mode (beta) works on mobile data."]})
 
-    def pair_now(self):
+    def pair_now(self, other=False, ip=""):
         """A new pairing: announced to Settings, the code shown when it asks
         (on the page, and in the Picture in Picture that keeps a-Shell
-        running behind Settings)."""
+        running behind Settings). `other`: another iPhone on this Wi-Fi
+        (Tools › Devices), announced to at `ip` too when it's given; it's
+        kept apart (`_place_pairing`) and selected once paired."""
         self.pairing_network()
-        go = self.ask("pairing", "Pair this iPhone", button="Start pairing", steps=[
-            "Tap Start pairing, then open Settings › Privacy & Security › Developer Mode.",
-            "Tap Pair with siboot X at the bottom.",
-            "Enter your passcode, then siboot X's code.",
-            "Come back to %s." % ashell.app_name()], notes=[
-            "No Developer Mode in Settings? It appears once pairing starts.",
-            "A Picture in Picture keeps siboot X running while you're in Settings, and shows the code."]) is True
+        if other:
+            go = self.ask("pairing", "Pair another iPhone", button="Start pairing", steps=[
+                "Keep both iPhones on the same Wi-Fi, and this one in front.",
+                "Tap Start pairing, then on the other iPhone open Settings › Privacy & Security › Developer Mode.",
+                "Tap Pair with siboot X at the bottom, and enter its passcode.",
+                "Enter the code this page shows."], notes=[
+                "Not listed there? Type the other iPhone's address (Settings › Wi-Fi › ⓘ) in Tools › Devices "
+                "and pair from there: some networks drop what siboot X announces to all.",
+                "siboot X keeps its address and finds it again when it changes."]) is True
+        else:
+            go = self.ask("pairing", "Pair this iPhone", button="Start pairing", steps=[
+                "Tap Start pairing, then open Settings › Privacy & Security › Developer Mode.",
+                "Tap Pair with siboot X at the bottom.",
+                "Enter your passcode, then siboot X's code.",
+                "Come back to %s." % ashell.app_name()], notes=[
+                "No Developer Mode in Settings? It appears once pairing starts.",
+                "A Picture in Picture keeps siboot X running while you're in Settings, and shows the code."]) is True
         if not go:
             raise Cancelled("Pairing cancelled.")
 
@@ -765,19 +827,146 @@ class App:
             elif kind == "paired":
                 self.show("Paired with %s" % value)
 
+        placed = {}
         try:
-            record = flow.run(on_event, getattr(self.local, "cancel", None))
+            record = flow.run(on_event, getattr(self.local, "cancel", None), target=ip or None,
+                              where=(lambda r, at: self._place_pairing(r, at, placed)) if other else None)
         except flow.Failed as e:
             raise Cancelled(str(e)) if str(e) == flow.CANCELLED else Failure(str(e))
         finally:
             with self.lock:
                 self.i["pairing"] = None
         self.drop_session()
+        if other:
+            devices.select(placed.get("udid", ""))
+            self._device_changed()
+            return record
         with self.lock:
             self.i["device"].update(paired=True, udid=record.peer.udid, name=record.peer.name,
                                     model=record.peer.model)
             self.i["targets"] = None
         return record
+
+    @staticmethod
+    def _place_pairing(record, ip, placed):
+        """Where another iPhone's pairing is kept (flow.run's `where`): this
+        iPhone's own place when it was this iPhone that paired (it connected
+        from one of its own addresses), else devices/<UDID>/, with the
+        iPhone noted in the list (name, model, identifier, address)."""
+        if not ip or ip.startswith("127.") or ip == "::1" or ip in session_mod.own_addresses():
+            log("devices: this iPhone paired; kept as this iPhone's pairing")
+            placed["udid"] = ""
+            return flow.record_path("")
+        key = record.peer.udid if devices.valid_udid(record.peer.udid) else record.peer.identifier
+        if not devices.valid_udid(key):
+            raise flow.Failed("The other iPhone didn't say who it is: pair it again.")
+        devices.remember(key, name=record.peer.name, model=record.peer.model, identifier=record.peer.identifier,
+                         paired_at=int(time.time()))
+        if devices.valid_ipv4(ip):
+            devices.note_ip(key, ip, "pairing")
+        log("devices: paired %s (%s) at %s" % (record.peer.name, key, ip))
+        placed["udid"] = key
+        return flow.record_path(key)
+
+    def _device_changed(self):
+        """Another iPhone selected (or this one again): its tunnel, its
+        lists and what the header shows start over."""
+        self.drop_session()
+        with self.lock:
+            d = self.i["device"]
+            d.update(dict(self._device_at_rest(), devmode=None, vpn=None, via=None, mobile=None))
+            self.i["apps"] = self.i["profiles"] = self.i["targets"] = self.i["jit_apps"] = self.i["lc_apps"] = None
+        self.check_network()
+
+    # --- Tools › Devices (siboot 2.10.0) ----------------------------------------------------------
+
+    def select_device(self, udid):
+        """This iPhone (""), or another one paired: what the tunnel, the
+        Install tab, My Apps and Tools work on."""
+        if self.busy():
+            raise Failure(BUSY)
+        try:
+            devices.select(udid)
+        except ValueError as e:
+            raise Failure(str(e))
+        log("devices: %s selected" % (udid or "this iPhone"))
+        self._device_changed()
+
+    def pair_other(self, ip=""):
+        """Tools › Devices › Pair another iPhone; at `ip` too when typed."""
+        ip = (ip or "").strip()
+        if ip and not devices.valid_ipv4(ip):
+            raise Failure("Type the other iPhone's Wi-Fi address, like 192.168.1.42 (Settings › Wi-Fi › ⓘ).")
+        record = self.pair_now(other=True, ip=ip)
+        if not devices.current():
+            return "This iPhone paired: it's selected."
+        return "Paired with %s. It's selected: installs and tools work on it now." % (record.peer.name or "it")
+
+    def find_devices(self):
+        """Tools › Devices › Look on this Wi-Fi: the RemotePairing services
+        that answer (session.browse). A paired iPhone is recognized by its
+        identifier, and the address it has now is kept."""
+        links = netinfo.links()
+        if links.known and not links.wifi:
+            raise Failure("Join Wi-Fi first: siboot X looks for iPhones on it.")
+        self.status("Looking for iPhones on this Wi-Fi")
+        known = devices.listed()
+        found = session_mod.browse(2.0, [d["ip"] for d in known if d["ip"]])
+        own = session_mod.own_addresses()
+        this = flow.load_record("")
+        listed, moved = [], []
+        for svc in found:
+            d = next((x for x in known if svc["identifier"] and x["identifier"] == svc["identifier"]), None)
+            mine = svc["ip"] in own or (this is not None and svc["identifier"] and
+                                         svc["identifier"] == this.peer.identifier)
+            if d is not None and svc["ip"] != d["ip"] and devices.valid_ipv4(svc["ip"]):
+                devices.note_ip(d["udid"], svc["ip"], "network")
+                moved.append(d["name"] or d["udid"])
+            listed.append({"identifier": svc["identifier"], "ip": svc["ip"], "port": svc["port"],
+                           "udid": d["udid"] if d else "", "name": d["name"] if d else "", "this": bool(mine)})
+        with self.lock:
+            self.i["discovered"] = listed
+        if moved:
+            self.drop_session()
+        others = [x for x in listed if not x["this"]]
+        if not others:
+            return "No other iPhone answered on this Wi-Fi. A locked iPhone may not: unlock it and look again."
+        text = "%d other iPhone%s on this Wi-Fi." % (len(others), "" if len(others) == 1 else "s")
+        return text + (" New address for %s." % ", ".join(moved) if moved else "")
+
+    def set_device_ip(self, udid, ip):
+        """Tools › Devices › an iPhone's address, typed (Settings › Wi-Fi ›
+        ⓘ on it): kept, then knocked on to say whether it answers there."""
+        ip = (ip or "").strip()
+        d = devices.find(udid)
+        if d is None:
+            raise Failure("That iPhone is no longer in the list.")
+        if not devices.valid_ipv4(ip):
+            raise Failure("Type a Wi-Fi address like 192.168.1.42 (Settings › Wi-Fi › ⓘ on the other iPhone).")
+        devices.note_ip(udid, ip, "typed")
+        if devices.current() == udid:
+            self.drop_session()
+        name = d["name"] or "The iPhone"
+        self.status("Knocking at %s" % ip)
+        k = session_mod.knock(ip, session_mod.PAIRING_PORT, 3)
+        if k == session_mod.ANSWERED:
+            return "%s answers at %s." % (name, ip)
+        if k == session_mod.CLOSED:
+            return "Kept. Something answers at %s; siboot X looks for %s's pairing service there when it connects." % (
+                ip, name)
+        return "Kept, but nothing answers at %s yet: check that %s is on this Wi-Fi and unlocked." % (ip, name)
+
+    def forget_device(self, udid):
+        """Tools › Devices › Forget: another iPhone's pairing and lists go
+        (the apps stay on it); this iPhone is selected when it was."""
+        if self.busy():
+            raise Failure(BUSY)
+        was = devices.current() == udid
+        if not devices.forget(udid):
+            raise Failure("That iPhone is no longer in the list.")
+        log("devices: forgot %s" % udid)
+        if was:
+            self._device_changed()
 
     # ------------------------------------------------------------ Apple
 
@@ -1186,7 +1375,8 @@ class App:
         while True:
             if flow.load_record() is None:
                 self.set_step("pair", WAITING)
-                self.pair_now()
+                other = session_mod.remote()
+                self.pair_now(other=other is not None, ip=(other or {}).get("ip", ""))
                 paired_now = True
             self.set_step("pair", DONE)
             self.set_step("connect", ACTIVE)
@@ -1216,6 +1406,10 @@ class App:
                 continue
             if isinstance(last, session_mod.NoRoute):
                 raise Failure(str(last))
+            other = session_mod.remote()
+            if other is not None:
+                raise Failure("Couldn't reach %s (%s). Keep both iPhones on the same Wi-Fi and try again." % (
+                    session_mod.remote_name(other), last))
             raise Failure("Couldn't reach this iPhone (%s). Check Loopback and try again." % last)
         with self.lock:
             devmode, ios = self.i["device"]["devmode"], self.i["device"]["ios"]
@@ -1351,6 +1545,15 @@ class App:
                         p12.pkcs12(sh.cert.der, sh.cert.key, sh.cert.machine_id, "siboot X"), sh.cert.machine_id)
             except Exception as e:
                 log("install: no certificate link for LiveContainer: %s" % e)
+        other = session_mod.remote()
+        if other is not None:
+            # On another iPhone: it's opened (and LiveContainer given its certificate) there, not from here.
+            notes.append("Installed on %s: open it there%s." % (
+                session_mod.remote_name(other), ", after trusting it in Settings › General › VPN & Device Management"
+                if first else ""))
+            return {"title": "%s is installed on %s" % (prepared.name, session_mod.remote_name(other)),
+                    "notes": notes, "trust": first, "open": None, "lc_certificate": None,
+                    "device": session_mod.remote_name(other)}
         return {"title": "%s is installed" % prepared.name, "notes": notes, "trust": first,
                 "open": catalog.URL_SCHEMES.get(prepared.build) if prepared.build else None,
                 "lc_certificate": lc_certificate}
@@ -1550,6 +1753,9 @@ class App:
         preferences, read through house_arrest: a development-signed app's
         container)."""
         import plistlib
+        if session_mod.remote() is not None:
+            # This iPhone's LiveContainer takes the app; the selected iPhone's isn't the one to read.
+            raise RuntimeError("another iPhone is selected")
         s = self.device_for_tool()
         ids = [_text(a, "CFBundleIdentifier") for a in services.installed_apps(s)]
         lc = next((i for i in ids if i.startswith("com.kdt.livecontainer")), None) or next(
@@ -2104,7 +2310,8 @@ class App:
     def pair_again(self):
         self.pairing_network()
         self.check_route()
-        record = self.pair_now()
+        other = session_mod.remote()
+        record = self.pair_now(other=other is not None, ip=(other or {}).get("ip", ""))
         return "Paired with %s." % record.peer.name
 
     def load_app_ids(self):
@@ -2423,9 +2630,16 @@ class App:
             except OSError:
                 pass
         try:
-            os.remove(flow.record_path())
+            os.remove(flow.record_path(""))
         except OSError:
             pass
+        # Other iPhones too (Tools › Devices): their pairings, lists and the selection.
+        for name in (devices.TARGET, devices.REGISTRY):
+            try:
+                os.remove(state.path(name))
+            except OSError:
+                pass
+        state.remove_tree(state.path(devices.DIR))
         state.remove_tree(catalog.downloads_dir())
         enterprise.forget()
         from . import icons
@@ -2538,7 +2752,13 @@ class App:
 
     def forget_pairing(self):
         self.drop_session()
-        for f in (flow.record_path(), state.path("device-port"), state.path(lcapps.SAVED)):
+        udid = devices.current()
+        if udid:
+            # Another iPhone: it leaves the list with its files; this iPhone is selected again.
+            devices.forget(udid)
+            self._device_changed()
+            return
+        for f in (flow.record_path(), devices.path("device-port"), devices.path(lcapps.SAVED)):
             try:
                 os.remove(f)
             except OSError:

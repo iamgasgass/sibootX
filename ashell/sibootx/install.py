@@ -603,13 +603,15 @@ class Installed:
         return d
 
 
-def _registry():
-    return state.path("installed.json")
+def _registry(udid=None):
+    """The selected iPhone's list (devices.path), or `udid`'s."""
+    from . import devices
+    return devices.path("installed.json", udid)
 
 
-def installed():
+def installed(udid=None):
     try:
-        with open(_registry(), "rb") as f:
+        with open(_registry(udid), "rb") as f:
             raw = json.load(f)
     except (OSError, ValueError):
         return []
