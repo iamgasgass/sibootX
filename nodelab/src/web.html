@@ -1267,6 +1267,8 @@ function autoload(r) {
   if (r === 'myapps' && !ui.selfChecked) { ui.selfChecked = true; act('check_self_update', null, true); }
   if (r === 'tools/jit') load('jit_apps', S.jit_apps == null && d.paired);
   if (r === 'tools/profiles') load('profiles', S.profiles == null && d.paired);
+  // Each app's days left as the iPhone's profiles say (load_apps keeps them), as My Apps shows them.
+  if (r === 'tools/devices') load('apps', S.apps == null && d.paired);
   if (r === 'tools/pairing') load('targets', S.targets == null && d.paired);
   if (r === 'tools/certs') load('certs', S.certs == null && a.email);
   if (r === 'tools/entitlements') load('app_ids', S.app_ids == null && a.email);
@@ -2016,6 +2018,29 @@ async function useEnterprise() {
   });
 }
 
+/** A pairing file picked from Files, handed to `done` as base64 (as siboot X for iSH). */
+function pickPairingFile(done) {
+  const input = h('input', {type: 'file', style: 'display:none'});
+  input.onchange = () => {
+    const file = input.files[0];
+    input.remove();
+    if (!file) return;
+    if (file.size > 256 * 1024) { toast('That’s too big for a pairing file.', true); return; }
+    const reader = new FileReader();
+    reader.onload = () => done(String(reader.result).replace(/^data:[^,]*,/, ''));
+    reader.onerror = () => toast('That file couldn’t be read.', true);
+    reader.readAsDataURL(file);
+  };
+  document.body.appendChild(input);
+  input.click();
+}
+async function importPairing() {
+  pickPairingFile(async data => {
+    const j = await act('import_pairing', {data});
+    if (j.ok) toast(j.message || 'Imported.');
+  });
+}
+
 /** A small file picked in Files, as base64 (a .p12). */
 function pickSmallFile(accept) {
   return new Promise(done => {
@@ -2075,6 +2100,7 @@ function pairingBody() {
                : meta('Not paired yet.'),
       h('div', {class: 'btns'},
         primary(d.paired ? 'Pair again' : 'Pair this iPhone', () => act('pair_again'), {disabled: busy()}),
+        secondary('Import pairing file', importPairing, {icon: 'link', disabled: busy()}),
         d.paired && secondary('Export pairing file', async () => {
           const j = await act('export_pairing');
           if (j.ok && j.file) offerFile(j.file);
@@ -2135,10 +2161,13 @@ function devicesBody() {
   const exportIt = async () => { const j = await act('export_pairing'); if (j.ok && j.file) offerFile(j.file); };
   if (tab === 'this') {
     const t = v.this;
+    // What the iPhone said once reached, where its pairing file doesn't say (one imported from elsewhere).
+    const live = target ? {} : S.device;
     return [
       seg, taskBox('devices'),
-      card(sectionTitle('phone', t.name || 'This iPhone', inUse(!target)),
-        t.paired ? h('div', {class: 'rows'}, kv('Model', t.model), kv('UDID', t.udid), kv('Reached', 'Through Loopback'))
+      card(sectionTitle('phone', t.name || live.name || 'This iPhone', inUse(!target)),
+        t.paired ? h('div', {class: 'rows'}, kv('Model', t.model || live.model), kv('iOS', live.ios),
+                     kv('UDID', t.udid || live.udid), kv('Reached', 'Through Loopback'))
                  : meta('Not paired yet: siboot X pairs it the first time you install.'),
         h('div', {class: 'btns'},
           target ? primary('Use this iPhone', () => act('select_device', {udid: ''}), {icon: 'phone', disabled: busy()})
@@ -2835,7 +2864,14 @@ function questionPopup(q) {
     const go = () => { if (q.kind === 'pairing') startPip('pair'); answer(q.id, true); };
     return popup({art: q.kind === 'pairing' ? 'PairingLogo' : null, icon: q.kind === 'guide' ? 'list' : null, title: q.title,
                   body: [q.message && h('p', {class: 'msg'}, q.message), steps(q.steps), notes(q.notes)],
-                  actions: [primary(q.button || 'Continue', go), secondary('Cancel', cancel)]});
+                  actions: q.import && q.button
+                    ? [primary(q.button, go),
+                       secondary('Import pairing file', () => pickPairingFile(data => answer(q.id, {import: data}))),
+                       secondary('Cancel', cancel)]
+                    : q.import
+                    ? [primary('Import pairing file', () => pickPairingFile(data => answer(q.id, {import: data}))),
+                       secondary('Cancel', cancel)]
+                    : [primary(q.button || 'Continue', go), secondary('Cancel', cancel)]});
   }
   return popup({icon: 'about', title: q.title, body: [q.message && h('p', {class: 'msg'}, q.message), steps(q.steps), notes(q.notes)],
                 actions: [primary(q.button || 'OK', () => answer(q.id, true)), secondary('Cancel', cancel)]});

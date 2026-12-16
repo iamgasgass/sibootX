@@ -224,7 +224,7 @@ pub struct Context<'a> {
     pub progress: &'a dyn Fn(String, u32),
 }
 
-fn date(unix: u64) -> String {
+pub(crate) fn date(unix: u64) -> String {
     let (y, m, d) = der::civil_from_days((unix / 86400) as i64);
     format!("{y}-{m:02}-{d:02}")
 }

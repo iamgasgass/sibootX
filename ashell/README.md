@@ -325,6 +325,21 @@ App ID that StosSign's updateAppID sends):
   place; only when Apple refuses them together are they asked one by one, to say which one it refuses.
   Only capabilities as Apple names them are sent.
 
+**Import pairing file in a-Shell and Node.js Lab, as in iSH.** Tools › Pairing has **Import pairing file**
+next to Export, and the **Pair this iPhone** popup has it under Start pairing: an `rp_pairing_file.plist`
+(a RemotePairing file, with private_key and identifier: from LL Pair: Developer Mode, SideStore,
+StikDebug, a computer, or siboot X itself) is kept in place of siboot X's own and used from the next
+connection on. A pairing file needs no network: the popup is shown first, and only Start pairing checks
+Wi-Fi and Loopback, as iSH does. An older `.mobiledevicepairing` file is refused with a word; Import
+waits while siboot X works with the pairing it would replace.
+
+**Tools › Devices said "expired" of apps My Apps gave days to.** It went by the expiry siboot X noted at
+install, which an app refreshed since (by iLoader X, SideStore or another siboot X), or a newer profile,
+leaves behind. Reading the iPhone's apps now makes siboot X's list what the iPhone's profiles say, so
+Tools › Devices, the refresh and its reminders agree with My Apps; Tools › Devices reads them when it
+opens. The This iPhone card shows the name, model, iOS and UDID read from the iPhone when the pairing
+file has none (one imported from elsewhere), not just "Reached Through Loopback".
+
 **`sibootx install IPA [--lc]`**: an IPA from the command line, by its https link or a file, signed and
 installed as the Install tab's Custom, with the install options kept; `--lc` hands it to LiveContainer
 instead (a link LiveContainer downloads itself, a file siboot X serves it). Through the running siboot X
@@ -668,9 +683,12 @@ cd ashell && python3 -c "import sys; sys.path.insert(0, '.'); from sibootx impor
   unused, replaced; a wildcard kept), Tools › Profiles as a tool of its own; `sibootx install` with a
   link, a file and `--lc`. Increased Memory Limit: GetMoreRam's request, attribute for attribute; Madeira
   with a profile that has it, refused, an App ID that had it, a profile without it; Apple's words in the
-  note; Tools › Entitlements in one request, one by one when refused together. 277 tests passed (11
-  skipped). The page in Chromium at 390 px: Tools › Devices, both tabs, the chip, Tools › Profiles, no
-  errors.
+  note; Tools › Entitlements in one request, one by one when refused together. Import pairing file: a
+  record, a bare host (binary plist too), what isn't one, too big; from the popup with no network
+  checked, Start pairing checking Wi-Fi first, the page action and while busy. Tools › Devices' days left
+  from the iPhone's profiles. 276 tests passed (11 skipped), and the PNG check. The page in Chromium at
+  390 px: Tools › Devices, both tabs, the chip, the days left before and after, Tools › Profiles, Tools ›
+  Pairing, the popup's Import pairing file with a file picked, no errors.
 - **siboot X 2.9.1** (15 December 2026): Xcode's certificates left out. A team's list with iOS ones
   (by `certificatePlatform` and by `certificateType`'s platform), an "Apple Development" one, a Mac one
   and one that says nothing: the iOS ones and the last listed, 2 counted as left out, the one made from

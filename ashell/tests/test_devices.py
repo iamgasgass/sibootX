@@ -18,7 +18,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import helpers  # noqa: E402,F401  (a scratch SIBOOTX_HOME)
 from test_device import DEVICE_REPLY, handshake_server  # noqa: E402
-from sibootx import app as app_mod, devices, install, state  # noqa: E402
+from sibootx import app as app_mod, devices, install, state, web  # noqa: E402
 from sibootx.device import session  # noqa: E402
 from sibootx.pairing import flow, identity, mdns, netinfo  # noqa: E402
 
@@ -358,6 +358,117 @@ class Tools(unittest.TestCase):
         self.assertEqual(app_mod.route_guide("x")["title"], "Reach the other iPhone")
         with self.assertRaises(RuntimeError):
             self.app.lc_sources()
+
+
+class ImportPairing(unittest.TestCase):
+    """Tools › Pairing › Import pairing file and the pairing popup's, as
+    siboot X for iSH has them (app.rs import_pairing, pairing_question)."""
+
+    def setUp(self):
+        clean()
+        self.app = app_mod.App()
+        self.app.status = lambda t: None
+
+    @staticmethod
+    def b64(data):
+        import base64
+        return base64.b64encode(data).decode()
+
+    def test_a_pairing_file_kept_in_place_of_this_iphones(self):
+        r = record("00008120-0011223344556677", "Nick's iPhone")
+        self.app.i["device"].update(udid="00008120-OLD", ios="18.5")
+        got = self.app.import_pairing(self.b64(r.to_xml()))
+        self.assertEqual(self.app.i["device"]["ios"], "", "another iPhone's: read at the next connection")
+        self.assertEqual(got.peer.name, "Nick's iPhone")
+        kept = flow.load_record("")
+        self.assertEqual((kept.host.identifier, kept.peer.udid), (r.host.identifier, "00008120-0011223344556677"))
+        d = self.app.i["device"]
+        self.assertEqual((d["paired"], d["udid"], d["name"], d["model"]),
+                         (True, "00008120-0011223344556677", "Nick's iPhone", "iPhone15,2"))
+        # One from elsewhere (LL Pair, SideStore) has only our side: it's enough. A binary plist too.
+        import plistlib
+        bare = plistlib.dumps(r.host.base_dict(), fmt=plistlib.FMT_BINARY)
+        self.assertEqual(self.app.import_pairing(self.b64(bare) + "\n").peer.name, "")
+        self.assertEqual(flow.load_record("").host.identifier, r.host.identifier)
+
+    def test_what_isnt_one(self):
+        for data, words in (("not base64!", "couldn't be read"), (self.b64(b"hello"), "isn't a pairing file"),
+                            (self.b64(b'<?xml version="1.0"?><plist><dict><key>HostID</key><string>x</string>'
+                                      b'</dict></plist>'), "not an older .mobiledevicepairing file"),
+                            ("A" * (self.app.PAIRING_FILE_B64 + 100), "couldn't be read"), (None, "couldn't be read")):
+            with self.assertRaises(app_mod.Failure) as e:
+                self.app.import_pairing(data)
+            self.assertIn(words, str(e.exception))
+        self.assertIsNone(flow.load_record(""))
+
+    def test_from_the_pairing_popup_with_no_network(self):
+        r = record("00008120-0011223344556677", "Nick's iPhone")
+        asked = []
+
+        def ask(kind, title, **kw):
+            asked.append(dict(kw, kind=kind, title=title))
+            return {"import": self.b64(r.to_xml())}
+        self.app.ask = ask
+        refuse = lambda *a: (_ for _ in ()).throw(AssertionError("no network check for a pairing file"))
+        with mock.patch.object(app_mod.App, "pairing_network", refuse), \
+                mock.patch.object(app_mod.App, "check_route", refuse):
+            self.assertEqual(self.app.pair_again(), "Paired with Nick's iPhone.")
+        self.assertTrue(asked[0]["import"])
+        self.assertEqual(asked[0]["button"], "Start pairing")
+        self.assertIn("Import a pairing file instead", asked[0]["notes"][-1])
+        self.assertEqual(flow.load_record("").peer.name, "Nick's iPhone")
+        # Start pairing still checks the network first, then Loopback (Tools › Pairing).
+        checked = []
+        self.app.ask = lambda kind, title, **kw: True
+        with mock.patch.object(app_mod.App, "pairing_network", lambda s: checked.append("wifi") or (_ for _ in ()).throw(
+                app_mod.Failure("Pairing needs Wi-Fi"))), mock.patch.object(app_mod.App, "check_route",
+                                                                           lambda s: checked.append("route")):
+            with self.assertRaises(app_mod.Failure):
+                self.app.pair_again()
+        self.assertEqual(checked, ["wifi"])
+        # Closed: cancelled.
+        self.app.ask = lambda kind, title, **kw: None
+        with self.assertRaises(app_mod.Cancelled):
+            self.app.pair_now()
+
+    def test_the_page_action(self):
+        r = record("00008120-0011223344556677", "Nick's iPhone")
+        reply = web.action(self.app, {"action": "import_pairing", "data": self.b64(r.to_xml())}, None)
+        self.assertEqual(reply, {"ok": True, "message": "Imported the pairing with Nick's iPhone."})
+        import plistlib
+        bare = self.b64(plistlib.dumps(identity.HostIdentity.generate().base_dict()))
+        self.assertEqual(web.action(self.app, {"action": "import_pairing", "data": bare}, None),
+                         {"ok": True, "message": "Imported the pairing."})
+        self.assertFalse(web.action(self.app, {"action": "import_pairing", "data": "x"}, None)["ok"])
+        # Not while siboot X works with the pairing it would replace.
+        with mock.patch.object(app_mod.App, "busy", lambda s: True):
+            self.assertEqual(web.action(self.app, {"action": "import_pairing", "data": self.b64(r.to_xml())}, None),
+                             {"ok": False, "message": app_mod.BUSY})
+
+
+class Expiry(unittest.TestCase):
+    """Tools › Devices' days left: what the iPhone's profiles say, as My apps
+    shows them, not the note siboot X made when it installed (the bug: two
+    apps refreshed elsewhere, listed as expired)."""
+
+    def setUp(self):
+        clean()
+
+    def test_the_iphones_profiles_win(self):
+        now = install.now()
+        install.save([install.Installed(bundle_id="com.a.TEAM", name="A", expires=now - 3 * 86400),
+                      install.Installed(bundle_id="com.b.TEAM", name="B", expires=now + 86400),
+                      install.Installed(bundle_id="com.c.TEAM", name="C", expires=now - 60)])
+        kept = install.installed()
+        listed = [{"bundle_id": "com.a.TEAM", "expires": now + 5 * 86400 + 60},
+                  {"bundle_id": "com.b.TEAM", "expires": now + 86400},
+                  {"bundle_id": "com.c.TEAM", "expires": 0}]
+        self.assertTrue(app_mod.sync_expiry(kept, listed))
+        got = {e.bundle_id: e.expires for e in install.installed()}
+        self.assertEqual(got, {"com.a.TEAM": now + 5 * 86400 + 60, "com.b.TEAM": now + 86400, "com.c.TEAM": now - 60})
+        self.assertFalse(app_mod.sync_expiry(install.installed(), listed))
+        view = app_mod.App().devices_view()["this"]["apps"]
+        self.assertEqual({a["bundle_id"]: a["days"] for a in view}, {"com.a.TEAM": 5, "com.b.TEAM": 1, "com.c.TEAM": 0})
 
 
 if __name__ == "__main__":

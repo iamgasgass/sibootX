@@ -798,18 +798,19 @@ impl App {
     /// or a pairing file picked on the page.
     async fn pair_now(&self) -> Result<PairingRecord, String> {
         match session::remote() {
-            Some(other) => self.pair_with(true, &other.ip).await,
-            None => self.pair_with(false, "").await,
+            Some(other) => self.pair_with(true, &other.ip, false).await,
+            None => self.pair_with(false, "", false).await,
         }
     }
 
     /// `other`: another iPhone on this Wi-Fi (Tools › Devices), announced
     /// to at `ip` too when it's given; it's kept apart (`place_pairing`) and
-    /// selected once paired.
-    async fn pair_with(&self, other: bool, ip: &str) -> Result<PairingRecord, String> {
-        // A pairing file needs no network (iSH): only pairing with Settings
-        // needs Wi-Fi, so that's said when it's asked for.
-        let import = cfg!(feature = "ish") && !other;
+    /// selected once paired. `route`: outside iSH, Loopback is checked too
+    /// before pairing with Settings (Tools › Pairing).
+    async fn pair_with(&self, other: bool, ip: &str, route: bool) -> Result<PairingRecord, String> {
+        // A pairing file needs no network: only pairing with Settings needs
+        // Wi-Fi (and Loopback), so that's said when it's asked for.
+        let import = !other;
         if !import {
             self.pairing_network()?;
         }
@@ -822,6 +823,9 @@ impl App {
         }
         if import {
             self.pairing_network()?;
+            if route && !cfg!(feature = "ish") {
+                self.check_route().await.map_err(str::to_string)?;
+            }
         }
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let app = self.clone();
@@ -925,7 +929,7 @@ impl App {
         if !ip.is_empty() && !devices::valid_ipv4(ip) {
             return Err("Type the other iPhone's Wi-Fi address, like 192.168.1.42 (Settings › Wi-Fi › ⓘ).".into());
         }
-        let record = self.pair_with(true, ip).await?;
+        let record = self.pair_with(true, ip, false).await?;
         if devices::current().is_empty() {
             return Ok("This iPhone paired: it's selected.".into());
         }
@@ -1625,7 +1629,7 @@ impl App {
         let profiles: Vec<Dictionary> = services::profiles(&s).await.unwrap_or_default().iter()
             .filter_map(|p| crate::sign::bundle::profile_plist(p).ok()).collect();
         let on_device: Vec<String> = apps.iter().map(|a| text(a, "CFBundleIdentifier")).collect();
-        let kept = forget_missing(install::installed(), &on_device);
+        let mut kept = forget_missing(install::installed(), &on_device);
         let mut list: Vec<Json> = apps.iter().filter(|a| a.get("ProfileValidated").and_then(Value::as_boolean) == Some(true))
             .filter(|a| text(a, "SignerIdentity") != "Apple iPhone OS Application Signing").map(|a| {
                 let id = text(a, "CFBundleIdentifier");
@@ -1652,6 +1656,7 @@ impl App {
                 })
             }).collect();
         list.sort_by_key(|a| (a["expires"].as_u64().unwrap_or(u64::MAX), a["name"].as_str().unwrap_or("").to_string()));
+        sync_expiry(&mut kept, &list);
         lock(&self.inner).apps = Some(list);
         Ok(String::new())
     }
@@ -2051,7 +2056,12 @@ impl App {
     /// own, and used from the next connection on.
     pub fn import_pairing(&self, data_b64: &str) -> Result<PairingRecord, String> {
         use base64::Engine;
-        let bytes = base64::engine::general_purpose::STANDARD.decode(data_b64.trim())
+        // As the page picks it: 256 KB at most; line breaks a copy added don't count.
+        let data: String = data_b64.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        if data.is_empty() || data.len() > PAIRING_FILE_B64 {
+            return Err("That file couldn't be read.".into());
+        }
+        let bytes = base64::engine::general_purpose::STANDARD.decode(data)
             .map_err(|_| "That file couldn't be read.".to_string())?;
         let record = PairingRecord::from_bytes(&bytes).ok_or(
             "That isn't a pairing file siboot X can use: it needs an rp_pairing_file.plist (a RemotePairing file, \
@@ -2065,6 +2075,10 @@ impl App {
             *s = None;
         }
         let mut i = lock(&self.inner);
+        // Another iPhone's file: its iOS is read at the next connection.
+        if i.device.udid != record.peer.udid {
+            i.device.ios.clear();
+        }
         i.device.paired = true;
         i.device.udid = record.peer.udid.clone();
         i.device.name = record.peer.name.clone();
@@ -2074,11 +2088,17 @@ impl App {
     }
 
     pub async fn pair_again(&self) -> Result<String, String> {
-        // A pairing file needs no route to the iPhone: in iSH, import it at once.
-        if !cfg!(feature = "ish") {
-            self.check_route().await.map_err(str::to_string)?;
-        }
-        let record = self.pair_now().await?;
+        // A pairing file needs no route to the iPhone: this iPhone's popup
+        // offers it before any network is checked. Another iPhone's has none.
+        let record = match session::remote() {
+            Some(other) => {
+                if !cfg!(feature = "ish") {
+                    self.check_route().await.map_err(str::to_string)?;
+                }
+                self.pair_with(true, &other.ip, false).await?
+            }
+            None => self.pair_with(false, "", true).await?,
+        };
         Ok(if record.peer.name.is_empty() {
             "Pairing file imported: siboot X uses it from now on.".into()
         } else {
@@ -3621,6 +3641,30 @@ fn profile_rows(plists: &[Dictionary], apps: &[ProfileApp], now: i64) -> Vec<Jso
     out.into_iter().map(|x| x.4).collect()
 }
 
+/// What siboot X noted of each app's profile, made what the iPhone has now
+/// (load_apps): an app refreshed elsewhere (by iLoader X, SideStore or
+/// another siboot X), or whose profile siboot X noted before a later one,
+/// lasts as its newest profile says. Tools › Devices (its days left), the
+/// refresh and its reminders go by it, as My apps does. True when it
+/// changed anything.
+fn sync_expiry(kept: &mut [Installed], listed: &[Json]) -> bool {
+    let mut changed = false;
+    for e in kept.iter_mut() {
+        let now_until = listed.iter().find(|a| a["bundle_id"].as_str() == Some(e.bundle_id.as_str()))
+            .and_then(|a| a["expires"].as_u64()).unwrap_or(0);
+        if now_until != 0 && now_until != e.expires {
+            logf!("apps: {}'s profile lasts until {} (noted {})", e.bundle_id, install::date(now_until),
+                  if e.expires > 0 { install::date(e.expires) } else { "none".into() });
+            e.expires = now_until;
+            changed = true;
+        }
+    }
+    if changed {
+        install::save(kept);
+    }
+    changed
+}
+
 fn forget_missing(entries: Vec<Installed>, on_device: &[String]) -> Vec<Installed> {
     if on_device.is_empty() {
         return entries;
@@ -3671,6 +3715,9 @@ fn other_pairing_question() -> Question {
     }
 }
 
+/// A pairing file's size at most (as the page picks it: 256 KB), in base64.
+pub const PAIRING_FILE_B64: usize = 4 * (256 * 1024 + 2) / 3;
+
 fn pairing_question() -> Question {
     // In iSH as in a-Shell (siboot 2.0.0): "Pair with siboot X" reaches
     // Settings by unicast and broadcast (mdns.rs `ways`), and a pairing file
@@ -3697,7 +3744,7 @@ fn pairing_question() -> Question {
     }
     #[allow(unreachable_code)]
     Question {
-        kind: "pairing".into(), title: "Pair this iPhone".into(), button: "Start pairing".into(),
+        kind: "pairing".into(), title: "Pair this iPhone".into(), button: "Start pairing".into(), import: true,
         steps: vec![
             "Tap Start pairing, then open Settings › Privacy & Security › Developer Mode.".into(),
             "Tap Pair with siboot X at the bottom.".into(),
@@ -3707,6 +3754,8 @@ fn pairing_question() -> Question {
         notes: vec![
             "No Developer Mode in Settings? It appears once pairing starts.".into(),
             "Keep rootshell's Location Diary Mode on, or siboot X stops while you're in Settings.".into(),
+            "No Pair with siboot X after a minute? Import a pairing file instead (from LL Pair: Developer \
+             Mode, SideStore or StikDebug).".into(),
         ],
         ..Default::default()
     }
@@ -3928,6 +3977,58 @@ mod tests {
         assert_eq!(kept.iter().map(|e| e.bundle_id.as_str()).collect::<Vec<_>>(), vec!["b"]);
         assert_eq!(install::installed().len(), 1);
         install::save(&[]);
+    }
+
+    #[test]
+    fn the_iphones_profiles_win() {
+        // Tools › Devices said "expired" of apps My apps gave 5 days: an
+        // app refreshed elsewhere lasts as the iPhone's newest profile says.
+        let _home = crate::state::test_home();
+        let now = install::now();
+        let entry = |id: &str, expires: u64| Installed { bundle_id: id.into(), name: id.into(), expires, ..Default::default() };
+        install::save(&[entry("com.a.TEAM", now - 3 * 86400), entry("com.b.TEAM", now + 86400), entry("com.c.TEAM", now - 60)]);
+        let listed = vec![json!({"bundle_id": "com.a.TEAM", "expires": now + 5 * 86400 + 60}),
+                          json!({"bundle_id": "com.b.TEAM", "expires": now + 86400}),
+                          json!({"bundle_id": "com.c.TEAM", "expires": 0})];
+        let mut kept = install::installed();
+        assert!(sync_expiry(&mut kept, &listed));
+        let got: Vec<(String, u64)> = install::installed().into_iter().map(|e| (e.bundle_id, e.expires)).collect();
+        assert_eq!(got, vec![("com.a.TEAM".into(), now + 5 * 86400 + 60), ("com.b.TEAM".into(), now + 86400),
+                             ("com.c.TEAM".into(), now - 60)]);
+        assert!(!sync_expiry(&mut kept, &listed));
+        let days: Vec<(String, Json)> = devices_view()["this"]["apps"].as_array().unwrap().iter()
+            .map(|a| (a["bundle_id"].as_str().unwrap().to_string(), a["days"].clone())).collect();
+        assert_eq!(days, vec![("com.c.TEAM".into(), json!(0)), ("com.b.TEAM".into(), json!(1)), ("com.a.TEAM".into(), json!(5))]);
+        install::save(&[]);
+    }
+
+    #[test]
+    fn pairing_files_are_imported() {
+        let _home = crate::state::test_home();
+        use base64::Engine;
+        let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+        let app = App::new();
+        lock(&app.inner).device.ios = "18.5".into();
+        let host = crate::pairing::record::HostIdentity::generate();
+        let id = host.identifier.clone();
+        let xml = String::from_utf8(PairingRecord { host, peer: Default::default() }.to_xml()).unwrap();
+        // Line breaks a copy added don't count.
+        let wrapped: String = b64(xml.as_bytes()).as_bytes().chunks(76).map(|c| std::str::from_utf8(c).unwrap().to_string() + "\n").collect();
+        assert_eq!(app.import_pairing(&wrapped).unwrap().host.identifier, id);
+        assert_eq!(flow::load_record().unwrap().host.identifier, id);
+        assert!(lock(&app.inner).device.paired);
+        lock(&app.inner).device.udid.clear();
+        assert_eq!(lock(&app.inner).device.ios, "18.5", "the same iPhone's (no UDID in a bare file): kept");
+        lock(&app.inner).device.udid = "00008120-OLD".into();
+        app.import_pairing(&wrapped).unwrap();
+        assert_eq!(lock(&app.inner).device.ios, "", "another iPhone's: read at the next connection");
+        for (data, words) in [("not base64!".to_string(), "couldn't be read"), (b64(b"hello"), "isn't a pairing file"),
+                              ("A".repeat(PAIRING_FILE_B64 + 4), "couldn't be read"), (String::new(), "couldn't be read")] {
+            assert!(app.import_pairing(&data).err().unwrap_or_default().contains(words), "{data:.20}");
+        }
+        assert_eq!(flow::load_record().unwrap().host.identifier, id, "kept as it was");
+        // Both builds' popups offer it.
+        assert!(pairing_question().import);
     }
 
     #[test]

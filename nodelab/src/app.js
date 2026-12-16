@@ -40,6 +40,7 @@ const tlsPsk = require('./device/tls_psk');
 const xpc = require('./device/xpc');
 const http = require('./http');
 const flow = require('./pairing/flow');
+const identity = require('./pairing/identity');
 const netinfo = require('./pairing/netinfo');
 const bundle = require('./sign/bundle');
 const codesign = require('./sign/codesign');
@@ -737,11 +738,15 @@ class App {
     }
   }
 
-  /** `other`: another iPhone on this Wi-Fi (Tools › Devices), announced to
-   *  at `ip` too when it's given; it's kept apart (placePairing) and selected
-   *  once paired. */
-  async pairNow(other = false, ip = '') {
-    await this.pairingNetwork();
+  /** A new pairing: announced to Settings, or a pairing file picked on the page (as siboot X for iSH). `other`:
+   *  another iPhone on this Wi-Fi (Tools › Devices), announced to at `ip` too when it's given; it's kept apart
+   *  (placePairing) and selected once paired. `route`: Loopback is checked too before pairing with Settings
+   *  (Tools › Pairing). */
+  async pairNow(other = false, ip = '', route = false) {
+    // A pairing file needs no network: only pairing with Settings needs Wi-Fi (and Loopback), so that's said when
+    // it's asked for.
+    if (other) await this.pairingNetwork();
+    let answer;
     const go = (other
       ? await this.ask('pairing', 'Pair another iPhone', { button: 'Start pairing', steps: [
         'Keep both iPhones on the same Wi-Fi, and this one in front.',
@@ -751,14 +756,23 @@ class App {
         "Not listed there? Type the other iPhone's address (Settings › Wi-Fi › ⓘ) in Tools › Devices " +
         'and pair from there: some networks drop what siboot X announces to all.',
         'siboot X keeps its address and finds it again when it changes.'] })
-      : await this.ask('pairing', 'Pair this iPhone', { button: 'Start pairing', steps: [
+      : (answer = await this.ask('pairing', 'Pair this iPhone', { button: 'Start pairing', import: true, steps: [
         'Tap Start pairing, then open Settings › Privacy & Security › Developer Mode.',
         'Tap Pair with siboot X at the bottom.',
         "Enter your passcode, then siboot X's code.",
         `Come back to ${host.appName()}.`], notes: [
         'No Developer Mode in Settings? It appears once pairing starts.',
-        "A Picture in Picture keeps siboot X running while you're in Settings, and shows the code."] })) === true;
+        "A Picture in Picture keeps siboot X running while you're in Settings, and shows the code.",
+        'No Pair with siboot X after a minute? Import a pairing file instead (from LL Pair: Developer ' +
+        'Mode, SideStore or StikDebug).'] }))) === true;
+    if (!other && answer && typeof answer === 'object' && typeof answer.import === 'string') {
+      return this.importPairing(answer.import);
+    }
     if (!go) throw new Cancelled('Pairing cancelled.');
+    if (!other) {
+      await this.pairingNetwork();
+      if (route) await this.checkRoute();
+    }
     const release = require('./awake').hold();
     const onEvent = (kind, value) => {
       // Shown, never thrown from.
@@ -1473,6 +1487,7 @@ class App {
         expires, refreshable: rec !== null, by_siboot: rec !== null, build: rec ? rec.build : '', original_id: rec ? rec.original_id : '' });
     }
     listed.sort((x, y) => x.expires - y.expires || (x.name < y.name ? -1 : x.name > y.name ? 1 : 0));
+    syncExpiry(kept, listed);
     this.i.apps = listed;
     return '';
   }
@@ -2075,12 +2090,47 @@ class App {
     return { name: 'rp_pairing_file.plist', type: 'application/x-plist', data: Buffer.from(record.remoteOnlyXml()).toString('base64') };
   }
 
+  /** Tools › Pairing › Pair again: with Settings, or a pairing file picked in its popup, which needs no network
+   *  (as siboot X for iSH). */
   async pairAgain() {
-    await this.pairingNetwork();
-    await this.checkRoute();
     const other = sessionMod.remote();
-    const record = await this.pairNow(other !== null, (other || {}).ip || '');
+    if (other !== null) {
+      await this.pairingNetwork();
+      await this.checkRoute();
+    }
+    const record = await this.pairNow(other !== null, (other || {}).ip || '', true);
+    if (!record.peer.name) return 'Pairing file imported: siboot X uses it from now on.';
     return `Paired with ${record.peer.name}.`;
+  }
+
+  /** A pairing file from elsewhere (siboot X in iSH or rootshell, SideStore, StikDebug, LL Pair, a computer), as
+   *  base64: idevice's RemotePairing file, the one siboot X itself keeps and exports. Kept in place of the pairing
+   *  of the iPhone in use, and used from the next connection on (as siboot X for iSH). */
+  importPairing(dataB64) {
+    if (typeof dataB64 !== 'string' || dataB64.length > PAIRING_FILE_B64 + 16) throw new Failure("That file couldn't be read.");
+    const compact = dataB64.replace(/\s+/g, '');
+    if (!/^[A-Za-z0-9+/]*={0,2}$/.test(compact) || compact.length % 4 !== 0) throw new Failure("That file couldn't be read.");
+    const record = identity.PairingRecord.fromBytes(Buffer.from(compact, 'base64'));
+    if (!record) {
+      throw new Failure("That isn't a pairing file siboot X can use: it needs an rp_pairing_file.plist (a " +
+        'RemotePairing file, with private_key and identifier), not an older .mobiledevicepairing file.');
+    }
+    try { state.writePrivate(flow.recordPath(), record.toXml()); } catch (e) {
+      throw new Failure("The pairing file couldn't be saved: " + e.message);
+    }
+    // The port stays: it's the iPhone's, not the file's (a file for another iPhone finds its own once this one
+    // refuses).
+    log(`pair: imported a pairing file (${record.host.identifier})`);
+    // The connection made with the pairing it replaces goes; one in use (a task) is left to end, as in iSH.
+    if (!this.sessionLock.locked) {
+      if (this.session !== null) this.session.close();
+      this.session = null;
+    }
+    // Another iPhone's file: its iOS is read at the next connection.
+    if (this.i.device.udid !== record.peer.udid) this.i.device.ios = '';
+    Object.assign(this.i.device, { paired: true, udid: record.peer.udid, name: record.peer.name, model: record.peer.model });
+    this.i.targets = null;
+    return record;
   }
 
   /** The team's App IDs, for Tools › Entitlements and My Apps › App IDs. */
@@ -2663,6 +2713,28 @@ function profileRows(plists, apps, now) {
   return out;
 }
 
+/** A pairing file's size at most (as the page picks it: 256 KB), in base64. */
+const PAIRING_FILE_B64 = Math.floor(4 * (256 * 1024 + 2) / 3);
+
+/** What siboot X noted of each app's profile, made what the iPhone has now (loadApps): an app refreshed elsewhere
+ *  (by iLoader X, SideStore or another siboot X), or whose profile siboot X noted before a later one, lasts as its
+ *  newest profile says. Tools › Devices (its days left), the refresh and its reminders go by it, as My apps does.
+ *  True when it changed anything (app.py's sync_expiry). */
+function syncExpiry(kept, listed) {
+  const byId = new Map(listed.filter(a => a.expires).map(a => [a.bundle_id, a.expires]));
+  let changed = false;
+  for (const e of kept) {
+    const until = byId.get(e.bundle_id);
+    if (until && until !== e.expires) {
+      log(`apps: ${e.bundle_id}'s profile lasts until ${install.date(until)} (noted ${e.expires ? install.date(e.expires) : 'none'})`);
+      e.expires = until;
+      changed = true;
+    }
+  }
+  if (changed) install.save(kept);
+  return changed;
+}
+
 function forgetMissing(entries, onDevice) {
   if (!onDevice.length) return entries;
   const kept = entries.filter(e => onDevice.includes(e.bundle_id));
@@ -2782,5 +2854,5 @@ function labelAppIds(ids, apps, entries) {
 module.exports = { memoryNote, STEPS, PENDING, ACTIVE, WAITING, DONE, FAILED, DEVMODE_OFF, NO_DEVICE, BUSY, PAIRING_NEEDS_WIFI,
   WAITING_LOOPBACK, routeGuide, Failure, Cancelled,
   NotPairedYet, bounded, words, bootId, displayName, stepsFor, signFailure, day, savedTeam, offer, tracks, sourcesUpdates,
-  percentEncode, livecontainerCertificateUrl, App, certificateOnly, jitRequestsOf, forgetMissing, profileRows, SIGNING_WORDS, resigned,
+  percentEncode, livecontainerCertificateUrl, App, certificateOnly, jitRequestsOf, forgetMissing, syncExpiry, profileRows, SIGNING_WORDS, resigned,
   markTask, stoppedTask, ipaFiles, storedIpas, removeIpas, jitTarget, labelAppIds };

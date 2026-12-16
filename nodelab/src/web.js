@@ -248,6 +248,13 @@ async function action(app, r, web) {
         return task('pairing', 'Writing the pairing', x => x.writePairing(only));
       }
       case 'export_pairing': return { ok: true, file: app.exportPairing() };
+      case 'import_pairing': {
+        // Tools › Pairing › Import pairing file (as siboot X for iSH); not while an install or a tool works on the
+        // pairing it replaces.
+        if (app.busy()) return { ok: false, message: appMod.BUSY };
+        const record = app.importPairing(r.data);
+        return { ok: true, message: `Imported the pairing${record.peer.name ? ' with ' + record.peer.name : ''}.` };
+      }
       case 'pair_again': return task('pairing', 'Pairing', x => x.pairAgain());
       case 'app_ids': return task('entitlements', 'Reading the App IDs', x => x.loadAppIds());
       case 'capabilities': {

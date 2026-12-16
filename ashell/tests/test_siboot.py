@@ -2725,7 +2725,18 @@ class MobileDataMode(unittest.TestCase):
     def test_pairing_needs_wifi(self):
         siboot = app_mod.App()
         self.assertTrue(siboot.spawn_task("pairing", "Pairing", lambda a: a.pair_again()))
-        self.assertEqual(self.drive(siboot, lambda s: not siboot.busy()), [])
+        # As in iSH: the popup first (a pairing file needs no network), then Start pairing finds mobile data.
+        asked = []
+
+        def start(s):
+            q = s["question"]
+            if q and q["kind"] == "pairing" and q["id"] not in asked:
+                asked.append(q["id"])
+                self.assertTrue(q.get("import"))
+                siboot.answer(q["id"], True)
+            return not siboot.busy()
+        self.assertEqual(self.drive(siboot, start), [])
+        self.assertEqual(len(asked), 1)
         self.assertEqual(siboot.snapshot()["task"]["error"], app_mod.PAIRING_NEEDS_WIFI)
 
     def test_a_dial_refused_as_mobile_data_came_back_asks_again(self):

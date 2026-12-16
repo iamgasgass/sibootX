@@ -358,7 +358,18 @@ describe('MobileDataMode', () => {
   test('pairing needs Wi-Fi', async () => {
     const siboot = new App();
     assert.ok(siboot.spawnTask('pairing', 'Pairing', a => a.pairAgain()));
-    assert.deepStrictEqual(await drive(siboot, () => !siboot.busy()), []);
+    // As in iSH: the popup first (a pairing file needs no network), then Start pairing finds mobile data.
+    const asked = [];
+    assert.deepStrictEqual(await drive(siboot, s => {
+      const q = s.question;
+      if (q && q.kind === 'pairing' && !asked.includes(q.id)) {
+        asked.push(q.id);
+        assert.strictEqual(q.import, true);
+        siboot.answer(q.id, true);
+      }
+      return !siboot.busy();
+    }), []);
+    assert.strictEqual(asked.length, 1);
     assert.strictEqual(siboot.snapshot().task.error, appMod.PAIRING_NEEDS_WIFI);
   });
 

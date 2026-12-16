@@ -23,7 +23,7 @@ from . import VERSION, ashell, catalog, devices, enterprise, handoff, held, inst
 from .apple import anisette, gsa, portal as portal_mod
 from .device import jit, services, session as session_mod, tcp, tls_psk, xpc
 from .log import line as log
-from .pairing import flow, netinfo
+from .pairing import flow, identity, netinfo
 from .sign import bundle, p12
 
 # iLoader X's eight steps, as its Install tab names them.
@@ -789,14 +789,18 @@ class App:
                 "Join Wi-Fi and keep Loopback on.", "Try again. siboot X pairs this iPhone once; after "
                 "that, Mobile Data Mode (beta) works on mobile data."]})
 
-    def pair_now(self, other=False, ip=""):
+    def pair_now(self, other=False, ip="", route=False):
         """A new pairing: announced to Settings, the code shown when it asks
         (on the page, and in the Picture in Picture that keeps a-Shell
-        running behind Settings). `other`: another iPhone on this Wi-Fi
-        (Tools › Devices), announced to at `ip` too when it's given; it's
-        kept apart (`_place_pairing`) and selected once paired."""
-        self.pairing_network()
+        running behind Settings), or a pairing file picked on the page (as
+        siboot X for iSH). `other`: another iPhone on this Wi-Fi (Tools ›
+        Devices), announced to at `ip` too when it's given; it's kept apart
+        (`_place_pairing`) and selected once paired. `route`: Loopback is
+        checked too before pairing with Settings (Tools › Pairing)."""
+        # A pairing file needs no network: only pairing with Settings needs
+        # Wi-Fi (and Loopback), so that's said when it's asked for.
         if other:
+            self.pairing_network()
             go = self.ask("pairing", "Pair another iPhone", button="Start pairing", steps=[
                 "Keep both iPhones on the same Wi-Fi, and this one in front.",
                 "Tap Start pairing, then on the other iPhone open Settings › Privacy & Security › Developer Mode.",
@@ -806,15 +810,25 @@ class App:
                 "and pair from there: some networks drop what siboot X announces to all.",
                 "siboot X keeps its address and finds it again when it changes."]) is True
         else:
-            go = self.ask("pairing", "Pair this iPhone", button="Start pairing", steps=[
+            answer = self.ask("pairing", "Pair this iPhone", button="Start pairing", steps=[
                 "Tap Start pairing, then open Settings › Privacy & Security › Developer Mode.",
                 "Tap Pair with siboot X at the bottom.",
                 "Enter your passcode, then siboot X's code.",
                 "Come back to %s." % ashell.app_name()], notes=[
                 "No Developer Mode in Settings? It appears once pairing starts.",
-                "A Picture in Picture keeps siboot X running while you're in Settings, and shows the code."]) is True
+                "A Picture in Picture keeps siboot X running while you're in Settings, and shows the code.",
+                "No Pair with siboot X after a minute? Import a pairing file instead (from LL Pair: Developer "
+                "Mode, SideStore or StikDebug)."], **{"import": True})
+            data = answer.get("import") if isinstance(answer, dict) else None
+            if isinstance(data, str):
+                return self.import_pairing(data)
+            go = answer is True
         if not go:
             raise Cancelled("Pairing cancelled.")
+        if not other:
+            self.pairing_network()
+            if route:
+                self.check_route()
 
         def on_event(kind, value):
             # Called from the announcer's threads: shown, never raised from.
@@ -1605,6 +1619,7 @@ class App:
                            "by_siboot": record is not None, "build": record.build if record else "",
                            "original_id": record.original_id if record else ""})
         listed.sort(key=lambda a: (a["expires"], a["name"]))
+        sync_expiry(kept, listed)
         with self.lock:
             self.i["apps"] = listed
         return ""
@@ -2320,11 +2335,60 @@ class App:
                 "data": base64.b64encode(record.remote_only_xml()).decode()}
 
     def pair_again(self):
-        self.pairing_network()
-        self.check_route()
+        """Tools › Pairing › Pair again: with Settings, or a pairing file
+        picked in its popup, which needs no network (as siboot X for iSH)."""
         other = session_mod.remote()
-        record = self.pair_now(other=other is not None, ip=(other or {}).get("ip", ""))
+        if other is not None:
+            self.pairing_network()
+            self.check_route()
+        record = self.pair_now(other=other is not None, ip=(other or {}).get("ip", ""), route=True)
+        if not record.peer.name:
+            return "Pairing file imported: siboot X uses it from now on."
         return "Paired with %s." % record.peer.name
+
+    # A pairing file's size at most (as the page picks it: 256 KB), in base64.
+    PAIRING_FILE_B64 = 4 * (256 * 1024 + 2) // 3
+
+    def import_pairing(self, data_b64):
+        """A pairing file from elsewhere (siboot X in iSH or rootshell,
+        SideStore, StikDebug, LL Pair, a computer), as base64: idevice's
+        RemotePairing file, the one siboot X itself keeps and exports. Kept in
+        place of the pairing of the iPhone in use, and used from the next
+        connection on (as siboot X for iSH)."""
+        if not isinstance(data_b64, str) or len(data_b64) > self.PAIRING_FILE_B64 + 16:
+            raise Failure("That file couldn't be read.")
+        try:
+            raw = base64.b64decode("".join(data_b64.split()), validate=True)
+        except (binascii.Error, ValueError):
+            raise Failure("That file couldn't be read.")
+        record = identity.PairingRecord.from_bytes(raw)
+        if record is None:
+            raise Failure("That isn't a pairing file siboot X can use: it needs an rp_pairing_file.plist (a "
+                          "RemotePairing file, with private_key and identifier), not an older "
+                          ".mobiledevicepairing file.")
+        try:
+            state.write_private(flow.record_path(), record.to_xml())
+        except OSError as e:
+            raise Failure("The pairing file couldn't be saved: %s" % e)
+        # The port stays: it's the iPhone's, not the file's (a file for another
+        # iPhone finds its own once this one refuses).
+        log("pair: imported a pairing file (%s)" % record.host.identifier)
+        # The connection made with the pairing it replaces goes; one in use
+        # (a task) is left to end, as in iSH.
+        if self.session_lock.acquire(blocking=False):
+            try:
+                if self.session is not None:
+                    self.session.close()
+                self.session = None
+            finally:
+                self.session_lock.release()
+        with self.lock:
+            d = self.i["device"]
+            if d.get("udid") != record.peer.udid:
+                d["ios"] = ""   # another iPhone's file: its iOS is read at the next connection
+            d.update(paired=True, udid=record.peer.udid, name=record.peer.name, model=record.peer.model)
+            self.i["targets"] = None
+        return record
 
     def load_app_ids(self):
         """The team's App IDs, for Tools › Entitlements and My Apps › App IDs
@@ -2974,6 +3038,27 @@ def profile_rows(plists, apps, now):
                     "removable": st in PROFILE_REMOVABLE})
     out.sort(key=lambda x: (not x["removable"], x["expires"], x["name"], x["uuid"]))
     return out
+
+
+def sync_expiry(kept, listed):
+    """What siboot X noted of each app's profile, made what the iPhone has
+    now (load_apps): an app refreshed elsewhere (by iLoader X, SideStore or
+    another siboot X), or whose profile siboot X noted before a later one,
+    lasts as its newest profile says. Tools › Devices (its days left), the
+    refresh and its reminders go by it, as My apps does. True when it
+    changed anything."""
+    by_id = {a["bundle_id"]: a["expires"] for a in listed if a.get("expires")}
+    changed = False
+    for e in kept:
+        now_until = by_id.get(e.bundle_id)
+        if now_until and now_until != e.expires:
+            log("apps: %s's profile lasts until %s (noted %s)" % (e.bundle_id, install.date(now_until),
+                                                                  install.date(e.expires) if e.expires else "none"))
+            e.expires = now_until
+            changed = True
+    if changed:
+        install.save(kept)
+    return changed
 
 
 def forget_missing(entries, on_device):

@@ -540,6 +540,8 @@ async fn action(app: &App, r: &Value) -> Value {
             Ok(file) => json!({"ok": true, "file": file}),
             Err(e) => json!({"ok": false, "message": e}),
         },
+        // Not while siboot X works with the pairing it would replace.
+        "import_pairing" if app.busy() => json!({"ok": false, "message": "siboot X is busy. Try again when it’s done."}),
         "import_pairing" => match app.import_pairing(&s(r, "data")) {
             Ok(record) => json!({"ok": true, "message": format!("Imported the pairing{}.",
                 if record.peer.name.is_empty() { String::new() } else { format!(" with {}", record.peer.name) })}),

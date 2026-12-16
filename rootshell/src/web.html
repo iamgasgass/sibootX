@@ -1048,6 +1048,8 @@ function autoload(r) {
   if (r === 'myapps' && !ui.selfChecked) { ui.selfChecked = true; act('check_self_update', null, true); }
   if (r === 'tools/jit') load('jit_apps', S.jit_apps == null && d.paired);
   if (r === 'tools/profiles') load('profiles', S.profiles == null && d.paired);
+  // Each app's days left as the iPhone's profiles say (load_apps keeps them), as My Apps shows them.
+  if (r === 'tools/devices') load('apps', S.apps == null && d.paired);
   if (r === 'tools/pairing') load('targets', S.targets == null && d.paired);
   if (r === 'tools/certs') load('certs', S.certs == null && a.email);
   if (r === 'tools/entitlements') load('app_ids', S.app_ids == null && a.email);
@@ -1936,10 +1938,13 @@ function devicesBody() {
   const exportIt = async () => { const j = await act('export_pairing'); if (j.ok && j.file) offerFile(j.file); };
   if (tab === 'this') {
     const t = v.this;
+    // What the iPhone said once reached, where its pairing file doesn't say (one imported from elsewhere).
+    const live = target ? {} : S.device;
     return [
       seg, taskBox('devices'),
-      card(sectionTitle('phone', t.name || 'This iPhone', inUse(!target)),
-        t.paired ? h('div', {class: 'rows'}, kv('Model', t.model), kv('UDID', t.udid), kv('Reached', 'Through Loopback'))
+      card(sectionTitle('phone', t.name || live.name || 'This iPhone', inUse(!target)),
+        t.paired ? h('div', {class: 'rows'}, kv('Model', t.model || live.model), kv('iOS', live.ios),
+                     kv('UDID', t.udid || live.udid), kv('Reached', 'Through Loopback'))
                  : meta('Not paired yet: siboot X pairs it the first time you install.'),
         h('div', {class: 'btns'},
           target ? primary('Use this iPhone', () => act('select_device', {udid: ''}), {icon: 'phone', disabled: busy()})

@@ -582,6 +582,14 @@ def action(app, r, web):
             return task("pairing", "Writing the pairing", lambda x: x.write_pairing(only))
         if a == "export_pairing":
             return {"ok": True, "file": app.export_pairing()}
+        if a == "import_pairing":
+            # Tools › Pairing › Import pairing file (as siboot X for iSH); not while an install or a tool works on
+            # the pairing it replaces.
+            if app.busy():
+                return {"ok": False, "message": app_mod.BUSY}
+            record = app.import_pairing(r.get("data"))
+            return {"ok": True, "message": "Imported the pairing%s." % (
+                " with %s" % record.peer.name if record.peer.name else "")}
         if a == "pair_again":
             return task("pairing", "Pairing", lambda x: x.pair_again())
         if a == "app_ids":

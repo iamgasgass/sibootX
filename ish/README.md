@@ -187,6 +187,11 @@ As siboot X 2.10.0 for a-Shell ([details](../ashell/README.md#whats-new-in-2100)
 - **Tools › Profiles**, a new tool: the iPhone's provisioning profiles, and Remove for those that
   can go.
 - **`sibootx install IPA [--lc]`** in iSH's terminal.
+- **Tools › Devices' days left** go by the iPhone's profiles, as My Apps does: an app refreshed elsewhere
+  no longer says "expired" there. The This iPhone card shows the name, model, iOS and UDID read from the
+  iPhone when the pairing file has none.
+- **Import pairing file** as a-Shell and Node.js Lab now have it: waits while siboot X is busy, takes a
+  file with line breaks, refuses one over 256 KB; a file for another iPhone forgets the last one's iOS.
 - **Increased Memory Limit**, checked against GetMoreRam: Madeira judged by the profile Apple issues (an
   App ID that has it goes on, a profile without it stops the install), Apple's words when it's left out,
   and Tools › Entitlements asking for every capability chosen in one request.
@@ -639,8 +644,10 @@ cd root && ../ish/build/ish -r . /bin/sh -c '/bin/siboot-tests --test-threads=1 
   typed and learned, Forget; a stand-in RemotePairing responder found by its identifier with the
   browse iSH uses, a moved iPhone found again; the pairing peer's address), the Info.plist options,
   Tools › Profiles, `sibootx install`, Increased Memory Limit judged by the profile and GetMoreRam's
-  request. 153 tests natively, 158 with `ish` natively and for i586 musl; the WebAssembly build checks
-  clean. The page in Chromium at 390 px: Tools › Devices, both tabs, Tools › Profiles, no errors.
+  request; Tools › Devices' days left from the iPhone's profiles, a pairing file imported (line breaks,
+  too big, another iPhone's). 155 tests natively, 160 with `ish` natively and for i586 musl; the
+  WebAssembly build checks clean. The page in Chromium at 390 px: Tools › Devices, both tabs, Tools ›
+  Profiles, no errors.
 - **siboot X 1.8.1 for iSH** (15 December 2026): as a-Shell's 2.9.1, Xcode's certificates left out of
   the list and counted, the one made from the key marked, an imported Xcode certificate still found for
   signing, the question's words; ani2.iloader.app among the macOS-library servers. 138 tests natively,
