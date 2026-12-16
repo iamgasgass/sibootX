@@ -473,6 +473,11 @@ async fn action(app: &App, r: &Value) -> Value {
                 app.custom_from_link(url.trim()).await
             }))
         }
+        "custom_path" => {
+            // `sibootx install PATH` run in another tab: the IPA it names.
+            let path = s(r, "path");
+            reply(app.spawn_task("install", "Reading the IPA", move |app| async move { app.custom_from_path(&path).await }))
+        }
         "apps" => reply(app.spawn_task("apps", "Reading the iPhone", |app| async move { app.load_apps().await })),
         "refresh" => {
             let only = r.get("bundle_id").and_then(Value::as_str).map(str::to_string);
@@ -634,6 +639,12 @@ async fn action(app: &App, r: &Value) -> Value {
             let (key, index, name) = (s(r, "key"), r.get("index").and_then(Value::as_u64).unwrap_or(0) as usize, s(r, "name"));
             reply(app.spawn_task("lc", &format!("Installing {name} to LiveContainer"), move |app| async move {
                 app.lc_install(&key, index).await
+            }))
+        }
+        "lc_install_link" => {
+            let url = s(r, "url");
+            reply(app.spawn_task("lc", "Install to LiveContainer", move |app| async move {
+                app.lc_install_link(url.trim()).await
             }))
         }
         "lc_install_local" => {

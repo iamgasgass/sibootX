@@ -1047,3 +1047,68 @@ describe('Profiles', () => {
     } finally { patch.restore(); }
   });
 });
+
+describe('install IPA', () => {
+  // ashell/tests/test_siboot.py: Commands (install).
+  const run = async (...argv) => {
+    const lines = [];
+    const write = main.write;
+    main.write = t => lines.push(String(t));
+    try { return [await main.main(argv), lines.join('')]; } finally { main.write = write; }
+  };
+  const last = out => out.trim().split('\n').pop();
+  beforeEach(() => { for (const n of ['running', 'pairing.plist', 'rp_pairing_file.plist']) { try { fs.unlinkSync(state.path(n)); } catch (e) { /* none */ } } });
+
+  test('its words', async () => {
+    assert.ok(main.USAGE.includes('node sibootx.js install IPA'));
+    assert.deepStrictEqual(main.installArgs(['a.ipa']), ['a.ipa', false]);
+    assert.deepStrictEqual(main.installArgs(['--lc', ' https://x/a.ipa ']), ['https://x/a.ipa', true]);
+    assert.deepStrictEqual(main.installArgs(['a.ipa', '--lc']), ['a.ipa', true]);
+    for (const bad of [[], ['--lc'], ['a.ipa', 'b.ipa'], ['a.ipa', '--lc', '--lc'], ['-x'], [' ']]) {
+      assert.strictEqual(main.installArgs(bad), null, bad.join(' '));
+    }
+    for (const argv of [['install'], ['install', '--lc'], ['install', 'a', 'b'], ['install', 'a', '--lc', 'x']]) {
+      assert.strictEqual((await run(...argv))[0], 2, argv.join(' '));
+    }
+    assert.deepStrictEqual(main.shellWords(`install "/a b/c.ipa" --lc`), ['install', '/a b/c.ipa', '--lc']);
+    assert.deepStrictEqual(main.shellWords(`a\\ b 'c"d' ""`), ['a b', 'c"d', '']);
+    assert.strictEqual(main.shellWords('a "b'), null);
+  });
+
+  test('a file without the page', async () => {
+    const d = h.scratch('cli');
+    let [code, out] = await run('install', path.join(d, 'none.ipa'));
+    assert.strictEqual(code, 1);
+    assert.ok(out.includes("Can't install: there's no file at"), out);
+    fs.writeFileSync(path.join(d, 'bad.ipa'), '<html>');
+    [code, out] = await run('install', path.join(d, 'bad.ipa'));
+    assert.strictEqual(code, 1);
+    assert.ok(last(out).startsWith("Can't install: bad.ipa isn't an IPA"), out);
+    const good = path.join(d, 'My App.ipa');
+    await h.makeIpa(good, [['Payload/A.app/Info.plist', h.info('com.example.cli', 'A', { CFBundleName: 'Cli' }), 0o644],
+      ['Payload/A.app/A', h.macho(0x8000), 0o755]]);
+    [code, out] = await run('install', '--lc', good);
+    assert.strictEqual(code, 1);
+    assert.ok(out.includes("LiveContainer opens from siboot X's page"), out);
+    [code, out] = await run('install', good);
+    assert.strictEqual(code, 1);
+    assert.ok(out.startsWith('Cli is ready to install.'), out);
+    assert.ok(last(out).startsWith("Can't install: "), out);
+    assert.ok(fs.existsSync(good));
+    assert.ok(fs.existsSync(path.join(catalog.downloadsDir(), 'Custom.ipa')));
+  });
+
+  test('custom from a path', async () => {
+    const d = h.scratch('cli');
+    const good = path.join(d, 'a.ipa');
+    await h.makeIpa(good, [['Payload/A.app/Info.plist', h.info('com.example.cli', 'A', { CFBundleName: 'Cli' }), 0o644]]);
+    const a = new App();
+    a.status = () => {};
+    assert.strictEqual(await a.customFromPath(good), 'Cli is ready to install.');
+    assert.strictEqual(a.i.custom.bundle_id, 'com.example.cli');
+    assert.strictEqual(a.i.choice.build, catalog.CUSTOM);
+    assert.strictEqual(path.dirname(a.i.custom.path), catalog.downloadsDir());
+    await assert.rejects(a.customFromPath(path.join(d, 'none')), Failure);
+    await assert.rejects(a.lcInstallLink('file:///a.ipa'), Failure);
+  });
+});

@@ -1854,6 +1854,58 @@ class Commands(unittest.TestCase):
             os.remove(state.path(lcapps.SAVED))
 
 
+    def test_install_words(self):
+        from sibootx import main
+        self.assertIn("sibootx install IPA", main.USAGE)
+        self.assertEqual(main.install_args(["a.ipa"]), ("a.ipa", False))
+        self.assertEqual(main.install_args(["--lc", " https://x/a.ipa "]), ("https://x/a.ipa", True))
+        self.assertEqual(main.install_args(["a.ipa", "--lc"]), ("a.ipa", True))
+        for bad in ([], ["--lc"], ["a.ipa", "b.ipa"], ["a.ipa", "--lc", "--lc"], ["-x"], [" "]):
+            self.assertIsNone(main.install_args(bad), bad)
+        for argv in (["install"], ["install", "--lc"], ["install", "a", "b"], ["install", "a", "--lc", "x"]):
+            self.assertEqual(self.run_main(argv)[0], 2, argv)
+
+    def test_install_a_file_without_the_page(self):
+        d = scratch("cli")
+        code, out = self.run_main(["install", os.path.join(d, "none.ipa")])
+        self.assertEqual(code, 1)
+        self.assertIn("Can't install: there's no file at", out)
+        bad = os.path.join(d, "bad.ipa")
+        with open(bad, "wb") as f:
+            f.write(b"<html>")
+        code, out = self.run_main(["install", bad])
+        self.assertEqual(code, 1)
+        self.assertTrue([l for l in out.splitlines() if l.strip()][-1].startswith("Can't install: bad.ipa isn't an IPA"),
+                        out)
+        good = os.path.join(d, "My App.ipa")
+        make_ipa(good, [("Payload/A.app/Info.plist", info("com.example.cli", "A", {"CFBundleName": "Cli"}), 0o644),
+                                ("Payload/A.app/A", macho(0x8000), 0o755)])
+        code, out = self.run_main(["install", "--lc", good])
+        self.assertEqual(code, 1)
+        self.assertIn("through siboot X's page", out)
+        code, out = self.run_main(["install", good])
+        self.assertEqual(code, 1)
+        last = [l for l in out.splitlines() if l.strip()][-1]
+        self.assertTrue(last.startswith("Can't install: "), out)
+        self.assertNotIn("isn't an IPA", out)
+        self.assertTrue(os.path.isfile(good))      # the file stays where it was: a copy is installed
+        self.assertTrue(os.path.isfile(os.path.join(catalog.downloads_dir(), "Custom.ipa")))
+
+    def test_custom_from_path(self):
+        d = scratch("cli")
+        good = os.path.join(d, "a.ipa")
+        make_ipa(good, [("Payload/A.app/Info.plist", info("com.example.cli", "A", {"CFBundleName": "Cli"}), 0o644)])
+        a = app_mod.App()
+        a.status = lambda t: None
+        self.assertEqual(a.custom_from_path(good), "Cli is ready to install.")
+        self.assertEqual(a.i["custom"]["bundle_id"], "com.example.cli")
+        self.assertEqual(a.i["choice"]["build"], catalog.CUSTOM)
+        self.assertEqual(os.path.dirname(a.i["custom"]["path"]), catalog.downloads_dir())
+        with self.assertRaises(app_mod.Failure):
+            a.custom_from_path(os.path.join(d, "none"))
+        with self.assertRaises(app_mod.Failure):
+            a.lc_install_link("file:///a.ipa")
+
 
 def lc_app(info, lc=None):
     files = {"Info.plist": plistlib.dumps(info)}

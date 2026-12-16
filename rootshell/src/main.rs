@@ -68,6 +68,11 @@ sibootx openjit lc APP
                  open APP with JIT
                  in LiveContainer
                  (its identifier)
+sibootx install IPA [--lc]
+                 install an IPA
+                 (an https link or
+                 a file), or into
+                 LiveContainer
 sibootx update   update siboot X
 sibootx log      print the log
 sibootx --version";
@@ -84,6 +89,9 @@ enum Command {
     /// openjit lc APP [script]`, an app inside LiveContainer (its identifier
     /// as Tools › JIT › In LiveContainer shows it).
     OpenJit { app: String, script: Option<String>, lc: bool },
+    /// `sibootx install IPA [--lc]`: an IPA, by its link or a file, signed
+    /// and installed as the Install tab's Custom, or handed to LiveContainer.
+    InstallIpa { target: String, lc: bool },
     Version,
     Help,
     /// The install line's step (install.sh): the `sibootx` command.
@@ -112,6 +120,8 @@ fn parse(args: &[String]) -> Result<Command, String> {
         ["openjit", ..] => Err("openjit takes an app's bundle id, and a script \
                                (detach, universal, legacy, geode or macios)".into()),
         ["install"] => Ok(Command::Install),
+        ["install", rest @ ..] => install_args(rest).map(|(target, lc)| Command::InstallIpa { target, lc })
+            .ok_or_else(|| "install takes an IPA's https link or a file, and --lc to put it in LiveContainer".into()),
         ["-V" | "--version"] => Ok(Command::Version),
         ["-h" | "--help" | "help"] => Ok(Command::Help),
         ["verify", file, sha] => Ok(Command::Verify { file: file.to_string(), sha256: sha.to_ascii_lowercase() }),
@@ -229,6 +239,7 @@ fn main() -> ExitCode {
             }
             code
         }),
+        Ok(Command::InstallIpa { target, lc }) => rt::block_on(install_ipa(target, lc)),
         Ok(Command::Update) => rt::block_on(async {
             match update::run(&|line| say(&line)).await {
                 Ok(msg) => {
@@ -385,6 +396,189 @@ async fn follow_there(r: &Running, request: serde_json::Value, failing: &str) ->
     }
 }
 
+/// `sibootx install IPA [--lc]`'s words after `install`: (the IPA, into
+/// LiveContainer), or None when they aren't that.
+fn install_args(args: &[&str]) -> Option<(String, bool)> {
+    let lc = args.iter().filter(|a| **a == "--lc").count();
+    let rest: Vec<&&str> = args.iter().filter(|a| **a != "--lc").collect();
+    if rest.len() != 1 || lc > 1 || rest[0].trim().is_empty() || rest[0].starts_with('-') {
+        return None;
+    }
+    Some((rest[0].trim().to_string(), lc == 1))
+}
+
+fn is_link(target: &str) -> bool {
+    let lower = target.to_ascii_lowercase();
+    lower.starts_with("https://") || lower.starts_with("http://")
+}
+
+/// `sibootx install IPA [--lc]`: an IPA, by its link or a file, signed and
+/// installed as the Install tab's Custom (the options it keeps), or handed
+/// to LiveContainer (`--lc`): a link LiveContainer downloads itself, a file
+/// siboot X serves it. Through the running siboot X when there is one (its
+/// page shows what it asks), else here without the page. LiveContainer opens
+/// from siboot X's page in Safari, so `--lc` needs the running siboot X.
+async fn install_ipa(target: String, lc: bool) -> ExitCode {
+    let failing = "Can't install";
+    let target = if is_link(&target) {
+        target
+    } else {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/root".into());
+        let p = match target.strip_prefix("~/") {
+            Some(rest) => std::path::Path::new(&home).join(rest),
+            None => std::env::current_dir().map(|d| d.join(&target)).unwrap_or_else(|_| target.clone().into()),
+        };
+        let p = p.to_string_lossy().into_owned();
+        if !std::path::Path::new(&p).is_file() {
+            say(&format!("{failing}: there's no file at {p}."));
+            return ExitCode::from(1);
+        }
+        p
+    };
+    let link = is_link(&target);
+    let request = if lc && link {
+        json!({"action": "lc_install_link", "url": target})
+    } else if link {
+        json!({"action": "custom_link", "url": target})
+    } else {
+        json!({"action": "custom_path", "path": target})
+    };
+    if let Some(r) = Running::load() {
+        if answers(&r).await {
+            if lc {
+                // The page follows LiveContainer's link: it comes in front.
+                open_page(&r.url());
+            }
+            let code = follow_there(&r, request, failing).await;
+            if code != ExitCode::SUCCESS || (lc && link) {
+                return code;
+            }
+            if lc {
+                return follow_there(&r, json!({"action": "lc_install_local", "name": "IPA"}), failing).await;
+            }
+            return install_there(&r, failing).await;
+        }
+    }
+    if lc {
+        say(&format!("{failing}: LiveContainer opens from siboot X's page. Open siboot X, then run this again."));
+        return ExitCode::from(1);
+    }
+    logf!("siboot X {} installing {target}, without the page", env!("CARGO_PKG_VERSION"));
+    #[cfg(feature = "ish")]
+    rootshell::keepalive::start();
+    loopback();
+    let app = app::App::new();
+    app.set_headless(); // no page: Mobile Data Mode isn't offered
+    let t = target.clone();
+    let started = if link {
+        app.spawn_task("install", "Downloading the IPA", move |a| async move { a.custom_from_link(&t).await })
+    } else {
+        app.spawn_task("install", "Reading the IPA", move |a| async move { a.custom_from_path(&t).await })
+    };
+    if started.is_err() {
+        say(&format!("{failing}: siboot X is busy."));
+        return ExitCode::from(1);
+    }
+    let code = follow_here(&app, failing).await;
+    if code != ExitCode::SUCCESS {
+        return code;
+    }
+    if let Err(e) = app.start_install() {
+        say(&format!("{failing}: {}", one_line(&e)));
+        return ExitCode::from(1);
+    }
+    let mut seen: Vec<u64> = Vec::new();
+    let mut asked: Option<String> = None;
+    loop {
+        rt::time::sleep(Duration::from_millis(500)).await;
+        let snapshot = app.snapshot();
+        if let Some(q) = snapshot["question"].as_object() {
+            let id = q.get("id").and_then(|i| i.as_u64()).unwrap_or(0);
+            if !seen.contains(&id) {
+                seen.push(id);
+                asked = Some(q.get("title").and_then(|t| t.as_str()).filter(|t| !t.is_empty())
+                    .unwrap_or("A question").to_string());
+                app.answer(id, None);
+            }
+        }
+        if let Some(code) = install_ended(&snapshot, failing, asked.as_deref()) {
+            return code;
+        }
+    }
+}
+
+/// The running siboot X's install of the IPA it was given, followed here.
+async fn install_there(r: &Running, failing: &str) -> ExitCode {
+    let client = http::Client::builder().timeout(Duration::from_secs(8)).fresh_connections().build();
+    let started = async {
+        client.post(format!("{}api/action", r.url())).json(&json!({"action": "install"})).send().await.ok()?
+            .json::<serde_json::Value>().await.ok()
+    }.await;
+    if started.as_ref().map(|s| s["ok"] == true) != Some(true) {
+        let why = started.as_ref().and_then(|s| s["message"].as_str()).unwrap_or("siboot X didn't answer").to_string();
+        say(&format!("{failing}: {}", one_line(&why)));
+        return ExitCode::from(1);
+    }
+    let (mut lost, mut shown) = (0, false);
+    loop {
+        rt::time::sleep(Duration::from_millis(500)).await;
+        let snapshot = async {
+            client.get(format!("{}api/state", r.url())).send().await.ok()?.json::<serde_json::Value>().await.ok()
+        }.await;
+        let Some(snapshot) = snapshot else {
+            lost += 1;
+            if lost == 10 {
+                say(&format!("{failing}: siboot X stopped answering."));
+                return ExitCode::from(1);
+            }
+            continue;
+        };
+        lost = 0;
+        if snapshot["question"].is_object() && !shown {
+            shown = true;
+            open_page(&r.url());
+        }
+        if let Some(code) = install_ended(&snapshot, failing, None) {
+            return code;
+        }
+    }
+}
+
+/// An install's answer (the Install tab's run) in plain lines once it has
+/// ended; None while it runs. `asked`: a question answered with Cancel here
+/// (it needs the page).
+fn install_ended(snapshot: &serde_json::Value, failing: &str, asked: Option<&str>) -> Option<ExitCode> {
+    let run = &snapshot["run"];
+    if run["running"] == true {
+        return None;
+    }
+    let error = one_line(run["error"].as_str().unwrap_or(""));
+    if !error.is_empty() {
+        if let Some(q) = asked {
+            say(&format!("{failing}: {q} needs an answer on siboot X's page. Open siboot X and try there."));
+        } else {
+            let mut c = error.chars();
+            let first = c.next().map(|f| f.to_lowercase().collect::<String>()).unwrap_or_default();
+            say(&format!("{failing}: {first}{}", c.as_str()));
+        }
+        return Some(ExitCode::from(1));
+    }
+    let done = &run["done"];
+    if !done.is_object() {
+        say(&format!("{failing}: the install stopped."));
+        return Some(ExitCode::from(1));
+    }
+    let title = one_line(done["title"].as_str().unwrap_or(""));
+    say(if title.is_empty() { "Installed." } else { &title });
+    for note in done["notes"].as_array().into_iter().flatten().filter_map(|n| n.as_str()) {
+        say(&one_line(note));
+    }
+    if done["trust"] == true {
+        say("Last step: trust it in Settings › General › VPN & Device Management.");
+    }
+    Some(ExitCode::SUCCESS)
+}
+
 /// Whether a siboot X answers at `r` (one running in another tab).
 async fn answers(r: &Running) -> bool {
     let client = http::Client::builder().timeout(Duration::from_secs(4)).fresh_connections().build();
@@ -403,8 +597,12 @@ async fn answers(r: &Running) -> bool {
 async fn join(args: &[String]) -> ExitCode {
     match Running::load() {
         Some(r) if answers(&r).await => {
-            if args.first().map(String::as_str) == Some("install") {
+            if args.len() == 1 && args[0] == "install" {
                 set_up_command();
+            } else if args.first().map(String::as_str) == Some("install") {
+                // rootshell holds this tab until the other ends: the page installs it.
+                say("siboot X runs in another tab:");
+                say("install the IPA from its page.");
             }
             say(&style(BOLD, "siboot X is running already."));
             open_page(&r.url());
@@ -716,8 +914,16 @@ mod tests {
                    Command::OpenJit { app: "com.a.b".into(), script: None, lc: true });
         assert_eq!(parse(&line("openjit lc com.a.b legacy")).unwrap(),
                    Command::OpenJit { app: "com.a.b".into(), script: Some("legacy".into()), lc: true });
+        assert_eq!(parse(&line("install")).unwrap(), Command::Install);
+        assert_eq!(parse(&line("install a.ipa")).unwrap(), Command::InstallIpa { target: "a.ipa".into(), lc: false });
+        assert_eq!(parse(&line("install --lc https://x/a.ipa")).unwrap(),
+                   Command::InstallIpa { target: "https://x/a.ipa".into(), lc: true });
+        assert_eq!(parse(&line("install a.ipa --lc")).unwrap(), Command::InstallIpa { target: "a.ipa".into(), lc: true });
+        assert_eq!(parse(&["install".to_string(), "/a b/c.ipa".to_string()]).unwrap(),
+                   Command::InstallIpa { target: "/a b/c.ipa".into(), lc: false });
         for bad in ["check", "log now", "pair", "verify x", "openjit", "openjit a nonsense", "openjit lc",
-                    "openjit lc a nonsense", "openjit lc a universal more"] {
+                    "openjit lc a nonsense", "openjit lc a universal more", "install --lc", "install a b",
+                    "install a --lc --lc", "install -x", "install a --lc x"] {
             assert!(parse(&line(bad)).is_err(), "{bad}");
         }
     }

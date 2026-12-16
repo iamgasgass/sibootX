@@ -530,6 +530,10 @@ def action(app, r, web):
         if a == "custom_link":
             url = _s(r, "url").strip()
             return task("install", "Downloading the IPA", lambda x: x.custom_from_link(url))
+        if a == "custom_path":
+            # `sibootx install PATH` typed in another window: the IPA it names.
+            path = _s(r, "path")
+            return task("install", "Reading the IPA", lambda x: x.custom_from_path(path))
         if a == "apps":
             return task("apps", "Reading the iPhone", lambda x: x.load_apps())
         if a == "refresh":
@@ -660,6 +664,9 @@ def action(app, r, web):
         if a == "lc_install":
             key, index, title = _s(r, "key"), _index(r, "index") or 0, _s(r, "name")
             return task("lc", "%s to LiveContainer" % title, lambda x: x.lc_install(key, index))
+        if a == "lc_install_link":
+            url = _s(r, "url").strip()
+            return task("lc", "Install to LiveContainer", lambda x: x.lc_install_link(url))
         if a == "lc_install_local":
             title = _s(r, "name")
             return task("lc", "%s to LiveContainer" % title, lambda x: x.lc_install_local())

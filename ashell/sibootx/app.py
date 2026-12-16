@@ -992,6 +992,36 @@ class App:
         custom = self._downloaded_custom(url)
         return "%s is ready to install." % (custom["name"] or "The IPA")
 
+    def custom_from_path(self, path):
+        """`sibootx install PATH`: an IPA on this iPhone (a-Shell's files, or a
+        folder it was given), copied as downloads/Custom.ipa and kept as
+        Custom. The file itself stays where it is."""
+        import shutil
+        if not path or not os.path.isfile(path):
+            raise Failure("There's no file at %s." % (path or "that path"))
+        if not catalog.is_zip(path):
+            raise Failure("%s isn't an IPA." % os.path.basename(path))
+        d = catalog.downloads_dir()
+        os.makedirs(d, exist_ok=True)
+        dest = os.path.join(d, "Custom.ipa")
+        part = os.path.join(d, "Custom.part")
+        if os.path.abspath(path) != os.path.abspath(dest):
+            self.status("Copying %s" % os.path.basename(path))
+            try:
+                shutil.copyfile(path, part)
+                os.replace(part, dest)
+            except OSError as e:
+                try:
+                    os.remove(part)
+                except OSError:
+                    pass
+                raise Failure("siboot X can't copy %s: %s" % (os.path.basename(path), e.strerror or e))
+        try:
+            custom = self.set_custom(dest)
+        except Exception as e:
+            raise Failure("%s isn't an IPA siboot X can read: %s" % (os.path.basename(path), words(e)))
+        return "%s is ready to install." % (custom["name"] or "The IPA")
+
     def keep_custom(self, prepared):
         """A custom IPA once installed, kept under a name of its own: the next
         one picked would take downloads/Custom.ipa's place, and a refresh that
@@ -1573,6 +1603,15 @@ class App:
         self.status("Opening LiveContainer")
         self.open_livecontainer("livecontainer://install?url=" + percent_encode(v["url"]))
         return "LiveContainer downloads and installs %s." % app["name"]
+
+    def lc_install_link(self, url):
+        """`sibootx install URL --lc`: LiveContainer downloads the IPA itself
+        (livecontainer://install?url=), as for an app from a source."""
+        if not url.startswith(("https://", "http://")):
+            raise Failure("Give the IPA's full https:// link.")
+        self.status("Opening LiveContainer")
+        self.open_livecontainer("livecontainer://install?url=" + percent_encode(url))
+        return "LiveContainer downloads and installs the app."
 
     def lc_install_local(self):
         """Install to LiveContainer, for the IPA picked on the Install tab

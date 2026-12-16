@@ -5,6 +5,9 @@
     sibootx refresh ID     refresh one (its bundle ID)
     sibootx openjit APP    open APP with JIT
     sibootx openjit lc APP open an app inside LiveContainer with JIT
+    sibootx install IPA    sign and install an IPA (a link or a file)
+    sibootx install IPA --lc
+                           install it into LiveContainer
     sibootx update         update siboot X
     sibootx log            print the log
     sibootx --version
@@ -24,6 +27,7 @@ at the same address (the page reloads by itself)."""
 
 import os
 import queue
+import shlex
 import socket
 import sys
 import textwrap
@@ -46,6 +50,11 @@ sibootx openjit lc APP [script]
                  open APP with JIT
                  in LiveContainer
                  (its identifier)
+sibootx install IPA [--lc]
+                 install an IPA
+                 (an https link or
+                 a file), or into
+                 LiveContainer
 sibootx update   update siboot X
 sibootx log      print the log
 sibootx --version"""
@@ -253,9 +262,11 @@ def main(argv, restarted=False, kept=None):
     if command in ("--version", "-V"):
         say("siboot X %s" % VERSION)
         return 0
-    known = {None: 1, "update": 1, "log": 1, "refresh": 2, "openjit": 4 if argv[1:2] == ["lc"] else 3}
+    known = {None: 1, "update": 1, "log": 1, "refresh": 2, "openjit": 4 if argv[1:2] == ["lc"] else 3,
+             "install": 3}
     if command in ("-h", "--help", "help") or command not in known or len(argv) > known[command] or \
-            (command == "openjit" and len(argv) < (3 if argv[1:2] == ["lc"] else 2)):
+            (command == "openjit" and len(argv) < (3 if argv[1:2] == ["lc"] else 2)) or \
+            (command == "install" and install_args(argv[1:]) is None):
         say(USAGE)
         return 0 if command in ("-h", "--help", "help") else 2
     if command == "log":
@@ -271,6 +282,9 @@ def main(argv, restarted=False, kept=None):
         return open_jit_lc(argv[2], argv[3] if len(argv) > 3 else None, there)
     if command == "openjit":
         return open_jit(argv[1], argv[2] if len(argv) > 2 else None, there)
+    if command == "install":
+        target, lc = install_args(argv[1:])
+        return install_ipa(target, lc, there)
     if command == "update":
         if there:
             say(style(BOLD, "siboot X is running: update it"))
@@ -450,6 +464,136 @@ def open_jit_lc(bundle_id, script, there):
         loopback(False)
 
 
+def install_args(args):
+    """`sibootx install IPA [--lc]`'s words: (the IPA, into LiveContainer), or
+    None when they aren't that."""
+    lc = "--lc" in args
+    rest = [a for a in args if a != "--lc"]
+    if len(rest) != 1 or args.count("--lc") > 1 or not rest[0].strip() or rest[0].startswith("-"):
+        return None
+    return rest[0].strip(), lc
+
+
+def is_link(target):
+    return target.lower().startswith(("https://", "http://"))
+
+
+def install_ipa(target, lc, there):
+    """`sibootx install IPA [--lc]`: an IPA, by its link or a file, signed
+    and installed as the Install tab's Custom (the options it keeps), or
+    handed to LiveContainer (`--lc`): a link LiveContainer downloads itself, a
+    file siboot X serves it. Through the running siboot X when there is one
+    (its page shows what it asks), else here without the page. A file handed
+    to LiveContainer needs the running siboot X: its page's Picture in
+    Picture keeps a-Shell running while LiveContainer takes the file."""
+    from . import app as app_mod
+    failing = "Can't install"
+    if not is_link(target):
+        target = os.path.abspath(os.path.expanduser(target))
+        if not os.path.isfile(target):
+            say("%s: there's no file at %s." % (failing, target))
+            return 1
+    if lc and is_link(target):
+        request, here = {"action": "lc_install_link", "url": target}, lambda a: a.lc_install_link(target)
+        title = "Install to LiveContainer"
+    elif is_link(target):
+        request, here = {"action": "custom_link", "url": target}, lambda a: a.custom_from_link(target)
+        title = "Downloading the IPA"
+    else:
+        request, here = {"action": "custom_path", "path": target}, lambda a: a.custom_from_path(target)
+        title = "Reading the IPA"
+    if there:
+        code = follow_there(there, request, failing)
+        if code or (lc and is_link(target)):
+            return code
+        if lc:
+            return follow_there(there, {"action": "lc_install_local", "name": "IPA"}, failing)
+        return install_there(there, failing)
+    if lc and not is_link(target):
+        say("%s: a file goes to LiveContainer through siboot X's page. Type sibootx, then this again in "
+            "another window." % failing)
+        return 1
+    log("siboot X %s installing %s, without the page" % (VERSION, target))
+    held.start()
+    loopback(True)
+    try:
+        app = app_mod.App()
+        app.headless = True               # no page: Mobile Data Mode isn't offered
+        if not app.spawn_task("lc" if lc else "install", title, here):
+            say("%s: siboot X is busy." % failing)
+            return 1
+        code = follow_here(app, failing)
+        if code or lc:
+            return code
+        try:
+            app.start_install()
+        except app_mod.Failure as e:
+            say("%s: %s" % (failing, one_line(e)))
+            return 1
+        return follow_install(app.snapshot, lambda q: app.answer(q["id"], None), failing, cancels=True)
+    finally:
+        loopback(False)
+
+
+def install_there(r, failing):
+    """The running siboot X's install of the IPA it was given, followed here."""
+    reply = r.ask("api/action", {"action": "install"}) or {}
+    if reply.get("ok") is not True:
+        say("%s: %s" % (failing, one_line(reply.get("message") or "siboot X didn't answer.")))
+        return 1
+    lost = [0]
+
+    def snapshot():
+        while True:
+            snap = r.ask("api/state")
+            if snap is not None:
+                lost[0] = 0
+                return snap
+            lost[0] += 1
+            if lost[0] >= 10:
+                return None
+            time.sleep(0.5)
+    return follow_install(snapshot, lambda q: show_page(r.url()), failing)
+
+
+def follow_install(snapshot, asked, failing, cancels=False):
+    """An install (the Install tab's run) until it ends: its answer in plain
+    lines. A question it asks goes to `asked` once: here it's answered with
+    Cancel (it needs the page: `cancels`), there the page is shown."""
+    seen, title = set(), None
+    while True:
+        time.sleep(0.5)
+        snap = snapshot()
+        if snap is None:
+            say("%s: siboot X stopped answering." % failing)
+            return 1
+        q = snap.get("question")
+        if q and q.get("id") not in seen:
+            seen.add(q.get("id"))
+            title = q.get("title") or "A question"
+            asked(q)
+        run = snap.get("run") or {}
+        if run.get("running"):
+            continue
+        if run.get("error") and cancels and title:
+            say("%s: %s needs an answer on siboot X's page. Open siboot X and try there." % (failing, title))
+            return 1
+        if run.get("error"):
+            error = one_line(run["error"])
+            say("%s: %s" % (failing, error[:1].lower() + error[1:]))
+            return 1
+        done = run.get("done")
+        if not done:
+            say("%s: the install stopped." % failing)
+            return 1
+        say(one_line(done.get("title") or "Installed."))
+        for note in done.get("notes") or []:
+            say(one_line(note))
+        if done.get("trust"):
+            say("Last step: trust it in Settings › General › VPN & Device Management.")
+        return 0
+
+
 def update():
     from . import update as updater
     try:
@@ -567,8 +711,22 @@ def serve(saved, restarted, kept):
                 say(state.read_text("sibootx.log").rstrip())
             elif parts[:1] == ["refresh"] or parts[:2] == ["sibootx", "refresh"]:
                 refresh_typed(app, running, parts)
+            elif parts[:1] == ["install"] or parts[:2] == ["sibootx", "install"]:
+                # `install IPA [--lc]` typed here: as from another window, its answer said here at its end.
+                try:
+                    words_typed = shlex.split(word)      # a file's path in quotes may have spaces
+                except ValueError:
+                    words_typed = parts
+                asked = install_args(words_typed[2:] if words_typed[0] == "sibootx" else words_typed[1:])
+                if asked is None:
+                    lines("install IPA installs an IPA (an https link or a file); install IPA --lc puts it in "
+                          "LiveContainer.")
+                else:
+                    threading.Thread(target=install_ipa, args=(asked[0], asked[1], running), daemon=True,
+                                     name="install").start()
             else:
-                lines("siboot X runs here: quit closes it, log prints its log, refresh refreshes your apps.")
+                lines("siboot X runs here: quit closes it, log prints its log, refresh refreshes your apps, "
+                      "install IPA installs one.")
     except KeyboardInterrupt:
         event = "quit"
     server.stop()

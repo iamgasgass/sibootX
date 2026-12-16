@@ -920,6 +920,31 @@ class App {
     return `${custom.name || 'The IPA'} is ready to install.`;
   }
 
+  /** `install PATH`: an IPA on this iPhone (Node.js Lab's files, or a folder it was given), copied as
+   *  downloads/Custom.ipa and kept as Custom. The file itself stays where it is. */
+  async customFromPath(p) {
+    if (!p || !isFile(p)) throw new Failure(`There's no file at ${p || 'that path'}.`);
+    if (!catalog.isZip(p)) throw new Failure(`${path.basename(p)} isn't an IPA.`);
+    const d = catalog.downloadsDir();
+    fs.mkdirSync(d, { recursive: true });
+    const dest = path.join(d, 'Custom.ipa'), part = path.join(d, 'Custom.part');
+    if (path.resolve(p) !== path.resolve(dest)) {
+      this.status(`Copying ${path.basename(p)}`);
+      try {
+        fs.copyFileSync(p, part);
+        fs.renameSync(part, dest);
+      } catch (e) {
+        remove(part);
+        throw new Failure(`siboot X can't copy ${path.basename(p)}: ${e.message}`);
+      }
+    }
+    let custom;
+    try { custom = this.setCustom(dest); } catch (e) {
+      throw new Failure(`${path.basename(p)} isn't an IPA siboot X can read: ${words(e)}`);
+    }
+    return `${custom.name || 'The IPA'} is ready to install.`;
+  }
+
   /** A custom IPA once installed, kept under a name of its own: the next one
    *  picked would take downloads/Custom.ipa's place, and a refresh that signs
    *  the app again needs this one. Listed with the other downloads. */
@@ -1443,6 +1468,15 @@ class App {
     this.status('Opening LiveContainer');
     await this.openLivecontainer('livecontainer://install?url=' + percentEncode(v.url));
     return `LiveContainer downloads and installs ${app.name}.`;
+  }
+
+  /** `install URL --lc`: LiveContainer downloads the IPA itself (livecontainer://install?url=), as for an app
+   *  from a source. */
+  async lcInstallLink(url) {
+    if (!/^https?:\/\//i.test(url)) throw new Failure("Give the IPA's full https:// link.");
+    this.status('Opening LiveContainer');
+    await this.openLivecontainer('livecontainer://install?url=' + percentEncode(url));
+    return 'LiveContainer downloads and installs the app.';
   }
 
   /** Install to LiveContainer, for the IPA picked on the Install tab

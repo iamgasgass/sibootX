@@ -7,6 +7,8 @@ require('./compat');   // first: what Node.js Lab's vm2 sandbox lacks
 //     node sibootx.js refresh [ID]    refresh the apps siboot X installed (or one)
 //     node sibootx.js openjit APP     open APP with JIT
 //     node sibootx.js openjit lc APP  open an app inside LiveContainer with JIT
+//     node sibootx.js install IPA     sign and install an IPA (a link or a file)
+//     node sibootx.js install IPA --lc  install it into LiveContainer
 //     node sibootx.js update          update siboot X
 //     node sibootx.js log             print the log
 //     node sibootx.js --version
@@ -50,6 +52,11 @@ node sibootx.js openjit lc APP [script]
                          open APP with JIT
                          in LiveContainer
                          (its identifier)
+node sibootx.js install IPA [--lc]
+                         install an IPA
+                         (an https link or
+                         a file), or into
+                         LiveContainer
 node sibootx.js update   update siboot X
 node sibootx.js log      print the log
 node sibootx.js --version`;
@@ -130,9 +137,9 @@ async function main(argv = [], { restarted = false, kept = {} } = {}) {
   const command = argv.length ? argv[0] : null;
   if (command === '--version' || command === '-V') { say('siboot X ' + VERSION); return 0; }
   const lc = command === 'openjit' && argv[1] === 'lc';
-  const known = { null: 1, update: 1, log: 1, refresh: 2, openjit: lc ? 4 : 3 };
+  const known = { null: 1, update: 1, log: 1, refresh: 2, openjit: lc ? 4 : 3, install: 3 };
   if (['-h', '--help', 'help'].includes(command) || !(String(command) in known) || argv.length > known[String(command)]
-      || (command === 'openjit' && argv.length < (lc ? 3 : 2))) {
+      || (command === 'openjit' && argv.length < (lc ? 3 : 2)) || (command === 'install' && installArgs(argv.slice(1)) === null)) {
     say(USAGE);
     return ['-h', '--help', 'help'].includes(command) ? 0 : 2;
   }
@@ -148,6 +155,10 @@ async function main(argv = [], { restarted = false, kept = {} } = {}) {
   }
   if (lc) return openJitLc(argv[2], argv.length > 3 ? argv[3] : null, there);
   if (command === 'openjit') return openJit(argv[1], argv.length > 2 ? argv[2] : null, there);
+  if (command === 'install') {
+    const [target, toLc] = installArgs(argv.slice(1));
+    return installIpa(target, toLc, there);
+  }
   if (command === 'update') {
     if (there) {
       say('siboot X is running: update it from About › Check for updates.');
@@ -311,6 +322,156 @@ async function update() {
   return 0;
 }
 
+/** `install IPA [--lc]`'s words: [the IPA, into LiveContainer], or null when they aren't that. */
+function installArgs(args) {
+  const lc = args.includes('--lc');
+  const rest = args.filter(a => a !== '--lc');
+  if (rest.length !== 1 || args.filter(a => a === '--lc').length > 1 || !rest[0].trim() || rest[0].startsWith('-')) return null;
+  return [rest[0].trim(), lc];
+}
+
+const isLink = t => /^https?:\/\//i.test(t);
+
+/** `install IPA [--lc]`: an IPA, by its link or a file, signed and installed as the Install tab's Custom (the
+ *  options it keeps), or handed to LiveContainer (`--lc`): a link LiveContainer downloads itself, a file siboot
+ *  X serves it. Through the running siboot X when there is one (its page shows what it asks), else here without
+ *  the page. Node.js Lab opens LiveContainer only from siboot X's page, so `--lc` needs the running siboot X. */
+async function installIpa(target, lc, there) {
+  const appMod = require('./app');
+  const path = require('path');
+  const os = require('os');
+  const failing = "Can't install";
+  if (!isLink(target)) {
+    target = path.resolve(target.startsWith('~/') ? path.join(os.homedir(), target.slice(2)) : target);
+    let file = false;
+    try { file = fs.statSync(target).isFile(); } catch (e) { /* none */ }
+    if (!file) { say(`${failing}: there's no file at ${target}.`); return 1; }
+  }
+  let request, here, title;
+  if (lc && isLink(target)) {
+    request = { action: 'lc_install_link', url: target }; here = a => a.lcInstallLink(target); title = 'Install to LiveContainer';
+  } else if (isLink(target)) {
+    request = { action: 'custom_link', url: target }; here = a => a.customFromLink(target); title = 'Downloading the IPA';
+  } else {
+    request = { action: 'custom_path', path: target }; here = a => a.customFromPath(target); title = 'Reading the IPA';
+  }
+  if (there) {
+    const code = await followThere(there, request, failing);
+    if (code || (lc && isLink(target))) return code;
+    if (lc) return followThere(there, { action: 'lc_install_local', name: 'IPA' }, failing);
+    return installThere(there, failing);
+  }
+  if (lc) {
+    say(`${failing}: LiveContainer opens from siboot X's page. Open siboot X, then type this in its console.`);
+    return 1;
+  }
+  log(`siboot X ${VERSION} installing ${target}, without the page`);
+  held.start();
+  loopback(true);
+  try {
+    const app = new appMod.App();
+    app.headless = true;            // no page: Mobile Data Mode isn't offered
+    if (!app.spawnTask('install', title, here)) { say(`${failing}: siboot X is busy.`); return 1; }
+    let code = await followHere(app, failing);
+    if (!code) {
+      try {
+        app.startInstall();
+        code = await followInstall(async () => app.snapshot(), q => app.answer(q.id, null), failing, true);
+      } catch (e) {
+        if (!(e instanceof appMod.Failure)) throw e;
+        say(`${failing}: ${oneLine(e.message)}`);
+        code = 1;
+      }
+    }
+    await app.dropSession();
+    return code;
+  } finally {
+    loopback(false);
+    held.stop();
+  }
+}
+
+/** The running siboot X's install of the IPA it was given, followed here. */
+async function installThere(r, failing) {
+  const reply = (await r.ask('api/action', { action: 'install' })) || {};
+  if (reply.ok !== true) { say(`${failing}: ${oneLine(reply.message || "siboot X didn't answer.")}`); return 1; }
+  const snapshot = async () => {
+    for (let lost = 0; lost < 10; lost++) {
+      const snap = await r.ask('api/state');
+      if (snap !== null) return snap;
+      await sleep(500);
+    }
+    return null;
+  };
+  return followInstall(snapshot, () => showPage(r), failing);
+}
+
+/** An install (the Install tab's run) until it ends: its answer in plain lines. A question it asks goes to
+ *  `asked` once: here it's answered with Cancel (it needs the page: `cancels`), there the page is shown. */
+async function followInstall(snapshot, asked, failing, cancels = false) {
+  const seen = new Set();
+  let title = null;
+  for (;;) {
+    await sleep(500);
+    const snap = await snapshot();
+    if (snap === null) { say(`${failing}: siboot X stopped answering.`); return 1; }
+    const q = snap.question;
+    if (q && !seen.has(q.id)) {
+      seen.add(q.id);
+      title = q.title || 'A question';
+      asked(q);
+    }
+    const run = snap.run || {};
+    if (run.running) continue;
+    if (run.error && cancels && title) {
+      say(`${failing}: ${title} needs an answer on siboot X's page. Open siboot X and try there.`);
+      return 1;
+    }
+    if (run.error) {
+      const error = oneLine(run.error);
+      say(`${failing}: ${error.slice(0, 1).toLowerCase()}${error.slice(1)}`);
+      return 1;
+    }
+    const done = run.done;
+    if (!done) { say(`${failing}: the install stopped.`); return 1; }
+    say(oneLine(done.title || 'Installed.'));
+    for (const note of done.notes || []) say(oneLine(note));
+    if (done.trust) say('Last step: trust it in Settings › General › VPN & Device Management.');
+    return 0;
+  }
+}
+
+/** A line's words as a shell splits them: quotes keep a path's spaces together. null: a quote left open. */
+function shellWords(line) {
+  const out = [];
+  let word = null, quote = null;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (quote) {
+      if (c === quote) quote = null;
+      else if (c === '\\' && quote === '"' && i + 1 < line.length && '"\\$`\n'.includes(line[i + 1])) word += line[++i];
+      else word += c;
+    } else if (c === "'" || c === '"') { quote = c; word = word || ''; }
+    else if (c === '\\') { if (i + 1 < line.length) word = (word || '') + line[++i]; }
+    else if (/\s/.test(c)) { if (word !== null) { out.push(word); word = null; } }
+    else word = (word || '') + c;
+  }
+  if (quote) return null;
+  if (word !== null) out.push(word);
+  return out;
+}
+
+/** `install IPA [--lc]` typed in siboot X's console: as from another run, its answer said here at its end. */
+function installTyped(running, word) {
+  const typed = shellWords(word) || word.split(/\s+/);
+  const asked = installArgs(typed[0] === 'sibootx' ? typed.slice(2) : typed.slice(1));
+  if (asked === null) {
+    say('install IPA installs an IPA (an https link or a file); install IPA --lc puts it in LiveContainer.');
+    return;
+  }
+  installIpa(asked[0], asked[1], running).catch(e => say(`Can't install: ${e.message}`));
+}
+
 /** `refresh` typed in siboot X's console: the page's refresh, its answer said here at its end. */
 function refreshTyped(app, running, parts) {
   const args = parts[0] === 'sibootx' ? parts.slice(2) : parts.slice(1);
@@ -398,7 +559,8 @@ async function serve(saved, restarted, kept) {
     if (['q', 'quit', 'exit'].includes(word)) finish('quit');
     else if (word === 'log' || word === 'sibootx log') say(state.readText('sibootx.log').trimEnd());
     else if (parts[0] === 'refresh' || (parts[0] === 'sibootx' && parts[1] === 'refresh')) refreshTyped(app, running, parts);
-    else say('siboot X runs here: quit closes it, log prints its log, refresh refreshes your apps.');
+    else if (parts[0] === 'install' || (parts[0] === 'sibootx' && parts[1] === 'install')) installTyped(running, word);
+    else say('siboot X runs here: quit closes it, log prints its log, refresh refreshes your apps, install IPA installs one.');
   };
   lines.listeners.add(onLine);
   const event = await finished;
@@ -425,4 +587,4 @@ function write(t) {
 }
 
 module.exports = { write, UPDATED, WELCOME, PREFERRED_PORT, USAGE, say, checklist, Running, free, freePort, main, ended, followHere,
-  followThere, loopback, refresh, refreshThere, openJit, update, serve };
+  followThere, loopback, refresh, refreshThere, openJit, update, serve, installArgs, installIpa, shellWords };

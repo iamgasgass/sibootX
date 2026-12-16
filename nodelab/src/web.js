@@ -208,6 +208,11 @@ async function action(app, r, web) {
         const url = str(r, 'url').trim();
         return task('install', 'Downloading the IPA', x => x.customFromLink(url));
       }
+      case 'custom_path': {
+        // `install PATH` typed in the console or run by itself: the IPA it names.
+        const p = str(r, 'path');
+        return task('install', 'Reading the IPA', x => x.customFromPath(p));
+      }
       case 'apps': return task('apps', 'Reading the iPhone', x => x.loadApps());
       case 'refresh': {
         const only = typeof r.bundle_id === 'string' ? r.bundle_id : null;
@@ -299,6 +304,10 @@ async function action(app, r, web) {
       case 'lc_install': {
         const key = str(r, 'key'), i = index(r, 'index') || 0, title = str(r, 'name');
         return task('lc', `${title} to LiveContainer`, x => x.lcInstall(key, i));
+      }
+      case 'lc_install_link': {
+        const url = str(r, 'url').trim();
+        return task('lc', 'Install to LiveContainer', x => x.lcInstallLink(url));
       }
       case 'lc_install_local': {
         const title = str(r, 'name');

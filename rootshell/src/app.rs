@@ -1031,6 +1031,39 @@ impl App {
         Ok(format!("{} is ready to install.", custom["name"].as_str().unwrap_or("The IPA")))
     }
 
+    /// `sibootx install PATH`: an IPA on this iPhone (iSH's files, or a
+    /// folder mounted in it), copied as downloads/Custom.ipa and kept as
+    /// Custom. The file itself stays where it is.
+    pub async fn custom_from_path(&self, path: &str) -> Result<String, String> {
+        let src = std::path::Path::new(path);
+        let base = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string());
+        if path.is_empty() || !src.is_file() {
+            return Err(format!("There's no file at {}.", if path.is_empty() { "that path" } else { path }));
+        }
+        if !catalog::is_zip(src) {
+            return Err(format!("{base} isn't an IPA."));
+        }
+        let dir = catalog::downloads_dir();
+        crate::rootshell::files::make_dirs(&dir).map_err(|e| e.to_string())?;
+        let dest = dir.join("Custom.ipa");
+        let part = dest.with_extension("part");
+        let same = match (std::fs::canonicalize(src), std::fs::canonicalize(&dest)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        };
+        if !same {
+            self.status(format!("Copying {base}"));
+            if let Err(e) = std::fs::copy(src, &part).map(|_| ())
+                .and_then(|()| crate::rootshell::files::replace(&part, &dest)) {
+                let _ = std::fs::remove_file(&part);
+                return Err(format!("siboot X can't copy {base}: {e}"));
+            }
+        }
+        let custom = self.set_custom(&dest).map_err(|e| format!("{base} isn't an IPA siboot X can read: {e}"))?;
+        let name = custom["name"].as_str().filter(|n| !n.is_empty()).unwrap_or("The IPA");
+        Ok(format!("{name} is ready to install."))
+    }
+
     fn set_step(&self, key: &str, state: StepState) {
         let mut i = lock(&self.inner);
         if let Some(s) = i.run.steps.iter_mut().find(|s| s.key == key) {
@@ -3029,6 +3062,18 @@ impl App {
         self.status("Opening LiveContainer");
         self.open_link(&format!("livecontainer://install?url={}", percent_encode(&v.url)));
         Ok(format!("LiveContainer downloads and installs {}.", app.name))
+    }
+
+    /// `sibootx install URL --lc`: LiveContainer downloads the IPA itself
+    /// (livecontainer://install?url=), as for an app from a source.
+    pub async fn lc_install_link(&self, url: &str) -> Result<String, String> {
+        let lower = url.to_ascii_lowercase();
+        if !lower.starts_with("https://") && !lower.starts_with("http://") {
+            return Err("Give the IPA's full https:// link.".into());
+        }
+        self.status("Opening LiveContainer");
+        self.open_link(&format!("livecontainer://install?url={}", percent_encode(url)));
+        Ok("LiveContainer downloads and installs the app.".into())
     }
 
     /// Install to LiveContainer, for the IPA picked on the Install tab
