@@ -39,8 +39,11 @@ INCREASED_MEMORY = "INCREASED_MEMORY_LIMIT"
 INCREASED_MEMORY_ENTITLEMENT = "com.apple.developer.kernel.increased-memory-limit"
 
 # Whether the App ID gets Increased Memory Limit first: OFF; REQUIRED, the
-# app needs it (Madeira), a refusal stops the install; PREFERRED, a refusal
-# only leaves it out.
+# app needs it (Madeira): a profile without it stops the install; PREFERRED,
+# a refusal only leaves it out. What counts is the profile Apple issues after
+# the request, not Apple's answer to it: an App ID that has it already keeps
+# it whatever the answer, and an accepted request can still come back
+# without it.
 OFF, REQUIRED, PREFERRED = "off", "required", "preferred"
 
 # The apps signing sets up as AltServer does (isideload's `SpecialApp`).
@@ -248,12 +251,14 @@ class Prepared:
     app's Info.plist, `executable` / `sidestore_executable` the zip entries
     of the main executable and SideStore's inside LiveContainer, for the
     hand-off; `increased_memory` whether its profile has Increased Memory
-    Limit, `special` which AltServer-like setup it got, `requests` the kinds
-    of JIT request found in its code (codesign.jit_requests), `watch_apps`
-    the Apple Watch apps signing left out."""
+    Limit (`memory_refused`, Apple's words when it refused it), `special`
+    which AltServer-like setup it got, `requests` the kinds of JIT request
+    found in its code (codesign.jit_requests), `watch_apps` the Apple Watch
+    apps signing left out."""
 
     def __init__(self, **kw):
         self.increased_memory, self.special, self.requests = True, None, []
+        self.memory_refused = ""
         self.watch_apps, self.ext_ids, self.extensions = [], [], 0
         self.__dict__.update(kw)
         self.requests = sorted(self.requests)
@@ -423,15 +428,16 @@ def sign(ctx, sh, ipa_path, build, record, opts=None):
     app_id = app_ids[main.dir]
 
     # Increased Memory Limit (the app's), then the app group, then the profiles.
+    memory_refused = ""
     if memory != OFF:
         ctx.status("Turning on Increased Memory Limit")
         try:
             ctx.portal.add_capability(team, app_id, INCREASED_MEMORY)
             log("install: Increased Memory Limit on %s" % app_id.identifier)
         except portal_mod.PortalError as e:
-            if memory == REQUIRED:
-                raise InstallError("Apple refused Increased Memory Limit, which %s needs (%s)." % (main.name, e))
-            log("install: Increased Memory Limit left out: %s" % e)
+            # Judged by the profile below: the App ID may have it already.
+            memory_refused = str(e)
+            log("install: Apple refused Increased Memory Limit: %s" % e)
     group = None if madeira else (
         "group.com.SideStore.SideStore.%s" % team if special == SIDESTORE_LC else "group.%s" % main_new)
     grouped = False
@@ -466,6 +472,11 @@ def sign(ctx, sh, ipa_path, build, record, opts=None):
             raise InstallError("Apple's provisioning profile has no entitlements")
         profiles[b.dir] = (profile, entitlements, ids[b.dir])
     increased_memory = profiles[main.dir][1].get(INCREASED_MEMORY_ENTITLEMENT) is True
+    if memory == REQUIRED and not increased_memory:
+        raise InstallError("Apple refused Increased Memory Limit, which %s needs (%s)." % (main.name, memory_refused)
+                           if memory_refused else
+                           "Apple's profile for %s came without Increased Memory Limit, which it needs. Try again in a "
+                           "minute." % main.name)
     if len(own) < len(apps):
         log("install: %d extension(s) signed with the profile of %s" % (len(apps) - len(own), main_new))
     elif len(own) > 1:
@@ -536,7 +547,7 @@ def sign(ctx, sh, ipa_path, build, record, opts=None):
     framework = next((b for b in bundles if b.kind == bundle.FRAMEWORK and b.id == "com.SideStore.SideStore"), None)
     return Prepared(ipa=out, source=ipa_path, bundle_id=main_new, original_id=main.id, name=main.name,
                     version=main.version, build=build, expires=expires, cert_serial=cert.serial,
-                    increased_memory=increased_memory, special=special,
+                    increased_memory=increased_memory, memory_refused=memory_refused, special=special,
                     info=dict(main.info), executable="%s/%s" % (main.dir, main.executable),
                     sidestore_executable="%s/%s" % (framework.dir, framework.executable) if framework else None,
                     requests=packing.requests, watch_apps=list(ipa.watch_apps),

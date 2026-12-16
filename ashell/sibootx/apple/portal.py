@@ -363,6 +363,13 @@ class Portal:
         App ID, through the JSON:API route Xcode uses (as GetMoreRam and
         iLoader X do; free teams too). Profiles issued after it carry it;
         the app has to be signed and installed again to take it."""
+        self.add_capabilities(team, app, [capability])
+
+    def add_capabilities(self, team, app, capabilities):
+        """Turns several capabilities on in one request, as StosSign's
+        updateAppID (GetMoreRam) can: what the App ID's capabilities become
+        never depends on whether Apple adds a request's list to them or puts
+        it in their place."""
         body = {"data": {
             "type": "bundleIds", "id": app.id,
             "attributes": {"hasExclusiveManagedCapabilities": False, "teamId": team, "bundleType": "bundle",
@@ -371,8 +378,9 @@ class Portal:
                 "type": "bundleIdCapabilities",
                 "attributes": {"settings": [], "enabled": True},
                 "relationships": {"capability": {"data": {"id": capability, "type": "capabilities"}}},
-            }]}},
+            } for capability in capabilities]}},
         }}
+        capability = ", ".join(capabilities)
         h = self._headers()
         h["Content-Type"] = "application/vnd.api+json"
         h["Accept"] = "application/vnd.api+json"

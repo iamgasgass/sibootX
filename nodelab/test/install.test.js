@@ -18,26 +18,31 @@ const ident = h.selfSigned();
 const cert = ident && new portal.DevCert(ident.leaf, ident.key, 'SERIAL123456', 'MACHINE-ID');
 const realChain = install.chain;
 
-/** The developer portal as a free team's. */
+/** The developer portal as a free team's. Increased Memory Limit is in the profile of an App ID it was turned on
+ *  for (`memory`: 'had' an App ID that had it already, 'dropped' a profile that comes without it all the same). */
 class FakePortal {
-  constructor(refuseMemory = false) { this.refuseMemory = refuseMemory; this.calls = []; }
+  constructor(refuseMemory = false, memory = '') { this.refuseMemory = refuseMemory; this.memory = memory; this.calls = []; this.granted = new Set(); }
   async addAppId(team, identifier, name) { this.calls.push(['addAppId', identifier, name]); return new portal.AppId('ID-' + identifier, identifier, name, {}, 0); }
   async addCapability(team, app, capability) {
     this.calls.push(['addCapability', app.identifier, capability]);
     if (this.refuseMemory) throw new portal.PortalError('not for you');
+    this.granted.add(app.identifier);
   }
   async groupId(team, group) { this.calls.push(['groupId', group]); return 'GRP-' + group; }
   async assignGroup(team, app, groupId) { this.calls.push(['assignGroup', app.identifier, groupId]); return true; }
   async profile(team, app) {
     const p = { Entitlements: { 'application-identifier': `${team}.${app.identifier}`, 'get-task-allow': true },
       ExpirationDate: new Date(Date.UTC(2030, 0, 2, 3, 4, 5)), DeveloperCertificates: [cert.der] };
+    if ((this.granted.has(app.identifier) || this.memory === 'had') && this.memory !== 'dropped') {
+      p.Entitlements[install.INCREASED_MEMORY_ENTITLEMENT] = true;
+    }
     return Buffer.concat([Buffer.from('cms-head'), plist.dumps(p), Buffer.from('cms-tail')]);
   }
 }
 
-async function sign(files, { build = null, refuseMemory = false, teamFree = true, appIds = [], opts = null } = {}) {
+async function sign(files, { build = null, refuseMemory = false, teamFree = true, appIds = [], opts = null, memory = '' } = {}) {
   const src = await h.makeIpa(require('path').join(h.scratch('in'), 'in.ipa'), files);
-  const fake = new FakePortal(refuseMemory);
+  const fake = new FakePortal(refuseMemory, memory);
   const team = new portal.Team('TEAM123456', 'Test', '', teamFree);
   const ctx = new install.Context(fake, team, '00008140-TEST', 'Test iPhone', async () => null, () => {}, () => {});
   const sh = new install.Shared(cert, [...appIds]);
@@ -185,12 +190,24 @@ test('LiveContainer with SideStore inside', opt, async () => {
 
 test('Madeira needs Increased Memory Limit and no group', opt, async () => {
   const files = app('com.willfaust.madeora', 'Madeira');
-  const { fake } = await sign(files);
+  const { fake, prepared: madeira } = await sign(files);
   assert.ok(fake.calls.some(c => c.join() === ['addCapability', 'com.willfaust.madeora.TEAM123456', 'INCREASED_MEMORY_LIMIT'].join()));
   assert.ok(!fake.calls.some(c => c[0] === 'groupId'));
-  await assert.rejects(sign(files, { refuseMemory: true }), /Increased Memory Limit/);
+  assert.strictEqual(madeira.increasedMemory, true);
+  assert.strictEqual(madeira.memoryRefused, '');
+  await assert.rejects(sign(files, { refuseMemory: true }), /Apple refused Increased Memory Limit, which Madeira needs \(not for you\)/);
+  // Judged by the profile: an App ID that has it already goes on, whatever Apple answered...
+  assert.strictEqual((await sign(files, { refuseMemory: true, memory: 'had' })).prepared.increasedMemory, true);
+  // ...and one Apple accepted it for but whose profile came without it stops.
+  await assert.rejects(sign(files, { memory: 'dropped' }), /came without Increased Memory Limit/);
+  // Another app goes on without it, Apple's words kept for the note.
   const { prepared } = await sign(app('com.example.a', 'A'), { refuseMemory: true });
   assert.strictEqual(prepared.bundleId, 'com.example.a.TEAM123456');
+  assert.strictEqual(prepared.increasedMemory, false);
+  assert.strictEqual(prepared.memoryRefused, 'not for you');
+  const { memoryNote } = require('../src/app');
+  assert.strictEqual(memoryNote(prepared), "Apple didn't add Increased Memory Limit to its profile (not for you).");
+  assert.strictEqual(memoryNote(new install.Prepared({})), "Apple didn't add Increased Memory Limit to its profile.");
 });
 
 test('a free team out of App IDs', opt, async () => {

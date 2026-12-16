@@ -50,7 +50,7 @@ CSP = ("default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline
        "frame-ancestors 'none'")
 # iLoader X's art.
 ART = ("SibootLogo", "AppLogo", "SideStoreLogo", "LiveContainerLogo", "MadeiraLogo", "AltStoreLogo", "AppsLogo",
-       "CertsLogo", "EntitlementsLogo", "JITLogo", "PairingLogo", "SourcesLogo", "DownloadsLogo", "DevicesLogo")
+       "CertsLogo", "EntitlementsLogo", "JITLogo", "PairingLogo", "SourcesLogo", "DownloadsLogo", "DevicesLogo", "ProfilesLogo")
 HEAD_WAIT = 15      # a request's head must come this soon (browsers open connections ahead of need)
 BODY_WAIT = 60      # an upload that sends nothing for this long has stopped
 PIECE = 4 << 20
@@ -554,13 +554,13 @@ def action(app, r, web):
             udid, ip = _s(r, "udid"), _s(r, "ip")
             return task("devices", "Checking the address", lambda x: x.set_device_ip(udid, ip))
         if a == "profiles":
-            return task("apps", "Reading the profiles", lambda x: x.load_profiles())
+            return task("profiles", "Reading the profiles", lambda x: x.load_profiles())
         if a == "remove_profiles":
             uuids = r.get("uuids")
             if uuids is not None and (not isinstance(uuids, list) or not uuids or len(uuids) > 500 or
                                       not all(isinstance(u, str) and 0 < len(u) <= 100 for u in uuids)):
                 return {"ok": False, "message": "Choose the profiles to remove."}
-            return task("apps", "Removing profiles", lambda x: x.remove_profiles(uuids))
+            return task("profiles", "Removing profiles", lambda x: x.remove_profiles(uuids))
         if a == "delete_app":
             bid = _s(r, "bundle_id")
             return task("apps", "Deleting", lambda x: x.delete_app(bid))

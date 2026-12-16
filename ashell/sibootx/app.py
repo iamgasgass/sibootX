@@ -11,6 +11,7 @@ import base64
 import binascii
 import json
 import os
+import re
 import secrets
 import threading
 import time
@@ -115,6 +116,17 @@ def boot_id():
 def _text(d, k):
     v = d.get(k) if isinstance(d, dict) else None
     return v if isinstance(v, str) else ""
+
+
+# A capability as Apple names it (INCREASED_MEMORY_LIMIT): what Tools › Entitlements may ask for.
+_CAPABILITY = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
+
+
+def memory_note(prepared):
+    """What an install or Sign again says when the profile came without
+    Increased Memory Limit: with Apple's words when it refused it."""
+    why = prepared.memory_refused
+    return "Apple didn't add Increased Memory Limit to its profile%s." % (" (%s)" % why.rstrip(".") if why else "")
 
 
 def display_name(d):
@@ -1526,7 +1538,7 @@ class App:
             options=opts, jit_requests=prepared.requests, jit_read=True, ext_ids=prepared.ext_ids))
         if opts.increased_memory and not prepared.increased_memory and prepared.build != catalog.MADEIRA and \
                 prepared.special not in install.STORES:
-            notes.append("Apple didn't add Increased Memory Limit to its profile.")
+            notes.append(memory_note(prepared))
         with self.lock:
             # New App IDs, maybe: My Apps › App IDs reads them again.
             self.i["apps"] = self.i["profiles"] = self.i["targets"] = self.i["jit_apps"] = self.i["app_ids"] = None
@@ -1598,7 +1610,7 @@ class App:
         return ""
 
     def load_profiles(self):
-        """Tools › Sideloaded apps › Profiles: every provisioning profile on the
+        """Tools › Profiles: every provisioning profile on the
         iPhone, with the apps it covers and whether it can go (`profile_rows`).
         A free Apple ID leaves one behind for each app deleted on the Home
         Screen and for each week's refresh, and expired ones stay too."""
@@ -2087,7 +2099,7 @@ class App:
         except Exception:
             with self.lock:
                 self.i["apps"] = self.i["profiles"] = None
-        memory = " Apple didn't add Increased Memory Limit to its profile." \
+        memory = " " + memory_note(prepared) \
             if e.options.increased_memory and not prepared.increased_memory and prepared.special not in install.STORES \
             and prepared.build != catalog.MADEIRA else ""
         old = " Delete its old copy." if moved else ""
@@ -2338,6 +2350,12 @@ class App:
         return ""
 
     def add_capabilities(self, app_id, capabilities):
+        """Tools › Entitlements: capabilities (Apple's ids, INCREASED_MEMORY_LIMIT
+        and the others the page lists) turned on for an App ID, as GetMoreRam
+        does. The app takes them when it's signed and installed again."""
+        capabilities = list(dict.fromkeys(c for c in capabilities if isinstance(c, str) and _CAPABILITY.match(c)))
+        if not capabilities:
+            raise Failure("Choose the capabilities to add.")
         apple = self.apple()
         team = self.team(apple)
         p = self.portal(apple)
@@ -2345,13 +2363,23 @@ class App:
         if app is None:
             raise Failure("That App ID is gone.")
         ok, refused = [], []
-        for cap in capabilities:
-            self.status("Asking Apple for %s" % cap)
+        # All in one request, as GetMoreRam can; one by one only when Apple
+        # refuses them together, to say which it refuses.
+        if len(capabilities) > 1:
+            self.status("Asking Apple for %d capabilities" % len(capabilities))
             try:
-                p.add_capability(team.id, app, cap)
-                ok.append(cap)
+                p.add_capabilities(team.id, app, capabilities)
+                ok = list(capabilities)
             except portal_mod.PortalError as e:
-                refused.append(str(e))
+                log("entitlements: together refused (%s), one by one" % e)
+        if not ok:
+            for cap in capabilities:
+                self.status("Asking Apple for %s" % cap)
+                try:
+                    p.add_capability(team.id, app, cap)
+                    ok.append(cap)
+                except portal_mod.PortalError as e:
+                    refused.append(str(e))
         msg = "" if not ok else ("%s on for %s. The app gets it once it's signed and installed again (My apps › "
                                  "Refresh, or install it again)." % (", ".join(ok), app.identifier))
         if refused:

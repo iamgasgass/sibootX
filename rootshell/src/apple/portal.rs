@@ -361,16 +361,15 @@ impl Portal<'_> {
     /// iLoader X do). Profiles issued after it carry it; the app has to
     /// be signed and installed again to take it.
     pub async fn add_capability(&self, team: &str, app: &AppId, capability: &str) -> Result<(), PortalError> {
-        let body = serde_json::json!({"data": {
-            "type": "bundleIds", "id": app.id,
-            "attributes": {"hasExclusiveManagedCapabilities": false, "teamId": team, "bundleType": "bundle",
-                           "identifier": app.identifier, "seedId": team, "name": app.name},
-            "relationships": {"bundleIdCapabilities": {"data": [{
-                "type": "bundleIdCapabilities",
-                "attributes": {"settings": [], "enabled": true},
-                "relationships": {"capability": {"data": {"id": capability, "type": "capabilities"}}}
-            }]}}
-        }});
+        self.add_capabilities(team, app, &[capability.to_string()]).await
+    }
+
+    /// Several capabilities in one request, as StosSign's updateAppID
+    /// (GetMoreRam) can: what the App ID's capabilities become never depends
+    /// on whether Apple adds a request's list to them or puts it in their place.
+    pub async fn add_capabilities(&self, team: &str, app: &AppId, capabilities: &[String]) -> Result<(), PortalError> {
+        let body = capabilities_body(team, app, capabilities);
+        let capability = capabilities.join(", ");
         let mut h = self.headers().await?;
         h.insert("Content-Type", "application/vnd.api+json");
         h.insert("Accept", "application/vnd.api+json");
@@ -396,6 +395,22 @@ impl Portal<'_> {
             .and_then(|p| p.get("encodedProfile")).and_then(Value::as_data).map(<[u8]>::to_vec)
             .ok_or_else(|| err("Apple sent no provisioning profile"))
     }
+}
+
+/// Xcode's JSON:API body that turns `capabilities` on for an App ID, as
+/// StosSign's updateAppID sends it for GetMoreRam.
+fn capabilities_body(team: &str, app: &AppId, capabilities: &[String]) -> serde_json::Value {
+    let entries: Vec<serde_json::Value> = capabilities.iter().map(|id| serde_json::json!({
+        "type": "bundleIdCapabilities",
+        "attributes": {"settings": [], "enabled": true},
+        "relationships": {"capability": {"data": {"id": id, "type": "capabilities"}}}
+    })).collect();
+    serde_json::json!({"data": {
+        "type": "bundleIds", "id": app.id,
+        "attributes": {"hasExclusiveManagedCapabilities": false, "teamId": team, "bundleType": "bundle",
+                       "identifier": app.identifier, "seedId": team, "name": app.name},
+        "relationships": {"bundleIdCapabilities": {"data": entries}}
+    }})
 }
 
 fn to_app_id(d: &Dictionary) -> AppId {
@@ -480,6 +495,27 @@ fn build_csr(key: &RsaPrivateKey) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The PATCH StosSign's updateAppID sends for GetMoreRam: the App ID's
+    /// attributes and one bundleIdCapabilities entry for each capability.
+    #[test]
+    fn capabilities_body_is_xcodes_as_getmorerams() {
+        let app = AppId { id: "ID1".into(), identifier: "com.example.a.TEAM123456".into(), name: "A".into(),
+                          features: Dictionary::new(), expires: 0 };
+        let b = capabilities_body("TEAM123456", &app,
+                                  &["INCREASED_MEMORY_LIMIT".to_string(), "EXTENDED_VIRTUAL_ADDRESSING".to_string()]);
+        assert_eq!(b["data"]["type"], "bundleIds");
+        assert_eq!(b["data"]["id"], "ID1");
+        assert_eq!(b["data"]["attributes"], serde_json::json!({"hasExclusiveManagedCapabilities": false,
+            "teamId": "TEAM123456", "bundleType": "bundle", "identifier": "com.example.a.TEAM123456",
+            "seedId": "TEAM123456", "name": "A"}));
+        let caps = b["data"]["relationships"]["bundleIdCapabilities"]["data"].as_array().unwrap();
+        assert_eq!(caps.len(), 2);
+        assert_eq!(caps[0]["relationships"]["capability"]["data"],
+                   serde_json::json!({"id": "INCREASED_MEMORY_LIMIT", "type": "capabilities"}));
+        assert_eq!(caps[1]["relationships"]["capability"]["data"]["id"], "EXTENDED_VIRTUAL_ADDRESSING");
+        assert!(caps.iter().all(|c| c["attributes"] == serde_json::json!({"settings": [], "enabled": true})));
+    }
 
     #[test]
     fn csr_verifies_with_openssl() {

@@ -280,17 +280,25 @@ class Portal {
     return Buffer.from(p.encodedProfile);
   }
 
-  /** Turns `capability` on for an App ID, through the JSON:API route Xcode uses. */
+  /** Turns `capability` (Apple's id: INCREASED_MEMORY_LIMIT, …) on for an App ID, through the JSON:API route Xcode uses
+   *  (as GetMoreRam and iLoader X do; free teams too). The app has to be signed and installed again to take it. */
   async addCapability(team, app, capability) {
+    return this.addCapabilities(team, app, [capability]);
+  }
+
+  /** Several capabilities in one request, as StosSign's updateAppID (GetMoreRam) can: what the App ID's capabilities
+   *  become never depends on whether Apple adds a request's list to them or puts it in their place. */
+  async addCapabilities(team, app, capabilities) {
+    const capability = capabilities.join(', ');
     const body = { data: {
       type: 'bundleIds', id: app.id,
       attributes: { hasExclusiveManagedCapabilities: false, teamId: team, bundleType: 'bundle', identifier: app.identifier,
         seedId: team, name: app.name },
-      relationships: { bundleIdCapabilities: { data: [{
+      relationships: { bundleIdCapabilities: { data: capabilities.map(id => ({
         type: 'bundleIdCapabilities',
         attributes: { settings: [], enabled: true },
-        relationships: { capability: { data: { id: capability, type: 'capabilities' } } },
-      }] } },
+        relationships: { capability: { data: { id, type: 'capabilities' } } },
+      })) } },
     } };
     const h = await this.headers();
     h.set('Content-Type', 'application/vnd.api+json');

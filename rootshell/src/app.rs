@@ -249,7 +249,7 @@ struct Inner {
     versions: Option<(String, Result<Vec<Release>, String>)>,
     madeira_stable: Option<bool>,
     apps: Option<Vec<Json>>,
-    /// Tools › Sideloaded apps › Profiles, once read (`profile_rows`).
+    /// Tools › Profiles, once read (`profile_rows`).
     profiles: Option<Vec<Json>>,
     certs: Option<Vec<portal::CertSummary>>,
     /// How many of Xcode's certificates Tools › Certificates leaves out.
@@ -1565,7 +1565,7 @@ impl App {
         let field = |k: &str| source[k].as_str().unwrap_or("").to_string();
         let channel = serde_json::to_value(choice.channel).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
         if opts.increased_memory && !prepared.increased_memory && prepared.build != Some(Build::Madeira) && !prepared.store {
-            notes.push("Apple didn't add Increased Memory Limit to its profile.".into());
+            notes.push(install::memory_note(&prepared.memory_refused));
         }
         install::remember(Installed {
             bundle_id: prepared.bundle_id.clone(), original_id: prepared.original_id.clone(), name: prepared.name.clone(),
@@ -1663,7 +1663,7 @@ impl App {
         i.profiles = None;
     }
 
-    /// Tools › Sideloaded apps › Profiles: every provisioning profile on the
+    /// Tools › Profiles: every provisioning profile on the
     /// iPhone, with the apps it covers and whether it can go (`profile_rows`).
     /// A free Apple ID leaves one behind for each app deleted on the Home
     /// Screen and for each week's refresh, and expired ones stay too.
@@ -2116,23 +2116,41 @@ impl App {
         Ok(String::new())
     }
 
+    /// Tools › Entitlements: capabilities (Apple's ids, INCREASED_MEMORY_LIMIT
+    /// and the others the page lists) turned on for an App ID, as GetMoreRam
+    /// does. The app takes them when it's signed and installed again.
     pub async fn add_capabilities(&self, app_id: &str, capabilities: Vec<String>) -> Result<String, String> {
+        let capabilities = wanted_capabilities(capabilities);
+        if capabilities.is_empty() {
+            return Err("Choose the capabilities to add.".into());
+        }
         let apple = self.apple().await?;
         let team = self.team(&apple).await?;
         let p = portal::Portal { gs: &apple.0, account: &apple.1 };
         let ids = p.app_ids(&team.id).await.map_err(|e| e.to_string())?;
         let app = ids.iter().find(|a| a.id == app_id).ok_or("That App ID is gone.")?;
         let (mut ok, mut refused) = (Vec::new(), Vec::new());
-        for cap in &capabilities {
-            self.status(format!("Asking Apple for {cap}"));
-            match p.add_capability(&team.id, app, cap).await {
-                Ok(()) => ok.push(cap.clone()),
-                Err(e) => refused.push(e.to_string()),
+        // All in one request, as GetMoreRam can; one by one only when Apple
+        // refuses them together, to say which it refuses.
+        if capabilities.len() > 1 {
+            self.status(format!("Asking Apple for {} capabilities", capabilities.len()));
+            match p.add_capabilities(&team.id, app, &capabilities).await {
+                Ok(()) => ok = capabilities.clone(),
+                Err(e) => logf!("entitlements: together refused ({e}), one by one"),
+            }
+        }
+        if ok.is_empty() {
+            for cap in &capabilities {
+                self.status(format!("Asking Apple for {cap}"));
+                match p.add_capability(&team.id, app, cap).await {
+                    Ok(()) => ok.push(cap.clone()),
+                    Err(e) => refused.push(e.to_string()),
+                }
             }
         }
         let mut msg = if ok.is_empty() { String::new() } else {
-            format!("{} on for {}. The app gets it once it's signed and installed again (Tools › Sideloaded apps › \
-                     Refresh, or install it again).", ok.join(", "), app.identifier)
+            format!("{} on for {}. The app gets it once it's signed and installed again (My apps › Refresh, or \
+                     install it again).", ok.join(", "), app.identifier)
         };
         if !refused.is_empty() {
             msg.push(' ');
@@ -2511,9 +2529,9 @@ impl App {
             self.forget_apps();
         }
         let memory = if memory_wanted && !prepared.increased_memory && !prepared.store && prepared.build != Some(Build::Madeira) {
-            " Apple didn't add Increased Memory Limit to its profile."
+            format!(" {}", install::memory_note(&prepared.memory_refused))
         } else {
-            ""
+            String::new()
         };
         Ok(format!("{name} is signed again.{}{memory}", if moved { " Delete its old copy." } else { "" }))
     }
@@ -3331,6 +3349,20 @@ fn device_at_rest() -> DeviceInfo {
 
 /// Tools › Devices: this iPhone and the others paired, each with its
 /// pairing, address and the apps siboot X installed on it (days left).
+/// The capabilities Tools › Entitlements may ask for: as Apple names them
+/// (INCREASED_MEMORY_LIMIT), each once, in the order chosen.
+fn wanted_capabilities(capabilities: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for c in capabilities {
+        let named = (1..=64).contains(&c.len()) && c.starts_with(|ch: char| ch.is_ascii_uppercase())
+            && c.chars().all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == '_');
+        if named && !out.contains(&c) {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn devices_view() -> Json {
     let now = install::now();
     let apps = |udid: &str| {
@@ -3705,6 +3737,17 @@ pub fn boot_id() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ashell/tests/test_siboot.py, Capabilities: only capabilities as Apple
+    /// names them, each once.
+    #[test]
+    fn capabilities_as_apple_names_them() {
+        let v = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(wanted_capabilities(v(&["INCREASED_MEMORY_LIMIT", "EXTENDED_VIRTUAL_ADDRESSING", "INCREASED_MEMORY_LIMIT"])),
+                   v(&["INCREASED_MEMORY_LIMIT", "EXTENDED_VIRTUAL_ADDRESSING"]));
+        assert!(wanted_capabilities(v(&["", "lower", "A B", "_X", &"X".repeat(65)])).is_empty());
+        assert_eq!(wanted_capabilities(v(&["APP_GROUPS", "X"])), v(&["APP_GROUPS", "X"]));
+    }
 
     /// ashell/tests/test_devices.py: another iPhone's pairing kept apart,
     /// this one's in its place; what Look on this Wi-Fi found; the page's view.

@@ -46,7 +46,9 @@ const INCREASED_MEMORY_ENTITLEMENT: &str = "com.apple.developer.kernel.increased
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MemoryLimit {
     Off,
-    /// The app needs it (Madeira): a refusal stops the install.
+    /// The app needs it (Madeira): a profile without it stops the install.
+    /// What counts is the profile Apple issues after the request, not
+    /// Apple's answer to it (`memory_check`).
     Required,
     /// Unless the app renews its own App ID; a refusal only leaves it out.
     Preferred,
@@ -302,8 +304,10 @@ pub struct Prepared {
     pub sidestore_executable: Option<Vec<u8>>,
     /// The kinds of JIT request found in its code (codesign::jit_requests).
     pub requests: Vec<String>,
-    /// Whether its profile has Increased Memory Limit.
+    /// Whether its profile has Increased Memory Limit; Apple's words when it
+    /// refused it ("" when it didn't).
     pub increased_memory: bool,
+    pub memory_refused: String,
     /// A store that renews its own App ID (never asked Increased Memory Limit).
     pub store: bool,
     /// The Apple Watch apps signing left out.
@@ -312,6 +316,34 @@ pub struct Prepared {
     /// how many extensions it has.
     pub ext_ids: Vec<String>,
     pub extensions: usize,
+}
+
+/// Whether the install goes on, by the profile Apple issued (`granted`:
+/// it has Increased Memory Limit) and what Apple answered (`refused`, its
+/// words; "" when it accepted): an app that needs it (Madeira) stops without
+/// it, whatever the answer, as an App ID that had it keeps it after a refusal
+/// and an accepted request can still come back without it.
+fn memory_check(memory: MemoryLimit, granted: bool, refused: &str, name: &str) -> Result<(), String> {
+    if memory != MemoryLimit::Required || granted {
+        return Ok(());
+    }
+    Err(if refused.is_empty() {
+        format!("Apple's profile for {name} came without Increased Memory Limit, which it needs. Try again in a minute.")
+    } else {
+        format!("Apple refused Increased Memory Limit, which {name} needs ({refused}).")
+    })
+}
+
+/// What an install or Sign again says when the profile came without
+/// Increased Memory Limit: with Apple's words when it refused it
+/// (`Prepared::memory_refused`).
+pub fn memory_note(refused: &str) -> String {
+    let why = refused.trim_end_matches('.');
+    if why.is_empty() {
+        "Apple didn't add Increased Memory Limit to its profile.".into()
+    } else {
+        format!("Apple didn't add Increased Memory Limit to its profile ({why}).")
+    }
 }
 
 /// Says in the log what reading the IPA left out (siboot 2.1.0).
@@ -473,14 +505,16 @@ pub async fn sign(ctx: &Context<'_>, shared: &mut Shared, ipa_path: &Path, build
     let app_id = app_ids[&main.dir].clone();
 
     // Increased Memory Limit (the app's), then the app group, then the profiles.
+    let mut memory_refused = String::new();
     if memory != MemoryLimit::Off {
         (ctx.status)("Turning on Increased Memory Limit".into());
         match ctx.portal.add_capability(team, &app_id, INCREASED_MEMORY).await {
             Ok(()) => logf!("install: Increased Memory Limit on {}", app_id.identifier),
-            Err(e) if memory == MemoryLimit::Required => {
-                return Err(format!("Apple refused Increased Memory Limit, which {} needs ({e}).", main.name));
+            // Judged by the profile below: the App ID may have it already.
+            Err(e) => {
+                logf!("install: Apple refused Increased Memory Limit: {e}");
+                memory_refused = e.to_string();
             }
-            Err(e) => logf!("install: Increased Memory Limit left out: {e}"),
         }
     }
     let group = (!madeira).then(|| match special {
@@ -521,6 +555,7 @@ pub async fn sign(ctx: &Context<'_>, shared: &mut Shared, ipa_path: &Path, build
         profiles.insert(b.dir.clone(), (profile, entitlements));
     }
     let increased_memory = profiles[&main.dir].1.get(INCREASED_MEMORY_ENTITLEMENT).and_then(Value::as_boolean) == Some(true);
+    memory_check(memory, increased_memory, &memory_refused, &main.name)?;
     if own.len() < apps.len() {
         logf!("install: {} extension(s) signed with the profile of {main_new}", apps.len() - own.len());
     } else if own.len() > 1 {
@@ -616,7 +651,7 @@ pub async fn sign(ctx: &Context<'_>, shared: &mut Shared, ipa_path: &Path, build
     Ok(Prepared {
         ipa: out, bundle_id: main_new, original_id: main.id.clone(), name: main.name.clone(),
         version: main.version.clone(), build, expires, cert_serial: cert.serial.clone(), info,
-        executable, sidestore_executable, requests, increased_memory,
+        executable, sidestore_executable, requests, increased_memory, memory_refused,
         store: matches!(special, Some(Special::SideStore | Special::SideStoreLc | Special::AltStore | Special::StikStore)),
         watch_apps: ipa.watch_apps.clone(),
         ext_ids, extensions,
@@ -735,6 +770,7 @@ pub fn sign_enterprise(ent: &crate::enterprise::Enterprise, ipa_path: &Path, bui
         version: main.version.clone(), build, expires: ent.until(), cert_serial: ent.serial.clone(), info,
         executable, sidestore_executable, requests,
         increased_memory: ent.entitlements.get(INCREASED_MEMORY_ENTITLEMENT).and_then(Value::as_boolean) == Some(true),
+        memory_refused: String::new(),
         store: matches!(special, Some(Special::SideStore | Special::SideStoreLc | Special::AltStore | Special::StikStore)),
         watch_apps: ipa.watch_apps.clone(),
         ext_ids: Vec::new(),
@@ -863,6 +899,23 @@ pub async fn refresh_profile(ctx: &Context<'_>, session: &Session, shared: &Shar
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn increased_memory_is_judged_by_the_profile() {
+        // Madeira: a profile with it goes on, whatever Apple answered (an App ID that had it).
+        assert!(memory_check(MemoryLimit::Required, true, "", "Madeira").is_ok());
+        assert!(memory_check(MemoryLimit::Required, true, "not for you", "Madeira").is_ok());
+        // Without it, it stops: with Apple's words, or because the profile came without it.
+        assert_eq!(memory_check(MemoryLimit::Required, false, "not for you", "Madeira").unwrap_err(),
+                   "Apple refused Increased Memory Limit, which Madeira needs (not for you).");
+        assert!(memory_check(MemoryLimit::Required, false, "", "Madeira").unwrap_err()
+            .contains("came without Increased Memory Limit"));
+        // Another app goes on without it.
+        assert!(memory_check(MemoryLimit::Preferred, false, "not for you", "A").is_ok());
+        assert!(memory_check(MemoryLimit::Off, false, "", "A").is_ok());
+        assert_eq!(memory_note("not for you."), "Apple didn't add Increased Memory Limit to its profile (not for you).");
+        assert_eq!(memory_note(""), "Apple didn't add Increased Memory Limit to its profile.");
+    }
 
     #[test]
     fn extensions_go_under_the_app() {

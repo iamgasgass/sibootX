@@ -184,9 +184,12 @@ As siboot X 2.10.0 for a-Shell ([details](../ashell/README.md#whats-new-in-2100)
   address, as iSH can't join a multicast group. Another iPhone's files are in `~/.sibootx/devices/<UDID>/`.
 - **Install options** for the app's Info.plist: a name, every device (UISupportedDevices left out),
   Documents in Files, a minimum iOS.
-- **Tools › Sideloaded apps › Profiles**: the iPhone's provisioning profiles, and Remove for those that
+- **Tools › Profiles**, a new tool: the iPhone's provisioning profiles, and Remove for those that
   can go.
 - **`sibootx install IPA [--lc]`** in iSH's terminal.
+- **Increased Memory Limit**, checked against GetMoreRam: Madeira judged by the profile Apple issues (an
+  App ID that has it goes on, a profile without it stops the install), Apple's words when it's left out,
+  and Tools › Entitlements asking for every capability chosen in one request.
 
 ## What's new in 1.8.1
 
@@ -635,8 +638,9 @@ cd root && ../ish/build/ish -r . /bin/sh -c '/bin/siboot-tests --test-threads=1 
   (the list, the selection kept while its pairing is missing, each iPhone's files apart, an address
   typed and learned, Forget; a stand-in RemotePairing responder found by its identifier with the
   browse iSH uses, a moved iPhone found again; the pairing peer's address), the Info.plist options,
-  Profiles and `sibootx install`. 150 tests natively, 155 with `ish` natively and for i586 musl; the
-  WebAssembly build checks clean. The page in Chromium at 390 px: Tools › Devices, both tabs, no errors.
+  Tools › Profiles, `sibootx install`, Increased Memory Limit judged by the profile and GetMoreRam's
+  request. 153 tests natively, 158 with `ish` natively and for i586 musl; the WebAssembly build checks
+  clean. The page in Chromium at 390 px: Tools › Devices, both tabs, Tools › Profiles, no errors.
 - **siboot X 1.8.1 for iSH** (15 December 2026): as a-Shell's 2.9.1, Xcode's certificates left out of
   the list and counted, the one made from the key marked, an imported Xcode certificate still found for
   signing, the question's words; ani2.iloader.app among the macOS-library servers. 138 tests natively,

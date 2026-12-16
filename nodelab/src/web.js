@@ -46,7 +46,7 @@ const CSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-i
   "frame-ancestors 'none'";
 // iLoader X's art.
 const ART = ['SibootLogo', 'AppLogo', 'SideStoreLogo', 'LiveContainerLogo', 'MadeiraLogo', 'AltStoreLogo', 'AppsLogo',
-  'CertsLogo', 'EntitlementsLogo', 'JITLogo', 'PairingLogo', 'SourcesLogo', 'DownloadsLogo', 'DevicesLogo'];
+  'CertsLogo', 'EntitlementsLogo', 'JITLogo', 'PairingLogo', 'SourcesLogo', 'DownloadsLogo', 'DevicesLogo', 'ProfilesLogo'];
 const HEAD_WAIT = 15;       // a request's head must come this soon (browsers open connections ahead of need)
 const BODY_WAIT = 60;       // an upload that sends nothing for this long has stopped
 // Links siboot X may hand to iOS (`open_url`): the apps it installs and hands over to, Shortcuts and web pages
@@ -226,14 +226,14 @@ async function action(app, r, web) {
         const udid = str(r, 'udid'), ip = str(r, 'ip');
         return task('devices', 'Checking the address', x => x.setDeviceIp(udid, ip));
       }
-      case 'profiles': return task('apps', 'Reading the profiles', x => x.loadProfiles());
+      case 'profiles': return task('profiles', 'Reading the profiles', x => x.loadProfiles());
       case 'remove_profiles': {
         const uuids = r.uuids === undefined || r.uuids === null ? null : r.uuids;
         if (uuids !== null && (!Array.isArray(uuids) || !uuids.length || uuids.length > 500 ||
             !uuids.every(u => typeof u === 'string' && u.length > 0 && u.length <= 100))) {
           return { ok: false, message: 'Choose the profiles to remove.' };
         }
-        return task('apps', 'Removing profiles', x => x.removeProfiles(uuids));
+        return task('profiles', 'Removing profiles', x => x.removeProfiles(uuids));
       }
       case 'delete_app': { const bid = str(r, 'bundle_id'); return task('apps', 'Deleting', x => x.deleteApp(bid)); }
       case 'certs': return task('certs', 'Reading the certificates', x => x.loadCerts());

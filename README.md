@@ -190,7 +190,7 @@ days they have left, and the one picked is what Install, My Apps and Tools work 
 paired as this one is (**Pair with siboot X** in its Settings), found on the network by the identifier
 its RemotePairing service publishes, so it's found again when its address changes, or reached at an
 address typed. They also have more install options for the app's Info.plist (a name, every device,
-Documents in Files, a minimum iOS), **Profiles** to remove the provisioning profiles that can go, and
+Documents in Files, a minimum iOS), **Tools › Profiles** to remove the provisioning profiles that can go, and
 `sibootx install IPA [--lc]` from the command line
 ([how](ashell/README.md#whats-new-in-2100)).
 

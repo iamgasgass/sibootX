@@ -123,6 +123,13 @@ const text = (d, k) => {
 };
 
 /** An installed app's name as its Home Screen shows it. */
+/** A capability as Apple names it (INCREASED_MEMORY_LIMIT): what Tools › Entitlements may ask for. */
+const CAPABILITY = /^[A-Z][A-Z0-9_]{0,63}$/;
+/** What an install or Sign again says when the profile came without Increased Memory Limit (app.py's memory_note). */
+function memoryNote(prepared) {
+  const why = prepared.memoryRefused || '';
+  return `Apple didn't add Increased Memory Limit to its profile${why ? ' (' + why.replace(/\.+$/, '') + ')' : ''}.`;
+}
 const displayName = d => text(d, 'CFBundleDisplayName') || text(d, 'CFBundleName') || text(d, 'CFBundleIdentifier');
 
 function stepsFor(build) {
@@ -1407,7 +1414,7 @@ class App {
       source_url: source.url || '', origin: source.origin || '', store_key: source.key || '', options: opts,
       jit_requests: prepared.requests, jit_read: true, ext_ids: prepared.extIds }));
     if (opts.increasedMemory && !prepared.increasedMemory && prepared.build !== catalog.MADEIRA && !install.STORES.includes(prepared.special)) {
-      notes.push("Apple didn't add Increased Memory Limit to its profile.");
+      notes.push(memoryNote(prepared));
     }
     // New App IDs, maybe: My Apps › App IDs reads them again.
     this.i.apps = this.i.profiles = this.i.targets = this.i.jit_apps = this.i.app_ids = null;
@@ -1470,7 +1477,7 @@ class App {
     return '';
   }
 
-  /** Tools › Sideloaded apps › Profiles: every provisioning profile on the iPhone, with the apps it covers and
+  /** Tools › Profiles: every provisioning profile on the iPhone, with the apps it covers and
    *  whether it can go (`profileRows`). A free Apple ID leaves one behind for each app deleted on the Home
    *  Screen and for each week's refresh, and expired ones stay too. */
   async loadProfiles() {
@@ -1897,7 +1904,7 @@ class App {
     resigned(e, prepared, sign.team);
     try { await this.loadApps(); } catch (err) { this.i.apps = this.i.profiles = null; }
     const memory = e.options.increasedMemory && !prepared.increasedMemory && !install.STORES.includes(prepared.special)
-      && prepared.build !== catalog.MADEIRA ? " Apple didn't add Increased Memory Limit to its profile." : '';
+      && prepared.build !== catalog.MADEIRA ? ' ' + memoryNote(prepared) : '';
     return `${e.name} is signed again.${moved ? ' Delete its old copy.' : ''}${memory}`;
   }
 
@@ -2093,18 +2100,34 @@ class App {
     return '';
   }
 
+  /** Tools › Entitlements: capabilities (Apple's ids, INCREASED_MEMORY_LIMIT and the others the page lists) turned on
+   *  for an App ID, as GetMoreRam does. The app takes them when it's signed and installed again. */
   async addCapabilities(appId, capabilities) {
+    capabilities = [...new Set((Array.isArray(capabilities) ? capabilities : [])
+      .filter(c => typeof c === 'string' && CAPABILITY.test(c)))];
+    if (!capabilities.length) throw new Failure('Choose the capabilities to add.');
     const apple = await this.apple();
     const team = await this.team(apple);
     const p = this.portal(apple);
     const app = (await p.appIds(team.id)).find(a => a.id === appId);
     if (!app) throw new Failure('That App ID is gone.');
-    const ok = [], refused = [];
-    for (const cap of capabilities) {
-      this.status('Asking Apple for ' + cap);
-      try { await p.addCapability(team.id, app, cap); ok.push(cap); } catch (e) {
+    let ok = [];
+    const refused = [];
+    // All in one request, as GetMoreRam can; one by one only when Apple refuses them together, to say which it refuses.
+    if (capabilities.length > 1) {
+      this.status(`Asking Apple for ${capabilities.length} capabilities`);
+      try { await p.addCapabilities(team.id, app, capabilities); ok = [...capabilities]; } catch (e) {
         if (!(e instanceof portalMod.PortalError)) throw e;
-        refused.push(e.message);
+        log(`entitlements: together refused (${e.message}), one by one`);
+      }
+    }
+    if (!ok.length) {
+      for (const cap of capabilities) {
+        this.status('Asking Apple for ' + cap);
+        try { await p.addCapability(team.id, app, cap); ok.push(cap); } catch (e) {
+          if (!(e instanceof portalMod.PortalError)) throw e;
+          refused.push(e.message);
+        }
       }
     }
     let msg = ok.length ? `${ok.join(', ')} on for ${app.identifier}. The app gets it once it's signed and installed again (My apps › Refresh, or install it again).` : '';
@@ -2756,7 +2779,7 @@ function labelAppIds(ids, apps, entries) {
   return out;
 }
 
-module.exports = { STEPS, PENDING, ACTIVE, WAITING, DONE, FAILED, DEVMODE_OFF, NO_DEVICE, BUSY, PAIRING_NEEDS_WIFI,
+module.exports = { memoryNote, STEPS, PENDING, ACTIVE, WAITING, DONE, FAILED, DEVMODE_OFF, NO_DEVICE, BUSY, PAIRING_NEEDS_WIFI,
   WAITING_LOOPBACK, routeGuide, Failure, Cancelled,
   NotPairedYet, bounded, words, bootId, displayName, stepsFor, signFailure, day, savedTeam, offer, tracks, sourcesUpdates,
   percentEncode, livecontainerCertificateUrl, App, certificateOnly, jitRequestsOf, forgetMissing, profileRows, SIGNING_WORDS, resigned,

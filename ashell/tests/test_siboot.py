@@ -193,7 +193,7 @@ class Catalog(unittest.TestCase):
 # ---------------------------------------------------------------- install
 
 class Profiles(unittest.TestCase):
-    """Tools › Sideloaded apps › Profiles: which of the iPhone's profiles can go."""
+    """Tools › Profiles: which of the iPhone's profiles can go."""
     NOW = 1000000
 
     @classmethod
@@ -271,12 +271,16 @@ class Profiles(unittest.TestCase):
 
 class FakePortal:
     """The developer portal as a free team's: App IDs made on request, a
-    group, a profile whose entitlements and dates are Apple's."""
+    group, a profile whose entitlements and dates are Apple's. Increased
+    Memory Limit is in the profile of an App ID it was turned on for
+    (`memory`: "had" an App ID that had it already, "dropped" a profile that
+    comes without it all the same)."""
 
-    def __init__(self, cert, refuse_memory=False):
-        self.cert, self.refuse_memory = cert, refuse_memory
+    def __init__(self, cert, refuse_memory=False, memory=""):
+        self.cert, self.refuse_memory, self.memory = cert, refuse_memory, memory
         self.calls = []
         self.listed = []
+        self.granted = set()
 
     def certificates(self, team):
         """listAllDevelopmentCerts' dictionaries."""
@@ -291,6 +295,7 @@ class FakePortal:
         self.calls.append(("add_capability", app.identifier, capability))
         if self.refuse_memory:
             raise portal.PortalError("not for you")
+        self.granted.add(app.identifier)
 
     def group_id(self, team, group):
         self.calls.append(("group_id", group))
@@ -303,6 +308,8 @@ class FakePortal:
     def profile(self, team, app):
         p = {"Entitlements": {"application-identifier": "%s.%s" % (team, app.identifier), "get-task-allow": True},
              "ExpirationDate": datetime.datetime(2030, 1, 2, 3, 4, 5), "DeveloperCertificates": [self.cert.der]}
+        if (app.identifier in self.granted or self.memory == "had") and self.memory != "dropped":
+            p["Entitlements"][install.INCREASED_MEMORY_ENTITLEMENT] = True
         return b"cms-head" + plistlib.dumps(p) + b"cms-tail"
 
 
@@ -337,10 +344,10 @@ class Install(unittest.TestCase):
             self.assertTrue(any(der.cert_info(install._cert(r)).subject == i.issuer for r in install.ROOTS), name)
         self.assertEqual(install.date(0), "1970-01-01")
 
-    def sign(self, files, build=None, refuse_memory=False, team_free=True, app_ids=(), opts=None):
+    def sign(self, files, build=None, refuse_memory=False, team_free=True, app_ids=(), opts=None, memory=""):
         src = os.path.join(scratch("in"), "in.ipa")
         make_ipa(src, files)
-        fake = FakePortal(self.cert, refuse_memory)
+        fake = FakePortal(self.cert, refuse_memory, memory)
         team = portal.Team("TEAM123456", "Test", "", team_free)
         ctx = install.Context(fake, team, "00008140-TEST", "Test iPhone", lambda *a: None, lambda t: None,
                               lambda t, p: None)
@@ -500,16 +507,29 @@ class Install(unittest.TestCase):
     def test_madeira_needs_increased_memory_and_no_group(self):
         files = [("Payload/Madeira.app/Info.plist", info("com.willfaust.madeora", "Madeira"), 0o644),
                  ("Payload/Madeira.app/Madeira", macho(0x8000), 0o755)]
-        _, fake, _ = self.sign(files)
+        prepared, fake, out = self.sign(files)
         self.assertIn(("add_capability", "com.willfaust.madeora.TEAM123456", "INCREASED_MEMORY_LIMIT"), fake.calls)
         self.assertFalse(any(c[0] == "group_id" for c in fake.calls))
+        self.assertTrue(prepared.increased_memory)
+        self.assertEqual(prepared.memory_refused, "")
         with self.assertRaises(install.InstallError) as e:
             self.sign(files, refuse_memory=True)
-        self.assertIn("Increased Memory Limit", str(e.exception))
-        # Another app goes on without it.
+        self.assertIn("Apple refused Increased Memory Limit, which Madeira needs (not for you)", str(e.exception))
+        # Judged by the profile: an App ID that has it already goes on, whatever Apple answered...
+        prepared, _, _ = self.sign(files, refuse_memory=True, memory="had")
+        self.assertTrue(prepared.increased_memory)
+        # ...and one Apple accepted it for but whose profile came without it stops.
+        with self.assertRaises(install.InstallError) as e:
+            self.sign(files, memory="dropped")
+        self.assertIn("came without Increased Memory Limit", str(e.exception))
+        # Another app goes on without it, Apple's words kept for the note.
         prepared, _, _ = self.sign([("Payload/A.app/Info.plist", info("com.example.a", "A"), 0o644),
                                     ("Payload/A.app/A", macho(0x8000), 0o755)], refuse_memory=True)
         self.assertEqual(prepared.bundle_id, "com.example.a.TEAM123456")
+        self.assertFalse(prepared.increased_memory)
+        self.assertEqual(prepared.memory_refused, "not for you")
+        self.assertEqual(app_mod.memory_note(prepared), "Apple didn't add Increased Memory Limit to its profile (not for you).")
+        self.assertEqual(app_mod.memory_note(install.Prepared()), "Apple didn't add Increased Memory Limit to its profile.")
 
     def test_a_free_team_out_of_app_ids(self):
         full = [portal.AppId(str(n), "com.x%d.TEAM123456" % n, "X", {}, 1900000000 + n) for n in range(10)]
@@ -2753,6 +2773,100 @@ class MobileDataMode(unittest.TestCase):
         self.assertIn("airplane_on", own)
         self.assertEqual(self.dials, ["airplane", "airplane"])
         self.assertEqual(siboot.snapshot()["task"]["result"], "own")
+
+
+class Capabilities(unittest.TestCase):
+    """Tools › Entitlements: what it asks Apple for, as GetMoreRam does."""
+
+    class Portal:
+        def __init__(self, refuse_together=False, refuse=()):
+            self.calls, self.refuse_together, self.refuse = [], refuse_together, set(refuse)
+            self.app = portal.AppId("ID1", "com.example.a.TEAM123456", "A", {}, 0)
+
+        def app_ids(self, team):
+            return [self.app]
+
+        def add_capabilities(self, team, app, caps):
+            self.calls.append(tuple(caps))
+            if self.refuse_together or self.refuse & set(caps):
+                raise portal.PortalError("Apple refused %s (HTTP 409): no" % ", ".join(caps))
+
+        def add_capability(self, team, app, cap):
+            self.add_capabilities(team, app, [cap])
+
+    def run_with(self, fake, caps):
+        siboot = app_mod.App()
+        siboot.apple = lambda: None
+        siboot.team = lambda apple: portal.Team("TEAM123456", "Test", "", True)
+        siboot.portal = lambda apple: fake
+        return siboot.add_capabilities("ID1", caps)
+
+    def test_all_in_one_request(self):
+        fake = self.Portal()
+        msg = self.run_with(fake, ["INCREASED_MEMORY_LIMIT", "EXTENDED_VIRTUAL_ADDRESSING", "INCREASED_MEMORY_LIMIT"])
+        self.assertEqual(fake.calls, [("INCREASED_MEMORY_LIMIT", "EXTENDED_VIRTUAL_ADDRESSING")])
+        self.assertIn("INCREASED_MEMORY_LIMIT, EXTENDED_VIRTUAL_ADDRESSING on for com.example.a.TEAM123456", msg)
+
+    def test_one_by_one_when_refused_together(self):
+        fake = self.Portal(refuse={"GAME_CENTER"})
+        msg = self.run_with(fake, ["INCREASED_MEMORY_LIMIT", "GAME_CENTER"])
+        self.assertEqual(fake.calls, [("INCREASED_MEMORY_LIMIT", "GAME_CENTER"), ("INCREASED_MEMORY_LIMIT",), ("GAME_CENTER",)])
+        self.assertIn("INCREASED_MEMORY_LIMIT on for", msg)
+        self.assertIn("Apple refused GAME_CENTER", msg)
+        with self.assertRaises(app_mod.Failure) as e:
+            self.run_with(self.Portal(refuse_together=True), ["INCREASED_MEMORY_LIMIT"])
+        self.assertIn("Apple refused INCREASED_MEMORY_LIMIT", str(e.exception))
+
+    def test_the_request_is_xcodes_as_getmorerams(self):
+        """The PATCH StosSign's updateAppID sends for GetMoreRam: the App ID's
+        attributes and one bundleIdCapabilities entry for each capability."""
+        sent = []
+
+        class Reply:
+            ok, status = True, 200
+
+            def read(self):
+                return b'{"data": {}}'
+
+        class Http:
+            def patch(self, url, headers, body):
+                sent.append((url, headers, json.loads(body)))
+                return Reply()
+
+        class GS:
+            http = Http()
+
+            def portal_headers(self):
+                return gsa_headers
+
+            def base_headers(self, as_json):
+                return http_mod.Headers([("Content-Type", "text/x-xml-plist"), ("User-Agent", "Xcode")])
+
+        gsa_headers = type("Anisette", (), {"pairs": lambda self: [("X-Apple-I-MD", "otp")]})()
+        account = type("Account", (), {"xcode_token": "tok", "adsid": "dsid"})()
+        p = portal.Portal(GS(), account)
+        p.add_capabilities("TEAM123456", portal.AppId("ID1", "com.example.a.TEAM123456", "A", {}, 0),
+                           ["INCREASED_MEMORY_LIMIT", "EXTENDED_VIRTUAL_ADDRESSING"])
+        url, headers, body = sent[0]
+        self.assertEqual(url, "https://developerservices2.apple.com/services/v1/bundleIds/ID1")
+        self.assertEqual(headers.get("content-type"), "application/vnd.api+json")
+        self.assertEqual([k for k, _ in headers.pairs].count("Content-Type"), 1)
+        self.assertEqual((headers.get("X-Apple-GS-Token"), headers.get("X-Apple-I-Identity-Id")), ("tok", "dsid"))
+        self.assertEqual(body["data"]["attributes"], {"hasExclusiveManagedCapabilities": False, "teamId": "TEAM123456",
+                                                      "bundleType": "bundle", "identifier": "com.example.a.TEAM123456",
+                                                      "seedId": "TEAM123456", "name": "A"})
+        caps = body["data"]["relationships"]["bundleIdCapabilities"]["data"]
+        self.assertEqual([c["relationships"]["capability"]["data"] for c in caps],
+                         [{"id": "INCREASED_MEMORY_LIMIT", "type": "capabilities"},
+                          {"id": "EXTENDED_VIRTUAL_ADDRESSING", "type": "capabilities"}])
+        self.assertTrue(all(c["attributes"] == {"settings": [], "enabled": True} for c in caps))
+
+    def test_only_capabilities_as_apple_names_them(self):
+        fake = self.Portal()
+        with self.assertRaises(app_mod.Failure) as e:
+            self.run_with(fake, ["", "lower", "A B", 7, "X" * 65])
+        self.assertEqual(str(e.exception), "Choose the capabilities to add.")
+        self.assertEqual(fake.calls, [])
 
 
 if __name__ == "__main__":

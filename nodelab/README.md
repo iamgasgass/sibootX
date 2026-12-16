@@ -16,7 +16,7 @@ switching from BariStore, storage, Reset, the report for GitHub, siboot 2.2.0's 
 and siboot 2.3.0's Loopback through WireGuard (siboot X is the WireGuard server at 127.0.0.1:51820;
 [how](../ashell/README.md#loopback-wireguard)), or Loopback in Clash Mi, Mobile Data Mode included
 ([how](../ashell/README.md#loopback-clash-mi)), other iPhones on the same Wi-Fi in Tools › Devices,
-the Info.plist install options, Profiles and `node sibootx.js install IPA [--lc]`
+the Info.plist install options, Tools › Profiles and `node sibootx.js install IPA [--lc]`
 ([how](../ashell/README.md#whats-new-in-2100)). What it hands iLoader X after the
 install (the pairing file and the certificate) is in the [main README](../README.md#what-it-is).
 

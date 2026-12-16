@@ -774,6 +774,7 @@ const TOOLS = [
   {id: 'certs', title: 'Certificates', art: 'CertsLogo'},
   {id: 'entitlements', title: 'Entitlements', art: 'EntitlementsLogo'},
   {id: 'apps', title: 'Sideloaded apps', art: 'AppsLogo'},
+  {id: 'profiles', title: 'Profiles', art: 'ProfilesLogo'},
   {id: 'sources', title: 'Sources', art: 'SourcesLogo'},
 ];
 /** The capabilities a free Apple ID can be granted, as iLoader X lists them. */
@@ -1253,7 +1254,7 @@ function render() {
 }
 
 const dataOf = id => ({apps: 'apps', certs: 'certs', pairing: 'targets', jit: 'jit_apps', entitlements: 'app_ids',
-                       sources: 'catalog', devices: 'devices'})[id];
+                       sources: 'catalog', devices: 'devices', profiles: 'profiles'})[id];
 
 /** A tool's list is read when its page opens, once, when that needs no question. */
 function autoload(r) {
@@ -1265,6 +1266,7 @@ function autoload(r) {
   // Whether a newer siboot X is published, once a run (BariStore's).
   if (r === 'myapps' && !ui.selfChecked) { ui.selfChecked = true; act('check_self_update', null, true); }
   if (r === 'tools/jit') load('jit_apps', S.jit_apps == null && d.paired);
+  if (r === 'tools/profiles') load('profiles', S.profiles == null && d.paired);
   if (r === 'tools/pairing') load('targets', S.targets == null && d.paired);
   if (r === 'tools/certs') load('certs', S.certs == null && a.email);
   if (r === 'tools/entitlements') load('app_ids', S.app_ids == null && a.email);
@@ -1911,16 +1913,15 @@ function appsBody() {
         primary(mine ? 'Refresh all' : 'Refresh', () => act('refresh'), {icon: 'refresh', disabled: busy() || !mine}),
         secondary(apps ? 'Reload' : 'Load apps', () => act('apps'), {disabled: busy()}))),
     apps && card(apps.length ? h('div', {class: 'rows'}, apps.map(row)) : meta('No sideloaded apps.')),
-    profilesCard(),
   ];
 }
 
 /** What a profile is to the apps on the iPhone (profile_rows in app.py). */
 const PROFILE_STATES = {expired: 'Expired', unused: 'No app uses it', replaced: 'A newer one replaces it',
                         wildcard: 'Wildcard', 'in use': 'In use'};
-/** Tools › Sideloaded apps › Profiles: the iPhone's provisioning profiles. A free Apple ID leaves one behind
- *  for every deleted app and every refresh; the ones no app needs can go (misagent Remove). */
-function profilesCard() {
+/** Tools › Profiles: the iPhone's provisioning profiles. A free Apple ID leaves one behind for every deleted
+ *  app and every refresh; the ones no app needs can go (misagent Remove). */
+function profilesBody() {
   const ps = S.profiles;
   const gone = ps ? ps.filter(p => p.removable) : [];
   const row = p => {
@@ -1931,23 +1932,25 @@ function profilesCard() {
         h('div', {class: 'strong ellipsis'}, p.name || p.app_id, p.state === 'in use' && h('span', {class: 'badge'}, 'In use')),
         h('div', {class: 'meta ellipsis'}, p.app_id + (covered ? ' · ' + covered : '')),
         h('div', {class: 'meta'}, h('span', {class: p.state === 'in use' ? e.tone : 'muted'}, e.text),
-          p.state !== 'in use' ? ' · ' + (PROFILE_STATES[p.state] || p.state) : '')),
+          p.state !== 'in use' && p.state !== 'expired' ? ' · ' + (PROFILE_STATES[p.state] || p.state) : '')),
       secondary('Remove', () => localPopup({title: 'Remove this profile?', ok: 'Remove', danger: true,
         message: p.removable ? '“' + (p.name || p.app_id) + '”: ' + (PROFILE_STATES[p.state] || p.state).toLowerCase() + '.'
           : p.state === 'wildcard' ? 'Apps signed with it stop opening until they’re refreshed.'
           : covered + ' stop' + (p.apps.length === 1 ? 's' : '') + ' opening until refreshed.',
         onok: () => act('remove_profiles', {uuids: [p.uuid]})}), {small: true, danger: true, disabled: busy()}));
   };
-  return card(sectionTitle('seal', 'Profiles'),
-    meta('Every app installed with an Apple ID leaves a provisioning profile on the iPhone, and it stays after the app ' +
-         'is deleted or refreshed. Remove the ones no app needs.'),
-    h('div', {class: 'btns'},
-      secondary(ps ? 'Reload' : 'Load profiles', () => act('profiles'), {disabled: busy()}),
-      ps && gone.length > 0 && secondary('Remove ' + gone.length + ' unneeded', () => localPopup({
-        title: 'Remove ' + gone.length + ' profile' + (gone.length === 1 ? '' : 's') + '?', ok: 'Remove', danger: true,
-        message: 'Expired ones, ones no app on the iPhone uses, and ones a newer profile replaces. Every app keeps opening.',
-        onok: () => act('remove_profiles', {uuids: gone.map(p => p.uuid)})}), {danger: true, disabled: busy()})),
-    ps && (ps.length ? h('div', {class: 'rows'}, ps.map(row)) : meta('No profiles.')));
+  return [
+    taskBox('profiles'),
+    card(meta('Every app installed with an Apple ID leaves a provisioning profile on the iPhone, and it stays after the app ' +
+      'is deleted or refreshed. Remove the ones no app needs.'),
+      h('div', {class: 'btns'},
+        secondary(ps ? 'Reload' : 'Load profiles', () => act('profiles'), {disabled: busy()}),
+        ps && gone.length > 0 && secondary('Remove ' + gone.length + ' unneeded', () => localPopup({
+          title: 'Remove ' + gone.length + ' profile' + (gone.length === 1 ? '' : 's') + '?', ok: 'Remove', danger: true,
+          message: 'Expired ones, ones no app on the iPhone uses, and ones a newer profile replaces. Every app keeps opening.',
+          onok: () => act('remove_profiles', {uuids: gone.map(p => p.uuid)})}), {danger: true, disabled: busy()}))),
+    ps && card(ps.length ? h('div', {class: 'rows'}, ps.map(row)) : meta('No profiles.')),
+  ];
 }
 
 function certsBody() {
@@ -2337,7 +2340,7 @@ function sourceAppBody(key) {
 }
 
 const TOOL_BODIES = {apps: appsBody, certs: certsBody, pairing: pairingBody, devices: devicesBody, jit: jitBody,
-                     entitlements: entitlementsBody, sources: sourcesBody};
+                     entitlements: entitlementsBody, sources: sourcesBody, profiles: profilesBody};
 
 // -------------------------------------------------------------------- About
 

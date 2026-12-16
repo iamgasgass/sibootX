@@ -306,11 +306,24 @@ alike:
   Documents folder shows in Files.
 - **Minimum iOS**: the app's MinimumOSVersion, its extensions' lowered with it where theirs is higher.
 
-**Profiles: Tools › Sideloaded apps › Profiles.** Every provisioning profile on the iPhone (misagent),
+**Tools › Profiles**, a new tool: every provisioning profile on the iPhone (misagent),
 with the apps it covers, and which can go: expired, used by no app on the iPhone, or replaced by a newer
 one for the same identifier with the same certificates. With a free account, the profiles of apps
 deleted long ago stay on the iPhone: **Remove** takes one away, **Remove the unneeded** all of them.
 A wildcard profile stays while it's valid.
+
+**Increased Memory Limit, checked against GetMoreRam** (the same request: Xcode's JSON:API `PATCH` of the
+App ID that StosSign's updateAppID sends):
+
+- An app that needs it (Madeira) is judged by the profile Apple issues, not by Apple's answer to the
+  request: an App ID that has it already goes on even when Apple answers with an error, and a profile
+  that comes back without it stops the install with a word, where before Madeira was installed without it
+  and nothing said so.
+- When Apple leaves it out of another app's profile, the install and Sign again say why, in Apple's words.
+- **Tools › Entitlements** asks for every capability chosen in one request, as GetMoreRam can, so the App ID
+  ends up with all of them whether Apple adds a request's list to its capabilities or puts it in their
+  place; only when Apple refuses them together are they asked one by one, to say which one it refuses.
+  Only capabilities as Apple names them are sent.
 
 **`sibootx install IPA [--lc]`**: an IPA from the command line, by its https link or a file, signed and
 installed as the Install tab's Custom, with the install options kept; `--lc` hands it to LiveContainer
@@ -652,8 +665,12 @@ cd ashell && python3 -c "import sys; sys.path.insert(0, '.'); from sibootx impor
   found again by its identifier; the pairing peer told apart by its address and its record placed for
   it. The Info.plist options on a built IPA (the name in binary, XML and UTF-16 `InfoPlist.strings`,
   UISupportedDevices, Files, MinimumOSVersion with an extension's); the profiles that can go (expired,
-  unused, replaced; a wildcard kept); `sibootx install` with a link, a file and `--lc`. 273 tests
-  passed (11 skipped). The page in Chromium at 390 px: Tools › Devices, both tabs, the chip, no errors.
+  unused, replaced; a wildcard kept), Tools › Profiles as a tool of its own; `sibootx install` with a
+  link, a file and `--lc`. Increased Memory Limit: GetMoreRam's request, attribute for attribute; Madeira
+  with a profile that has it, refused, an App ID that had it, a profile without it; Apple's words in the
+  note; Tools › Entitlements in one request, one by one when refused together. 277 tests passed (11
+  skipped). The page in Chromium at 390 px: Tools › Devices, both tabs, the chip, Tools › Profiles, no
+  errors.
 - **siboot X 2.9.1** (15 December 2026): Xcode's certificates left out. A team's list with iOS ones
   (by `certificatePlatform` and by `certificateType`'s platform), an "Apple Development" one, a Mac one
   and one that says nothing: the iOS ones and the last listed, 2 counted as left out, the one made from

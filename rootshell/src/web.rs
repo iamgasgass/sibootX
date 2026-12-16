@@ -53,6 +53,7 @@ const ART: &[(&str, &[u8])] = &[
     ("SourcesLogo", include_bytes!("../assets/art/SourcesLogo.png")),
     ("DownloadsLogo", include_bytes!("../assets/art/DownloadsLogo.png")),
     ("DevicesLogo", include_bytes!("../assets/art/DevicesLogo.png")),
+    ("ProfilesLogo", include_bytes!("../assets/art/ProfilesLogo.png")),
 ];
 /// A request's head must come this soon (Safari opens connections ahead of
 /// need and may never use them).
@@ -501,7 +502,7 @@ async fn action(app: &App, r: &Value) -> Value {
             let (udid, ip) = (s(r, "udid"), s(r, "ip"));
             reply(app.spawn_task("devices", "Checking the address", move |app| async move { app.set_device_ip(&udid, &ip).await }))
         }
-        "profiles" => reply(app.spawn_task("apps", "Reading the profiles", |app| async move { app.load_profiles().await })),
+        "profiles" => reply(app.spawn_task("profiles", "Reading the profiles", |app| async move { app.load_profiles().await })),
         "remove_profiles" => {
             let uuids = match r.get("uuids") {
                 None | Some(Value::Null) => None,
@@ -515,7 +516,7 @@ async fn action(app: &App, r: &Value) -> Value {
                 }
                 _ => return json!({"ok": false, "message": "Choose the profiles to remove."}),
             };
-            reply(app.spawn_task("apps", "Removing profiles", move |app| async move { app.remove_profiles(uuids).await }))
+            reply(app.spawn_task("profiles", "Removing profiles", move |app| async move { app.remove_profiles(uuids).await }))
         }
         "delete_app" => {
             let id = s(r, "bundle_id");

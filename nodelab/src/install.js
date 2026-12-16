@@ -21,6 +21,9 @@ const p12 = require('./sign/p12');
 
 const INCREASED_MEMORY = 'INCREASED_MEMORY_LIMIT';
 const INCREASED_MEMORY_ENTITLEMENT = 'com.apple.developer.kernel.increased-memory-limit';
+// Whether the App ID gets Increased Memory Limit first: OFF; REQUIRED, the app needs it (Madeira): a profile
+// without it stops the install; PREFERRED, a refusal only leaves it out. What counts is the profile Apple issues
+// after the request, not Apple's answer to it (install.py).
 const OFF = 'off', REQUIRED = 'required', PREFERRED = 'preferred';
 const SIDESTORE = 'sidestore', SIDESTORE_LC = 'sidestore-lc', LIVECONTAINER = 'livecontainer', ALTSTORE = 'altstore',
   STIKSTORE = 'stikstore';
@@ -153,10 +156,10 @@ async function shared(ctx) {
   return new Shared(c.value, a.value);
 }
 
-/** A signed IPA ready to install, and what it is. */
+/** A signed IPA ready to install, and what it is (`memoryRefused`: Apple's words when it refused Increased Memory Limit). */
 class Prepared {
   constructor(kw) {
-    this.increasedMemory = true; this.special = null; this.requests = []; this.watchApps = []; this.extIds = []; this.extensions = 0;
+    this.increasedMemory = true; this.memoryRefused = ''; this.special = null; this.requests = []; this.watchApps = []; this.extIds = []; this.extensions = 0;
     Object.assign(this, kw);
     this.requests = [...this.requests].sort();
   }
@@ -289,6 +292,7 @@ async function sign(ctx, sh, ipaPath, build, record, opts = null) {
   const appId = appIds[main.dir];
 
   // Increased Memory Limit (the app's), then the app group, then the profiles.
+  let memoryRefused = '';
   if (memory !== OFF) {
     ctx.status('Turning on Increased Memory Limit');
     try {
@@ -296,8 +300,9 @@ async function sign(ctx, sh, ipaPath, build, record, opts = null) {
       log('install: Increased Memory Limit on ' + appId.identifier);
     } catch (e) {
       if (!(e instanceof portalMod.PortalError)) throw e;
-      if (memory === REQUIRED) throw new InstallError(`Apple refused Increased Memory Limit, which ${main.name} needs (${e.message}).`);
-      log('install: Increased Memory Limit left out: ' + e.message);
+      // Judged by the profile below: the App ID may have it already.
+      memoryRefused = e.message;
+      log('install: Apple refused Increased Memory Limit: ' + e.message);
     }
   }
   const group = madeira ? null : special === SIDESTORE_LC ? `group.com.SideStore.SideStore.${team}` : `group.${mainNew}`;
@@ -338,6 +343,10 @@ async function sign(ctx, sh, ipaPath, build, record, opts = null) {
     profiles[b.dir] = [profile, entitlements, ids[b.dir]];
   }
   const increasedMemory = profiles[main.dir][1][INCREASED_MEMORY_ENTITLEMENT] === true;
+  if (memory === REQUIRED && !increasedMemory) {
+    throw new InstallError(memoryRefused ? `Apple refused Increased Memory Limit, which ${main.name} needs (${memoryRefused}).`
+      : `Apple's profile for ${main.name} came without Increased Memory Limit, which it needs. Try again in a minute.`);
+  }
   if (own.length < apps.length) log(`install: ${apps.length - own.length} extension(s) signed with the profile of ${mainNew}`);
   else if (own.length > 1) log(`install: ${own.length - 1} extension(s) signed with App IDs of their own`);
 
@@ -399,7 +408,7 @@ async function sign(ctx, sh, ipaPath, build, record, opts = null) {
   log(`install: signed and packed in ${((Date.now() - started) / 1000).toFixed(1)} s (${(size / 1e6).toFixed(1)} MB${increasedMemory ? ', Increased Memory Limit' : ''})`);
   const framework = bundles.find(b => b.kind === bundle.FRAMEWORK && b.id === 'com.SideStore.SideStore');
   return new Prepared({ ipa: out, source: ipaPath, bundleId: mainNew, originalId: main.id, name: main.name, version: main.version,
-    build, expires, certSerial: cert.serial, increasedMemory, special, info: { ...main.info }, executable: `${main.dir}/${main.executable}`,
+    build, expires, certSerial: cert.serial, increasedMemory, memoryRefused, special, info: { ...main.info }, executable: `${main.dir}/${main.executable}`,
     sidestoreExecutable: framework ? `${framework.dir}/${framework.executable}` : null, requests: [...packing.requests],
     watchApps: [...ipa.watchApps], extIds: own.filter(b => b.dir !== main.dir).map(b => ids[b.dir]), extensions: apps.length - 1 });
 }
