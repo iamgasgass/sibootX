@@ -280,6 +280,11 @@ class Announcer:
     def _session(self, conn, ip=""):
         conn.setblocking(True)
         conn.settimeout(300)
+        # Each pairing message goes at once (Node.js Lab's server is noDelay too).
+        try:
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
         h = host.PairableHost(conn, self.identity, self.name, self.log)
         try:
             peer = h.accept(self._issue)

@@ -120,6 +120,14 @@ function x25519Shared(priv, peerPublic) {
 function rsaGenerate(bits = 2048) {
   return c.generateKeyPairSync('rsa', { modulusLength: bits, publicExponent: 65537 }).privateKey;
 }
+/** rsaGenerate on libuv's thread pool: the seconds a 2048-bit key can take
+ *  on an iPhone don't hold up the page and the tunnel (one JavaScript thread). */
+function rsaGenerateAsync(bits = 2048) {
+  return new Promise((resolve, reject) => {
+    c.generateKeyPair('rsa', { modulusLength: bits, publicExponent: 65537 }, (e, publicKey, privateKey) => (
+      e ? reject(e) : resolve(privateKey)));
+  });
+}
 /** A PKCS#8 or PKCS#1 DER private key. */
 function rsaFromDer(der) {
   try { return c.createPrivateKey({ key: der, format: 'der', type: 'pkcs8' }); } catch (e) {
@@ -140,5 +148,5 @@ function timingSafeEqual(a, b) { return a.length === b.length && c.timingSafeEqu
 
 module.exports = { hmac, hash, sha256, sha1, hkdf, hkdfSha512, aesCbc, des3CbcDecrypt, pkcs7Pad, pkcs7Unpad,
   aesGcmOpen, aesGcmSeal, chachaSeal, chachaOpen, ed25519Public, ed25519Sign, ed25519Verify, x25519Pair,
-  x25519Private, x25519Shared, rsaGenerate, rsaFromDer, rsaToDer, rsaPublicPkcs1, rsaSignSha256, randomBytes, pbkdf2,
+  x25519Private, x25519Shared, rsaGenerate, rsaGenerateAsync, rsaFromDer, rsaToDer, rsaPublicPkcs1, rsaSignSha256, randomBytes, pbkdf2,
   timingSafeEqual };

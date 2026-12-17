@@ -133,6 +133,11 @@ h1{font-size:22px}a{color:#2669ed}</style></head><body><h1>siboot X has SideStor
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.0"       # every answer closes its connection
     timeout = HEAD_WAIT
+    # The head and the body leave in one write, and at once: unbuffered, the
+    # body waited for the head's acknowledgement, which iOS delays (Nagle's
+    # algorithm and delayed ACKs), up to a fifth of a second for each answer.
+    disable_nagle_algorithm = True
+    wbufsize = 1 << 16
 
     def log_message(self, fmt, *args):
         pass

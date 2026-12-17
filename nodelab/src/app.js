@@ -124,8 +124,18 @@ const MB = n => Math.floor(n / 1000000);
 /** `f()` at most `secs` seconds: after Node.js Lab was in the background, a
  *  tunnel iOS took away may never answer. */
 async function bounded(f, secs, why) {
-  try { return await withTimeout(Promise.resolve().then(f), secs * 1000, why); } catch (e) {
-    if (e instanceof TimeoutError) throw new sessionMod.NoRoute(why);
+  const p = Promise.resolve().then(f);
+  try { return await withTimeout(p, secs * 1000, why); } catch (e) {
+    if (e instanceof TimeoutError) {
+      // A tunnel that opens after this is closed, not left open beside the next one.
+      p.then(late => {
+        if (late && typeof late.close === 'function') {
+          log(`device: what opened after ${secs} s is closed (too late)`);
+          try { late.close(); } catch (err) { /* gone */ }
+        }
+      }, () => {});
+      throw new sessionMod.NoRoute(why);
+    }
     throw e;
   }
 }

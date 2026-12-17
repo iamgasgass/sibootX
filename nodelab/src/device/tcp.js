@@ -194,6 +194,13 @@ class Stack {
     this.conns = new Map();
     this.down = null;
     this.stopped = false;
+    this.timer = null;
+  }
+
+  /** The ticker runs while a connection is open, and stops with the last:
+   *  an idle tunnel wakes nothing 20 times a second. */
+  ticking() {
+    if (this.timer || this.stopped) return;
     this.timer = setInterval(() => this.tick(), TICK);
     if (this.timer.unref) this.timer.unref();
   }
@@ -248,6 +255,7 @@ class Stack {
     do { local = 40000 + crypto.randomInt(20000); } while (this.conns.has(local));
     const c = new Conn(local, port, crypto.randomBytes(4).readUInt32BE(0));
     this.conns.set(local, c);
+    this.ticking();
     this.segment(c, SYN, c.iss, Buffer.alloc(0), this.synOptions());
     const end = now() + timeout;
     while (!c.established) {
@@ -346,7 +354,7 @@ class Stack {
   }
 
   tick() {
-    if (this.stopped) { clearInterval(this.timer); return; }
+    if (this.stopped || !this.conns.size) { clearInterval(this.timer); this.timer = null; return; }
     const t = now();
     for (const c of Array.from(this.conns.values())) {
       if (c.closing !== null) {
@@ -388,6 +396,7 @@ class Stack {
     this.down = why;
     this.stopped = true;
     clearInterval(this.timer);
+    this.timer = null;
   }
 }
 

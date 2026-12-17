@@ -127,6 +127,22 @@ As in a-Shell: siboot X's page is served on the iPhone's loopback (127.0.0.1) un
 only with the way to the page, and only for 10 minutes after siboot X starts (or `app.js` is run
 again) and until the page is opened. Port 80 answers only with the way to siboot X's port.
 
+## Quicker answers (2.10.0-nodelab.1)
+
+These follow siboot X for iSH 1.9.0 ([details](../ish/README.md#whats-new-in-190)). Node's event loop
+never had iSH's freezes; these are what still applied:
+
+- **The signing key is made on libuv's thread pool.** A new 2048-bit key no longer stops the page and
+  the tunnel on Node's one JavaScript thread.
+- **A tunnel that opens too late is closed.** When opening a tunnel took more than 45 s, siboot X moved
+  on, but the tunnel could still open afterwards and stay open beside the next one. Now it's closed.
+- **An idle tunnel doesn't wake up 20 times a second.** The TCP stack's ticker stops with the last
+  connection.
+- **`noDelay` is set explicitly** on the page's server and on port 80's.
+
+Tests: 236 with `node --test`, the new ones included (a tunnel that opens too late is closed; the ticker
+stops when no connection is open). Not yet run on an iPhone.
+
 ## Building and testing
 
 ```sh

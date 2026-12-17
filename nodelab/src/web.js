@@ -398,7 +398,9 @@ class Web {
 
   /** Rejects when the port can't be taken. */
   start() {
-    const server = nodeHttp.createServer({ requestTimeout: 0, headersTimeout: HEAD_WAIT * 1000 }, (req, res) => {
+    // noDelay: the answer goes at once, not after the browser's delayed
+    // acknowledgement; said here whatever the default of this Node is.
+    const server = nodeHttp.createServer({ requestTimeout: 0, headersTimeout: HEAD_WAIT * 1000, noDelay: true }, (req, res) => {
       this.handle(req, res).catch(e => {
         log('web: ' + (e.stack || e.message));
         if (!res.headersSent) send(res, 500, '');
@@ -666,7 +668,7 @@ class Door {
   /** Whether it's open. */
   start() {
     if (!this.port || this.port === this.to) return Promise.resolve(false);
-    const server = nodeHttp.createServer((req, res) => {
+    const server = nodeHttp.createServer({ noDelay: true }, (req, res) => {
       const name = String(req.headers.host || '').replace(/:80$/, '');
       if (!['127.0.0.1', 'localhost', `127.0.0.1:${this.port}`, `localhost:${this.port}`].includes(name)) return send(res, 403);
       if (!['/', '/index.html'].includes(req.url) || !['GET', 'HEAD'].includes(req.method)) return send(res, 404);

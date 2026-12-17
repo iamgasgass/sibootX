@@ -179,6 +179,9 @@ class Stack:
         self.max_mss = min(max(mtu, 1280), 8192) - 60
         self.send = send
         self.lock = threading.RLock()
+        # The ticker sleeps here while no connection is open: an idle tunnel
+        # wakes nothing 20 times a second.
+        self.busy = threading.Condition(self.lock)
         self.conns = {}
         self.down = None
         self.stopped = False
@@ -238,6 +241,7 @@ class Stack:
                     break
             c = _Conn(self, local, port, int.from_bytes(os.urandom(4), "big"))
             self.conns[local] = c
+            self.busy.notify_all()
             self._segment(c, SYN, c.iss, options=self._syn_options())
             end = time.monotonic() + timeout
             while not c.established:
@@ -329,6 +333,9 @@ class Stack:
 
     def _ticker(self):
         while not self.stopped:
+            with self.lock:
+                while not self.conns and not self.stopped:
+                    self.busy.wait()
             time.sleep(TICK)
             with self.lock:
                 self._tick()
@@ -378,6 +385,7 @@ class Stack:
                 self._fail(c, why)
             self.down = why
             self.stopped = True
+            self.busy.notify_all()
 
 
 class Reassembler:

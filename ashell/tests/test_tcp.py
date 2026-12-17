@@ -40,6 +40,23 @@ class Pieces(unittest.TestCase):
         self.assertIsNone(tcp.tcp_option(opts, 8))
 
 
+    def test_an_idle_stack_does_not_tick(self):
+        """The ticker sleeps while no connection is open, and wakes for one."""
+        import time
+        stack = tcp.Stack(bytes(16), bytes(15) + b"\1", 1500, lambda p: None)
+        ticks = []
+        real = stack._tick
+        stack._tick = lambda: (ticks.append(1), real())
+        time.sleep(0.3)
+        self.assertEqual(ticks, [])
+        try:
+            stack.connect(5000, timeout=0.3)
+        except tcp.TcpError:
+            pass
+        self.assertTrue(ticks, "no tick while a connection was being made")
+        stack.link_down("test over")
+
+
 @unittest.skipUnless(SMOLPEER, "SMOLPEER (tests/peers/smolpeer) not built")
 class AgainstSmoltcp(unittest.TestCase):
     def echo(self, mtu, buffer, total):

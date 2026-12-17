@@ -28,6 +28,28 @@ from sibootx.device import jit, rppairing, session, tls_psk, xpc  # noqa: E402
 from sibootx.pairing import identity, netinfo, tlv8  # noqa: E402
 
 
+class Bounded(unittest.TestCase):
+    def test_a_tunnel_that_opens_too_late_is_closed(self):
+        import time
+        from sibootx import app as app_mod
+
+        class Late:
+            closed = False
+
+            def close(self):
+                Late.closed = True
+
+        def slow():
+            time.sleep(0.3)
+            return Late()
+
+        with self.assertRaises(session.NoRoute):
+            app_mod._bounded(slow, 0.1, "no answer")
+        time.sleep(0.5)
+        self.assertTrue(Late.closed)
+        self.assertEqual(app_mod._bounded(lambda: 7, 1, "no answer"), 7)
+
+
 class Xpc(unittest.TestCase):
     """BariStore's src/device/xpc.rs tests."""
 

@@ -271,6 +271,19 @@ uses, and LiveContainer2/3 copies from it).
 
 ## What's new in 2.10.0
 
+**Quicker answers, and no tunnel left open.** These fixes follow siboot X for iSH 1.9.0
+([details](../ish/README.md#whats-new-in-190)). a-Shell runs threads, so it never had iSH's freezes;
+these are what still applied:
+
+- **The page's answers go in one write, at once.** Each answer's head and body now leave together,
+  and Nagle's algorithm is off. Before, the body waited for the head's acknowledgement, which iOS
+  delays. The pairing host's messages go at once too.
+- **A tunnel that opens too late is closed.** When opening a tunnel took more than 45 s, siboot X moved
+  on, but the tunnel could still open afterwards and stay open beside the next one, with its threads and
+  socket. Now it's closed.
+- **An idle tunnel doesn't wake up 20 times a second.** The TCP stack's ticker sleeps while no
+  connection is open.
+
 **siboot 2.4.0: Import pairing file, for iOS 17 to 26**, as iLoader X's Import pairing file. iOS 17
 to 26 can't pair with themselves, so siboot X connects with a pairing file made on a computer
 ([below](#below-ios-27-a-pairing-file-from-a-computer)). Below iOS 27 the Install tab shows an
@@ -748,6 +761,10 @@ cd ashell && python3 -c "import sys; sys.path.insert(0, '.'); from sibootx impor
 
 ## What's been tested
 
+- **siboot X 2.10.0, quicker answers** (17 December 2026): with strace, three requests to the page made
+  three writes with TCP_NODELAY on, where they made six before. New tests: a tunnel that opens too late
+  is closed, and the ticker doesn't tick while no connection is open. 321 tests, one file at a time;
+  the TCP stack against smoltcp too. Not yet run on an iPhone.
 - **siboot X 2.10.0** (17 December 2026): other iPhones on the same Wi-Fi. The list and the selection (a
   UDID that isn't listed, or has no pairing, refused; the iPhone in use kept while its pairing is
   missing, so an install never falls back to this one), each iPhone's files apart, an address typed and

@@ -131,8 +131,18 @@ const MB = n => Math.floor(n / 1000000);
 /** `f()` at most `secs` seconds: after Node.js Lab was in the background, a
  *  tunnel iOS took away may never answer. */
 async function bounded(f, secs, why) {
-  try { return await withTimeout(Promise.resolve().then(f), secs * 1000, why); } catch (e) {
-    if (e instanceof TimeoutError) throw new sessionMod.NoRoute(why);
+  const p = Promise.resolve().then(f);
+  try { return await withTimeout(p, secs * 1000, why); } catch (e) {
+    if (e instanceof TimeoutError) {
+      // A tunnel that opens after this is closed, not left open beside the next one.
+      p.then(late => {
+        if (late && typeof late.close === 'function') {
+          log(`device: what opened after ${secs} s is closed (too late)`);
+          try { late.close(); } catch (err) { /* gone */ }
+        }
+      }, () => {});
+      throw new sessionMod.NoRoute(why);
+    }
     throw e;
   }
 }
@@ -3944,11 +3954,12 @@ function loadKey() {
   try { return crypto.rsaFromDer(fs.readFileSync(state.path('signing-key.der'))); } catch (e) { return null; }
 }
 
-function loadOrCreateKey() {
+async function loadOrCreateKey() {
   const key = loadKey();
   if (key) return key;
   log('portal: generating a 2048-bit signing key');
-  const made = crypto.rsaGenerate(2048);
+  // Off the JavaScript thread: the page and the tunnel go on meanwhile.
+  const made = await crypto.rsaGenerateAsync(2048);
   state.writePrivate(state.path('signing-key.der'), crypto.rsaToDer(made));
   return made;
 }
@@ -4071,7 +4082,7 @@ class Portal {
   /** Our development certificate and its key, reused while Apple still lists
    * it; a new one otherwise. Nothing is revoked here (CERTS_FULL: the caller asks). */
   async certificate(team) {
-    const key = loadOrCreateKey();
+    const key = await loadOrCreateKey();
     const found = await this.findOwn(team, key);
     if (found) return found;
     const modulus = crypto.rsaPublicPkcs1(key);
@@ -4955,6 +4966,14 @@ function x25519Shared(priv, peerPublic) {
 function rsaGenerate(bits = 2048) {
   return c.generateKeyPairSync('rsa', { modulusLength: bits, publicExponent: 65537 }).privateKey;
 }
+/** rsaGenerate on libuv's thread pool: the seconds a 2048-bit key can take
+ *  on an iPhone don't hold up the page and the tunnel (one JavaScript thread). */
+function rsaGenerateAsync(bits = 2048) {
+  return new Promise((resolve, reject) => {
+    c.generateKeyPair('rsa', { modulusLength: bits, publicExponent: 65537 }, (e, publicKey, privateKey) => (
+      e ? reject(e) : resolve(privateKey)));
+  });
+}
 /** A PKCS#8 or PKCS#1 DER private key. */
 function rsaFromDer(der) {
   try { return c.createPrivateKey({ key: der, format: 'der', type: 'pkcs8' }); } catch (e) {
@@ -4975,7 +4994,7 @@ function timingSafeEqual(a, b) { return a.length === b.length && c.timingSafeEqu
 
 module.exports = { hmac, hash, sha256, sha1, hkdf, hkdfSha512, aesCbc, des3CbcDecrypt, pkcs7Pad, pkcs7Unpad,
   aesGcmOpen, aesGcmSeal, chachaSeal, chachaOpen, ed25519Public, ed25519Sign, ed25519Verify, x25519Pair,
-  x25519Private, x25519Shared, rsaGenerate, rsaFromDer, rsaToDer, rsaPublicPkcs1, rsaSignSha256, randomBytes, pbkdf2,
+  x25519Private, x25519Shared, rsaGenerate, rsaGenerateAsync, rsaFromDer, rsaToDer, rsaPublicPkcs1, rsaSignSha256, randomBytes, pbkdf2,
   timingSafeEqual };
 
 };
@@ -8198,6 +8217,13 @@ class Stack {
     this.conns = new Map();
     this.down = null;
     this.stopped = false;
+    this.timer = null;
+  }
+
+  /** The ticker runs while a connection is open, and stops with the last:
+   *  an idle tunnel wakes nothing 20 times a second. */
+  ticking() {
+    if (this.timer || this.stopped) return;
     this.timer = setInterval(() => this.tick(), TICK);
     if (this.timer.unref) this.timer.unref();
   }
@@ -8252,6 +8278,7 @@ class Stack {
     do { local = 40000 + crypto.randomInt(20000); } while (this.conns.has(local));
     const c = new Conn(local, port, crypto.randomBytes(4).readUInt32BE(0));
     this.conns.set(local, c);
+    this.ticking();
     this.segment(c, SYN, c.iss, Buffer.alloc(0), this.synOptions());
     const end = now() + timeout;
     while (!c.established) {
@@ -8350,7 +8377,7 @@ class Stack {
   }
 
   tick() {
-    if (this.stopped) { clearInterval(this.timer); return; }
+    if (this.stopped || !this.conns.size) { clearInterval(this.timer); this.timer = null; return; }
     const t = now();
     for (const c of Array.from(this.conns.values())) {
       if (c.closing !== null) {
@@ -8392,6 +8419,7 @@ class Stack {
     this.down = why;
     this.stopped = true;
     clearInterval(this.timer);
+    this.timer = null;
   }
 }
 
@@ -18256,7 +18284,9 @@ class Web {
 
   /** Rejects when the port can't be taken. */
   start() {
-    const server = nodeHttp.createServer({ requestTimeout: 0, headersTimeout: HEAD_WAIT * 1000 }, (req, res) => {
+    // noDelay: the answer goes at once, not after the browser's delayed
+    // acknowledgement; said here whatever the default of this Node is.
+    const server = nodeHttp.createServer({ requestTimeout: 0, headersTimeout: HEAD_WAIT * 1000, noDelay: true }, (req, res) => {
       this.handle(req, res).catch(e => {
         log('web: ' + (e.stack || e.message));
         if (!res.headersSent) send(res, 500, '');
@@ -18524,7 +18554,7 @@ class Door {
   /** Whether it's open. */
   start() {
     if (!this.port || this.port === this.to) return Promise.resolve(false);
-    const server = nodeHttp.createServer((req, res) => {
+    const server = nodeHttp.createServer({ noDelay: true }, (req, res) => {
       const name = String(req.headers.host || '').replace(/:80$/, '');
       if (!['127.0.0.1', 'localhost', `127.0.0.1:${this.port}`, `localhost:${this.port}`].includes(name)) return send(res, 403);
       if (!['/', '/index.html'].includes(req.url) || !['GET', 'HEAD'].includes(req.method)) return send(res, 404);

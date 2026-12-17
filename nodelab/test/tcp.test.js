@@ -121,3 +121,15 @@ test('TCP: pieces', () => {
   assert.deepStrictEqual(tcp.tcpOption(opts, 3), Buffer.from([7]));
   assert.strictEqual(tcp.tcpOption(opts, 8), null);
 });
+
+test('TCP: an idle stack does not tick', async () => {
+  const stack = new tcp.Stack(Buffer.alloc(16), Buffer.concat([Buffer.alloc(15), Buffer.from([1])]), 1500, () => {});
+  assert.strictEqual(stack.timer, null);
+  const attempt = stack.connect(5000, 0.3);
+  assert.notStrictEqual(stack.timer, null);     // ticking while a connection is being made
+  await assert.rejects(attempt, tcp.TcpError);
+  // The attempt gave up: the ticker stops with the last connection.
+  await new Promise(r => setTimeout(r, 120));
+  assert.strictEqual(stack.timer, null);
+  stack.linkDown('test over');
+});

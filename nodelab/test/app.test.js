@@ -1112,3 +1112,13 @@ describe('install IPA', () => {
     await assert.rejects(a.lcInstallLink('file:///a.ipa'), Failure);
   });
 });
+
+test('a tunnel that opens too late is closed', async () => {
+  const sessionMod = require('../src/device/session');
+  let closed = false;
+  const slow = () => new Promise(r => setTimeout(() => r({ close() { closed = true; } }), 300));
+  await assert.rejects(appMod.bounded(slow, 0.1, 'no answer'), sessionMod.NoRoute);
+  await new Promise(r => setTimeout(r, 500));
+  assert.strictEqual(closed, true);
+  assert.strictEqual(await appMod.bounded(() => 7, 1, 'no answer'), 7);
+});

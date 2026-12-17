@@ -107,20 +107,38 @@ class NotPairedYet(Exception):
 
 def _bounded(f, secs, why):
     """f() on a thread of its own, at most `secs` seconds: after a-Shell was
-    in the background, a tunnel iOS took away may never answer."""
+    in the background, a tunnel iOS took away may never answer. What it
+    gives after that (a tunnel that opened too late) is closed, not left
+    open beside the next one with its threads and socket."""
     out = {}
+    guard = threading.Lock()
 
     def run():
         try:
-            out["value"] = f()
+            value = f()
         except BaseException as e:
-            out["error"] = e
+            with guard:
+                out["error"] = e
+            return
+        with guard:
+            if not out.get("abandoned"):
+                out["value"] = value
+                return
+        close = getattr(value, "close", None)
+        if callable(close):
+            log("device: what opened after %d s is closed (too late)" % secs)
+            try:
+                close()
+            except Exception:
+                pass
 
     t = threading.Thread(target=run, daemon=True)
     t.start()
     t.join(secs)
-    if t.is_alive():
-        raise session_mod.NoRoute(why)
+    with guard:
+        if "value" not in out and "error" not in out:
+            out["abandoned"] = True
+            raise session_mod.NoRoute(why)
     if "error" in out:
         raise out["error"]
     return out.get("value")

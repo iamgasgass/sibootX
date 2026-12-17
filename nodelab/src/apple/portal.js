@@ -81,11 +81,12 @@ function loadKey() {
   try { return crypto.rsaFromDer(fs.readFileSync(state.path('signing-key.der'))); } catch (e) { return null; }
 }
 
-function loadOrCreateKey() {
+async function loadOrCreateKey() {
   const key = loadKey();
   if (key) return key;
   log('portal: generating a 2048-bit signing key');
-  const made = crypto.rsaGenerate(2048);
+  // Off the JavaScript thread: the page and the tunnel go on meanwhile.
+  const made = await crypto.rsaGenerateAsync(2048);
   state.writePrivate(state.path('signing-key.der'), crypto.rsaToDer(made));
   return made;
 }
@@ -208,7 +209,7 @@ class Portal {
   /** Our development certificate and its key, reused while Apple still lists
    * it; a new one otherwise. Nothing is revoked here (CERTS_FULL: the caller asks). */
   async certificate(team) {
-    const key = loadOrCreateKey();
+    const key = await loadOrCreateKey();
     const found = await this.findOwn(team, key);
     if (found) return found;
     const modulus = crypto.rsaPublicPkcs1(key);
