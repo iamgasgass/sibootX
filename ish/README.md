@@ -13,7 +13,8 @@
 > ([below](#whats-new-in-174)), 1.8.0 opens an app inside LiveContainer with JIT in one tap
 > ([below](#whats-new-in-180)), 1.8.1 leaves out the Xcode certificates Apple won't let it revoke
 > ([below](#whats-new-in-181)), 1.9.0 installs on other iPhones on the same Wi-Fi, found by themselves
-> ([below](#whats-new-in-190)), and
+> ([below](#whats-new-in-190)), 1.10.0 connects on iOS 17 to 26 with a pairing file made on a computer
+> (siboot 2.4.0, [below](#whats-new-in-1100)), and
 > keeps the iPhone through an install (a tunnel that goes is opened again and the upload goes on where it
 > stopped), with iLoader X 1.6's JIT ([below](#whats-new-in-140)).
 
@@ -170,6 +171,37 @@ that version, siboot X says so at start, answers DNS meanwhile, and resolves
 its own lookups through the servers the iPhone had
 ([`src/pairing/dnssd.rs`](../rootshell/src/pairing/dnssd.rs)). Set it back
 anyway: Settings › Wi-Fi › ⓘ › Configure DNS › **Automatic**.
+
+## What's new in 1.10.0
+
+**siboot 2.4.0: Import pairing file, for iOS 17 to 26**, as siboot X 2.11.0 for a-Shell
+([details](../ashell/README.md#whats-new-in-2110)): siboot 2.4.0 changed only its a-Shell build, and
+siboot X takes it into iSH too, from the same Rust source. iOS 17 to 26 can't pair with themselves
+(Settings has no "Pair with siboot X" before iOS 27), so siboot X connects with a pairing file made on a
+computer ([how](../ashell/README.md#below-ios-27-a-pairing-file-from-a-computer)):
+
+- Below iOS 27 the Install tab shows an **Import a pairing file** card, and the install asks for the file
+  only; Tools › Pairing imports, exports and forgets it, and shows its name. A file holds a RemotePairing
+  record, a lockdown record or both (idevice_pair, jitterbugpair, StikDebug's or SideStore's), up to 1 MB
+  ([`src/pairing/imported.rs`](../rootshell/src/pairing/imported.rs)).
+- **The lockdown route** ([`src/device/lockdown.rs`](../rootshell/src/device/lockdown.rs)): lockdownd at
+  10.7.0.1:62078 in TLS with the file's host certificate (rustls with RustCrypto, as the rest of siboot X
+  for iSH, now in the rootshell build too), its heartbeat answered once per pairing for every tunnel,
+  then CoreDeviceProxy and the same CDTunnel. Below iOS 26.4 lockdown first, from 26.4 RemotePairing
+  first, the other if the first fails.
+- **JIT below iOS 26.4** mounts Xcode's personalized disk image with a TSS ticket for this iPhone's
+  nonce (the image mounter's manifest, else its identifiers and Apple's TSS server).
+- Apps get the imported file: SideStore each record as a file of its own, with the protocol this iOS
+  takes; iLoader X the file and its name.
+- With Tools › Devices: the imported file is this iPhone's; another iPhone is reached by RemotePairing
+  only, its file kept as its pairing, a lockdown-only file refused for it. A file refused later is dropped
+  and asked for again; pairing with Settings replaces it; Forget removes it.
+
+**Which iOS this iPhone runs.** a-Shell reads it from the Darwin kernel; iSH has none to read (its
+`uname` says Linux, `/proc/ish/version` is iSH's own). So siboot X for iSH keeps the last it saw in
+`~/.sibootx/this-ios`: what Safari says opening its page (`Version/18.5`, Safari being part of iOS;
+`OS 18_5` without it, except iOS 26's frozen `18_6`), and what the iPhone says over its tunnel. Until
+either has been seen it pairs as before; `SIBOOTX_IOS=18.5` stands in for both.
 
 ## What's new in 1.9.0
 
@@ -638,6 +670,18 @@ cd root && ../ish/build/ish -r . /bin/sh -c '/bin/siboot-tests --test-threads=1 
 ```
 
 ## What's been tested
+
+- **siboot X 1.10.0 for iSH** (17 December 2026): siboot 2.4.0's Import pairing file, as a-Shell's
+  2.11.0. The lockdown route in real TLS (rustls with a client certificate) against a stand-in lockdownd:
+  QueryType, StartSession, the session's TLS, the heartbeat shared by two tunnels and answered,
+  CoreDeviceProxy's port; a record lockdownd doesn't know, a hang-up, a refusal told apart; host keys in
+  each format the tools write. Files of each kind, the routes' order on 18.5 and 26.4, the import
+  replacing the pairing and Forget, what SideStore and iLoader X are given, the TSS request (build,
+  rules, entries), another iPhone refusing a lockdown-only file and keeping a RemotePairing one, this
+  iPhone's popup asking for a file only below 27 and keeping its name, the iOS read from Safari's
+  User-Agent. 166 tests natively, 171 with `ish` natively and for i586 musl; the WebAssembly build
+  builds clean. The page in Chromium as Safari on iOS 18.5: the Import a pairing file card, a file
+  imported from it, Tools › Pairing, no errors. Not yet run on an iPhone.
 
 - **siboot X 1.9.0 for iSH** (16 December 2026): as a-Shell's 2.10.0, other iPhones on the same Wi-Fi
   (the list, the selection kept while its pairing is missing, each iPhone's files apart, an address

@@ -17,7 +17,7 @@ use crate::catalog::{self, Build, Channel, Release};
 use crate::device::{jit, services, session::{self, OpenError, Session}};
 use crate::handoff::{self, SignIn};
 use crate::install::{self, Installed};
-use crate::pairing::{flow, record::PairingRecord};
+use crate::pairing::{flow, imported, record::PairingRecord};
 use crate::{devices, lcapps, logf, rt, sources, state};
 
 mod mobile;
@@ -196,6 +196,8 @@ pub struct DeviceInfo {
     pub vpn: Option<bool>,
     /// On mobile data alone, as far as siboot X tells (Mobile Data Mode).
     pub mobile: Option<bool>,
+    /// The pairing file's name when siboot X connects with one imported.
+    pub imported: String,
 }
 
 #[derive(Clone, Default, Serialize)]
@@ -321,6 +323,44 @@ fn display_name(d: &Dictionary) -> String {
 const DEVMODE_OFF: &str = "Developer Mode is off.";
 const NO_DEVICE: &str = "This iPhone isn't paired yet. Pair it in Tools › Pairing.";
 
+/// Below iOS 27 Settings has no Pair with siboot X: a pairing file made on a
+/// computer is imported instead (pairing/imported.rs), as iLoader X asks.
+fn needs_pairing_file() -> String {
+    format!("iOS {} can't pair with itself: that needs iOS 27. Import a pairing file made on a computer in Tools › \
+             Pairing.", crate::ios::text())
+}
+
+fn imported_refused(name: &str) -> String {
+    format!("This iPhone doesn't take the pairing file you imported ({name}): it's for another iPhone, or this one \
+             was erased or its computers' trust reset since. Make a new one on a computer and import it.")
+}
+
+const IMPORT_STEPS: [&str; 4] = [
+    "On a computer, open idevice_pair with this iPhone plugged in and unlocked.",
+    "Choose “Remote pairing” (iOS 26.4 and later need it; “Lockdown” works below), click “Create”, then “Save to \
+     file…”. A jitterbugpair or StikDebug pairing file works below iOS 26.4 too.",
+    "Put the file in Files on this iPhone (AirDrop, iCloud Drive).",
+    "In siboot X, open Tools › Pairing and tap Import pairing file.",
+];
+
+fn import_guide() -> Guide {
+    Guide { title: "Import a pairing file".into(), steps: IMPORT_STEPS.iter().map(|s| s.to_string()).collect(),
+            action: Some(("Open Tools › Pairing".into(), "#tools/pairing".into())) }
+}
+
+/// What only another iPhone's RemotePairing record reaches: lockdownd answers
+/// through this iPhone's loopback alone.
+fn lockdown_this_iphone(name: &str) -> String {
+    format!("{name} holds only a lockdown record, which works for this iPhone alone, through Loopback. For another \
+             iPhone import a remote pairing file (idevice_pair › Remote pairing), or pair it in Tools › Devices.")
+}
+
+/// Why there's no device yet: not paired, or (this iPhone below iOS 27,
+/// which can't pair with itself) no pairing file imported.
+fn not_paired() -> String {
+    if session::remote().is_some() || flow::can_self_pair() { NO_DEVICE.into() } else { needs_pairing_file() }
+}
+
 impl App {
     pub fn new() -> App {
         let app = App {
@@ -434,6 +474,10 @@ impl App {
         // Tools › Devices (beside: the macro's recursion has its limit).
         out["devices"] = devices_view();
         out["discovered"] = json!(i.discovered);
+        // Below iOS 27 this iPhone takes a pairing file (siboot 2.4.0).
+        out["self_pair"] = json!(flow::can_self_pair());
+        out["lockdown_works"] = json!(flow::lockdown_works());
+        out["this_ios"] = json!(crate::ios::text());
         out
     }
 
@@ -687,6 +731,11 @@ impl App {
             d.name = field("DeviceName", "DeviceName").unwrap_or_else(|| record.peer.name.clone());
             d.model = field("ProductType", "ProductType").unwrap_or_else(|| record.peer.model.clone());
             d.ios = field("ProductVersion", "OSVersion").unwrap_or_default();
+            d.imported = record.imported.clone().unwrap_or_default();
+            if session::remote().is_none() && session::override_endpoint().is_none() {
+                // What this iPhone's iOS is, for what depends on it (iSH can't tell otherwise).
+                crate::ios::note_device(&d.ios);
+            }
             if let Some(other) = session::remote() {
                 // Tools › Devices shows what the tunnel said last.
                 let _ = devices::remember(&other.udid, devices::Fields {
@@ -789,34 +838,49 @@ impl App {
     async fn device_for_tool(&self) -> Result<Arc<Session>, String> {
         match self.device().await {
             Ok(s) => Ok(s),
-            Err(OpenError::NotPaired) => Err(NO_DEVICE.into()),
+            Err(OpenError::NotPaired) => Err(not_paired()),
             Err(e) => Err(e.to_string()),
         }
     }
 
     /// A new pairing: announced to Settings, the code shown when it asks,
     /// or a pairing file picked on the page.
-    async fn pair_now(&self) -> Result<PairingRecord, String> {
+    async fn pair_now(&self, why: &str) -> Result<PairingRecord, String> {
         match session::remote() {
-            Some(other) => self.pair_with(true, &other.ip, false).await,
-            None => self.pair_with(false, "", false).await,
+            Some(other) => self.pair_with(true, &other.ip, false, why).await,
+            None => self.pair_with(false, "", false, why).await,
         }
     }
 
     /// `other`: another iPhone on this Wi-Fi (Tools › Devices), announced
     /// to at `ip` too when it's given; it's kept apart (`place_pairing`) and
     /// selected once paired. `route`: outside iSH, Loopback is checked too
-    /// before pairing with Settings (Tools › Pairing).
-    async fn pair_with(&self, other: bool, ip: &str, route: bool) -> Result<PairingRecord, String> {
+    /// before pairing with Settings (Tools › Pairing). Below iOS 27 Settings
+    /// has no Pair with siboot X: this iPhone takes a pairing file only
+    /// (`why`: what the popup says first).
+    async fn pair_with(&self, other: bool, ip: &str, route: bool, why: &str) -> Result<PairingRecord, String> {
         // A pairing file needs no network: only pairing with Settings needs
         // Wi-Fi (and Loopback), so that's said when it's asked for.
         let import = !other;
         if !import {
             self.pairing_network()?;
         }
-        let answer = self.ask(if other { other_pairing_question() } else { pairing_question() }).await;
-        if let Some(data) = answer.as_ref().and_then(|a| a.get("import")).and_then(Json::as_str) {
-            return self.import_pairing(data);
+        let picked = |answer: &Option<Json>| answer.as_ref().and_then(|a| a.get("import")).and_then(Json::as_str)
+            .map(|data| (data.to_string(), answer.as_ref().and_then(|a| a.get("name")).and_then(Json::as_str)
+                .unwrap_or("").to_string()));
+        if import && !flow::can_self_pair() {
+            // Only a pairing file (iLoader X's pairing card below iOS 27).
+            let answer = self.ask(import_question(why)).await;
+            let Some((data, name)) = picked(&answer) else { return Err("Pairing cancelled.".into()) };
+            return self.import_pairing(&data, &name).map(|(record, _)| record);
+        }
+        let mut q = if other { other_pairing_question() } else { pairing_question() };
+        if !why.is_empty() {
+            q.message = why.to_string();
+        }
+        let answer = self.ask(q).await;
+        if let Some((data, name)) = picked(&answer) {
+            return self.import_pairing(&data, &name).map(|(record, _)| record);
         }
         if answer != Some(json!(true)) {
             return Err("Pairing cancelled.".into());
@@ -888,6 +952,7 @@ impl App {
             i.device.udid = record.peer.udid.clone();
             i.device.name = record.peer.name.clone();
             i.device.model = record.peer.model.clone();
+            i.device.imported.clear();
             i.targets = None;
         }
         Ok(record)
@@ -929,7 +994,7 @@ impl App {
         if !ip.is_empty() && !devices::valid_ipv4(ip) {
             return Err("Type the other iPhone's Wi-Fi address, like 192.168.1.42 (Settings › Wi-Fi › ⓘ).".into());
         }
-        let record = self.pair_with(true, ip, false).await?;
+        let record = self.pair_with(true, ip, false, "").await?;
         if devices::current().is_empty() {
             return Ok("This iPhone paired: it's selected.".into());
         }
@@ -1391,10 +1456,12 @@ impl App {
 
         // 2 · Get pairing file, 3 · Open the device link.
         let mut paired_now = false;
+        let mut why = String::new();
         let _session = loop {
             if flow::load_record().is_none() {
+                // Below iOS 27 this iPhone's popup takes a pairing file only (pair_with).
                 self.set_step("pair", StepState::Waiting);
-                self.pair_now().await.map_err(|e| {
+                self.pair_now(&why).await.map_err(|e| {
                     // Pairing needs Wi-Fi, mobile data or not (siboot 2.2.0).
                     let guide = (e == mobile::PAIRING_NEEDS_WIFI).then(|| Guide {
                         title: "Pairing needs Wi-Fi".into(), action: None,
@@ -1426,11 +1493,26 @@ impl App {
             }
             match last {
                 Some(Ok(s)) => break s,
+                Some(Err(OpenError::NotPaired)) if flow::load_record().is_some_and(|r| r.imported.is_some()) => {
+                    let name = flow::load_record().and_then(|r| r.imported).unwrap_or_default();
+                    if paired_now {
+                        // A file imported just now that this iPhone refuses: made for another one.
+                        return Err((imported_refused(&name), Some(import_guide())));
+                    }
+                    // Below iOS 27 another file is asked for; from it on, Settings pairs it.
+                    logf!("install: the iPhone doesn't take the imported pairing file ({name})");
+                    if !flow::can_self_pair() {
+                        why = imported_refused(&name);
+                    }
+                    imported::clear();
+                    self.set_step("connect", StepState::Pending);
+                }
                 Some(Err(OpenError::NotPaired)) if !paired_now => {
                     logf!("install: the iPhone no longer takes the saved pairing; pairing again");
                     let _ = std::fs::remove_file(flow::record_path());
                     self.set_step("connect", StepState::Pending);
                 }
+                Some(Err(OpenError::LockdownClosed)) => return Err((session::LOCKDOWN_CLOSED.into(), Some(import_guide()))),
                 Some(Err(OpenError::NoVpn(why) | OpenError::RefusedOnMobileData(why))) => return Err(fail(why)),
                 Some(Err(e)) => return Err(fail(match session::remote() {
                     Some(other) => format!("Couldn't reach {} ({e}). Keep both iPhones on the same Wi-Fi and try again.",
@@ -2028,7 +2110,7 @@ impl App {
 
     pub async fn write_pairing(&self, bundle_id: Option<String>) -> Result<String, String> {
         let s = self.device_for_tool().await?;
-        let record = flow::load_record().ok_or(NO_DEVICE)?;
+        let record = flow::load_record().ok_or_else(not_paired)?;
         let apps = services::installed_apps(&s).await?;
         let targets = handoff::match_targets(&apps);
         let mut written = Vec::new();
@@ -2043,48 +2125,100 @@ impl App {
         Ok(format!("Written to {}. Reopen it to use it.", written.join(", ")))
     }
 
+    /// The pairing file as apps get it: siboot X's own RemotePairing record,
+    /// or the file imported, under its own name (as a .plist, which Files
+    /// opens and siboot X takes back).
     pub fn export_pairing(&self) -> Result<Json, String> {
-        let record = flow::load_record().ok_or(NO_DEVICE)?;
+        let record = flow::load_record().ok_or_else(not_paired)?;
         use base64::Engine;
-        Ok(json!({"name": "rp_pairing_file.plist", "type": "application/x-plist",
-                  "data": base64::engine::general_purpose::STANDARD.encode(record.to_remote_only_xml())}))
+        let name = match &record.imported {
+            Some(n) => {
+                let stem = n.rsplit_once('.').map_or(n.as_str(), |(stem, _)| stem);
+                format!("{}.plist", if stem.is_empty() { "pairing_file" } else { stem })
+            }
+            None => "rp_pairing_file.plist".into(),
+        };
+        let udid = lock(&self.inner).device.udid.clone();
+        Ok(json!({"name": name, "type": "application/x-plist",
+                  "data": base64::engine::general_purpose::STANDARD.encode(record.handed_over(&udid))}))
     }
 
-    /// A pairing file from elsewhere (siboot X in rootshell, SideStore,
-    /// StikDebug, a computer), as base64: idevice's RemotePairing file,
-    /// the one siboot X itself keeps and exports. Kept in place of siboot X's
-    /// own, and used from the next connection on.
-    pub fn import_pairing(&self, data_b64: &str) -> Result<PairingRecord, String> {
+    /// A pairing file picked in Files (the page sends it whole, in base64,
+    /// with its name), as iLoader X's Import pairing file: the pairing siboot X
+    /// connects with from now on to the iPhone in use, in place of the one
+    /// before; its PairingRecord and the page's words.
+    ///
+    /// For this iPhone it may hold a RemotePairing record, a lockdown record
+    /// or both (pairing/imported.rs: idevice_pair, jitterbugpair, LL Pair,
+    /// SideStore, StikDebug, siboot X), kept as it came. Another iPhone (Tools
+    /// › Devices) is reached over Wi-Fi by RemotePairing only: its file needs
+    /// that record, kept as its pairing.plist.
+    pub fn import_pairing(&self, data_b64: &str, name: &str) -> Result<(PairingRecord, String), String> {
         use base64::Engine;
-        // As the page picks it: 256 KB at most; line breaks a copy added don't count.
+        // As the page picks it: 1 MB at most; line breaks a copy added don't count.
         let data: String = data_b64.chars().filter(|c| !c.is_ascii_whitespace()).collect();
         if data.is_empty() || data.len() > PAIRING_FILE_B64 {
             return Err("That file couldn't be read.".into());
         }
         let bytes = base64::engine::general_purpose::STANDARD.decode(data)
             .map_err(|_| "That file couldn't be read.".to_string())?;
-        let record = PairingRecord::from_bytes(&bytes).ok_or(
-            "That isn't a pairing file siboot X can use: it needs an rp_pairing_file.plist (a RemotePairing file, \
-             with private_key and identifier), not an older .mobiledevicepairing file.")?;
-        state::write_private(&flow::record_path(), &record.to_xml())
-            .map_err(|e| format!("The pairing file couldn't be saved: {e}"))?;
+        let filename = imported::shown_name(name);
+        let k = imported::kind_of(&bytes);
+        if !k.usable() {
+            logf!("pairing: {filename} isn't a pairing file ({} bytes)", bytes.len());
+            return Err(imported::not_a_pairing_file(&filename));
+        }
+        let other = session::remote();
+        let record = match &other {
+            Some(_) => {
+                if !k.remote {
+                    return Err(lockdown_this_iphone(&filename));
+                }
+                let record = PairingRecord::from_bytes(&bytes).ok_or_else(|| imported::not_a_pairing_file(&filename))?;
+                state::write_private(&flow::record_path(), &record.to_xml())
+                    .map_err(|e| format!("The pairing file couldn't be saved: {e}"))?;
+                record
+            }
+            None => {
+                flow::import_file(&bytes, &filename)?;
+                flow::load_record_for("").ok_or_else(|| imported::not_a_pairing_file(&filename))?
+            }
+        };
         // The port stays: it's the iPhone's, not the file's (a file for another
         // iPhone finds its own once this one refuses).
-        logf!("pair: imported a pairing file ({})", record.host.identifier);
+        logf!("pairing: imported {filename} ({} bytes, {} record{}{}){}", bytes.len(), k.records(),
+              if k.remote && k.lockdown { "s" } else { "" },
+              if k.udid.is_empty() { String::new() } else { format!(", UDID {}", k.udid) },
+              other.as_ref().map(|o| format!(" for {}", o.udid)).unwrap_or_default());
         if let Ok(mut s) = self.session.try_lock() {
             *s = None;
         }
-        let mut i = lock(&self.inner);
-        // Another iPhone's file: its iOS is read at the next connection.
-        if i.device.udid != record.peer.udid {
-            i.device.ios.clear();
+        let udid = if record.peer.udid.is_empty() { k.udid.clone() } else { record.peer.udid.clone() };
+        {
+            let mut i = lock(&self.inner);
+            if i.device.udid != udid {
+                // Another iPhone's file: what's read of it comes with the next connection.
+                i.device.ios.clear();
+                i.device.devmode = None;
+            }
+            i.device.paired = true;
+            i.device.udid = udid;
+            i.device.name = record.peer.name.clone();
+            i.device.model = record.peer.model.clone();
+            i.device.imported = record.imported.clone().unwrap_or_default();
+            i.targets = None;
+            i.apps = None;
+            i.jit_apps = None;
+            i.lc_apps = None;
         }
-        i.device.paired = true;
-        i.device.udid = record.peer.udid.clone();
-        i.device.name = record.peer.name.clone();
-        i.device.model = record.peer.model.clone();
-        i.targets = None;
-        Ok(record)
+        let mut said = format!("Imported {filename}{}. siboot X connects with it from now on.",
+                               if record.peer.name.is_empty() { String::new() } else { format!(" ({})", record.peer.name) });
+        if other.is_none() && !k.remote && crate::ios::version().is_some() && !flow::lockdown_works() {
+            // Nothing stops the import: the connection says it again, with the way out.
+            said += &format!(" It holds only a lockdown record, which iOS {} refuses through Loopback: make a remote \
+                              pairing file instead (idevice_pair › Remote pairing).", crate::ios::text());
+        }
+        Ok((record, said))
     }
 
     pub async fn pair_again(&self) -> Result<String, String> {
@@ -2095,11 +2229,11 @@ impl App {
                 if !cfg!(feature = "ish") {
                     self.check_route().await.map_err(str::to_string)?;
                 }
-                self.pair_with(true, &other.ip, false).await?
+                self.pair_with(true, &other.ip, false, "").await?
             }
-            None => self.pair_with(false, "", true).await?,
+            None => self.pair_with(false, "", true, "").await?,
         };
-        Ok(if record.peer.name.is_empty() {
+        Ok(if record.raw.is_some() || record.peer.name.is_empty() {
             "Pairing file imported: siboot X uses it from now on.".into()
         } else {
             format!("Paired with {}.", record.peer.name)
@@ -2240,7 +2374,7 @@ impl App {
                        -> Result<String, String> {
         let own = if script != jit::DETACH {
             self.status(format!("Connecting for {name}"));
-            let record = flow::load_record().ok_or(NO_DEVICE)?;
+            let record = flow::load_record().ok_or_else(not_paired)?;
             Some(Arc::new(self.dial(&record, false, &|_| {}).await.map_err(|e| e.to_string())?))
         } else {
             None
@@ -2254,8 +2388,10 @@ impl App {
     /// (downloaded once, asked first).
     async fn jit_device(&self) -> Result<Arc<Session>, String> {
         let s = self.device_for_tool().await?;
-        if !jit::ddi_installed(&s).await.unwrap_or(false) && !state::path("ddi").join("BuildManifest.plist").is_file() {
-            let size = jit::ddi_download_size().await.unwrap_or(0);
+        // iOS 26.4 and later take a cryptex; iOS 17 to 26.3 (an imported
+        // pairing file) the personalized image (jit::uses_cryptex).
+        if !jit::ddi_installed(&s).await.unwrap_or(false) && !jit::ddi_kept(&s) {
+            let size = jit::ddi_download_size(&s).await.unwrap_or(0);
             let mb = if size > 0 { format!(" ({} MB)", size / 1_000_000) } else { String::new() };
             if !self.confirm("Download the Developer Disk Image?", &format!("JIT needs it on this iPhone. siboot X \
                 downloads it once{mb}."), "Download").await {
@@ -2451,8 +2587,8 @@ impl App {
             self.device_changed().await;
             return;
         }
-        let _ = std::fs::remove_file(flow::record_path());
-        let _ = std::fs::remove_file(state::path("device-port"));
+        // This iPhone: its own pairing and a file imported for it.
+        flow::forget();
         let _ = std::fs::remove_file(state::path(crate::device::session::PORTS_FILE));
         let _ = std::fs::remove_file(state::path(lcapps::SAVED));
         let mut i = lock(&self.inner);
@@ -3278,7 +3414,7 @@ impl App {
                     return Ok(format!("LiveContainer has {} in its Sources now and shows its apps: tap {} there to install it.",
                                       source.name, app.name));
                 },
-                Err(e) if e.contains("isn't on this iPhone") || e == NO_DEVICE => return Err(e),
+                Err(e) if e.contains("isn't on this iPhone") || e == NO_DEVICE || e == not_paired() => return Err(e),
                 Err(e) => logf!("livecontainer: its sources can't be read ({e}); installing {} directly", app.name),
             }
         }
@@ -3356,6 +3492,7 @@ fn device_at_rest() -> DeviceInfo {
         d.udid = r.peer.udid.clone();
         d.name = r.peer.name.clone();
         d.model = r.peer.model.clone();
+        d.imported = r.imported.clone().unwrap_or_default();
     }
     if let Some(other) = session::remote() {
         let or = |a: &mut String, b: &str| if a.is_empty() { *a = b.to_string() };
@@ -3710,13 +3847,31 @@ fn other_pairing_question() -> Question {
             "Not listed there? Type the other iPhone's address (Settings › Wi-Fi › ⓘ) in Tools › Devices and pair \
              from there: some networks drop what siboot X announces to all.".into(),
             "siboot X keeps its address and finds it again when it changes.".into(),
+            "Below iOS 27 an iPhone has no Pair with siboot X: import a remote pairing file made for it on a \
+             computer in Tools › Pairing instead, with it selected.".into(),
         ],
         ..Default::default()
     }
 }
 
-/// A pairing file's size at most (as the page picks it: 256 KB), in base64.
-pub const PAIRING_FILE_B64: usize = 4 * (256 * 1024 + 2) / 3;
+/// Below iOS 27, this iPhone's popup: a pairing file only (`why`: what it
+/// says first, else that iOS can't pair with itself).
+fn import_question(why: &str) -> Question {
+    let message = if why.is_empty() {
+        format!("iOS {} can't pair with itself: that needs iOS 27. siboot X connects with a pairing file made on a \
+                 computer instead.", crate::ios::text())
+    } else {
+        why.to_string()
+    };
+    Question {
+        kind: "pairing".into(), title: "Import a pairing file".into(), message, import: true,
+        steps: IMPORT_STEPS[..3].iter().map(|s| s.to_string()).collect(),
+        ..Default::default()
+    }
+}
+
+/// A pairing file's size at most (imported::MOST, as the page picks it), in base64.
+pub const PAIRING_FILE_B64: usize = 4 * (imported::MOST + 2) / 3;
 
 fn pairing_question() -> Question {
     // In iSH as in a-Shell (siboot 2.0.0): "Pair with siboot X" reaches
@@ -3737,7 +3892,7 @@ fn pairing_question() -> Question {
                 "No Developer Mode in Settings? It appears once pairing starts.".into(),
                 "Keep Location for iSH on Always, or siboot X stops while you're in Settings.".into(),
                 "No Pair with siboot X after a minute? Import a pairing file instead (from LL Pair: Developer \
-                 Mode, SideStore or StikDebug).".into(),
+                 Mode, SideStore or StikDebug, or one a computer made).".into(),
             ],
             ..Default::default()
         };
@@ -3755,7 +3910,7 @@ fn pairing_question() -> Question {
             "No Developer Mode in Settings? It appears once pairing starts.".into(),
             "Keep rootshell's Location Diary Mode on, or siboot X stops while you're in Settings.".into(),
             "No Pair with siboot X after a minute? Import a pairing file instead (from LL Pair: Developer \
-             Mode, SideStore or StikDebug).".into(),
+             Mode, SideStore or StikDebug, or one a computer made).".into(),
         ],
         ..Default::default()
     }
@@ -4011,24 +4166,131 @@ mod tests {
         lock(&app.inner).device.ios = "18.5".into();
         let host = crate::pairing::record::HostIdentity::generate();
         let id = host.identifier.clone();
-        let xml = String::from_utf8(PairingRecord { host, peer: Default::default() }.to_xml()).unwrap();
+        let xml = String::from_utf8(PairingRecord::new(host, Default::default()).to_xml()).unwrap();
         // Line breaks a copy added don't count.
         let wrapped: String = b64(xml.as_bytes()).as_bytes().chunks(76).map(|c| std::str::from_utf8(c).unwrap().to_string() + "\n").collect();
-        assert_eq!(app.import_pairing(&wrapped).unwrap().host.identifier, id);
-        assert_eq!(flow::load_record().unwrap().host.identifier, id);
+        let (record, said) = app.import_pairing(&wrapped, "/private/var/rp.plist").unwrap();
+        assert_eq!(record.remote().unwrap().identifier, id);
+        assert_eq!(said, "Imported rp.plist. siboot X connects with it from now on.");
+        assert_eq!(flow::load_record().unwrap().remote().unwrap().identifier, id);
+        assert_eq!(lock(&app.inner).device.imported, "rp.plist");
         assert!(lock(&app.inner).device.paired);
         lock(&app.inner).device.udid.clear();
         assert_eq!(lock(&app.inner).device.ios, "18.5", "the same iPhone's (no UDID in a bare file): kept");
         lock(&app.inner).device.udid = "00008120-OLD".into();
-        app.import_pairing(&wrapped).unwrap();
+        app.import_pairing(&wrapped, "").unwrap();
         assert_eq!(lock(&app.inner).device.ios, "", "another iPhone's: read at the next connection");
         for (data, words) in [("not base64!".to_string(), "couldn't be read"), (b64(b"hello"), "isn't a pairing file"),
                               ("A".repeat(PAIRING_FILE_B64 + 4), "couldn't be read"), (String::new(), "couldn't be read")] {
-            assert!(app.import_pairing(&data).err().unwrap_or_default().contains(words), "{data:.20}");
+            assert!(app.import_pairing(&data, "").err().unwrap_or_default().contains(words), "{data:.20}");
         }
-        assert_eq!(flow::load_record().unwrap().host.identifier, id, "kept as it was");
+        assert_eq!(flow::load_record().unwrap().remote().unwrap().identifier, id, "kept as it was");
+        imported::clear();
         // Both builds' popups offer it.
         assert!(pairing_question().import);
+    }
+
+    /// siboot 2.4.0 with Tools › Devices: an imported file is this iPhone's
+    /// (lockdownd answers through its loopback only); another iPhone takes a
+    /// RemotePairing file as its own pairing and refuses a lockdown-only one.
+    #[test]
+    fn imported_files_and_other_iphones() {
+        use crate::devices::tests::{clean, UDID};
+        use crate::pairing::imported::tests::lockdown_dict;
+        use crate::pairing::record::{plist_xml, HostIdentity};
+        use base64::Engine;
+        let _home = crate::state::test_home();
+        clean();
+        flow::forget();
+        let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+        let lockdown_only = plist_xml(&lockdown_dict(Some("00008101-MINE")));
+        let host = HostIdentity::generate();
+        let mut both = lockdown_dict(None);
+        for (k, v) in host.base_dict() {
+            both.insert(k, v);
+        }
+        let both = plist_xml(&both);
+
+        // This iPhone's file is never another iPhone's.
+        flow::import_file(&lockdown_only, "mine.plist").unwrap();
+        assert!(flow::load_record_for("").is_some());
+        assert!(flow::load_record_for(UDID).is_none(), "another iPhone never falls back to this one's file");
+        flow::forget();
+
+        // Another iPhone selected: a lockdown-only file is refused, nothing imported.
+        devices::tests::paired(UDID, "192.168.1.50", "ID-OTHER", "Other");
+        devices::select(UDID).unwrap();
+        let app = App::new();
+        let e = app.import_pairing(&b64(&lockdown_only), "old.mobiledevicepairing").err().unwrap_or_default();
+        assert!(e.contains("works for this iPhone alone"), "{e}");
+        assert!(!imported::path().exists(), "nothing imported for this iPhone either");
+        // A file with both: its RemotePairing record kept as the other iPhone's pairing.
+        let (record, said) = app.import_pairing(&b64(&both), "both.plist").unwrap();
+        assert!(said.starts_with("Imported both.plist"), "{said}");
+        assert!(!said.contains("refuses through Loopback"));
+        let kept = flow::load_record_for(UDID).unwrap();
+        assert_eq!(kept.remote().unwrap().identifier, host.identifier);
+        assert!(kept.lockdown.is_none(), "only the RemotePairing record reaches it, over Wi-Fi");
+        assert!(kept.imported.is_none() && record.imported.is_none());
+        assert!(!imported::path().exists());
+        devices::select("").unwrap();
+        clean();
+        flow::forget();
+    }
+
+    /// Below iOS 27 this iPhone's popup asks for a pairing file only, says
+    /// why a refused one is asked again, and keeps the picked file's name.
+    #[test]
+    fn below_ios_27_this_iphone_takes_a_file() {
+        use crate::pairing::imported::tests::lockdown_dict;
+        use crate::pairing::record::plist_xml;
+        use base64::Engine;
+        let _home = crate::state::test_home();
+        crate::devices::tests::clean();
+        flow::forget();
+        std::env::set_var("SIBOOTX_IOS", "18.5");
+        let file = base64::engine::general_purpose::STANDARD.encode(plist_xml(&lockdown_dict(Some("00008101-MINE"))));
+        assert!(!flow::can_self_pair() && flow::lockdown_works());
+        assert_eq!(not_paired(), needs_pairing_file());
+        crate::rt::block_on(async {
+            let app = App::new();
+            let me = app.clone();
+            let paired = crate::rt::spawn(async move { me.pair_now(&imported_refused("old.plist")).await });
+            let q = loop {
+                if let Some(q) = lock(&app.inner).question.clone() {
+                    break q;
+                }
+                crate::rt::time::sleep(Duration::from_millis(5)).await;
+            };
+            assert_eq!((q.title.as_str(), q.import, q.button.as_str()), ("Import a pairing file", true, ""));
+            assert!(q.message.contains("doesn't take the pairing file you imported (old.plist)"), "{}", q.message);
+            app.answer(q.id, Some(json!({"import": file, "name": "jb.mobiledevicepairing"})));
+            let record = paired.await.unwrap().unwrap();
+            assert_eq!(record.imported.as_deref(), Some("jb.mobiledevicepairing"));
+            assert_eq!(lock(&app.inner).device.imported, "jb.mobiledevicepairing");
+            assert_eq!(lock(&app.inner).device.udid, "00008101-MINE");
+        });
+        // Closed: cancelled, nothing kept.
+        flow::forget();
+        crate::rt::block_on(async {
+            let app = App::new();
+            let me = app.clone();
+            let paired = crate::rt::spawn(async move { me.pair_now("").await });
+            let q = loop {
+                if let Some(q) = lock(&app.inner).question.clone() {
+                    break q;
+                }
+                crate::rt::time::sleep(Duration::from_millis(5)).await;
+            };
+            assert!(q.message.starts_with("iOS 18.5 can't pair with itself"), "{}", q.message);
+            app.answer(q.id, None);
+            assert_eq!(paired.await.unwrap().err().as_deref(), Some("Pairing cancelled."));
+        });
+        assert!(flow::load_record_for("").is_none());
+        std::env::set_var("SIBOOTX_IOS", "27.0");
+        assert!(flow::can_self_pair());
+        assert_eq!(not_paired(), NO_DEVICE);
+        std::env::remove_var("SIBOOTX_IOS");
     }
 
     #[test]

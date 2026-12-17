@@ -107,6 +107,7 @@ impl Control {
     }
 
     async fn verify(&mut self, record: &PairingRecord) -> Result<(), VerifyError> {
+        let host = record.remote().map_err(other)?;
         let secret = EphemeralSecret::random_from_rng(rand::rngs::OsRng);
         let public = PublicKey::from(&secret);
         self.pairing_data(&tlv8::encode(&[(tlv8::STATE, &[1]), (tlv8::PUBLIC_KEY, public.as_bytes())]), true).await?;
@@ -124,11 +125,11 @@ impl Control {
         Hkdf::<Sha512>::new(Some(b"Pair-Verify-Encrypt-Salt"), &self.psk)
             .expand(b"Pair-Verify-Encrypt-Info", &mut key).unwrap();
         let cipher = ChaCha20Poly1305::new_from_slice(&key).unwrap();
-        let identifier = record.host.identifier.as_bytes();
+        let identifier = host.identifier.as_bytes();
         let mut signed = public.as_bytes().to_vec();
         signed.extend_from_slice(identifier);
         signed.extend_from_slice(&device);
-        let signature = record.host.signing_key().sign(&signed).to_bytes();
+        let signature = host.signing_key().sign(&signed).to_bytes();
         let inner = tlv8::encode(&[(tlv8::IDENTIFIER, identifier), (tlv8::SIGNATURE, &signature)]);
         let sealed = cipher
             .encrypt(Nonce::from_slice(b"\0\0\0\0PV-Msg03"), Payload { msg: &inner, aad: b"" })

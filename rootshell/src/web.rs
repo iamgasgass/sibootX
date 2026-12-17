@@ -240,6 +240,7 @@ async fn handle(mut stream: TcpStream, app: App) -> std::io::Result<()> {
     let mut first = lines.next().unwrap_or("").split(' ');
     let (method, path) = (first.next().unwrap_or("").to_string(), first.next().unwrap_or("").to_string());
     let (mut host, mut origin, mut kind, mut length) = (String::new(), None, String::new(), 0usize);
+    let mut agent = String::new();
     for line in lines {
         let Some((k, v)) = line.split_once(':') else { continue };
         let v = v.trim();
@@ -248,6 +249,7 @@ async fn handle(mut stream: TcpStream, app: App) -> std::io::Result<()> {
             "origin" => origin = Some(v.to_string()),
             "content-type" => kind = v.split(';').next().unwrap_or("").trim().to_ascii_lowercase(),
             "content-length" => length = v.parse().unwrap_or(usize::MAX),
+            "user-agent" => agent = v.to_string(),
             _ => {}
         }
     }
@@ -265,6 +267,11 @@ async fn handle(mut stream: TcpStream, app: App) -> std::io::Result<()> {
     let (key, route) = rest.find('/').map_or((rest, ""), |i| (&rest[..i], &rest[i..]));
     if key != served.key {
         return respond(&mut stream, "404 Not Found", "text/plain", b"", "no-store").await;
+    }
+    // Safari opening the page says which iOS this iPhone runs (crate::ios):
+    // iSH and rootshell can't tell otherwise.
+    if method == "GET" && (route == "/" || route.starts_with("/api/state")) {
+        crate::ios::note_page(&agent);
     }
     if route.is_empty() {
         let head = format!("HTTP/1.1 301 Moved Permanently\r\nLocation: /{key}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
@@ -542,9 +549,8 @@ async fn action(app: &App, r: &Value) -> Value {
         },
         // Not while siboot X works with the pairing it would replace.
         "import_pairing" if app.busy() => json!({"ok": false, "message": "siboot X is busy. Try again when it’s done."}),
-        "import_pairing" => match app.import_pairing(&s(r, "data")) {
-            Ok(record) => json!({"ok": true, "message": format!("Imported the pairing{}.",
-                if record.peer.name.is_empty() { String::new() } else { format!(" with {}", record.peer.name) })}),
+        "import_pairing" => match app.import_pairing(&s(r, "data"), &s(r, "name")) {
+            Ok((_, said)) => json!({"ok": true, "message": said}),
             Err(e) => json!({"ok": false, "message": e}),
         },
         "pair_again" => reply(app.spawn_task("pairing", "Pairing", |app| async move { app.pair_again().await })),

@@ -42,7 +42,7 @@ use serde_json::json;
 use super::{lock, App, Question};
 use crate::device::session::{self, OpenError, Session};
 use crate::netlinks::{self, Links};
-use crate::pairing::record::PairingRecord;
+use crate::pairing::{flow, record::PairingRecord};
 use crate::{logf, rt};
 
 /// What the page shows of it: `on` from the first yes until Wi-Fi is back,
@@ -346,11 +346,7 @@ impl App {
                 // Just after Airplane Mode came on (Mobile Data Mode): the ports seen
                 // before are knocked on again while iOS reopens its listener.
                 let airplane = self.dialing.load(Ordering::SeqCst);
-                let (host, port) = session::endpoint_dial(progress, stop, airplane).await?;
-                match rt::time::timeout(Duration::from_secs(45), Session::open_at(record, &host, port)).await {
-                    Ok(opened) => opened,
-                    Err(_) => Err(OpenError::NoVpn(session::NO_ROUTE.into())),
-                }
+                open_routes(record, progress, stop, airplane).await
             }.await;
             match opened {
                 // Mobile data came back between the check and the dial (siboot 2.2.0).
@@ -401,6 +397,45 @@ impl App {
         Err(OpenError::NoVpn(session::REFUSED_MAYBE_MOBILE.into()))
     }
 
+}
+
+/// A tunnel to this iPhone by the ways its pairing opens one (flow::routes):
+/// the likeliest first, then the other. What the first said is what's
+/// reported, unless the loopback itself doesn't carry it, or mobile data is
+/// in the way, which the other route wouldn't change (siboot 2.4.0).
+async fn open_routes(record: &PairingRecord, progress: &dyn Fn(u32), stop: bool, airplane: bool)
+                     -> Result<Session, OpenError> {
+    let ways = flow::routes(record);
+    let mut first: Option<OpenError> = None;
+    for (at, way) in ways.iter().enumerate() {
+        let opened = match way {
+            flow::Route::Lockdown => {
+                let (host, port) = session::lockdown_endpoint();
+                let at = session::Where::Lockdown(host, port);
+                rt::time::timeout(Duration::from_secs(45), Session::open_where(record, &at)).await
+                    .unwrap_or_else(|_| Err(OpenError::NoVpn(session::NO_ROUTE.into())))
+            }
+            flow::Route::RemotePairing => match session::endpoint_dial(progress, stop, airplane).await {
+                Ok((host, port)) => rt::time::timeout(Duration::from_secs(45), Session::open_at(record, &host, port)).await
+                    .unwrap_or_else(|_| Err(OpenError::NoVpn(session::NO_ROUTE.into()))),
+                Err(e) => Err(e),
+            },
+        };
+        match opened {
+            Ok(s) => return Ok(s),
+            Err(e @ (OpenError::NoVpn(_) | OpenError::MaybeMobile | OpenError::RefusedOnMobileData(_))) => return Err(e),
+            Err(e) => {
+                if let Some(next) = ways.get(at + 1) {
+                    logf!("device: the {way} route didn't open ({e}); trying {next}");
+                }
+                first.get_or_insert(e);
+            }
+        }
+    }
+    Err(first.unwrap_or_else(|| OpenError::Failed("this pairing file holds no record siboot X can use".into())))
+}
+
+impl App {
     /// Before a step that needs the internet, while Mobile Data Mode is on,
     /// in something the user started: if Airplane Mode is still on, has it
     /// turned off and waits until the iPhone is online again. The tunnel
@@ -773,7 +808,7 @@ mod tests {
         use crate::pairing::record::{HostIdentity, Peer};
         let _net = Net::new(Links { online: true, wifi: None, addr: Some("10.143.2.7".parse().unwrap()) }, "Loopback");
         let _ = std::fs::remove_file(crate::state::path("device-port"));
-        let record = PairingRecord { host: HostIdentity::generate(), peer: Peer::default() };
+        let record = PairingRecord::new(HostIdentity::generate(), Peer::default());
         rt::block_on(async {
             let app = App::new();
             app.mobile_begin("Reading the iPhone", true, "Cancelled.");

@@ -5,7 +5,11 @@
 //! On iOS 27 the only pairing there is is the RemotePairing (RPPairing)
 //! record: lockdownd pairs no more, and no app could use a lockdown record
 //! through the loopback anyway (iLoader X's `placementPairingFile`). So
-//! every app gets that record, where it reads it:
+//! every app gets that record, where it reads it. A pairing file imported
+//! from a computer (below iOS 27: pairing/imported.rs) goes as it came, its
+//! lockdown record given the UDID if it lacks one, and SideStore gets each
+//! record in its own file, loading the lockdown one below iOS 26.4
+//! (siboot 2.4.0):
 //!
 //! * iLoader X: `Library/Application Support/rp_pairing_file.plist`,
 //!   marked imported, as Side by Side hands one over, and the certificate
@@ -259,9 +263,10 @@ pub fn madeira_signing(sign_in: &SignIn) -> Option<Dictionary> {
     Some(d)
 }
 
-/// The pairing record SideStore and the others read, alone.
-fn record_xml(record: &PairingRecord) -> Vec<u8> {
-    record.to_remote_only_xml()
+/// The pairing file the apps read: siboot X's RemotePairing record alone, or
+/// an imported file whole, each app reading the record it knows.
+fn record_xml(record: &PairingRecord, session: &Session) -> Vec<u8> {
+    record.handed_over(&session.udid)
 }
 
 /// Gives `build`, just installed as `bundle_id`, what it reads. Failures
@@ -269,7 +274,7 @@ fn record_xml(record: &PairingRecord) -> Vec<u8> {
 pub async fn hand_over(session: &Session, build: Build, bundle_id: &str, record: &PairingRecord, signed: &Signed<'_>,
                        sign_in: Option<&SignIn>) -> Result<Handed, String> {
     let mut handed = Handed::default();
-    let rp = record_xml(record);
+    let rp = record_xml(record, session);
     match build {
         Build::ILoaderX => {
             let (mut afc, _) = container(session, bundle_id).await?;
@@ -277,7 +282,9 @@ pub async fn hand_over(session: &Session, build: Build, bundle_id: &str, record:
             write_checked(&mut afc, ILOADERX_PAIRING, &rp).await?;
             let _ = afc.remove(ILOADERX_MERGED).await;
             handed.pairing = true;
-            let mut prefs: Vec<(&str, Value)> = vec![(ILOADERX_PAIRING_NAME_KEY, Value::String(ILOADERX_PAIRING_NAME.into()))];
+            // An imported file keeps its name, as iLoader X shows it.
+            let shown = record.imported.clone().unwrap_or_else(|| ILOADERX_PAIRING_NAME.into());
+            let mut prefs: Vec<(&str, Value)> = vec![(ILOADERX_PAIRING_NAME_KEY, Value::String(shown))];
             if let Some(s) = sign_in {
                 // The certificate siboot X signed iLoader X with, which
                 // iLoader X imports once its Apple ID is signed in
@@ -314,16 +321,30 @@ pub async fn hand_over(session: &Session, build: Build, bundle_id: &str, record:
             let home = if build == Build::LiveContainer { SideStoreHome::LiveContainer } else { SideStoreHome::Standalone };
             let (mut afc, whole) = container(session, bundle_id).await?;
             let docs = home.documents();
-            for name in ["ALTPairingFile.mobiledevicepairing", "PairingFile_RemoteRP.plist"] {
+            // Nightlies keep one file per record and reject one holding both;
+            // older builds read ALTPairingFile, lockdown first (minimuxer).
+            let (lockdown_xml, remote_xml) = record.split(&session.udid);
+            let files = [("ALTPairingFile.mobiledevicepairing", lockdown_xml.clone().or_else(|| remote_xml.clone())),
+                         ("PairingFile_RemoteRP.plist", remote_xml.clone()),
+                         ("PairingFile_Lockdown.plist", lockdown_xml.clone())];
+            for (name, data) in files {
+                let Some(data) = data else { continue };
                 let path = vended(&format!("{docs}{name}"), whole).ok_or("SideStore's Documents can't be reached")?;
-                write_checked(&mut afc, &path, &rp).await?;
+                write_checked(&mut afc, &path, &data).await?;
             }
             handed.pairing = true;
+            // The record SideStore loads: lockdown where lockdownd still takes the
+            // loopback (below iOS 26.4) or it's the only one.
+            let protocol = if lockdown_xml.is_some() && (crate::pairing::flow::lockdown_works() || remote_xml.is_none()) {
+                "lockdown"
+            } else {
+                "rppairing"
+            };
             if let Some(prefs) = vended(&home.preferences(bundle_id), whole) {
                 let mut changed = Vec::new();
                 match update_plist(&mut afc, &prefs, |p| {
                     p.insert("isPairingReset".into(), Value::Boolean(false));
-                    p.insert("activePairingProtocol".into(), Value::String("rppairing".into()));
+                    p.insert("activePairingProtocol".into(), Value::String(protocol.into()));
                     changed = sidestore_anisette(p);
                 }).await {
                     Ok(()) if !changed.is_empty() => logf!("handoff: SideStore's anisette: {}", changed.join(", ")),
@@ -456,7 +477,7 @@ pub async fn write_into(session: &Session, target: &Target, bundle_id: &str, rec
     }
     let (mut afc, whole) = container(session, bundle_id).await?;
     let path = vended(&format!("Documents/{}", target.path), whole).ok_or("the app's Documents can't be reached")?;
-    write_checked(&mut afc, &path, &record_xml(record)).await
+    write_checked(&mut afc, &path, &record_xml(record, session)).await
 }
 
 #[cfg(test)]

@@ -279,7 +279,8 @@ no Pair with siboot X there); Tools › Pairing imports, exports and forgets it.
 mounts Xcode's personalized disk image ([JIT](#jit-below-ios-264-the-personalized-disk-image)).
 Apps get the imported file: SideStore each record as a file of its own, with the protocol this iOS
 takes; iLoader X the file and its name. The same in Node.js Lab ([`../nodelab`](../nodelab#readme));
-siboot 2.4.0 left its rootshell build as it was, and so does siboot X for iSH.
+siboot 2.4.0 left its rootshell build as it was; siboot X takes it into iSH too (1.10.0,
+[`../ish`](../ish/README.md#whats-new-in-1100)).
 
 What siboot X adds to it, for Tools › Devices (2.10.0):
 

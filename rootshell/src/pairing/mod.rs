@@ -4,6 +4,7 @@
 mod fake_iphone;
 pub mod flow;
 pub mod host;
+pub mod imported;
 pub mod opack;
 pub mod record;
 pub mod tlv8;

@@ -25,6 +25,7 @@ mod enterprise;
 mod handoff;
 mod http;
 mod install;
+mod ios;
 mod lcapps;
 mod log;
 mod mdns;

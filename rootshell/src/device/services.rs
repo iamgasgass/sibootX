@@ -70,6 +70,11 @@ impl ServiceConn {
         self.send(value).await?;
         self.recv().await
     }
+
+    /// Bytes as they are, outside the plist frames (the image mounter's ReceiveBytes).
+    pub async fn write_raw(&mut self, data: &[u8]) -> Result<(), String> {
+        self.conn.write_all(data).await.map_err(io)
+    }
 }
 
 fn dict(pairs: &[(&str, Value)]) -> Dictionary {

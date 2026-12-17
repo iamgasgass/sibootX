@@ -1187,7 +1187,7 @@ function render() {
     fill('header', tool.id, () => brand(tool.art, tool.title));
     fill('body', J([S.task, S.run.running, S.device, S.account, S[dataOf(tool.id)], S.installed, S.sources,
                     S.suggested, S.catalog, S.updates, S.refreshing, ui.appId, [...ui.caps], S.discovered, ui.devTab,
-                    (S.devices || {}).target]), TOOL_BODIES[tool.id]);
+                    (S.devices || {}).target, S.self_pair, S.lockdown_works, S.this_ios, ui.importing]), TOOL_BODIES[tool.id]);
   }
   const dirty = jobs.filter(([el, sig]) => el._sig !== sig);
   if (dirty.length) {
@@ -2069,6 +2069,7 @@ function importPairing(file) {
   if (busy()) return toast('siboot X is busy.', true);
   if (file.size > 1 << 20) return toast(file.name + ' isn’t a pairing file.', true);
   ui.importing = true;
+  render();
   const reader = new FileReader();
   reader.onload = async () => {
     const j = await act('import_pairing', {name: file.name, data: String(reader.result).split(',')[1] || ''});
@@ -2076,7 +2077,7 @@ function importPairing(file) {
     if (j.ok) toast(j.message);
     render();
   };
-  reader.onerror = () => { ui.importing = false; toast('Couldn’t read ' + file.name + '.', true); };
+  reader.onerror = () => { ui.importing = false; toast('Couldn’t read ' + file.name + '.', true); render(); };
   reader.readAsDataURL(file);
 }
 

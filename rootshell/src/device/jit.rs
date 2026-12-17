@@ -3,7 +3,11 @@
 //!
 //! 1. The Developer Disk Image: on iOS 26.4+ a cryptex, installed through
 //!    cryptexd (`com.apple.security.cryptexd.remote`) with a Cryptex1 ticket
-//!    Apple's TSS signs for this device. The files come from
+//!    Apple's TSS signs for this device; on iOS 17 to 26.3 (reached with an
+//!    imported pairing file) the personalized image, mounted through the image
+//!    mounter (`com.apple.mobile.mobile_image_mounter.shim.remote`) with an
+//!    ApImg4Ticket from TSS, as StikDebug and iLoader X mount it there
+//!    (siboot 2.4.0). The files come from
 //!    doronz88/DeveloperDiskImage, as StikDebug downloads them: from
 //!    raw.githubusercontent.com, or jsDelivr's copy when GitHub doesn't
 //!    answer (siboot 2.1.1, SideInstaller #179: an HTTP 504).
@@ -16,8 +20,9 @@
 //!    (before iOS 26, older iPhones) the app is detached at once, which is
 //!    all JIT needs there (BariStore 1.3.3, as StikDebug).
 //!
-//! Protocols read from jkcoxson/idevice (MIT): cryptexd, tss, core_device
-//! app_service, debug_proxy. Script behaviour from StikDebug (AGPL), not code.
+//! Protocols read from jkcoxson/idevice (MIT): cryptexd, mobile_image_mounter,
+//! tss, core_device app_service, debug_proxy. Script behaviour from StikDebug
+//! (AGPL), not code.
 
 use plist::{Dictionary, Value};
 use std::time::Duration;
@@ -27,21 +32,34 @@ use super::tcp::TcpConn;
 use super::xpc::{RemoteXpc, Xpc};
 use crate::{logf, state};
 
-const DDI_PATH: &str = "PersonalizedImages/Xcode_iOS_DDI_Cryptex";
+/// A disk image: its folder in doronz88/DeveloperDiskImage, and in ~/.sibootx.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Variant {
+    pub path: &'static str,
+    pub dir: &'static str,
+}
+
+pub const CRYPTEX_DDI: Variant = Variant { path: "PersonalizedImages/Xcode_iOS_DDI_Cryptex", dir: "ddi" };
+pub const PERSONALIZED_DDI: Variant = Variant { path: "PersonalizedImages/Xcode_iOS_DDI_Personalized",
+                                                dir: "ddi-personalized" };
+const PERSONALIZED_FILES: [&str; 3] = ["BuildManifest.plist", "Image.dmg", "Image.dmg.trustcache"];
+/// The first iOS that takes the disk image as a cryptex only.
+pub const CRYPTEX_FROM: (u32, u32) = (26, 4);
+const IMAGE_MOUNTER: &[&str] = &["com.apple.mobile.mobile_image_mounter.shim.remote"];
 /// Each file is under jsDelivr's 20 MB limit for GitHub files.
 const DDI_MIRRORS: [&str; 2] = ["https://raw.githubusercontent.com/doronz88/DeveloperDiskImage/main",
                                 "https://cdn.jsdelivr.net/gh/doronz88/DeveloperDiskImage@main"];
 
 /// Where a disk image file comes from, in the order tried.
-pub fn ddi_urls(name: &str) -> Vec<String> {
-    DDI_MIRRORS.iter().map(|m| format!("{m}/{DDI_PATH}/{name}")).collect()
+pub fn ddi_urls(name: &str, variant: Variant) -> Vec<String> {
+    DDI_MIRRORS.iter().map(|m| format!("{m}/{}/{name}", variant.path)).collect()
 }
 
 /// A disk image file from the first mirror that gives it: GitHub, then
 /// jsDelivr (siboot 2.1.1).
-async fn ddi_download(http: &crate::http::Client, name: &str) -> Result<Vec<u8>, String> {
+async fn ddi_download(http: &crate::http::Client, name: &str, variant: Variant) -> Result<Vec<u8>, String> {
     let mut failed = Vec::new();
-    for url in ddi_urls(name) {
+    for url in ddi_urls(name, variant) {
         let host = url.split('/').nth(2).unwrap_or("").to_string();
         let answer = match http.get(&url).timeout(Duration::from_secs(900)).send().await {
             Ok(r) if r.status().is_success() => r.bytes().await.map_err(|e| e.to_string()),
@@ -106,7 +124,19 @@ async fn cryptexd(session: &Session, routine: &str, argv: Xpc, files: &[(u64, &[
     }
 }
 
+/// Whether the disk image goes on as a cryptex (iOS 26.4 and later) or is
+/// mounted personalized (iOS 17 to 26.3), by the iOS RSD gives, else this
+/// iPhone's own (the same iPhone, through the loopback).
+pub fn uses_cryptex(session: &Session) -> bool {
+    let said = ["OSVersion", "ProductVersion"].iter()
+        .find_map(|k| session.properties.get(*k).and_then(Value::as_string).and_then(crate::ios::parse));
+    said.or_else(crate::ios::version).is_none_or(|v| v >= CRYPTEX_FROM)
+}
+
 pub async fn ddi_installed(session: &Session) -> Result<bool, String> {
+    if !uses_cryptex(session) {
+        return Ok(!images_mounted(session).await?.is_empty());
+    }
     let argv = cryptexd(session, "copy-installed", d(vec![]), &[]).await?;
     Ok(argv.as_ref().and_then(Value::as_dictionary).and_then(|a| get(a, "remote-cryptex-array"))
         .and_then(Value::as_array).into_iter().flatten()
@@ -138,15 +168,47 @@ fn number(v: Option<&Value>, key: &str) -> Result<u64, String> {
     }
 }
 
+fn kept(variant: Variant, name: &str) -> bool {
+    std::fs::metadata(state::path(variant.dir).join(name)).is_ok_and(|m| m.len() > 0)
+}
+
+/// Whether the disk image this device takes was downloaded already.
+pub fn ddi_kept(session: &Session) -> bool {
+    if uses_cryptex(session) {
+        return state::path(CRYPTEX_DDI.dir).join("BuildManifest.plist").is_file();
+    }
+    PERSONALIZED_FILES.iter().all(|n| kept(PERSONALIZED_DDI, n))
+}
+
+/// The size a mirror gives for a file (0 when none says).
+async fn remote_size(http: &crate::http::Client, name: &str, variant: Variant) -> u64 {
+    for url in ddi_urls(name, variant) {
+        if let Ok(r) = http.head(&url).send().await {
+            if r.status().is_success() {
+                return r.content_length().unwrap_or(0);
+            }
+        }
+    }
+    0
+}
+
 /// How many bytes the disk image still needs to download (0 when it is
-/// kept already): the manifest, then the size each payload's server gives.
-pub async fn ddi_download_size() -> Result<u64, String> {
-    let dir = state::path("ddi");
+/// kept already): the cryptex's manifest, then the size each payload's server
+/// gives; the personalized image's three files (iOS 17 to 26.3).
+pub async fn ddi_download_size(session: &Session) -> Result<u64, String> {
     let http = crate::http::shared();
+    if !uses_cryptex(session) {
+        let mut total = 0;
+        for name in PERSONALIZED_FILES.iter().filter(|n| !kept(PERSONALIZED_DDI, n)) {
+            total += remote_size(&http, name, PERSONALIZED_DDI).await;
+        }
+        return Ok(total);
+    }
+    let dir = state::path(CRYPTEX_DDI.dir);
     let manifest_path = dir.join("BuildManifest.plist");
     let manifest_bytes = match std::fs::read(&manifest_path) {
         Ok(b) if !b.is_empty() => b,
-        _ => ddi_download(&http, "BuildManifest.plist").await?,
+        _ => ddi_download(&http, "BuildManifest.plist", CRYPTEX_DDI).await?,
     };
     let manifest: Dictionary = plist::from_bytes(&manifest_bytes).map_err(|e| format!("BuildManifest: {e}"))?;
     let identity = cryptex_identity(&manifest)?;
@@ -154,40 +216,33 @@ pub async fn ddi_download_size() -> Result<u64, String> {
     for key in PAYLOADS {
         let Some(name) = manifest_entry(&identity, key).and_then(|e| get(e, "Info")).and_then(Value::as_dictionary)
             .and_then(|i| get(i, "Path")).and_then(Value::as_string) else { continue };
-        if std::fs::metadata(dir.join(name)).is_ok_and(|m| m.len() > 0) {
+        if kept(CRYPTEX_DDI, name) {
             continue;
         }
-        for url in ddi_urls(name) {
-            if let Ok(r) = http.head(&url).send().await {
-                if r.status().is_success() {
-                    total += r.content_length().unwrap_or(0);
-                    break;
-                }
-            }
-        }
+        total += remote_size(&http, name, CRYPTEX_DDI).await;
     }
     Ok(total)
 }
 
+/// A disk image file, downloaded once and kept in ~/.sibootx/ddi (the
+/// personalized image's in ddi-personalized).
+async fn fetch(name: &str, variant: Variant) -> Result<Vec<u8>, String> {
+    let dir = state::path(variant.dir);
+    crate::rootshell::files::make_dirs(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join(name);
+    if let Ok(bytes) = std::fs::read(&path) {
+        if !bytes.is_empty() {
+            return Ok(bytes);
+        }
+    }
+    let bytes = ddi_download(&crate::http::shared(), name, variant).await?;
+    std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
+    Ok(bytes)
+}
+
 /// Downloads (once, kept in ~/.sibootx/ddi) the manifest and its payloads.
 async fn ddi_files(progress: &dyn Fn(String)) -> Result<(Dictionary, Vec<Vec<u8>>), String> {
-    let dir = state::path("ddi");
-    crate::rootshell::files::make_dirs(&dir).map_err(|e| e.to_string())?;
-    let http = crate::http::shared();
-    let fetch = |name: String| {
-        let http = http.clone();
-        let path = dir.join(&name);
-        async move {
-            if let Ok(bytes) = std::fs::read(&path) {
-                if !bytes.is_empty() {
-                    return Ok::<Vec<u8>, String>(bytes);
-                }
-            }
-            let bytes = ddi_download(&http, &name).await?;
-            std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
-            Ok(bytes)
-        }
-    };
+    let fetch = |name: String| async move { fetch(&name, CRYPTEX_DDI).await };
     progress("Downloading the developer disk image".into());
     let manifest: Dictionary = plist::from_bytes(&fetch("BuildManifest.plist".into()).await?)
         .map_err(|e| format!("BuildManifest: {e}"))?;
@@ -240,7 +295,14 @@ async fn cryptex_ticket(identity: &Dictionary, chip: &Dictionary, nonce: &[u8]) 
             }
         }
     }
-    let body = crate::pairing::record::plist_xml(&req);
+    let reply = tss(&req).await?;
+    reply.get("Cryptex1,Ticket").or_else(|| reply.get("ApImg4Ticket")).and_then(Value::as_data).map(<[u8]>::to_vec)
+        .ok_or_else(|| "Apple's answer has no Cryptex1 ticket".into())
+}
+
+/// Apple's TSS answer to `req`.
+async fn tss(req: &Dictionary) -> Result<Dictionary, String> {
+    let body = crate::pairing::record::plist_xml(req);
     let text = crate::http::shared().post(TSS_URL)
         .header("Cache-Control", "no-cache").header("Content-type", "text/xml; charset=\"utf-8\"")
         .header("User-Agent", "InetURL/1.0").body(body).timeout(Duration::from_secs(60)).send().await
@@ -249,9 +311,7 @@ async fn cryptex_ticket(identity: &Dictionary, chip: &Dictionary, nonce: &[u8]) 
         let why = text.split("&REQUEST_STRING=").next().unwrap_or(&text).chars().take(200).collect::<String>();
         return Err(format!("Apple's signing server refused the disk image ({why})"));
     };
-    let reply: Dictionary = plist::from_bytes(plist_text.as_bytes()).map_err(|e| format!("TSS answer: {e}"))?;
-    reply.get("Cryptex1,Ticket").or_else(|| reply.get("ApImg4Ticket")).and_then(Value::as_data).map(<[u8]>::to_vec)
-        .ok_or_else(|| "Apple's answer has no Cryptex1 ticket".into())
+    plist::from_bytes(plist_text.as_bytes()).map_err(|e| format!("TSS answer: {e}"))
 }
 
 /// Installs the developer disk image unless it already is. True when it was
@@ -259,6 +319,9 @@ async fn cryptex_ticket(identity: &Dictionary, chip: &Dictionary, nonce: &[u8]) 
 pub async fn ensure_ddi(session: &Session, progress: &dyn Fn(String)) -> Result<bool, String> {
     if ddi_installed(session).await? {
         return Ok(false);
+    }
+    if !uses_cryptex(session) {
+        return mount_personalized(session, progress).await;
     }
     let (identity, payloads) = ddi_files(progress).await?;
     progress("Asking Apple to sign the disk image for this device".into());
@@ -296,6 +359,208 @@ pub async fn ensure_ddi(session: &Session, progress: &dyn Fn(String)) -> Result<
     let transfers: Vec<(u64, &[u8])> = files.iter().enumerate().map(|(i, f)| (i as u64 + 1, *f)).collect();
     cryptexd(session, "install", d(argv), &transfers).await?;
     logf!("jit: developer disk image installed");
+    Ok(true)
+}
+
+// ------------------------------------------- the personalized image (iOS 17 to 26.3)
+
+/// What the image mounter has mounted (CopyDevices): the developer disk
+/// image once it's on (iLoader X's mountedDeveloperImageCount).
+pub async fn images_mounted(session: &Session) -> Result<Vec<Value>, String> {
+    let mut s = super::services::ServiceConn::open(session, IMAGE_MOUNTER).await?;
+    let reply = s.request(&one("Command", Value::String("CopyDevices".into()))).await?;
+    if let (Some(e), None) = (reply.get("Error"), reply.get("EntryList")) {
+        return Err(format!("the image mounter: {}", e.as_string().unwrap_or("an error")));
+    }
+    Ok(reply.get("EntryList").and_then(Value::as_array).cloned().unwrap_or_default())
+}
+
+fn one(k: &str, v: Value) -> Dictionary {
+    let mut d = Dictionary::new();
+    d.insert(k.into(), v);
+    d
+}
+
+/// What a restore request rule's condition reads (idevice's tss.rs,
+/// pymobiledevice3's apply_restore_request_rules).
+const RULE_PARAMETERS: [(&str, &str); 6] = [
+    ("ApRawProductionMode", "ApProductionMode"), ("ApCurrentProductionMode", "ApProductionMode"),
+    ("ApRawSecurityMode", "ApSecurityMode"), ("ApRequiresImage4", "ApSupportsImg4"),
+    ("ApDemotionPolicyOverride", "DemotionPolicy"), ("ApInRomDFU", "ApInRomDFU"),
+];
+
+/// A manifest entry as its restore request rules have it: each rule whose
+/// conditions all hold sets its actions (255 meaning leave it).
+pub fn apply_rules(entry: &mut Dictionary, parameters: &Dictionary, rules: &[Value]) {
+    for rule in rules.iter().filter_map(Value::as_dictionary) {
+        let Some(conditions) = rule.get("Conditions").and_then(Value::as_dictionary) else { continue };
+        let holds = conditions.iter().all(|(key, want)| {
+            let name = RULE_PARAMETERS.iter().find(|(k, _)| *k == key.as_str()).map(|(_, p)| *p).unwrap_or("");
+            parameters.get(name).is_some_and(|have| have == want)
+        });
+        let Some(actions) = rule.get("Actions").and_then(Value::as_dictionary).filter(|_| holds) else { continue };
+        for (key, value) in actions {
+            if matches!(value, Value::Integer(i) if i.as_unsigned() == Some(255)) {
+                continue;
+            }
+            entry.insert(key.clone(), value.clone());
+        }
+    }
+}
+
+/// The TSS request for the personalized image's ApImg4Ticket: the build
+/// identity for this device's board and chip, its trusted entries with their
+/// digests (idevice's get_manifest_from_tss).
+pub fn personalized_request(manifest: &Dictionary, identifiers: &Dictionary, ecid: u64, nonce: &[u8])
+                            -> Result<Dictionary, String> {
+    let (Some(board), Some(chip)) = (identifiers.get("BoardId").and_then(Value::as_unsigned_integer),
+                                     identifiers.get("ChipID").and_then(Value::as_unsigned_integer)) else {
+        return Err("the image mounter sent no board or chip".into());
+    };
+    let identity = get(manifest, "BuildIdentities").and_then(Value::as_array).into_iter().flatten()
+        .filter_map(Value::as_dictionary)
+        .find(|i| number(get(i, "ApBoardID"), "ApBoardID").ok() == Some(board)
+              && number(get(i, "ApChipID"), "ApChipID").ok() == Some(chip))
+        .ok_or_else(|| format!("the disk image has no build for this device (board {board:#x}, chip {chip:#x})"))?;
+    let mut req = Dictionary::new();
+    let mut put = |k: &str, v: Value| { req.insert(k.into(), v); };
+    put("@HostPlatformInfo", Value::String("mac".into()));
+    put("@VersionInfo", Value::String("libauthinstall-1033.0.2".into()));
+    put("@UUID", Value::String(uuid::Uuid::new_v4().to_string().to_uppercase()));
+    put("@ApImg4Ticket", Value::Boolean(true));
+    put("@BBTicket", Value::Boolean(true));
+    put("ApBoardID", Value::Integer(board.into()));
+    put("ApChipID", Value::Integer(chip.into()));
+    put("ApECID", Value::Integer(ecid.into()));
+    put("ApNonce", Value::Data(nonce.to_vec()));
+    put("ApProductionMode", Value::Boolean(true));
+    put("ApSecurityDomain", Value::Integer(1.into()));
+    put("ApSecurityMode", Value::Boolean(true));
+    put("SepNonce", Value::Data(vec![0; 20]));
+    put("UID_MODE", Value::Boolean(false));
+    for (k, v) in identifiers.iter().filter(|(k, _)| k.starts_with("Ap,")) {
+        req.insert(k.clone(), v.clone());
+    }
+    let mut parameters = Dictionary::new();
+    for (k, v) in [("ApProductionMode", Value::Boolean(true)), ("ApSecurityDomain", Value::Integer(1.into())),
+                   ("ApSecurityMode", Value::Boolean(true)), ("ApSupportsImg4", Value::Boolean(true))] {
+        parameters.insert(k.into(), v);
+    }
+    let entries = get(identity, "Manifest").and_then(Value::as_dictionary).cloned().unwrap_or_default();
+    let rules: Vec<Value> = entries.get("LoadableTrustCache").and_then(Value::as_dictionary)
+        .and_then(|e| get(e, "Info")).and_then(Value::as_dictionary).and_then(|i| get(i, "RestoreRequestRules"))
+        .and_then(Value::as_array).cloned().unwrap_or_default();
+    for (key, item) in &entries {
+        let Some(item) = item.as_dictionary() else { continue };
+        if item.get("Info").is_none() || item.get("Trusted").and_then(Value::as_boolean) != Some(true) {
+            continue;
+        }
+        let mut entry = Dictionary::new();
+        for (k, v) in item.iter().filter(|(k, _)| k.as_str() != "Info") {
+            entry.insert(k.clone(), v.clone());
+        }
+        if !rules.is_empty() {
+            apply_rules(&mut entry, &parameters, &rules);
+        }
+        if !item.contains_key("Digest") {
+            entry.insert("Digest".into(), Value::Data(Vec::new()));
+        }
+        req.insert(key.clone(), Value::Dictionary(entry));
+    }
+    Ok(req)
+}
+
+/// The device's ECID (UniqueChipID), which the image is signed for.
+async fn ecid(session: &Session) -> Result<u64, String> {
+    if let Some(v) = session.properties.get("UniqueChipID").and_then(Value::as_unsigned_integer).filter(|v| *v > 0) {
+        return Ok(v);
+    }
+    super::services::device_values(session).await?.get("UniqueChipID").and_then(Value::as_unsigned_integer)
+        .filter(|v| *v > 0).ok_or_else(|| "the device didn't give its UniqueChipID".into())
+}
+
+fn mounter_error(reply: &Dictionary) -> String {
+    ["DetailedError", "Error", "Status"].iter().find_map(|k| reply.get(*k).and_then(Value::as_string))
+        .unwrap_or("no answer").to_string()
+}
+
+/// Mounts the personalized developer disk image (iOS 17 to 26.3): the
+/// ticket the device keeps for it, else one from Apple's TSS, then the image
+/// sent and mounted with its trust cache. True once it's on.
+pub async fn mount_personalized(session: &Session, progress: &dyn Fn(String)) -> Result<bool, String> {
+    use sha2::Digest;
+    use super::services::ServiceConn;
+    progress("Downloading the developer disk image".into());
+    let manifest: Dictionary = plist::from_bytes(&fetch("BuildManifest.plist", PERSONALIZED_DDI).await?)
+        .map_err(|e| format!("BuildManifest: {e}"))?;
+    let image = fetch("Image.dmg", PERSONALIZED_DDI).await?;
+    let trustcache = fetch("Image.dmg.trustcache", PERSONALIZED_DDI).await?;
+    progress("Asking Apple to sign the disk image for this device".into());
+    let image_type = |d: &mut Dictionary| {
+        d.insert("PersonalizedImageType".into(), Value::String("DeveloperDiskImage".into()));
+    };
+    let mut s = ServiceConn::open(session, IMAGE_MOUNTER).await?;
+    let mut query = one("Command", Value::String("QueryPersonalizationManifest".into()));
+    image_type(&mut query);
+    query.insert("ImageType".into(), Value::String("DeveloperDiskImage".into()));
+    query.insert("ImageSignature".into(), Value::Data(sha2::Sha384::digest(&image).to_vec()));
+    let kept = s.request(&query).await.unwrap_or_default();
+    let ticket = match kept.get("ImageSignature").and_then(Value::as_data).filter(|t| !t.is_empty()) {
+        Some(t) => t.to_vec(),
+        None => {
+            // The mounter closes the connection when it has none (idevice).
+            s = ServiceConn::open(session, IMAGE_MOUNTER).await?;
+            let mut q = one("Command", Value::String("QueryPersonalizationIdentifiers".into()));
+            image_type(&mut q);
+            let ids = s.request(&q).await?.get("PersonalizationIdentifiers").and_then(Value::as_dictionary).cloned()
+                .ok_or("the image mounter sent no personalization identifiers")?;
+            let mut q = one("Command", Value::String("QueryNonce".into()));
+            image_type(&mut q);
+            let nonce = s.request(&q).await?.get("PersonalizationNonce").and_then(Value::as_data).map(<[u8]>::to_vec)
+                .ok_or("the image mounter sent no nonce")?;
+            let req = personalized_request(&manifest, &ids, ecid(session).await?, &nonce)?;
+            tss(&req).await?.get("ApImg4Ticket").and_then(Value::as_data).map(<[u8]>::to_vec)
+                .ok_or("Apple's answer has no ApImg4Ticket")?
+        }
+    };
+    progress("Sending the developer disk image".into());
+    let mut receive = one("Command", Value::String("ReceiveBytes".into()));
+    receive.insert("ImageType".into(), Value::String("Personalized".into()));
+    receive.insert("ImageSize".into(), Value::Integer((image.len() as u64).into()));
+    receive.insert("ImageSignature".into(), Value::Data(ticket.clone()));
+    let reply = s.request(&receive).await?;
+    if reply.get("Status").and_then(Value::as_string) != Some("ReceiveBytesAck") {
+        return Err(format!("the image mounter didn't take the disk image: {}", mounter_error(&reply)));
+    }
+    let step = 1 << 20;
+    let mut shown = usize::MAX;
+    for (at, chunk) in image.chunks(step).enumerate() {
+        s.write_raw(chunk).await?;
+        let pct = ((at + 1) * step * 100 / image.len()).min(100);
+        if pct / 10 != shown {
+            shown = pct / 10;
+            progress(format!("Sending the developer disk image {pct}%"));
+        }
+    }
+    let wait = Duration::from_secs(300);
+    let reply = crate::rt::time::timeout(wait, s.recv()).await.map_err(|_| "the image mounter didn't answer")??;
+    if reply.get("Status").and_then(Value::as_string) != Some("Complete") {
+        return Err(format!("the image mounter didn't take the disk image: {}", mounter_error(&reply)));
+    }
+    progress("Mounting the developer disk image".into());
+    let mut mount = one("Command", Value::String("MountImage".into()));
+    mount.insert("ImageType".into(), Value::String("Personalized".into()));
+    mount.insert("ImageSignature".into(), Value::Data(ticket));
+    mount.insert("ImageTrustCache".into(), Value::Data(trustcache));
+    s.send(&mount).await?;
+    let reply = crate::rt::time::timeout(wait, s.recv()).await.map_err(|_| "the image mounter didn't answer")??;
+    if reply.get("DetailedError").and_then(Value::as_string).is_some_and(|e| e.contains("Developer mode is not enabled")) {
+        return Err("Developer Mode is off: turn it on in Settings › Privacy & Security, then try again.".into());
+    }
+    if reply.get("Status").and_then(Value::as_string) != Some("Complete") {
+        return Err(format!("mounting the developer disk image failed: {}", mounter_error(&reply)));
+    }
+    logf!("jit: developer disk image mounted (personalized)");
     Ok(true)
 }
 
@@ -935,8 +1200,9 @@ fn is_multitask_window(process: &Process, folder: Option<&str>) -> bool {
 /// apps it opens in multitask windows are attached to and served too.
 async fn serve_on(own: std::sync::Arc<Session>, mut gdb: Gdb, script: &'static str, name: String,
                   bundle_id: String, pid: u64, follow: bool) {
-    // One heartbeat per tunnel: a multitask window shares LiveContainer's.
-    let beat = follow.then(|| {
+    // One heartbeat per tunnel: a multitask window shares LiveContainer's. On
+    // the lockdown route lockdownd's answers already, and a second would end it.
+    let beat = (follow && !own.on_lockdown).then(|| {
         let own = own.clone();
         crate::rt::spawn(async move {
             if let Err(e) = super::services::heartbeat(&own).await {
@@ -1132,6 +1398,66 @@ pub async fn enable(session: &Session, own: Option<std::sync::Arc<Session>>, bun
 mod tests {
     use super::*;
 
+    /// A personalized image's manifest as Xcode's has it (two builds, rules on the trust cache).
+    fn manifest() -> Dictionary {
+        let v: Value = plist::from_bytes(br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>BuildIdentities</key><array>
+ <dict><key>ApBoardID</key><string>0x08</string><key>ApChipID</key><string>0x8101</string><key>Manifest</key><dict/></dict>
+ <dict><key>ApBoardID</key><string>0x0C</string><key>ApChipID</key><string>0x8101</string><key>Manifest</key><dict>
+  <key>LoadableTrustCache</key><dict><key>Digest</key><data>AQ==</data><key>Trusted</key><true/><key>Info</key><dict>
+   <key>RestoreRequestRules</key><array>
+    <dict><key>Conditions</key><dict><key>ApRawProductionMode</key><true/></dict>
+          <key>Actions</key><dict><key>EPRO</key><true/><key>ESEC</key><integer>255</integer></dict></dict>
+    <dict><key>Conditions</key><dict><key>ApInRomDFU</key><true/></dict>
+          <key>Actions</key><dict><key>EKEY</key><true/></dict></dict>
+   </array></dict></dict>
+  <key>PersonalizedDMG</key><dict><key>Digest</key><data>Ag==</data><key>Trusted</key><true/><key>Info</key><dict><key>Path</key><string>Image.dmg</string></dict></dict>
+  <key>NoDigest</key><dict><key>Trusted</key><true/><key>Info</key><dict/></dict>
+  <key>Untrusted</key><dict><key>Digest</key><data>Aw==</data><key>Trusted</key><false/><key>Info</key><dict/></dict>
+  <key>NoInfo</key><dict><key>Digest</key><data>BA==</data><key>Trusted</key><true/></dict>
+ </dict></dict>
+</array></dict></plist>"#).unwrap();
+        v.into_dictionary().unwrap()
+    }
+
+    /// The TSS request for the personalized image's ticket (siboot 2.4.0,
+    /// idevice's get_manifest_from_tss): this board and chip's build, its
+    /// trusted entries with digests, the rules applied.
+    #[test]
+    fn the_personalized_tss_request() {
+        let mut ids = Dictionary::new();
+        for (k, v) in [("BoardId", 12u64), ("ChipID", 0x8101), ("Ap,Foo", 3), ("Other", 1)] {
+            ids.insert(k.into(), Value::Integer(v.into()));
+        }
+        let req = personalized_request(&manifest(), &ids, 0x1A2B3C4D5E, &[5; 20]).unwrap();
+        let int = |k: &str| req.get(k).and_then(Value::as_unsigned_integer);
+        assert_eq!((int("ApBoardID"), int("ApChipID"), int("ApECID")), (Some(12), Some(0x8101), Some(0x1A2B3C4D5E)));
+        assert_eq!((int("Ap,Foo"), req.contains_key("Other")), (Some(3), false));
+        assert_eq!(req.get("ApNonce").and_then(Value::as_data), Some(&[5u8; 20][..]));
+        assert_eq!(req.get("SepNonce").and_then(Value::as_data), Some(&[0u8; 20][..]));
+        assert_eq!(req.get("@ApImg4Ticket").and_then(Value::as_boolean), Some(true));
+        let entry = |k: &str| req.get(k).and_then(Value::as_dictionary).cloned().unwrap();
+        let trust = entry("LoadableTrustCache");
+        assert_eq!(trust.get("Digest").and_then(Value::as_data), Some(&[1u8][..]));
+        assert_eq!((trust.get("EPRO").and_then(Value::as_boolean), trust.contains_key("ESEC"), trust.contains_key("EKEY")),
+                   (Some(true), false, false));
+        assert!(!trust.contains_key("Info"));
+        let dmg = entry("PersonalizedDMG");
+        assert_eq!((dmg.get("Digest").and_then(Value::as_data), dmg.get("EPRO").and_then(Value::as_boolean)),
+                   (Some(&[2u8][..]), Some(true)));
+        assert_eq!(entry("NoDigest").get("Digest").and_then(Value::as_data), Some(&[][..]));
+        assert!(!req.contains_key("Untrusted") && !req.contains_key("NoInfo"));
+        let mut xml = Vec::new();
+        plist::to_writer_xml(&mut xml, &Value::Dictionary(req)).unwrap();
+        let mut other = Dictionary::new();
+        other.insert("BoardId".into(), Value::Integer(1.into()));
+        other.insert("ChipID".into(), Value::Integer(2.into()));
+        assert!(personalized_request(&manifest(), &other, 1, &[]).unwrap_err().contains("no build for this device"));
+        assert!(personalized_request(&manifest(), &Dictionary::new(), 1, &[]).is_err());
+        assert!(ddi_urls("Image.dmg", PERSONALIZED_DDI).iter()
+            .any(|u| u.ends_with("/PersonalizedImages/Xcode_iOS_DDI_Personalized/Image.dmg")));
+    }
+
     /// siboot 2.1.1: GitHub first, then jsDelivr's copy of the same path.
     /// An app inside LiveContainer: LiveContainer launched with `-selected`
     /// and the app's folder; any other app with no arguments.
@@ -1149,7 +1475,7 @@ mod tests {
 
     #[test]
     fn disk_image_mirrors() {
-        assert_eq!(ddi_urls("Image.dmg"), [
+        assert_eq!(ddi_urls("Image.dmg", CRYPTEX_DDI), [
             "https://raw.githubusercontent.com/doronz88/DeveloperDiskImage/main/PersonalizedImages/Xcode_iOS_DDI_Cryptex/Image.dmg",
             "https://cdn.jsdelivr.net/gh/doronz88/DeveloperDiskImage@main/PersonalizedImages/Xcode_iOS_DDI_Cryptex/Image.dmg",
         ]);

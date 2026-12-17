@@ -614,7 +614,7 @@ pub async fn sign(ctx: &Context<'_>, shared: &mut Shared, ipa_path: &Path, build
         if s == Special::AltStore && !cert.machine_id.is_empty() {
             if let Some(record) = record {
                 add_files.push((format!("{}/ALTPairingFile.dat", main.dir),
-                                seal_pairing(&record.to_remote_only_xml(), &cert.machine_id)?));
+                                seal_pairing(&record.handed_over(""), &cert.machine_id)?));
             }
         }
     }

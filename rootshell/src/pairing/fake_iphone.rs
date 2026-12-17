@@ -287,7 +287,7 @@ mod tests {
         assert_eq!(peer.public_key, SigningKey::from_bytes(&[7u8; 32]).verifying_key().to_bytes());
         assert_eq!(iphone.host_identifier, identity.identifier);
         assert_eq!(iphone.host_public_key, identity.public_key());
-        let file: plist::Dictionary = plist::from_bytes(&PairingRecord { host: identity, peer }.to_remote_only_xml()).unwrap();
+        let file: plist::Dictionary = plist::from_bytes(&PairingRecord::new(identity, peer).to_remote_only_xml()).unwrap();
         let mut keys: Vec<&str> = file.keys().map(String::as_str).collect();
         keys.sort();
         assert_eq!(keys, ["alt_irk", "identifier", "private_key", "public_key"]);

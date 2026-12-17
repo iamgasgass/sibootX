@@ -1,6 +1,6 @@
 [package]
 name = "sibootx"
-version = "1.9.0"
+version = "1.10.0"
 edition = "2021"
 description = "siboot X: installs iLoader X onto the iPhone it runs on, from rootshell or iSH (App Store): pairs, signs and installs on the iPhone itself, and hands iLoader X its pairing and certificate"
 license = "MIT"
@@ -54,8 +54,8 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 # TLS, iSH lends none, so TLS is rustls with RustCrypto's pure-Rust
 # algorithms (no assembly, no CPU features iSH's emulated x86 lacks), trusting
 # Mozilla's roots and Apple's.
-rustls = { version = "0.23", default-features = false, features = ["std", "tls12"], optional = true }
-rustls-rustcrypto = { version = "0.1.0-pre.0", optional = true }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
+rustls-rustcrypto = "0.1.0-pre.0"
 webpki-roots = { version = "1", optional = true }
 
 [features]
@@ -64,7 +64,7 @@ default = ["zlib-rs"]
 # emulates only part of it, so iSH's build inflates with miniz_oxide.
 zlib-rs = ["flate2/zlib-rs"]
 # siboot X for iSH (App Store): a 32-bit x86 Linux binary (../ish/README.md).
-ish = ["dep:rustls", "dep:rustls-rustcrypto", "dep:webpki-roots"]
+ish = ["dep:webpki-roots"]
 
 [profile.release]
 opt-level = 3

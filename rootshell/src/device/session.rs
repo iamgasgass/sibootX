@@ -19,7 +19,7 @@ use serde_json::{json, Value as Json};
 
 use super::rppairing::{Control, VerifyError};
 use super::tcp::{Reassembler, Stack, TcpConn};
-use super::{tls_psk, xpc};
+use super::{lockdown, tls_psk, xpc};
 use crate::net::TcpStream;
 use crate::pairing::record::PairingRecord;
 use crate::{logf, rt, state};
@@ -27,10 +27,33 @@ use crate::{logf, rt, state};
 pub const LOOPBACK: &str = "10.7.0.1";
 pub const PAIRING_PORT: u16 = 49152;
 
+/// What keeps a tunnel open, kept while the session is and shared by one
+/// asked again (`discover_again`): the RemotePairing control channel, or
+/// lockdownd's heartbeat, let go of (`lockdown::release`) when the last
+/// session on it goes.
+pub enum Keep {
+    /// Held, not read: the iPhone closes the tunnel with it.
+    #[allow(dead_code)]
+    Control(Control),
+    Lockdown(Option<std::sync::Arc<lockdown::Heartbeat>>),
+}
+
+impl Drop for Keep {
+    fn drop(&mut self) {
+        if let Keep::Lockdown(beat) = self {
+            // Last: iOS closes the tunnel once its heartbeat stops, which it does
+            // here unless another tunnel is open under it.
+            lockdown::release(beat.take());
+        }
+    }
+}
+
 pub struct Session {
-    /// Kept while the session is, and shared by one asked again
-    /// (`discover_again`).
-    _control: std::sync::Arc<Control>,
+    _keep: std::sync::Arc<Keep>,
+    /// Opened through lockdownd (an imported lockdown record): lockdownd's
+    /// heartbeat is answered already, and another (JIT's, over RSD) would end
+    /// it (iLoader X's startDebugHeartbeat).
+    pub on_lockdown: bool,
     stack: Stack,
     rsd_port: u16,
     pub services: BTreeMap<String, u16>,
@@ -43,6 +66,9 @@ pub enum OpenError {
     NoVpn(String),
     NotPaired,
     Failed(String),
+    /// lockdownd hung up at once, as iOS 26.4 and later do through the
+    /// loopback: a RemotePairing file is what it takes (LOCKDOWN_CLOSED).
+    LockdownClosed,
     /// The pairing port refused on mobile data alone (as `netlinks` tells):
     /// mobile data came back between the route check and the dial.
     RefusedOnMobileData(String),
@@ -61,8 +87,27 @@ impl std::fmt::Display for OpenError {
             OpenError::Failed(why) => write!(f, "{why}"),
             OpenError::RefusedOnMobileData(why) => write!(f, "{why}"),
             OpenError::MaybeMobile => write!(f, "{REFUSED_MAYBE_MOBILE}"),
+            OpenError::LockdownClosed => write!(f, "{LOCKDOWN_CLOSED}"),
         }
     }
+}
+
+/// lockdownd hung up at once (iOS 26.4 and later, through the loopback).
+pub const LOCKDOWN_CLOSED: &str = "This iPhone hung up on the connection as soon as it opened. From iOS 26.4 on it does \
+                                   that to lockdown pairing files, like this one, when they come through Loopback, so a \
+                                   new one of the same kind won't help. A remote pairing file works: on a computer, open \
+                                   idevice_pair, choose “Remote pairing”, click “Create”, then “Save to file…”, and \
+                                   import that file in siboot X.";
+
+/// Where lockdownd answers, for the lockdown route (a pairing file with a
+/// lockdown record): 10.7.0.1:62078 through the loopback (its port is
+/// fixed); SIBOOTX_LOCKDOWN=host:port points at a stand-in in tests.
+pub fn lockdown_endpoint() -> (String, u16) {
+    if let Some((h, p)) = std::env::var("SIBOOTX_LOCKDOWN").ok().as_deref().and_then(|v| v.rsplit_once(':'))
+        .and_then(|(h, p)| Some((h.to_string(), p.parse::<u16>().ok()?))) {
+        return (h, p);
+    }
+    (LOOPBACK.to_string(), lockdown::PORT)
 }
 
 /// The host UUID every RemoteXPC handshake presents (fixed per install).
@@ -718,9 +763,47 @@ async fn find_remote(other: &crate::devices::Device, progress: &dyn Fn(u32)) -> 
 }
 
 pub struct Tunnel {
-    pub control: Control,
+    pub keep: Keep,
     pub stack: Stack,
     pub rsd_port: u16,
+}
+
+/// A tunnel's stream, as it reads: TLS-PSK (RemotePairing) or lockdown's
+/// (CoreDeviceProxy, in TLS or plain).
+enum Reading {
+    Psk(tls_psk::TlsReader<crate::net::OwnedReadHalf>),
+    Lockdown(lockdown::Reader),
+}
+
+enum Writing {
+    Psk(tls_psk::TlsWriter<crate::net::OwnedWriteHalf>),
+    Lockdown(lockdown::Writer),
+}
+
+impl Reading {
+    async fn read(&mut self) -> std::io::Result<Vec<u8>> {
+        match self {
+            Reading::Psk(r) => r.read().await,
+            Reading::Lockdown(r) => r.read().await,
+        }
+    }
+}
+
+impl Writing {
+    async fn write(&mut self, data: &[u8]) -> std::io::Result<()> {
+        match self {
+            Writing::Psk(w) => w.write(data).await,
+            Writing::Lockdown(w) => w.write(data).await,
+        }
+    }
+}
+
+/// Which way a tunnel opens: the RemotePairing service at (host, port), as
+/// `endpoint` found it; or lockdownd at (host, port), `lockdown_endpoint`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Where {
+    RemotePairing(String, u16),
+    Lockdown(String, u16),
 }
 
 /// The iPhone refused the light TLS suite once: both are offered since.
@@ -729,7 +812,55 @@ static LIGHT_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 impl Tunnel {
     /// Pair-verify, createListener, TLS-PSK, CDTunnel, and our TCP stack on it,
     /// through the pairing service at `host`:`pairing_port`.
+    /// The CDTunnel by one of two routes (`Where`): pair-verify,
+    /// createListener, then TLS-PSK; or a lockdown session with the record's
+    /// lockdown keys, then CoreDeviceProxy, under lockdownd's heartbeat.
+    pub async fn open_where(record: &PairingRecord, at: &Where) -> Result<Tunnel, OpenError> {
+        match at {
+            Where::RemotePairing(host, port) => Tunnel::open_at(record, host, *port).await,
+            Where::Lockdown(host, port) => Tunnel::open_lockdown(record, host, *port).await,
+        }
+    }
+
+    async fn open_lockdown(record: &PairingRecord, host: &str, port: u16) -> Result<Tunnel, OpenError> {
+        let Some(lock) = &record.lockdown else {
+            return Err(OpenError::Failed("this pairing has no lockdown record".into()));
+        };
+        let (reader, writer, beat) = match lockdown::core_device_proxy(host, port, lock).await {
+            Ok(opened) => opened,
+            Err(lockdown::LockdownError::NotPaired(why)) => {
+                logf!("device: {why}");
+                return Err(OpenError::NotPaired);
+            }
+            Err(lockdown::LockdownError::HungUp(why)) => {
+                logf!("device: {why}");
+                return Err(OpenError::LockdownClosed);
+            }
+            Err(lockdown::LockdownError::Refused(why)) => {
+                logf!("device: {why}");
+                let links = crate::netlinks::links();
+                if links.mobile_only() {
+                    logf!("device: on mobile data, not Wi-Fi ({})", links.summary());
+                    return Err(OpenError::RefusedOnMobileData(refused_on_mobile_data(port)));
+                }
+                return Err(OpenError::Failed(format!("lockdownd refused the connection: {why}")));
+            }
+            Err(lockdown::LockdownError::Silent(why)) => {
+                logf!("device: {why}");
+                return Err(OpenError::NoVpn(NO_ROUTE.into()));
+            }
+            Err(e) => return Err(OpenError::Failed(format!("lockdown: {e}"))),
+        };
+        logf!("device: CoreDeviceProxy up through lockdownd ({})", if writer.is_tls() { "TLS" } else { "plain" });
+        let keep = Keep::Lockdown(beat);
+        let (stack, rsd_port) = Tunnel::start(Reading::Lockdown(reader), Writing::Lockdown(writer)).await?;
+        Ok(Tunnel { keep, stack, rsd_port })
+    }
+
     pub async fn open_at(record: &PairingRecord, host: &str, pairing_port: u16) -> Result<Tunnel, OpenError> {
+        if record.host.is_none() {
+            return Err(OpenError::Failed("this pairing has no RemotePairing record".into()));
+        }
         let before = LIGHT_REFUSED.load(std::sync::atomic::Ordering::Relaxed);
         match Tunnel::open_once(record, host, pairing_port).await {
             // The iPhone refused the light suite and then the second listener too: all over, with both.
@@ -756,7 +887,7 @@ impl Tunnel {
         // when the iPhone refuses it (remembered, so it's asked once).
         let light = cfg!(feature = "ish") && !LIGHT_REFUSED.load(std::sync::atomic::Ordering::Relaxed);
         let mut offers: Vec<&[u16]> = if light { vec![tls_psk::LIGHT, tls_psk::BOTH] } else { vec![tls_psk::BOTH] };
-        let (port, mut reader, mut writer) = loop {
+        let (port, reader, writer) = loop {
             let suites = offers.remove(0);
             let port = control.create_tcp_listener().await
                 .map_err(|e| OpenError::Failed(format!("tunnel listener: {e}")))?;
@@ -773,7 +904,12 @@ impl Tunnel {
             }
         };
         logf!("device: TLS-PSK tunnel up on port {port} ({})", writer.suite_name());
+        let (stack, rsd_port) = Tunnel::start(Reading::Psk(reader), Writing::Psk(writer)).await?;
+        Ok(Tunnel { keep: Keep::Control(control), stack, rsd_port })
+    }
 
+    /// The CDTunnel handshake on the stream, then our TCP stack on it.
+    async fn start(mut reader: Reading, mut writer: Writing) -> Result<(Stack, u16), OpenError> {
         let request = serde_json::to_vec(&json!({"type": "clientHandshakeRequest", "mtu": 16000})).unwrap();
         let mut hello = b"CDTunnel".to_vec();
         hello.extend_from_slice(&(request.len() as u16).to_be_bytes());
@@ -844,7 +980,7 @@ impl Tunnel {
             }
         });
 
-        Ok(Tunnel { control, stack, rsd_port })
+        Ok((stack, rsd_port))
     }
 }
 
@@ -856,13 +992,19 @@ impl Session {
 
     /// A session through the pairing service at `host`:`port` (endpoint).
     pub async fn open_at(record: &PairingRecord, host: &str, port: u16) -> Result<Session, OpenError> {
-        let Tunnel { control, stack, rsd_port, .. } = Tunnel::open_at(record, host, port).await?;
+        Session::open_where(record, &Where::RemotePairing(host.to_string(), port)).await
+    }
+
+    /// A session by either route (`Where`).
+    pub async fn open_where(record: &PairingRecord, at: &Where) -> Result<Session, OpenError> {
+        let on_lockdown = matches!(at, Where::Lockdown(..));
+        let Tunnel { keep, stack, rsd_port, .. } = Tunnel::open_where(record, at).await?;
         let rsd = stack.connect(rsd_port).await.map_err(|e| OpenError::Failed(format!("RSD: {e}")))?;
         let (services, properties) = xpc::rsd_handshake(rsd, host_uuid()).await.map_err(OpenError::Failed)?;
         let udid = properties.get("UniqueDeviceID").and_then(plist::Value::as_string)
             .unwrap_or(&record.peer.udid).to_string();
         logf!("device: RSD lists {} services", services.len());
-        Ok(Session { _control: std::sync::Arc::new(control), stack, rsd_port, services, properties, udid })
+        Ok(Session { _keep: std::sync::Arc::new(keep), on_lockdown, stack, rsd_port, services, properties, udid })
     }
 
     /// RSD asked again through this session's tunnel: once the developer
@@ -873,8 +1015,8 @@ impl Session {
         let rsd = self.stack.connect(self.rsd_port).await.map_err(|e| OpenError::Failed(format!("RSD: {e}")))?;
         let (services, properties) = xpc::rsd_handshake(rsd, host_uuid()).await.map_err(OpenError::Failed)?;
         logf!("device: RSD asked again lists {} services", services.len());
-        Ok(Session { _control: self._control.clone(), stack: self.stack.clone(), rsd_port: self.rsd_port, services,
-                     properties, udid: self.udid.clone() })
+        Ok(Session { _keep: self._keep.clone(), on_lockdown: self.on_lockdown, stack: self.stack.clone(),
+                     rsd_port: self.rsd_port, services, properties, udid: self.udid.clone() })
     }
 
     pub fn port(&self, names: &[&str]) -> Result<u16, String> {
