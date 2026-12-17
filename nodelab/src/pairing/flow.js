@@ -104,7 +104,8 @@ function why(error) {
  * connected from. onEvent(kind, value): ['waiting', null], ['code', [code,
  * attempt]], ['wrong', triesLeft], ['paired', name], ['suspended', seconds].
  * `cancelled` (util.Event): the page's Cancel. options.target: another
- * iPhone's address, announced to as well; options.where(record, ip): the
+ * iPhone's address, announced to as well; options.other: pairing another
+ * iPhone (every address of the subnet too: ways.OTHER); options.where(record, ip): the
  * file the record is kept in (the selected iPhone's by default). */
 async function run(onEvent, cancelled = null, options = {}) {
   let wrong = 0;
@@ -122,7 +123,7 @@ async function run(onEvent, cancelled = null, options = {}) {
   };
   ann = new announcer.Announcer(options.dir || state.home(), { name: DISPLAY_NAME, wayIds: options.ways || ways.DEFAULT,
     netInfo: options.netInfo || null, onState, onLog: l => log('pair: ' + l),
-    onSuspend: s => onEvent('suspended', Math.floor(s)), target: options.target || null });
+    onSuspend: s => onEvent('suspended', Math.floor(s)), target: options.target || null, other: Boolean(options.other) });
   if (!(await ann.start())) throw new Failed(why(ann.error));
   const started = Date.now();
   try {

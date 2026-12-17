@@ -863,6 +863,8 @@ class App:
                 "Tap Start pairing, then on the other iPhone open Settings › Privacy & Security › Developer Mode.",
                 "Tap Pair with siboot X at the bottom, and enter its passcode.",
                 "Enter the code this page shows."], notes=[
+                "Developer Mode already open on the other iPhone? Go back and open it again: it lists siboot X "
+                "as it opens.",
                 "Not listed there? Type the other iPhone's address (Settings › Wi-Fi › ⓘ) in Tools › Devices "
                 "and pair from there: some networks drop what siboot X announces to all.",
                 "siboot X keeps its address and finds it again when it changes.",
@@ -926,7 +928,8 @@ class App:
         placed = {}
         try:
             record = flow.run(on_event, getattr(self.local, "cancel", None), target=ip or None,
-                              where=(lambda r, at: self._place_pairing(r, at, placed)) if other else None)
+                              where=(lambda r, at: self._place_pairing(r, at, placed)) if other else None,
+                              other=other)
         except flow.Failed as e:
             raise Cancelled(str(e)) if str(e) == flow.CANCELLED else Failure(str(e))
         finally:
@@ -956,8 +959,9 @@ class App:
         key = record.peer.udid if devices.valid_udid(record.peer.udid) else record.peer.identifier
         if not devices.valid_udid(key):
             raise flow.Failed("The other iPhone didn't say who it is: pair it again.")
+        irk = record.peer.alt_irk if len(record.peer.alt_irk or b"") == 16 else b""
         devices.remember(key, name=record.peer.name, model=record.peer.model, identifier=record.peer.identifier,
-                         paired_at=int(time.time()))
+                         alt_irk=irk.hex(), paired_at=int(time.time()))
         if devices.valid_ipv4(ip):
             devices.note_ip(key, ip, "pairing")
         log("devices: paired %s (%s) at %s" % (record.peer.name, key, ip))
@@ -1000,8 +1004,9 @@ class App:
 
     def find_devices(self):
         """Tools › Devices › Look on this Wi-Fi: the RemotePairing services
-        that answer (session.browse). A paired iPhone is recognized by its
-        identifier, and the address it has now is kept."""
+        that answer (session.browse). A paired iPhone is recognized by the
+        authTag its altIRK makes (devices.which), and the address it has now
+        is kept."""
         links = netinfo.links()
         if links.known and not links.wifi:
             raise Failure("Join Wi-Fi first: siboot X looks for iPhones on it.")
@@ -1012,9 +1017,9 @@ class App:
         this = flow.load_record("")
         listed, moved = [], []
         for svc in found:
-            d = next((x for x in known if svc["identifier"] and x["identifier"] == svc["identifier"]), None)
-            mine = svc["ip"] in own or (this is not None and svc["identifier"] and
-                                         svc["identifier"] == this.peer.identifier)
+            mine = svc["ip"] in own or (this is not None and devices.auth_tag_matches(
+                this.peer.alt_irk, svc["identifier"], svc.get("auth_tag", "")))
+            d = None if mine else devices.which(svc, known)
             if d is not None and svc["ip"] != d["ip"] and devices.valid_ipv4(svc["ip"]):
                 devices.note_ip(d["udid"], svc["ip"], "network")
                 moved.append(d["name"] or d["udid"])

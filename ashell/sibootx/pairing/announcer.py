@@ -7,11 +7,14 @@ before it was a rule; PAIRING.md tells the whole story):
 * A fresh host identity for every pairing. The device keeps the identity it
   paired with; one it already holds is not listed again, or its entry opens
   pair-verify, which a pairable host does not answer: "tapping does nothing".
-* TTL 120 s, sent every second for the first 30 s and every 3 s after.
-  mDNSResponder takes a response that did not come as a multicast only while
-  a question of its own is open (Settings' Developer Mode page asks while it
-  is shown), so the entry appears within a second of the page asking; and an
-  entry left behind when a-Shell is stopped dies within two minutes.
+* TTL 120 s, sent every second for as long as it waits. mDNSResponder takes
+  a response that did not come as a multicast only within 2 s of the first
+  query of a question it has just opened (Settings' Developer Mode page
+  opening: mDNSResponder's ExpectingUnicastResponseForRecord and
+  SET_QU_IN_FIRST_QUERY), so the entry appears within a second of the page
+  asking, however long after the start it opens (every 3 s, as before, could
+  miss that window); and an entry left behind when a-Shell is stopped dies
+  within two minutes.
 * Goodbyes (TTL 0) through every way when it ends, and at the next start for
   whatever the last one left announced (`live.json`), so no entry points at a
   closed port.
@@ -84,8 +87,8 @@ class Announcer:
     stopped. Callbacks: on_state(state, text), on_log(text),
     on_suspend(seconds) (a-Shell was stopped that long)."""
 
-    def __init__(self, data_dir, name="siboot X", way_ids=ways.DEFAULT, ttl=120, interval=3.0,
-                 on_state=None, on_log=None, net_info=None, on_suspend=None, target=None):
+    def __init__(self, data_dir, name="siboot X", way_ids=ways.DEFAULT, ttl=120, interval=1.0,
+                 on_state=None, on_log=None, net_info=None, on_suspend=None, target=None, other=False):
         self.dir = data_dir
         self.name = name
         self.way_ids = list(way_ids)
@@ -98,6 +101,9 @@ class Announcer:
         self.target = target        # another iPhone's address, announced to as well (ways.TARGET)
         if target and ways.TARGET not in self.way_ids:
             self.way_ids.append(ways.TARGET)
+        if other and ways.OTHER not in self.way_ids:
+            # Another iPhone: every address of the subnet too (ways.OTHER).
+            self.way_ids.append(ways.OTHER)
         self.peer_ip = ""           # where the device that paired connected from
         self.state = "starting"
         self.code = ""
@@ -111,7 +117,7 @@ class Announcer:
         self.stop_flag = threading.Event()
         self.thread = None
         self.started = 0.0
-        self.fast_since = 0.0       # every second for FAST_FOR from here: the start, or sockets made again
+        self.fast_since = 0.0       # every second from here (FAST_FOR, then `interval`, a second too)
         self.label = ""
         self.sent_once = False      # an announcement got through: Local Network access is there
         self.renew = threading.Event()      # the sockets are to be made again
@@ -371,7 +377,8 @@ class Announcer:
         a = mdns.Announcement(r["service"], r["instance"], r["host"], r["addresses"], r["port"],
                               [tuple(kv) for kv in r["txt"]])
         net = ways.Net(self.info or netinfo.discover())
-        for wid in dict.fromkeys(r.get("ways", []) + list(ways.WAYS)):
+        # Every address of the subnet only when that run announced to them.
+        for wid in dict.fromkeys(r.get("ways", []) + [w for w in ways.WAYS if w != ways.OTHER]):
             w = ways.Way(net, wid)
             try:
                 w.open()

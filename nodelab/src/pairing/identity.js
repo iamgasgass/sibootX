@@ -6,7 +6,7 @@
 
 const crypto = require('../crypto');
 const plist = require('../plist');
-const { siphash24 } = require('./siphash');
+const siphash = require('./siphash');
 const { uuid4 } = require('../util');
 
 const MODEL = 'Mac17,7';
@@ -21,11 +21,7 @@ class HostIdentity {
   publicKey() { if (!this._public) this._public = crypto.ed25519Public(this.seed); return this._public; }
   sign(message) { return crypto.ed25519Sign(this.seed, message); }
   /** SipHash-2-4(altIRK, identifier): the first six bytes of the little-endian result, in reverse order. */
-  authTag() {
-    const tag = Buffer.alloc(8);
-    tag.writeBigUInt64LE(siphash24(this.altIrk, Buffer.from(this.identifier)), 0);
-    return Buffer.from([5, 4, 3, 2, 1, 0].map(i => tag[i]));
-  }
+  authTag() { return siphash.authTag(this.altIrk, this.identifier); }
   /** The TXT keys idevice's pairable host publishes. */
   txt(name) {
     return [['name', name], ['identifier', this.identifier], ['authTag', this.authTag().toString('base64')],

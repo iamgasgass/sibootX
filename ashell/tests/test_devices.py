@@ -5,6 +5,8 @@ address by its identifier, and where another iPhone's pairing is kept.
 
     python3 -I tests/test_devices.py"""
 
+import base64
+import errno
 import json
 import os
 import socket
@@ -20,7 +22,16 @@ import helpers  # noqa: E402,F401  (a scratch SIBOOTX_HOME)
 from test_device import DEVICE_REPLY, handshake_server  # noqa: E402
 from sibootx import app as app_mod, devices, install, state, web  # noqa: E402
 from sibootx.device import session  # noqa: E402
-from sibootx.pairing import flow, identity, mdns, netinfo  # noqa: E402
+from sibootx.pairing import announcer, flow, identity, mdns, netinfo, siphash, ways  # noqa: E402
+
+# The altIRK every paired stand-in iPhone sent (record()), and the authTag
+# its `_remotepairing._tcp` service publishes with an identifier of the
+# moment: opaque, never the one pairing gave.
+IRK = b"k" * 16
+
+
+def tag(identifier, irk=IRK):
+    return base64.b64encode(siphash.auth_tag(irk, identifier)).decode()
 
 WIFI = """en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
 \tinet 192.168.1.127 netmask 0xffffff00 broadcast 192.168.1.255
@@ -121,12 +132,13 @@ class Responder(threading.Thread):
     _remotepairing._tcp with PTR, SRV, TXT and A records (or only the PTR,
     then SRV and TXT when asked for the instance)."""
 
-    def __init__(self, identifier, ip, port, split=False):
+    def __init__(self, identifier, ip, port, split=False, auth_tag="AAAA"):
         super().__init__(daemon=True)
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind(("127.0.0.1", 0))
         self.port = self.sock.getsockname()[1]
         self.identifier, self.ip, self.service_port, self.split = identifier, ip, port, split
+        self.auth_tag = auth_tag
         self.asked = []
 
     def run(self):
@@ -140,7 +152,7 @@ class Responder(threading.Thread):
             _, questions, _ = mdns.parse(packet)
             self.asked.append([(q[0], q[1]) for q in questions])
             txt = b"".join(bytes((len(e),)) + e for e in (
-                b"identifier=" + self.identifier.encode(), b"authTag=AAAA", b"ver=26"))
+                b"identifier=" + self.identifier.encode(), b"authTag=" + self.auth_tag.encode(), b"ver=26"))
             srv = mdns.record(instance, mdns.SRV, struct.pack(">HHH", 0, 0, self.service_port) + mdns.name(host), 120)
             records = []
             if any(q[1] == mdns.PTR for q in questions):
@@ -177,8 +189,8 @@ class Browse(unittest.TestCase):
     def test_services_with_their_identifier(self):
         self.responder("5F2C1A4E-BEEF", "192.168.1.50", 49152)
         found = session.browse(0.5, ["127.0.0.1"])
-        self.assertEqual(found, [{"identifier": "5F2C1A4E-BEEF", "ip": "192.168.1.50", "port": 49152,
-                                  "instance": "a1b2c3d4e5f6._remotepairing._tcp.local"}])
+        self.assertEqual(found, [{"identifier": "5F2C1A4E-BEEF", "auth_tag": "AAAA", "ip": "192.168.1.50",
+                                  "port": 49152, "instance": "a1b2c3d4e5f6._remotepairing._tcp.local"}])
 
     def test_srv_and_txt_asked_for_when_only_the_ptr_came(self):
         r = self.responder("ID-2", "192.168.1.60", 50111, split=True)
@@ -191,12 +203,14 @@ class Browse(unittest.TestCase):
         with mock.patch.object(netinfo, "discover", lambda: {"wifi": None, "inets": []}):
             self.assertEqual(session.browse(0.2, ["127.0.0.1"]), [])
 
-    def test_the_other_iphone_is_found_again_by_its_identifier(self):
+    def test_the_other_iphone_is_found_again_by_its_auth_tag(self):
         udid = "00008110-000A1B2C3D4E5F60"
         device = handshake_server(DEVICE_REPLY)
         self.addCleanup(device.close)
         port = device.getsockname()[1]
-        self.responder("ID-OTHER", "127.0.0.1", port)
+        # It publishes an identifier of the moment, not the one pairing gave:
+        # the authTag its altIRK makes says it's this one.
+        self.responder("OPAQUE-7", "127.0.0.1", port, auth_tag=tag("OPAQUE-7"))
         paired(udid, "192.168.1.50", identifier="ID-OTHER")
         devices.select(udid)
         knocked = []
@@ -226,11 +240,14 @@ class Browse(unittest.TestCase):
         udid = "00008110-000A1B2C3D4E5F61"
         paired(udid, "192.168.1.50", identifier="ID-NEW")
         devices.select(udid)
-        answers = {("192.168.1.77", 49152): session.ANSWERED}
+        answers = {("192.168.1.66", 49152): session.ANSWERED, ("192.168.1.77", 49152): session.ANSWERED}
         with mock.patch.object(session, "knock", lambda host, p, answer: answers.get((host, p), session.SILENT)), \
                 mock.patch.object(session, "browse", lambda wait=1.5, ask=(): [
-                    {"identifier": "ID-ELSE", "ip": "192.168.1.66", "port": 49152, "instance": "x"},
-                    {"identifier": "ID-NEW", "ip": "192.168.1.77", "port": 49152, "instance": "y"}]):
+                    # Another iPhone's, even with the identifier pairing gave: not its authTag.
+                    {"identifier": "ID-NEW", "auth_tag": tag("ID-NEW", b"x" * 16), "ip": "192.168.1.66",
+                     "port": 49152, "instance": "x"},
+                    {"identifier": "OPAQUE-1", "auth_tag": tag("OPAQUE-1"), "ip": "192.168.1.77", "port": 49152,
+                     "instance": "y"}]):
             self.assertEqual(session.endpoint(), ("192.168.1.77", 49152))
         self.assertEqual((devices.find(udid)["ip"], devices.find(udid)["how"]), ("192.168.1.77", "network"))
 
@@ -257,8 +274,8 @@ class Pairing(unittest.TestCase):
             self.assertEqual(where, flow.record_path(r.peer.udid))
             self.assertEqual(placed, {"udid": r.peer.udid})
             d = devices.find(r.peer.udid)
-            self.assertEqual((d["name"], d["model"], d["identifier"], d["ip"], d["how"]),
-                             ("Other", "iPhone15,2", r.peer.identifier, "192.168.1.50", "pairing"))
+            self.assertEqual((d["name"], d["model"], d["identifier"], d["alt_irk"], d["ip"], d["how"]),
+                             ("Other", "iPhone15,2", r.peer.identifier, IRK.hex(), "192.168.1.50", "pairing"))
             # This iPhone pairing itself connects from its own address: kept as this iPhone's.
             placed = {}
             self.assertEqual(app_mod.App._place_pairing(r, "192.168.1.127", placed), state.path("pairing.plist"))
@@ -339,9 +356,11 @@ class Tools(unittest.TestCase):
         with mock.patch.object(netinfo, "run_ifconfig", lambda: (WIFI, "test")), \
                 mock.patch.object(session, "own_addresses", lambda: {"192.168.1.127"}), \
                 mock.patch.object(session, "browse", lambda wait=1.5, ask=(): [
-                    {"identifier": "ID-MINE", "ip": "192.168.1.127", "port": 49152, "instance": "a"},
-                    {"identifier": "ID-KNOWN", "ip": "192.168.1.88", "port": 49152, "instance": "b"},
-                    {"identifier": "ID-NEW", "ip": "192.168.1.90", "port": 50000, "instance": "c"}]):
+                    {"identifier": "ID-MINE", "auth_tag": "", "ip": "192.168.1.127", "port": 49152, "instance": "a"},
+                    {"identifier": "OPAQUE-K", "auth_tag": tag("OPAQUE-K"), "ip": "192.168.1.88", "port": 49152,
+                     "instance": "b"},
+                    {"identifier": "ID-KNOWN", "auth_tag": tag("ID-KNOWN", b"n" * 16), "ip": "192.168.1.90",
+                     "port": 50000, "instance": "c"}]):
             said = self.app.find_devices()
         self.assertEqual(said, "2 other iPhones on this Wi-Fi. New address for Known.")
         self.assertEqual(devices.find(udid)["ip"], "192.168.1.88")
@@ -470,6 +489,119 @@ class Expiry(unittest.TestCase):
         self.assertFalse(app_mod.sync_expiry(install.installed(), listed))
         view = app_mod.App().devices_view()["this"]["apps"]
         self.assertEqual({a["bundle_id"]: a["days"] for a in view}, {"com.a.TEAM": 5, "com.b.TEAM": 1, "com.c.TEAM": 0})
+
+
+class Recognized(unittest.TestCase):
+    """Whose a `_remotepairing._tcp` service is: its identifier is opaque,
+    the authTag its altIRK makes says (pymobiledevice3, jkcoxson/idevice)."""
+
+    def setUp(self):
+        clean()
+
+    def test_siphash_and_the_auth_tag(self):
+        # SipHash-2-4's own test vector: key 00..0f, message 00..0e.
+        self.assertEqual(siphash.siphash24(bytes(range(16)), bytes(range(15))), 0xa129ca6149be45e5)
+        k, i = bytes(range(16)), "5A7B2C9D-1E3F-4A5B-8C7D-9E0F1A2B3C4D"
+        self.assertEqual(base64.b64encode(siphash.auth_tag(k, i)).decode(), "FOfW5DSk")
+        self.assertTrue(siphash.auth_tag_matches(k, i, "FOfW5DSk"))
+        # jkcoxson/idevice's test vector (peer_device.rs): an iPhone's altIRK, identifier and authTag.
+        self.assertTrue(siphash.auth_tag_matches(base64.b64decode("Mgp6ZGPzXM2ku9br46vsiw=="),
+                                                 "2BE6E510-0325-4365-923E-B14C6F57DB3A", "kXjlTr2l"))
+        for irk, ident, t in ((b"x" * 16, i, "FOfW5DSk"), (k, i + "0", "FOfW5DSk"), (k, i, "FOfW5DSl"),
+                              (k, i, "not base64!"), (k, i, ""), (k, "", "FOfW5DSk"), (k[:15], i, "FOfW5DSk"),
+                              (b"", i, "FOfW5DSk"), (k, i, base64.b64encode(b"1234567").decode())):
+            self.assertFalse(siphash.auth_tag_matches(irk, ident, t), (irk, ident, t))
+        # The host's own, as it publishes it (identity.HostIdentity.txt).
+        h = identity.HostIdentity.generate()
+        self.assertTrue(siphash.auth_tag_matches(h.alt_irk, h.identifier, dict(h.txt("x"))["authTag"]))
+
+    def test_which_iphone(self):
+        a, b = "00008110-00000000000000A1", "00008110-00000000000000B2"
+        paired(a, "192.168.1.50", identifier="ID-A")
+        paired(b, "192.168.1.51", identifier="ID-B")
+        devices.remember(b, alt_irk=(b"b" * 16).hex())        # its list has its own altIRK
+        known = devices.listed()
+        svc = lambda ident, t, ip: {"identifier": ident, "auth_tag": t, "ip": ip, "port": 49152}
+        self.assertEqual(devices.which(svc("Q1", tag("Q1"), "10.0.0.9"), known)["udid"], a)      # pairing file's
+        self.assertEqual(devices.which(svc("Q2", tag("Q2", b"b" * 16), "10.0.0.9"), known)["udid"], b)
+        # The identifier pairing gave, or the address, without the authTag: nobody.
+        self.assertIsNone(devices.which(svc("ID-A", tag("ID-A", b"z" * 16), "10.0.0.9"), known))
+        self.assertIsNone(devices.which(svc("Q3", "", "192.168.1.50"), known))
+        with self.assertRaises(ValueError):
+            devices.remember(a, alt_irk="nothex")
+
+    def test_paired_before_the_alt_irk_was_kept(self):
+        udid = "00008110-00000000000000C3"
+        devices.remember(udid, name="Old", identifier="ID-OLD")
+        devices.note_ip(udid, "192.168.1.60", "pairing")
+        r = identity.PairingRecord(identity.HostIdentity.generate(),
+                                   identity.Peer(udid, "ID-OLD", "Old", "iPhone15,2", b"", b"p" * 32))
+        state.write_private(flow.record_path(udid), r.to_xml())
+        d = devices.find(udid)
+        self.assertEqual(devices.alt_irk(d), b"")
+        # Recognized where it last answered, or by the identifier pairing gave.
+        self.assertEqual(devices.which({"identifier": "Z", "auth_tag": "AAAAAAAA", "ip": "192.168.1.60"}, [d]), d)
+        self.assertEqual(devices.which({"identifier": "ID-OLD", "auth_tag": "", "ip": "10.1.1.1"}, [d]), d)
+        self.assertIsNone(devices.which({"identifier": "Z", "auth_tag": "", "ip": "192.168.1.61"}, [d]))
+
+
+class Subnet(unittest.TestCase):
+    """What's asked and announced one address at a time, where a-Shell can't
+    multicast and a broadcast may never leave the iPhone."""
+
+    def test_the_subnets_addresses(self):
+        h = netinfo.subnet_hosts("192.168.1.127", "255.255.255.0")
+        self.assertEqual((len(h), h[:3]), (253, ["192.168.1.126", "192.168.1.128", "192.168.1.125"]))
+        self.assertFalse({"192.168.1.0", "192.168.1.127", "192.168.1.255"} & set(h))
+        wide = netinfo.subnet_hosts("10.0.0.5", "255.255.0.0")
+        self.assertEqual((len(wide), wide[:2]), (netinfo.SUBNET_LIMIT, ["10.0.0.4", "10.0.0.6"]))
+        self.assertEqual(netinfo.subnet_hosts("192.168.1.2", "255.255.255.252"), ["192.168.1.1"])
+        for addr, mask in (("x", "255.0.0.0"), ("1.2.3.4", "255.0.255.0"), ("1.2.3.4", "255.255.255.255"),
+                           ("1.2.3.4", "0.0.0.0"), (None, None)):
+            self.assertEqual(netinfo.subnet_hosts(addr, mask), [], (addr, mask))
+
+    def test_an_iphone_nobody_knew_the_address_of_is_asked(self):
+        # Only through the subnet: no broadcast, no address asked.
+        r = Responder("OPAQUE-S", "127.0.0.2", 49152)
+        r.sock.close()
+        r.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        r.sock.bind(("127.0.0.2", 0))
+        r.start()
+        self.addCleanup(r.close)
+        with mock.patch.object(mdns, "PORT", r.sock.getsockname()[1]), \
+                mock.patch.object(netinfo, "discover", lambda: {
+                    "wifi": {"addr": "127.0.0.1", "mask": "255.255.255.252", "broadcast": None}, "inets": []}):
+            found = session.browse(0.4)
+        self.assertEqual([(f["identifier"], f["ip"]) for f in found], [("OPAQUE-S", "127.0.0.2")])
+
+    def test_announced_to_every_address_and_nobodys_left_out_a_while(self):
+        net = ways.Net({"wifi": {"addr": "192.168.1.127", "mask": "255.255.255.0", "broadcast": "192.168.1.255"}})
+        w = ways.Way(net, ways.OTHER)
+        w.dests = w.destinations()
+        self.assertEqual(len(w.dests), 253)
+        sent = []
+
+        class Sock:
+            def sendto(self, data, dest):
+                sent.append(dest[0])
+                if dest[0] != "192.168.1.50":
+                    raise OSError(errno.EHOSTDOWN, "Host is down")
+        w.sock = Sock()
+        self.assertIsNone(w.send(b"x"))         # nobody's addresses aren't errors
+        self.assertEqual((len(sent), w.sent, w.failed), (253, 1, 0))
+        sent.clear()
+        w.send(b"x")                            # only the one that took it, for DOWN_FOR
+        self.assertEqual(sent, ["192.168.1.50"])
+        with mock.patch.object(ways.time, "monotonic", lambda: 10 ** 9):
+            sent.clear()
+            w.send(b"x")
+            self.assertEqual(len(sent), 253)
+
+    def test_the_announcement_every_second_and_to_whom(self):
+        a = announcer.Announcer(state.home(), target="192.168.1.50", other=True)
+        self.assertEqual(a.interval, 1.0)
+        self.assertEqual(a.way_ids, list(ways.DEFAULT) + [ways.TARGET, ways.OTHER])
+        self.assertEqual(announcer.Announcer(state.home()).way_ids, list(ways.DEFAULT))
 
 
 if __name__ == "__main__":

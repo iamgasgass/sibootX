@@ -8,6 +8,7 @@
 
 const dgram = require('dgram');
 const mdns = require('./mdns');
+const netinfo = require('./netinfo');
 
 const WAYS = {
   'uni-wifi': ["unicast to this device's Wi-Fi IPv4 address", { family: 4, dest: 'wifi' }],
@@ -21,12 +22,22 @@ const WAYS = {
   uni6: ["unicast to en0's IPv6 link-local address", { family: 6, dest: 'v6-link' }],
   'uni6-global': ["unicast to each of en0's other IPv6 addresses", { family: 6, dest: 'v6-global' }],
   'uni-target': ["unicast to another iPhone's Wi-Fi IPv4 address (pairing it: Tools › Devices)", { family: 4, dest: 'target' }],
+  'uni-subnet': ['unicast to every other address of the Wi-Fi subnet (pairing another iPhone: Tools › Devices)', { family: 4, dest: 'hosts' }],
 };
 
 // One name, three independent paths: one that a network refuses does not matter. Another iPhone on the Wi-Fi gets
-// the subnet's broadcast too, and, when its address is typed (a network that drops broadcasts), a unicast of its own.
+// the subnet's broadcast too, which may never leave this iPhone, so also a unicast to every address of the subnet
+// (`uni-subnet`), and, when its address is typed, a unicast of its own (`uni-target`). Its mDNSResponder takes a
+// response that didn't come as a multicast only within 2 s of the first query of a question it has just opened
+// (Settings' Developer Mode page opening; mDNSResponder's ExpectingUnicastResponseForRecord, SET_QU_IN_FIRST_QUERY),
+// so it's sent every second (announcer.js).
 const DEFAULT = ['uni-wifi', 'bc-subnet', 'uni6'];
 const TARGET = 'uni-target';
+const OTHER = 'uni-subnet';
+// An address of the subnet that nobody has refuses a send once its ARP fails (EHOSTDOWN): it's left out that long,
+// so the Wi-Fi isn't asked for it every second.
+const DOWN_FOR = 15.0;
+const DOWN = new Set(['EHOSTDOWN', 'EHOSTUNREACH', 'ENETUNREACH']);
 
 function errText(e) {
   if (!e) return '';
@@ -44,7 +55,11 @@ class Net {
     this.v6 = (info && info.v6) || null;
     this.v6Global = ((info && info.inet6s) || []).filter(([i, a]) => i === this.iface && !a.toLowerCase().startsWith('fe80'))
       .map(([, a]) => a.split('%')[0]);
+    this.mask = wifi.mask || null;
   }
+
+  /** Every other address of the Wi-Fi subnet (netinfo.subnetHosts). */
+  hosts() { return this.ip && this.mask ? netinfo.subnetHosts(this.ip, this.mask) : []; }
 }
 
 class Way {
@@ -53,6 +68,7 @@ class Way {
     this.net = net; this.id = id;
     [this.title, this.spec] = WAYS[id];
     this.sock = null; this.dests = []; this.sent = 0; this.failed = 0; this.lastError = '';
+    this.down = new Map();          // destination: until when it's left out (uni-subnet)
   }
 
   destinations() {
@@ -60,6 +76,7 @@ class Way {
     if (d === 'wifi') return n.ip ? [[n.ip, mdns.PORT]] : [];
     if (d === 'subnet') return n.broadcast ? [[n.broadcast, mdns.PORT]] : [];
     if (d === 'target') return n.target ? [[n.target, mdns.PORT]] : [];
+    if (d === 'hosts') return n.hosts().map(h => [h, mdns.PORT]);
     if (d === 'v6-link') return n.v6 ? [[n.v6 + '%' + n.iface, mdns.PORT]] : [];
     return n.v6Global.map(a => [a, mdns.PORT]);
   }
@@ -94,10 +111,15 @@ class Way {
     }
   }
 
-  /** To every destination; the first error (text) or null. */
+  /** To every destination; the first error (text) or null. For the subnet's
+   * addresses, one nobody has (its ARP failed) is left out for DOWN_FOR, and
+   * isn't an error: most of them are nobody's. */
   async send(data) {
     let first = null;
+    const hosts = this.spec.dest === 'hosts';
+    const now = hosts ? Date.now() / 1000 : 0;
     for (const [addr, port] of this.dests) {
+      if (hosts && (this.down.get(addr) || 0) > now) continue;
       try {
         await new Promise((resolve, reject) => {
           const cb = e => (e ? reject(e) : resolve());
@@ -105,6 +127,7 @@ class Way {
         });
         this.sent += 1;
       } catch (e) {
+        if (hosts && DOWN.has(e && e.code)) { this.down.set(addr, now + DOWN_FOR); continue; }
         this.failed += 1;
         first = first || errText(e);
         this.lastError = first;
@@ -121,4 +144,4 @@ class Way {
   }
 }
 
-module.exports = { WAYS, DEFAULT, TARGET, Net, Way, errText };
+module.exports = { WAYS, DEFAULT, TARGET, OTHER, DOWN_FOR, Net, Way, errText };

@@ -116,10 +116,12 @@ tried last ([`src/mdns.rs`](../rootshell/src/mdns.rs), `ways`). Which ways
 iOS let through is in the log (`sibootx log`, `pair: way …`).
 
 Two more rules come from a-Shell, and matter (1.1.1). mDNSResponder takes a
-datagram that didn't come by multicast **only while a question of its own is
-open**, and Settings' Developer Mode page asks only while it's on screen: so
-the announcement goes out **every second** for the first 30 seconds and every
-3 seconds after, with a TTL of 2 minutes, and siboot X has to keep running
+datagram that didn't come by multicast **only within 2 seconds of the first
+query of a question it has just opened** (mDNSResponder's
+`ExpectingUnicastResponseForRecord`, `SET_QU_IN_FIRST_QUERY`), and Settings'
+Developer Mode page opens one as it opens: so the announcement goes out
+**every second** for as long as pairing waits (every 3 seconds after the
+first 30, as before 1.9.0, could miss that window), with a TTL of 2 minutes, and siboot X has to keep running
 while Settings is in front (Location for iSH: Always; the log says
 `pair: suspended …` when iOS held it). And every pairing has a **fresh host
 identity**: the iPhone doesn't list again a host it already knows (an earlier
@@ -179,10 +181,13 @@ As siboot X 2.10.0 for a-Shell ([details](../ashell/README.md#whats-new-in-2100)
 - **Tools › Devices**: other iPhones on the same Wi-Fi, from the same siboot X. **This iPhone** and
   **Other devices**, each with its name, model, iOS, UDID, last address, pairing file, and the apps
   siboot X installed on it with the days they have left; the one in use is what the tunnel, Install, My
-  Apps and Tools work on. **Pair another iPhone** (at an address too); each iPhone is recognized on the
-  network by the identifier its `_remotepairing._tcp` service publishes, so a changed address is found
-  again by itself; an address typed still works. In iSH the question goes to the Wi-Fi's broadcast
-  address, as iSH can't join a multicast group. Another iPhone's files are in `~/.sibootx/devices/<UDID>/`.
+  Apps and Tools work on. **Pair another iPhone** (at an address too): announced every second, and in
+  iSH to every address of the Wi-Fi's subnet too, one at a time, as a broadcast may never leave the
+  iPhone. Each iPhone is recognized on the network by the authTag its `_remotepairing._tcp` service
+  publishes (SipHash-2-4 keyed with the altIRK it sent as it paired, over an identifier that is opaque),
+  so a changed address is found again by itself; an address typed still works. In iSH the question goes
+  to the Wi-Fi's broadcast address and to every address of the subnet, as iSH can't join a multicast
+  group; rootshell asks the mDNS group. Another iPhone's files are in `~/.sibootx/devices/<UDID>/`.
 - **Install options** for the app's Info.plist: a name, every device (UISupportedDevices left out),
   Documents in Files, a minimum iOS.
 - **Tools › Profiles**, a new tool: the iPhone's provisioning profiles, and Remove for those that
@@ -672,8 +677,10 @@ cd root && ../ish/build/ish -r . /bin/sh -c '/bin/siboot-tests --test-threads=1 
 
 - **siboot X 1.9.0 for iSH** (17 December 2026): as a-Shell's 2.10.0, other iPhones on the same Wi-Fi
   (the list, the selection kept while its pairing is missing, each iPhone's files apart, an address typed
-  and learned, Forget; a stand-in RemotePairing responder found by its identifier with the browse iSH
-  uses, a moved iPhone found again; the pairing peer's address), the Info.plist options, Tools ›
+  and learned, Forget; a stand-in RemotePairing responder found with the browse iSH uses, a moved iPhone
+  found again by its authTag (SipHash-2-4's test vector, a wrong key or identifier refused, the identifier pairing gave refused without its
+  authTag, an iPhone paired before the altIRK was kept found at its last address), the subnet's
+  addresses nearest first and an address nobody has left out for 15 s; the pairing peer's address), the Info.plist options, Tools ›
   Profiles, `sibootx install`, Increased Memory Limit judged by the profile and GetMoreRam's request;
   Tools › Devices' days left from the iPhone's profiles, a pairing file imported (line breaks, too big,
   another iPhone's); the page in Chromium at 390 px: Tools › Devices, both tabs, Tools › Profiles, no

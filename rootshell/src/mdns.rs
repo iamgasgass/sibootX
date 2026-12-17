@@ -113,12 +113,37 @@ pub struct Advert {
     /// Another iPhone's address (Tools › Devices), announced to as well: a
     /// network that drops broadcasts still carries a unicast.
     target: Option<[u8; 4]>,
+    /// Pairing another iPhone (Tools › Devices): in iSH, announced to every
+    /// other address of the subnet too, one at a time (`subnet_hosts`): the
+    /// subnet's broadcast may never leave this iPhone. With rootshell's
+    /// multicast, the group reaches the other iPhone already.
+    #[cfg_attr(not(feature = "ish"), allow(dead_code))]
+    other: bool,
+    /// An address of the subnet nobody has (its ARP failed): left out until then.
+    #[cfg_attr(not(feature = "ish"), allow(dead_code))]
+    down: std::sync::Mutex<std::collections::HashMap<std::net::Ipv4Addr, std::time::Instant>>,
+}
+
+/// How long an address of the subnet that refused a send (nobody has it:
+/// EHOSTDOWN once its ARP fails) is left out, so the Wi-Fi isn't asked for
+/// it every second.
+#[cfg_attr(not(feature = "ish"), allow(dead_code))]
+pub const DOWN_FOR: Duration = Duration::from_secs(15);
+
+/// Whether a send's error says nobody has that address.
+#[cfg_attr(not(feature = "ish"), allow(dead_code))]
+pub fn nobody_there(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{HostUnreachable, NetworkUnreachable};
+    // EHOSTDOWN, which std names no kind for: Linux's (iSH's) or Darwin's.
+    const EHOSTDOWN: i32 = if cfg!(target_os = "linux") { 112 } else { 64 };
+    matches!(e.kind(), HostUnreachable | NetworkUnreachable) || e.raw_os_error() == Some(EHOSTDOWN)
 }
 
 impl Advert {
-    /// Announced, and to `target` too when there's one.
-    pub fn start_to(announcement: Announcement, target: Option<[u8; 4]>) -> std::io::Result<Advert> {
-        let advert = Advert { socket: UdpSocket::bind(0)?, announcement, target };
+    /// Announced, to `target` too when there's one, and to every address of
+    /// the subnet when pairing another iPhone (`other`).
+    pub fn start(announcement: Announcement, target: Option<[u8; 4]>, other: bool) -> std::io::Result<Advert> {
+        let advert = Advert { socket: UdpSocket::bind(0)?, announcement, target, other, down: Default::default() };
         #[cfg(feature = "ish")]
         ways::log_ways(&advert.announcement.addresses);
         advert.announce()?;
@@ -142,6 +167,9 @@ impl Advert {
         for _ in 0..3 {
             self.send(&packet)?;
         }
+        // Once to each address of the subnet (hundreds of datagrams).
+        #[cfg(feature = "ish")]
+        self.send_hosts(&packet);
         Ok(())
     }
 
@@ -156,6 +184,38 @@ impl Advert {
     fn send(&self, packet: &[u8]) -> std::io::Result<()> {
         self.send_target(packet);
         ways::send(&self.announcement.addresses, packet)
+    }
+
+    /// Another iPhone being paired: to every other address of the subnet.
+    /// One nobody has isn't an error (most are nobody's): it's left out for
+    /// DOWN_FOR.
+    #[cfg(feature = "ish")]
+    fn send_hosts(&self, packet: &[u8]) {
+        if !self.other {
+            return;
+        }
+        let Ok(s) = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)) else { return };
+        let now = std::time::Instant::now();
+        let mut down = self.down.lock().unwrap_or_else(|e| e.into_inner());
+        down.retain(|_, until| *until > now);
+        let mut failed = None;
+        for a in &self.announcement.addresses {
+            for h in subnet_hosts(*a, own_mask(*a), SUBNET_LIMIT) {
+                if down.contains_key(&h) {
+                    continue;
+                }
+                match s.send_to(packet, (h, PORT)) {
+                    Ok(_) => {}
+                    Err(e) if nobody_there(&e) => {
+                        down.insert(h, now + DOWN_FOR);
+                    }
+                    Err(e) => failed = failed.or(Some((h, e))),
+                }
+            }
+        }
+        if let Some((h, e)) = failed {
+            logf!("pair: to {h}:{PORT} (and maybe others): {e}");
+        }
     }
 
     fn send_target(&self, packet: &[u8]) {
@@ -174,6 +234,8 @@ impl Drop for Advert {
         for _ in 0..2 {
             let _ = self.send(&goodbye);
         }
+        #[cfg(feature = "ish")]
+        self.send_hosts(&goodbye);
         logf!("pair: announcement withdrawn");
     }
 }
@@ -451,10 +513,13 @@ pub fn advertised_ports(wait: Duration) -> Vec<u16> {
 }
 
 /// One RemotePairing service found on the network (`browse`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Service {
-    /// What its TXT record publishes: the identifier the iPhone paired with.
+    /// What its TXT record publishes: an opaque identifier (neither the UDID
+    /// nor the one pairing gave) and the authTag only the altIRK of the
+    /// iPhone that publishes it makes for it (devices::is_advert_of).
     pub identifier: String,
+    pub auth_tag: String,
     pub ip: String,
     pub port: u16,
     pub instance: String,
@@ -477,37 +542,116 @@ pub fn txt_entries(rdata: &[u8]) -> Vec<(String, String)> {
     out
 }
 
+/// At most this many addresses of a subnet are asked or announced to one at
+/// a time (a /22): a wider one is asked around this iPhone's own address.
+#[cfg_attr(not(feature = "ish"), allow(dead_code))]
+pub const SUBNET_LIMIT: usize = 1022;
+
+/// Every other address of the subnet `addr`/`mask`, the nearest to `addr`
+/// first, at most `limit`: what's asked and announced to one at a time,
+/// where iSH can't multicast and a broadcast it sends may never leave the
+/// iPhone (a-Shell's netinfo.subnet_hosts). [] for a mask that isn't one
+/// (not contiguous), or one with no other address (0 or /31, /32).
+#[cfg_attr(not(feature = "ish"), allow(dead_code))]
+pub fn subnet_hosts(addr: [u8; 4], mask: [u8; 4], limit: usize) -> Vec<std::net::Ipv4Addr> {
+    let (a, m) = (u32::from_be_bytes(addr), u32::from_be_bytes(mask));
+    let host = !m;
+    if m == 0 || host & host.wrapping_add(1) != 0 || host < 3 {
+        return Vec::new();
+    }
+    let (net, bcast) = (a & m, (a & m) | host);
+    let mut out = Vec::new();
+    let mut step = 1u32;
+    while out.len() < limit && (a.checked_sub(step).is_some_and(|x| x > net) || a.checked_add(step).is_some_and(|x| x < bcast)) {
+        for x in [a.checked_sub(step), a.checked_add(step)].into_iter().flatten() {
+            if x > net && x < bcast && out.len() < limit {
+                out.push(std::net::Ipv4Addr::from(x));
+            }
+        }
+        step += 1;
+    }
+    out
+}
+
+/// The Wi-Fi's netmask for this device's address `addr`: rootshell's
+/// `ifconfig` output (ifconfig.txt) says it; iSH shows none, so the /24's,
+/// what home Wi-Fi uses (as its broadcast address is taken).
+#[cfg_attr(not(feature = "ish"), allow(dead_code))]
+pub fn own_mask(addr: [u8; 4]) -> [u8; 4] {
+    std::fs::read_to_string(state::path("ifconfig.txt")).ok()
+        .and_then(|t| ifconfig_mask(&t, addr)).unwrap_or([255, 255, 255, 0])
+}
+
+/// `netmask 0xffffff00` on the line of `inet <addr>` in `ifconfig` output.
+fn ifconfig_mask(text: &str, addr: [u8; 4]) -> Option<[u8; 4]> {
+    let ip = std::net::Ipv4Addr::from(addr).to_string();
+    ifconfig_lines(text).into_iter().find_map(|line| {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let at = words.iter().position(|w| *w == "inet")?;
+        if words.get(at + 1).and_then(|a| a.split('/').next()) != Some(ip.as_str()) {
+            return None;
+        }
+        let m = words.iter().position(|w| *w == "netmask").and_then(|i| words.get(i + 1))?;
+        u32::from_str_radix(m.trim_start_matches("0x"), 16).ok().map(u32::to_be_bytes)
+    })
+}
+
 /// Every RemotePairing service (`_remotepairing._tcp`) that answers on this
 /// Wi-Fi, each iPhone once (a-Shell's session.browse). The question goes as
 /// a legacy unicast one (from a port other than 5353, so each answers to
-/// it) to the Wi-Fi's broadcast address and to each address in `ask`. An
-/// iPhone's address is its A record's when it gives one, else where its
-/// answer came from; its identifier is what its TXT record publishes, the
-/// one it paired with. [] without Wi-Fi.
+/// it) to each address in `ask`, to the Wi-Fi's broadcast address and to
+/// every other address of the subnet one by one (`subnet_hosts`): iSH
+/// can't multicast, and a broadcast it sends may never leave the iPhone, so
+/// an iPhone at an address nobody knew is still asked. An iPhone's address
+/// is its A record's when it gives one, else where its answer came from.
+/// Its identifier and authTag are what its TXT record publishes: the
+/// identifier is opaque, and only the authTag says whose it is
+/// (devices::is_advert_of). [] without Wi-Fi.
 #[cfg(feature = "ish")]
 pub fn browse(wait: Duration, ask: &[String]) -> Vec<Service> {
     let (own, _) = own_addresses();
-    let mut dests: Vec<String> = own.first()
-        .map(|a| vec![std::net::Ipv4Addr::new(a[0], a[1], a[2], 255).to_string()]).unwrap_or_default();
-    for ip in ask {
-        if !ip.is_empty() && !dests.contains(ip) {
-            dests.push(ip.clone());
+    let Some(a) = own.first().copied() else { return Vec::new() };
+    let mut dests: Vec<String> = Vec::new();
+    let sweep = subnet_hosts(a, own_mask(a), SUBNET_LIMIT).into_iter().map(|h| h.to_string());
+    for ip in ask.iter().cloned().chain([std::net::Ipv4Addr::new(a[0], a[1], a[2], 255).to_string()]).chain(sweep) {
+        if !ip.is_empty() && !dests.contains(&ip) {
+            dests.push(ip);
         }
     }
     browse_at(&dests, PORT, wait)
 }
 
-/// rootshell's Bonjour (`_remotepairing._tcp` is declared): instances with
-/// their addresses and ports, but no TXT, so no identifier.
+/// In rootshell, which may multicast: the same question to the mDNS group
+/// (every iPhone on the Wi-Fi answers it, to this question's port) and to
+/// each address in `ask`; then what rootshell's Bonjour finds
+/// (`_remotepairing._tcp` is declared), whose answers have no TXT, for an
+/// iPhone that didn't answer the question.
 #[cfg(not(feature = "ish"))]
-pub fn browse(wait: Duration, _ask: &[String]) -> Vec<Service> {
+pub fn browse(wait: Duration, ask: &[String]) -> Vec<Service> {
+    let mut dests = vec![GROUP.to_string()];
+    for ip in ask {
+        if !ip.is_empty() && !dests.contains(ip) {
+            dests.push(ip.clone());
+        }
+    }
+    let mut out = match UdpSocket::bind(0) {
+        Ok(socket) => browse_through(&dests, wait,
+            &|q: &[u8], d: &str| socket.send_to(q, d, PORT),
+            &mut |buf: &mut [u8], left: Duration| match socket.recv_from(buf, left) {
+                Ok(Some((n, from))) => Some((n, from.map(|f| std::net::Ipv4Addr::from(f).to_string()).unwrap_or_default())),
+                _ => None,
+            }),
+        Err(e) => {
+            logf!("device: mDNS question: {e}");
+            Vec::new()
+        }
+    };
     let Ok(found) = crate::rootshell::bonjour_lookup("_remotepairing._tcp", wait.as_millis().clamp(500, 10_000) as u32)
-        else { return Vec::new() };
-    let mut out: Vec<Service> = Vec::new();
+        else { return out };
     for (instance, _, port, addrs) in found {
         let Some(ip) = addrs.iter().find(|a| a.parse::<std::net::Ipv4Addr>().is_ok()) else { continue };
         if port != 0 && !out.iter().any(|s| s.ip == *ip) {
-            out.push(Service { identifier: String::new(), ip: ip.clone(), port, instance });
+            out.push(Service { ip: ip.clone(), port, instance, ..Service::default() });
         }
     }
     out
@@ -516,12 +660,28 @@ pub fn browse(wait: Duration, _ask: &[String]) -> Vec<Service> {
 /// `browse`'s question to `dests` on `port` (tests: a stand-in responder's).
 #[cfg_attr(not(feature = "ish"), allow(dead_code))]
 pub fn browse_at(dests: &[String], port: u16, wait: Duration) -> Vec<Service> {
-    const SERVICE: &str = "_remotepairing._tcp.local";
     if dests.is_empty() {
         return Vec::new();
     }
     let Ok(socket) = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)) else { return Vec::new() };
     let _ = socket.set_broadcast(true);
+    browse_through(dests, wait,
+        &|q: &[u8], d: &str| socket.send_to(q, (d, port)).map(|_| ()),
+        &mut |buf: &mut [u8], left: Duration| {
+            let _ = socket.set_read_timeout(Some(left.max(Duration::from_millis(1))));
+            socket.recv_from(buf).ok().map(|(n, from)| (n, from.ip().to_string()))
+        })
+}
+
+/// The question and its answers, through `send` (a question to an address)
+/// and `recv` (an answer and where it came from, or None when none came in
+/// the time given).
+fn browse_through(dests: &[String], wait: Duration, send: &dyn Fn(&[u8], &str) -> std::io::Result<()>,
+                  recv: &mut dyn FnMut(&mut [u8], Duration) -> Option<(usize, String)>) -> Vec<Service> {
+    const SERVICE: &str = "_remotepairing._tcp.local";
+    if dests.is_empty() {
+        return Vec::new();
+    }
     let question = |owner: &str, kinds: &[u16], to: &[String]| {
         let mut q = vec![0, 0, 0, 0, 0, kinds.len() as u8, 0, 0, 0, 0, 0, 0];
         for k in kinds {
@@ -529,10 +689,16 @@ pub fn browse_at(dests: &[String], port: u16, wait: Duration) -> Vec<Service> {
             q.extend_from_slice(&k.to_be_bytes());
             q.extend_from_slice(&1u16.to_be_bytes());
         }
+        // An address of the subnet nobody has refuses once its ARP fails: said once.
+        let mut failed: Option<(String, std::io::Error)> = None;
+        let mut more = 0;
         for d in to {
-            if let Err(e) = socket.send_to(&q, (d.as_str(), port)) {
-                logf!("device: mDNS question to {d}: {e}");
+            if let Err(e) = send(&q, d) {
+                if failed.is_none() { failed = Some((d.clone(), e)) } else { more += 1 }
             }
+        }
+        if let Some((d, e)) = failed {
+            logf!("device: mDNS question to {d}: {e}{}", if more > 0 { format!(" (and {more} others)") } else { String::new() });
         }
     };
     question(SERVICE, &[PTR], dests);
@@ -556,9 +722,7 @@ pub fn browse_at(dests: &[String], port: u16, wait: Duration) -> Vec<Service> {
             (end, asked) = (std::time::Instant::now() + wait, true);
             continue;
         }
-        let _ = socket.set_read_timeout(Some(left.max(Duration::from_millis(1))));
-        let Ok((n, from)) = socket.recv_from(&mut buf) else { continue };
-        let from = from.ip().to_string();
+        let Some((n, from)) = recv(&mut buf, left) else { continue };
         let msg = &buf[..n];
         let entry = |found: &mut Vec<(String, String, u16, String, Option<Vec<(String, String)>>)>, owner: &str| -> usize {
             if let Some(i) = found.iter().position(|f| f.0 == owner) {
@@ -589,14 +753,16 @@ pub fn browse_at(dests: &[String], port: u16, wait: Duration) -> Vec<Service> {
     let mut out: Vec<Service> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
     for (instance, from, port, host, txt) in found {
-        let identifier = txt.unwrap_or_default().into_iter().find(|(k, _)| k == "identifier").map(|(_, v)| v).unwrap_or_default();
+        let txt = txt.unwrap_or_default();
+        let field = |key: &str| txt.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone()).unwrap_or_default();
+        let (identifier, auth_tag) = (field("identifier"), field("authtag"));
         let ip = hosts.iter().find(|(h, _)| *h == host).map_or(from, |(_, ip)| ip.clone());
         let key = if identifier.is_empty() { ip.clone() } else { identifier.clone() };
         if port == 0 || seen.contains(&key) {
             continue;
         }
         seen.push(key);
-        out.push(Service { identifier, ip, port, instance });
+        out.push(Service { identifier, auth_tag, ip, port, instance });
     }
     out
 }
@@ -698,7 +864,7 @@ mod tests {
     fn browse_finds_services_with_their_identifier() {
         let (port, _) = responder("5F2C1A4E-BEEF", [192, 168, 1, 50], 49152, false);
         let found = browse_at(&["127.0.0.1".into()], port, Duration::from_millis(500));
-        assert_eq!(found, vec![Service { identifier: "5F2C1A4E-BEEF".into(), ip: "192.168.1.50".into(), port: 49152,
+        assert_eq!(found, vec![Service { identifier: "5F2C1A4E-BEEF".into(), auth_tag: "AAAA".into(), ip: "192.168.1.50".into(), port: 49152,
                                          instance: "a1b2c3d4e5f6._remotepairing._tcp.local".into() }]);
         // Only the PTR at first: SRV and TXT asked of the one that answered, its address where it answered from.
         let (port, asked) = responder("ID-2", [192, 168, 1, 60], 50111, true);
@@ -863,14 +1029,38 @@ mod tests {
         assert!(!is_lan("bridge100") && !is_lan("en") && is_lan("en12"));
     }
 
+    /// a-Shell's netinfo.subnet_hosts: the nearest first, never the network,
+    /// the broadcast or this address; at most a /22's.
+    #[test]
+    fn the_subnets_addresses() {
+        let s = |v: Vec<std::net::Ipv4Addr>| v.into_iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        let h = s(subnet_hosts([192, 168, 1, 127], [255, 255, 255, 0], SUBNET_LIMIT));
+        assert_eq!((h.len(), &h[..3]), (253, &["192.168.1.126".to_string(), "192.168.1.128".into(), "192.168.1.125".into()][..]));
+        assert!(!h.iter().any(|a| ["192.168.1.0", "192.168.1.127", "192.168.1.255"].contains(&a.as_str())));
+        let wide = s(subnet_hosts([10, 0, 0, 5], [255, 255, 0, 0], SUBNET_LIMIT));
+        assert_eq!((wide.len(), &wide[..2]), (SUBNET_LIMIT, &["10.0.0.4".to_string(), "10.0.0.6".into()][..]));
+        assert_eq!(s(subnet_hosts([192, 168, 1, 2], [255, 255, 255, 252], SUBNET_LIMIT)), ["192.168.1.1"]);
+        assert_eq!(s(subnet_hosts([192, 168, 1, 1], [255, 255, 255, 0], 3)), ["192.168.1.2", "192.168.1.3", "192.168.1.4"]);
+        for mask in [[255, 0, 255, 0], [255, 255, 255, 255], [255, 255, 255, 254], [0, 0, 0, 0]] {
+            assert!(subnet_hosts([1, 2, 3, 4], mask, SUBNET_LIMIT).is_empty(), "{mask:?}");
+        }
+        let text = "en0: flags=8863<UP> mtu 1500\n\tinet 10.1.2.3 netmask 0xfffffc00 broadcast 10.1.3.255\n";
+        assert_eq!(ifconfig_mask(text, [10, 1, 2, 3]), Some([255, 255, 252, 0]));
+        assert_eq!(ifconfig_mask(text, [10, 1, 2, 4]), None);
+        // An address nobody has refuses a send: left out, not an error.
+        assert!(nobody_there(&std::io::Error::from(std::io::ErrorKind::HostUnreachable)));
+        assert!(nobody_there(&std::io::Error::from_raw_os_error(if cfg!(target_os = "linux") { 112 } else { 64 })));
+        assert!(!nobody_there(&std::io::Error::from(std::io::ErrorKind::PermissionDenied)));
+    }
+
     #[cfg(not(any(target_arch = "wasm32", feature = "ish")))]
     #[test]
     fn announcements_go_to_the_group() {
         let before = crate::rootshell::multicast_sent();
-        let advert = Advert::start_to(Announcement {
+        let advert = Advert::start(Announcement {
             service: "_remotepairing-pairable-host._tcp.local".into(), instance: "X".into(), host: "h.local".into(),
             addresses: vec![[10, 0, 0, 2]], port: 1, txt: vec![],
-        }, None).unwrap();
+        }, None, false).unwrap();
         drop(advert);
         assert!(crate::rootshell::multicast_sent() >= before + 5);
     }

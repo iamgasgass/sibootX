@@ -815,6 +815,7 @@ class App {
         'Tap Start pairing, then on the other iPhone open Settings › Privacy & Security › Developer Mode.',
         'Tap Pair with siboot X at the bottom, and enter its passcode.',
         'Enter the code this page shows.'], notes: [
+        'Developer Mode already open on the other iPhone? Go back and open it again: it lists siboot X as it opens.',
         "Not listed there? Type the other iPhone's address (Settings › Wi-Fi › ⓘ) in Tools › Devices " +
         'and pair from there: some networks drop what siboot X announces to all.',
         'siboot X keeps its address and finds it again when it changes.',
@@ -863,7 +864,7 @@ class App {
     try {
       const store = this.local.getStore();
       record = await flow.run(onEvent, store ? store.cancel : null, { target: ip || null,
-        where: other ? (r, at) => App.placePairing(r, at, placed, own) : null });
+        where: other ? (r, at) => App.placePairing(r, at, placed, own) : null, other });
     } catch (e) {
       if (e instanceof flow.Failed) throw e.message === flow.CANCELLED ? new Cancelled(e.message) : new Failure(e.message);
       throw e;
@@ -895,8 +896,9 @@ class App {
     }
     const key = devices.validUdid(record.peer.udid) ? record.peer.udid : record.peer.identifier;
     if (!devices.validUdid(key)) throw new flow.Failed("The other iPhone didn't say who it is: pair it again.");
+    const irk = Buffer.isBuffer(record.peer.altIrk) && record.peer.altIrk.length === 16 ? record.peer.altIrk.toString('hex') : '';
     devices.remember(key, { name: record.peer.name, model: record.peer.model, identifier: record.peer.identifier,
-      paired_at: Math.floor(Date.now() / 1000) });
+      alt_irk: irk, paired_at: Math.floor(Date.now() / 1000) });
     if (devices.validIpv4(ip)) devices.noteIp(key, ip, 'pairing');
     log(`devices: paired ${record.peer.name} (${key}) at ${ip}`);
     placed.udid = key;
@@ -935,8 +937,8 @@ class App {
   }
 
   /** Tools › Devices › Look on this Wi-Fi: the RemotePairing services that
-   *  answer (session.browse). A paired iPhone is recognized by its
-   *  identifier, and the address it has now is kept. */
+   *  answer (session.browse). A paired iPhone is recognized by the authTag
+   *  its altIRK makes (devices.which), and the address it has now is kept. */
   async findDevices() {
     const links = await netinfo.links();
     if (links.known && !links.wifi) throw new Failure('Join Wi-Fi first: siboot X looks for iPhones on it.');
@@ -947,8 +949,9 @@ class App {
     const thisOne = flow.loadRecord('');
     const listed = [], moved = [];
     for (const svc of found) {
-      const d = known.find(x => svc.identifier && x.identifier === svc.identifier) || null;
-      const mine = own.has(svc.ip) || (thisOne !== null && !!svc.identifier && svc.identifier === thisOne.peer.identifier);
+      const mine = own.has(svc.ip) ||
+        (thisOne !== null && devices.authTagMatches(thisOne.peer.altIrk, svc.identifier, svc.authTag || ''));
+      const d = mine ? null : devices.which(svc, known);
       if (d && svc.ip !== d.ip && devices.validIpv4(svc.ip)) {
         devices.noteIp(d.udid, svc.ip, 'network');
         moved.push(d.name || d.udid);

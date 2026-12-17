@@ -17,9 +17,10 @@ Data Mode works only through LocalDevVPN.
 
 Another iPhone on the same Wi-Fi (devices.py) is reached at its own address,
 without the loopback: at the address it last answered at, else found on the
-network by its RemotePairing identifier (`browse`: its `_remotepairing._tcp`
-service, asked for through the Wi-Fi's broadcast address, which a-Shell may
-send to), so an address that changed is found again by itself."""
+network (`browse`: its `_remotepairing._tcp` service, asked for through the
+Wi-Fi's broadcast address and at every address of the subnet, recognized by
+the authTag its altIRK makes), so an address that changed is found again by
+itself."""
 
 import collections
 import errno
@@ -378,19 +379,22 @@ def _txt(rdata):
 
 def browse(wait=1.5, ask=()):
     """Every RemotePairing service (`_remotepairing._tcp`) that answers on
-    this Wi-Fi: [{identifier, ip, port, instance}], each iPhone once. The
-    question goes as a legacy unicast one (from a port other than 5353, so
-    each answers to it) to the Wi-Fi's broadcast address, which every
-    mDNSResponder on the network takes, and to each address in `ask`. An
-    iPhone's address is its A record's when it gives one, else where its
-    answer came from; its identifier is what its TXT record publishes, the
-    one it paired with (pymobiledevice3 matches its pairing records the
-    same way). [] without Wi-Fi."""
+    this Wi-Fi: [{identifier, auth_tag, ip, port, instance}], each iPhone
+    once. The question goes as a legacy unicast one (from a port other than
+    5353, so each answers to it) to each address in `ask`, to the Wi-Fi's
+    broadcast address and to every other address of the subnet one by one
+    (netinfo.subnet_hosts): a-Shell can't multicast, and a broadcast it
+    sends may never leave the iPhone, so an iPhone at an address nobody
+    knew is still asked. An iPhone's address is its A record's when it
+    gives one, else where its answer came from. Its identifier and authTag
+    are what its TXT record publishes: the identifier is opaque, and only
+    the authTag says whose it is (devices.is_advert_of). [] without Wi-Fi."""
     wifi = netinfo.discover()["wifi"]
     if not wifi:
         return []
     dests = []
-    for ip in [wifi.get("broadcast")] + list(ask):
+    sweep = netinfo.subnet_hosts(wifi["addr"], wifi["mask"]) if wifi.get("mask") and wifi.get("addr") else []
+    for ip in list(ask) + [wifi.get("broadcast")] + sweep:
         if ip and (ip, mdns.PORT) not in dests:
             dests.append((ip, mdns.PORT))
     found = {}         # instance: {"from", "port", "host", "txt"}
@@ -404,11 +408,17 @@ def browse(wait=1.5, ask=()):
             q = mdns.header(0, flags=0, questions=len(kinds))
             for k in kinds:
                 q += mdns.name(owner) + struct.pack(">HH", k, 1)
+            failed, first = 0, None
             for d in to:
                 try:
                     s.sendto(q, d)
                 except OSError as e:
-                    log("device: mDNS question to %s: %s" % (d[0], e))
+                    # An address nobody has refuses once its ARP fails: said once.
+                    failed += 1
+                    first = first or "%s: %s" % (d[0], e)
+            if failed:
+                log("device: mDNS question not sent to %d of %d address%s (%s)" % (
+                    failed, len(to), "" if len(to) == 1 else "es", first))
 
         question(SERVICE, (mdns.PTR,), dests)
         end, asked = time.monotonic() + wait, False
@@ -460,7 +470,8 @@ def browse(wait=1.5, ask=()):
         if not f["port"] or key in seen:
             continue
         seen.add(key)
-        out.append({"identifier": identifier, "ip": ip, "port": f["port"], "instance": instance})
+        out.append({"identifier": identifier, "auth_tag": (f["txt"] or {}).get("authtag", ""), "ip": ip,
+                     "port": f["port"], "instance": instance})
     return out
 
 
@@ -535,10 +546,11 @@ class _Search:
 
     def _find_remote(self, other):
         """Another iPhone's pairing service: at the address it last answered
-        at (its saved port, then 49152), else wherever the network says its
-        identifier is now (the address is kept: a changed one is found
-        again by itself), else the other dynamic ports at the address it
-        has when it answers there at all."""
+        at (its saved port, then 49152), else wherever the network says it
+        is now (the address is kept: a changed one is found again by
+        itself), else the other dynamic ports at the address it
+        has when it answers there at all. It's recognized there by the
+        authTag its altIRK makes (devices.is_advert_of)."""
         name, udid = remote_name(other), other["udid"]
         ip, reachable, tried = other.get("ip") or "", False, []
         if ip:
@@ -552,9 +564,9 @@ class _Search:
                 reachable = reachable or k == CLOSED
                 tried.append((ip, port))
             log("device: %s doesn't answer at %s; looking for it on the network" % (udid, ip))
-        if other.get("identifier"):
+        if devices.alt_irk(other) or other.get("identifier"):
             for svc in browse(ask=[ip] if ip else ()):
-                if svc["identifier"] != other["identifier"] or (svc["ip"], svc["port"]) in tried:
+                if not devices.is_advert_of(other, svc) or (svc["ip"], svc["port"]) in tried:
                     continue
                 if knock(svc["ip"], svc["port"], 5) == ANSWERED:
                     log("device: %s answers at %s:%d (mDNS)" % (udid, svc["ip"], svc["port"]))

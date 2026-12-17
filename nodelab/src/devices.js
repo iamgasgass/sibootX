@@ -13,14 +13,17 @@
 // team, the certificate, the downloads, the sources) is shared.
 //
 // The list (devices.json) has, for each other iPhone, what pairing and the
-// tunnel told: its name, model, iOS, UDID, its RemotePairing identifier (what
-// its `_remotepairing._tcp` service publishes, how it's recognized on the
-// network: session.browse) and the last address it answered at, with when and
-// how that address was learned (pairing, the network, or typed).
+// tunnel told: its name, model, iOS, UDID, the RemotePairing identifier and
+// altIRK pairing gave (the altIRK is how it's recognized on the network: its
+// `_remotepairing._tcp` service publishes an opaque identifier with an authTag
+// only that key makes; isAdvertOf) and the last address it answered at, with
+// when and how that address was learned (pairing, the network, or typed).
 
 const fs = require('fs');
 const path = require('path');
 const state = require('./state');
+const plist = require('./plist');
+const { authTagMatches } = require('./pairing/siphash');
 
 const TARGET = 'device-target';
 const REGISTRY = 'devices.json';
@@ -30,7 +33,8 @@ const PER_DEVICE = ['pairing.plist', 'device-port', 'installed.json', 'lc-apps.j
 const HOW = ['pairing', 'network', 'typed'];
 
 const UDID = /^[A-Za-z0-9][A-Za-z0-9-]{0,63}$/;
-const FIELDS = ['name', 'model', 'ios', 'identifier', 'ip', 'ip_at', 'how', 'seen', 'paired_at'];
+const FIELDS = ['name', 'model', 'ios', 'identifier', 'alt_irk', 'ip', 'ip_at', 'how', 'seen', 'paired_at'];
+const HEX32 = /^[0-9a-f]{32}$/;
 const TIMES = ['ip_at', 'seen', 'paired_at'];
 
 function validUdid(udid) { return typeof udid === 'string' && UDID.test(udid); }
@@ -66,6 +70,7 @@ function readRegistry() {
     }
     if (e.ip && !validIpv4(e.ip)) e.ip = '';
     if (!HOW.includes(e.how)) e.how = '';
+    if (!HEX32.test(e.alt_irk)) e.alt_irk = '';
     out.push(e);
   }
   return out;
@@ -80,6 +85,35 @@ function writeRegistry(entries) {
 function listed() { return readRegistry(); }
 
 function find(udid) { return readRegistry().find(d => d.udid === udid) || null; }
+
+/** The altIRK another iPhone sent as it paired (16 bytes), an empty Buffer
+ *  when it's not known: the list's, else its pairing file's (`peer_alt_irk`,
+ *  kept there by every pairing siboot X made). */
+function altIrk(d) {
+  if (d.alt_irk) return Buffer.from(d.alt_irk, 'hex');
+  try {
+    const irk = plist.loads(fs.readFileSync(path.join(folder(d.udid), 'pairing.plist'))).peer_alt_irk;
+    return Buffer.isBuffer(irk) && irk.length === 16 ? irk : Buffer.alloc(0);
+  } catch (e) { return Buffer.alloc(0); }
+}
+
+/** Whether `svc` (session.browse's) is another iPhone `d`'s RemotePairing
+ *  service. Its identifier is opaque, so its authTag decides: the one only
+ *  `d`'s altIRK makes for it. Without an altIRK (an imported file), an
+ *  identifier the same as the one pairing gave. */
+function isAdvertOf(d, svc) {
+  const irk = altIrk(d);
+  if (irk.length) return authTagMatches(irk, svc.identifier || '', svc.authTag || '');
+  return !!svc.identifier && svc.identifier === d.identifier;
+}
+
+/** The iPhone in `known` whose service `svc` is (isAdvertOf), else the one
+ *  without an altIRK last at `svc`'s address (paired before siboot X kept
+ *  it), else null. */
+function which(svc, known) {
+  return known.find(x => isAdvertOf(x, svc)) ||
+    known.find(x => !altIrk(x).length && x.ip && x.ip === svc.ip) || null;
+}
 
 function hasPairing(udid) {
   if (!validUdid(udid)) return false;
@@ -128,6 +162,7 @@ function remember(udid, fields = {}) {
   for (const [k, v] of Object.entries(fields)) {
     if (!FIELDS.includes(k)) throw new RangeError('not a field: ' + k);
     if (k === 'ip' && v && !validIpv4(v)) throw new RangeError('not a LAN IPv4 address: ' + JSON.stringify(v));
+    if (k === 'alt_irk' && v && !HEX32.test(v)) throw new RangeError('not an altIRK: ' + JSON.stringify(v));
     e[k] = v;
   }
   writeRegistry(entries);
@@ -155,4 +190,4 @@ function forget(udid) {
 }
 
 module.exports = { TARGET, REGISTRY, DIR, PER_DEVICE, HOW, validUdid, validIpv4, folder, listed, find, hasPairing,
-  current, select, path: devicePath, remember, noteIp, forget };
+  altIrk, isAdvertOf, which, authTagMatches, current, select, path: devicePath, remember, noteIp, forget };

@@ -37,6 +37,29 @@ function broadcast(addr, mask) {
   try { return intToIp4((ip4ToInt(addr) | (~ip4ToInt(mask) >>> 0)) >>> 0); } catch (e) { return null; }
 }
 
+// The most addresses a look or an announcement goes to one by one: a /22.
+const SUBNET_LIMIT = 1022;
+
+/** Every other address of `addr`'s subnet, nearest first, at most `limit` (a
+ *  wider subnet gives the addresses around `addr`). What a question or an
+ *  announcement is sent to one by one where nothing can go to the whole Wi-Fi
+ *  at once: an app without the multicast entitlement can't multicast, and a
+ *  broadcast it sends may never leave the iPhone. [] for an address or mask
+ *  that isn't IPv4. The a-Shell build's netinfo.subnet_hosts. */
+function subnetHosts(addr, mask, limit = SUBNET_LIMIT) {
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
+  if (typeof addr !== 'string' || typeof mask !== 'string' || !v4.test(addr) || !v4.test(mask)) return [];
+  if (addr.split('.').concat(mask.split('.')).some(o => Number(o) > 255)) return [];
+  const a = ip4ToInt(addr), m = ip4ToInt(mask), host = (~m) >>> 0;
+  if (m === 0 || (host & (host + 1)) !== 0) return [];      // not a contiguous mask
+  const net = (a & m) >>> 0, last = (net | host) >>> 0;
+  const out = [];
+  for (let step = 1; out.length < limit && (a - step > net || a + step < last); step++) {
+    for (const h of [a - step, a + step]) if (h > net && h < last && out.length < limit) out.push(intToIp4(h >>> 0));
+  }
+  return out;
+}
+
 /** The address the system would send from towards the local network: a UDP
  *  connect sends nothing. */
 async function routeAddress() {
@@ -187,4 +210,5 @@ async function links() {
   return l;
 }
 
-module.exports = { VPN_PEER, VPN_KINDS, INTERNET, vpnOf, discoverVpn, interfaces, lan, discover, Links, linksOf, links, reachable, routeAddress, broadcast, isVpn };
+module.exports = { VPN_PEER, VPN_KINDS, INTERNET, SUBNET_LIMIT, vpnOf, discoverVpn, interfaces, lan, discover, Links, linksOf,
+  links, reachable, routeAddress, broadcast, subnetHosts, isVpn };

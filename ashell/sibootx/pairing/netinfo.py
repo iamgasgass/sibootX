@@ -88,6 +88,34 @@ def _broadcast(addr, mask):
         return None
 
 
+# The most addresses a look or an announcement goes to one by one: a /22.
+SUBNET_LIMIT = 1022
+
+
+def subnet_hosts(addr, mask, limit=SUBNET_LIMIT):
+    """Every other address of `addr`'s subnet, nearest first, at most
+    `limit` (a wider subnet gives the addresses around `addr`). What a
+    question or an announcement is sent to one by one where nothing can go
+    to the whole Wi-Fi at once: an app without the multicast entitlement
+    can't multicast, and a broadcast it sends may never leave the iPhone.
+    [] for an address or mask that isn't IPv4."""
+    try:
+        a = int.from_bytes(socket.inet_aton(addr), "big")
+        m = int.from_bytes(socket.inet_aton(mask), "big")
+    except (OSError, TypeError, ValueError):
+        return []
+    if m == 0 or (~m & 0xFFFFFFFF) & ((~m & 0xFFFFFFFF) + 1):
+        return []           # not a contiguous mask
+    net, last = a & m, (a & m) | (~m & 0xFFFFFFFF)
+    out, step = [], 1
+    while len(out) < limit and (a - step > net or a + step < last):
+        for h in (a - step, a + step):
+            if net < h < last and len(out) < limit:
+                out.append(socket.inet_ntoa(h.to_bytes(4, "big")))
+        step += 1
+    return out
+
+
 def route_address():
     """The address the system would send from towards the local network: a UDP
     connect sends nothing."""

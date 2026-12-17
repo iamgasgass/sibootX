@@ -822,6 +822,7 @@ class App {
         'Tap Start pairing, then on the other iPhone open Settings › Privacy & Security › Developer Mode.',
         'Tap Pair with siboot X at the bottom, and enter its passcode.',
         'Enter the code this page shows.'], notes: [
+        'Developer Mode already open on the other iPhone? Go back and open it again: it lists siboot X as it opens.',
         "Not listed there? Type the other iPhone's address (Settings › Wi-Fi › ⓘ) in Tools › Devices " +
         'and pair from there: some networks drop what siboot X announces to all.',
         'siboot X keeps its address and finds it again when it changes.',
@@ -870,7 +871,7 @@ class App {
     try {
       const store = this.local.getStore();
       record = await flow.run(onEvent, store ? store.cancel : null, { target: ip || null,
-        where: other ? (r, at) => App.placePairing(r, at, placed, own) : null });
+        where: other ? (r, at) => App.placePairing(r, at, placed, own) : null, other });
     } catch (e) {
       if (e instanceof flow.Failed) throw e.message === flow.CANCELLED ? new Cancelled(e.message) : new Failure(e.message);
       throw e;
@@ -902,8 +903,9 @@ class App {
     }
     const key = devices.validUdid(record.peer.udid) ? record.peer.udid : record.peer.identifier;
     if (!devices.validUdid(key)) throw new flow.Failed("The other iPhone didn't say who it is: pair it again.");
+    const irk = Buffer.isBuffer(record.peer.altIrk) && record.peer.altIrk.length === 16 ? record.peer.altIrk.toString('hex') : '';
     devices.remember(key, { name: record.peer.name, model: record.peer.model, identifier: record.peer.identifier,
-      paired_at: Math.floor(Date.now() / 1000) });
+      alt_irk: irk, paired_at: Math.floor(Date.now() / 1000) });
     if (devices.validIpv4(ip)) devices.noteIp(key, ip, 'pairing');
     log(`devices: paired ${record.peer.name} (${key}) at ${ip}`);
     placed.udid = key;
@@ -942,8 +944,8 @@ class App {
   }
 
   /** Tools › Devices › Look on this Wi-Fi: the RemotePairing services that
-   *  answer (session.browse). A paired iPhone is recognized by its
-   *  identifier, and the address it has now is kept. */
+   *  answer (session.browse). A paired iPhone is recognized by the authTag
+   *  its altIRK makes (devices.which), and the address it has now is kept. */
   async findDevices() {
     const links = await netinfo.links();
     if (links.known && !links.wifi) throw new Failure('Join Wi-Fi first: siboot X looks for iPhones on it.');
@@ -954,8 +956,9 @@ class App {
     const thisOne = flow.loadRecord('');
     const listed = [], moved = [];
     for (const svc of found) {
-      const d = known.find(x => svc.identifier && x.identifier === svc.identifier) || null;
-      const mine = own.has(svc.ip) || (thisOne !== null && !!svc.identifier && svc.identifier === thisOne.peer.identifier);
+      const mine = own.has(svc.ip) ||
+        (thisOne !== null && devices.authTagMatches(thisOne.peer.altIrk, svc.identifier, svc.authTag || ''));
+      const d = mine ? null : devices.which(svc, known);
       if (d && svc.ip !== d.ip && devices.validIpv4(svc.ip)) {
         devices.noteIp(d.udid, svc.ip, 'network');
         moved.push(d.name || d.udid);
@@ -7149,9 +7152,10 @@ MODULES["src/device/session.js"] = function (module, exports, require, __filenam
 //
 // Another iPhone on the same Wi-Fi (devices.js) is reached at its own address,
 // without the loopback: at the address it last answered at, else found on the
-// network by its RemotePairing identifier (`browse`: its `_remotepairing._tcp`
-// service, asked for through the Wi-Fi's broadcast address), so an address
-// that changed is found again by itself.
+// network (`browse`: its `_remotepairing._tcp` service, asked for through the
+// Wi-Fi's broadcast address and at every address of the subnet, recognized by
+// the authTag its altIRK makes), so an address that changed is found again by
+// itself.
 
 const fs = require('fs');
 const net = require('net');
@@ -7456,17 +7460,22 @@ function txt(rdata) {
 }
 
 /** Every RemotePairing service (`_remotepairing._tcp`) that answers on this
- *  Wi-Fi: [{identifier, ip, port, instance}], each iPhone once. The question
- *  goes as a legacy unicast one (from a port other than 5353, so each answers
- *  to it) to the Wi-Fi's broadcast address and to each address in `ask`. An
- *  iPhone's address is its A record's when it gives one, else where its
- *  answer came from; its identifier is what its TXT record publishes, the one
- *  it paired with. [] without Wi-Fi. */
+ *  Wi-Fi: [{identifier, authTag, ip, port, instance}], each iPhone once. The
+ *  question goes as a legacy unicast one (from a port other than 5353, so each
+ *  answers to it) to each address in `ask`, to the Wi-Fi's broadcast address
+ *  and to every other address of the subnet one by one (netinfo.subnetHosts):
+ *  Node.js Lab can't multicast, and a broadcast it sends may never leave the
+ *  iPhone, so an iPhone at an address nobody knew is still asked. An iPhone's
+ *  address is its A record's when it gives one, else where its answer came
+ *  from. Its identifier and authTag are what its TXT record publishes: the
+ *  identifier is opaque, and only the authTag says whose it is
+ *  (devices.isAdvertOf). [] without Wi-Fi. */
 async function browse(waitSec = 1.5, ask = []) {
   const wifi = (await netinfo.discover()).wifi;
   if (!wifi) return [];
   const dests = [];
-  for (const ip of [wifi.broadcast, ...ask]) if (ip && !dests.includes(ip)) dests.push(ip);
+  const sweep = wifi.mask && wifi.addr ? netinfo.subnetHosts(wifi.addr, wifi.mask) : [];
+  for (const ip of [...ask, wifi.broadcast, ...sweep]) if (ip && !dests.includes(ip)) dests.push(ip);
   const found = new Map();    // instance: {from, port, host, txt}
   const hosts = new Map();    // host name: IPv4
   const entry = (owner, from) => {
@@ -7484,7 +7493,13 @@ async function browse(waitSec = 1.5, ask = []) {
         parts.push(mdns.name(owner), q);
       }
       const packet = Buffer.concat(parts);
-      for (const d of to) s.send(packet, mdns.PORT, d, e => { if (e) log('device: mDNS question to ' + d + ': ' + (e.code || e.message)); });
+      // An address nobody has refuses once its ARP fails: said once.
+      let said = false;
+      for (const d of to) {
+        s.send(packet, mdns.PORT, d, e => {
+          if (e && !said) { said = true; log('device: mDNS question to ' + d + ': ' + (e.code || e.message) + (to.length > 1 ? ' (and maybe others)' : '')); }
+        });
+      }
     };
     const packets = [];
     let wake = null;
@@ -7534,7 +7549,7 @@ async function browse(waitSec = 1.5, ask = []) {
     const key = identifier || ip;
     if (!f.port || seen.has(key)) continue;
     seen.add(key);
-    out.push({ identifier, ip, port: f.port, instance });
+    out.push({ identifier, authTag: (f.txt || {}).authtag || '', ip, port: f.port, instance });
   }
   return out;
 }
@@ -7602,10 +7617,11 @@ class Search {
   }
 
   /** Another iPhone's pairing service: at the address it last answered at
-   *  (its saved port, then 49152), else wherever the network says its
-   *  identifier is now (the address is kept: a changed one is found again by
-   *  itself), else the other dynamic ports at the address it has when it
-   *  answers there at all. */
+   *  (its saved port, then 49152), else wherever the network says it is now
+   *  (the address is kept: a changed one is found again by itself), else the
+   *  other dynamic ports at the address it has when it answers there at all.
+   *  It's recognized there by the authTag its altIRK makes
+   *  (devices.isAdvertOf). */
   async findRemote(other) {
     const name = remoteName(other), udid = other.udid;
     const ip = other.ip || '';
@@ -7626,9 +7642,9 @@ class Search {
       }
       log('device: ' + udid + " doesn't answer at " + ip + '; looking for it on the network');
     }
-    if (other.identifier) {
+    if (devices.altIrk(other).length || other.identifier) {
       for (const svc of await module.exports.browse(1.5, ip ? [ip] : [])) {
-        if (svc.identifier !== other.identifier || was(svc.ip, svc.port)) continue;
+        if (!devices.isAdvertOf(other, svc) || was(svc.ip, svc.port)) continue;
         if (await module.exports.knock(svc.ip, svc.port, 5) === ANSWERED) {
           log('device: ' + udid + ' answers at ' + svc.ip + ':' + svc.port + ' (mDNS)');
           if (svc.ip !== ip && devices.validIpv4(svc.ip)) devices.noteIp(udid, svc.ip, 'network');
@@ -9341,14 +9357,17 @@ MODULES["src/devices.js"] = function (module, exports, require, __filename, __di
 // team, the certificate, the downloads, the sources) is shared.
 //
 // The list (devices.json) has, for each other iPhone, what pairing and the
-// tunnel told: its name, model, iOS, UDID, its RemotePairing identifier (what
-// its `_remotepairing._tcp` service publishes, how it's recognized on the
-// network: session.browse) and the last address it answered at, with when and
-// how that address was learned (pairing, the network, or typed).
+// tunnel told: its name, model, iOS, UDID, the RemotePairing identifier and
+// altIRK pairing gave (the altIRK is how it's recognized on the network: its
+// `_remotepairing._tcp` service publishes an opaque identifier with an authTag
+// only that key makes; isAdvertOf) and the last address it answered at, with
+// when and how that address was learned (pairing, the network, or typed).
 
 const fs = require('fs');
 const path = require('path');
 const state = require('./state');
+const plist = require('./plist');
+const { authTagMatches } = require('./pairing/siphash');
 
 const TARGET = 'device-target';
 const REGISTRY = 'devices.json';
@@ -9358,7 +9377,8 @@ const PER_DEVICE = ['pairing.plist', 'device-port', 'installed.json', 'lc-apps.j
 const HOW = ['pairing', 'network', 'typed'];
 
 const UDID = /^[A-Za-z0-9][A-Za-z0-9-]{0,63}$/;
-const FIELDS = ['name', 'model', 'ios', 'identifier', 'ip', 'ip_at', 'how', 'seen', 'paired_at'];
+const FIELDS = ['name', 'model', 'ios', 'identifier', 'alt_irk', 'ip', 'ip_at', 'how', 'seen', 'paired_at'];
+const HEX32 = /^[0-9a-f]{32}$/;
 const TIMES = ['ip_at', 'seen', 'paired_at'];
 
 function validUdid(udid) { return typeof udid === 'string' && UDID.test(udid); }
@@ -9394,6 +9414,7 @@ function readRegistry() {
     }
     if (e.ip && !validIpv4(e.ip)) e.ip = '';
     if (!HOW.includes(e.how)) e.how = '';
+    if (!HEX32.test(e.alt_irk)) e.alt_irk = '';
     out.push(e);
   }
   return out;
@@ -9408,6 +9429,35 @@ function writeRegistry(entries) {
 function listed() { return readRegistry(); }
 
 function find(udid) { return readRegistry().find(d => d.udid === udid) || null; }
+
+/** The altIRK another iPhone sent as it paired (16 bytes), an empty Buffer
+ *  when it's not known: the list's, else its pairing file's (`peer_alt_irk`,
+ *  kept there by every pairing siboot X made). */
+function altIrk(d) {
+  if (d.alt_irk) return Buffer.from(d.alt_irk, 'hex');
+  try {
+    const irk = plist.loads(fs.readFileSync(path.join(folder(d.udid), 'pairing.plist'))).peer_alt_irk;
+    return Buffer.isBuffer(irk) && irk.length === 16 ? irk : Buffer.alloc(0);
+  } catch (e) { return Buffer.alloc(0); }
+}
+
+/** Whether `svc` (session.browse's) is another iPhone `d`'s RemotePairing
+ *  service. Its identifier is opaque, so its authTag decides: the one only
+ *  `d`'s altIRK makes for it. Without an altIRK (an imported file), an
+ *  identifier the same as the one pairing gave. */
+function isAdvertOf(d, svc) {
+  const irk = altIrk(d);
+  if (irk.length) return authTagMatches(irk, svc.identifier || '', svc.authTag || '');
+  return !!svc.identifier && svc.identifier === d.identifier;
+}
+
+/** The iPhone in `known` whose service `svc` is (isAdvertOf), else the one
+ *  without an altIRK last at `svc`'s address (paired before siboot X kept
+ *  it), else null. */
+function which(svc, known) {
+  return known.find(x => isAdvertOf(x, svc)) ||
+    known.find(x => !altIrk(x).length && x.ip && x.ip === svc.ip) || null;
+}
 
 function hasPairing(udid) {
   if (!validUdid(udid)) return false;
@@ -9456,6 +9506,7 @@ function remember(udid, fields = {}) {
   for (const [k, v] of Object.entries(fields)) {
     if (!FIELDS.includes(k)) throw new RangeError('not a field: ' + k);
     if (k === 'ip' && v && !validIpv4(v)) throw new RangeError('not a LAN IPv4 address: ' + JSON.stringify(v));
+    if (k === 'alt_irk' && v && !HEX32.test(v)) throw new RangeError('not an altIRK: ' + JSON.stringify(v));
     e[k] = v;
   }
   writeRegistry(entries);
@@ -9483,7 +9534,7 @@ function forget(udid) {
 }
 
 module.exports = { TARGET, REGISTRY, DIR, PER_DEVICE, HOW, validUdid, validIpv4, folder, listed, find, hasPairing,
-  current, select, path: devicePath, remember, noteIp, forget };
+  altIrk, isAdvertOf, which, authTagMatches, current, select, path: devicePath, remember, noteIp, forget };
 
 };
 MODULES["src/doctor.js"] = function (module, exports, require, __filename, __dirname) {
@@ -12499,8 +12550,10 @@ MODULES["src/pairing/announcer.js"] = function (module, exports, require, __file
 // One pairing: announce siboot X as a pairable host, wait for the device to
 // tap "Pair with siboot X", run pair-setup. Port of
 // ashell/sibootx/pairing/announcer.py, whose header says what every rule is
-// for: a fresh host identity each time; TTL 120 s, sent every second for the
-// first 30 s and every 3 s after; goodbyes at the end and for what the last
+// for: a fresh host identity each time; TTL 120 s, sent every second for as
+// long as it waits (mDNSResponder takes a response that didn't come as a
+// multicast only within 2 s of the first query of a question it has just
+// opened, whenever Settings' Developer Mode page opens); goodbyes at the end and for what the last
 // run left announced (live.json); the code made at M1; a suspension noticed
 // (a second that took far longer) and every socket made again after it.
 //
@@ -12555,11 +12608,13 @@ async function listen(prefer = null, onConnection = () => {}) {
  * stopped / wrong. Callbacks: onState(state, text), onLog(text),
  * onSuspend(seconds). */
 class Announcer {
-  constructor(dataDir, { name = 'siboot X', wayIds = ways.DEFAULT, ttl = 120, interval = 3.0, onState = null,
-    onLog = null, netInfo = null, onSuspend = null, target = null } = {}) {
+  constructor(dataDir, { name = 'siboot X', wayIds = ways.DEFAULT, ttl = 120, interval = 1.0, onState = null,
+    onLog = null, netInfo = null, onSuspend = null, target = null, other = false } = {}) {
     this.dir = dataDir; this.name = name; this.wayIds = [...wayIds]; this.ttl = ttl; this.interval = interval;
     this.target = target || null;     // another iPhone's address, announced to as well (ways.TARGET)
     if (this.target && !this.wayIds.includes(ways.TARGET)) this.wayIds.push(ways.TARGET);
+    // Another iPhone: every address of the subnet too (ways.OTHER).
+    if (other && !this.wayIds.includes(ways.OTHER)) this.wayIds.push(ways.OTHER);
     this.peerIp = '';                 // where the device that paired connected from
     this.onState = onState || (() => {}); this.log = onLog || (() => {}); this.onSuspend = onSuspend || (() => {});
     this.info = netInfo;
@@ -12793,7 +12848,8 @@ class Announcer {
     try {
       const a = new mdns.Announcement(r.service, r.instance, r.host, r.addresses, r.port, r.txt.map(kv => [kv[0], kv[1]]));
       const n = await this.netNow();
-      for (const id of new Set([...(r.ways || []), ...Object.keys(ways.WAYS)])) {
+      // Every address of the subnet only when that run announced to them.
+      for (const id of new Set([...(r.ways || []), ...Object.keys(ways.WAYS).filter(w => w !== ways.OTHER)])) {
         if (!ways.WAYS[id]) continue;
         const w = new ways.Way(n, id);
         try { await w.open(); } catch (e) { continue; }
@@ -12925,7 +12981,8 @@ function why(error) {
  * connected from. onEvent(kind, value): ['waiting', null], ['code', [code,
  * attempt]], ['wrong', triesLeft], ['paired', name], ['suspended', seconds].
  * `cancelled` (util.Event): the page's Cancel. options.target: another
- * iPhone's address, announced to as well; options.where(record, ip): the
+ * iPhone's address, announced to as well; options.other: pairing another
+ * iPhone (every address of the subnet too: ways.OTHER); options.where(record, ip): the
  * file the record is kept in (the selected iPhone's by default). */
 async function run(onEvent, cancelled = null, options = {}) {
   let wrong = 0;
@@ -12943,7 +13000,7 @@ async function run(onEvent, cancelled = null, options = {}) {
   };
   ann = new announcer.Announcer(options.dir || state.home(), { name: DISPLAY_NAME, wayIds: options.ways || ways.DEFAULT,
     netInfo: options.netInfo || null, onState, onLog: l => log('pair: ' + l),
-    onSuspend: s => onEvent('suspended', Math.floor(s)), target: options.target || null });
+    onSuspend: s => onEvent('suspended', Math.floor(s)), target: options.target || null, other: Boolean(options.other) });
   if (!(await ann.start())) throw new Failed(why(ann.error));
   const started = Date.now();
   try {
@@ -13164,7 +13221,7 @@ MODULES["src/pairing/identity.js"] = function (module, exports, require, __filen
 
 const crypto = require('../crypto');
 const plist = require('../plist');
-const { siphash24 } = require('./siphash');
+const siphash = require('./siphash');
 const { uuid4 } = require('../util');
 
 const MODEL = 'Mac17,7';
@@ -13179,11 +13236,7 @@ class HostIdentity {
   publicKey() { if (!this._public) this._public = crypto.ed25519Public(this.seed); return this._public; }
   sign(message) { return crypto.ed25519Sign(this.seed, message); }
   /** SipHash-2-4(altIRK, identifier): the first six bytes of the little-endian result, in reverse order. */
-  authTag() {
-    const tag = Buffer.alloc(8);
-    tag.writeBigUInt64LE(siphash24(this.altIrk, Buffer.from(this.identifier)), 0);
-    return Buffer.from([5, 4, 3, 2, 1, 0].map(i => tag[i]));
-  }
+  authTag() { return siphash.authTag(this.altIrk, this.identifier); }
   /** The TXT keys idevice's pairable host publishes. */
   txt(name) {
     return [['name', name], ['identifier', this.identifier], ['authTag', this.authTag().toString('base64')],
@@ -13576,6 +13629,29 @@ function broadcast(addr, mask) {
   try { return intToIp4((ip4ToInt(addr) | (~ip4ToInt(mask) >>> 0)) >>> 0); } catch (e) { return null; }
 }
 
+// The most addresses a look or an announcement goes to one by one: a /22.
+const SUBNET_LIMIT = 1022;
+
+/** Every other address of `addr`'s subnet, nearest first, at most `limit` (a
+ *  wider subnet gives the addresses around `addr`). What a question or an
+ *  announcement is sent to one by one where nothing can go to the whole Wi-Fi
+ *  at once: an app without the multicast entitlement can't multicast, and a
+ *  broadcast it sends may never leave the iPhone. [] for an address or mask
+ *  that isn't IPv4. The a-Shell build's netinfo.subnet_hosts. */
+function subnetHosts(addr, mask, limit = SUBNET_LIMIT) {
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
+  if (typeof addr !== 'string' || typeof mask !== 'string' || !v4.test(addr) || !v4.test(mask)) return [];
+  if (addr.split('.').concat(mask.split('.')).some(o => Number(o) > 255)) return [];
+  const a = ip4ToInt(addr), m = ip4ToInt(mask), host = (~m) >>> 0;
+  if (m === 0 || (host & (host + 1)) !== 0) return [];      // not a contiguous mask
+  const net = (a & m) >>> 0, last = (net | host) >>> 0;
+  const out = [];
+  for (let step = 1; out.length < limit && (a - step > net || a + step < last); step++) {
+    for (const h of [a - step, a + step]) if (h > net && h < last && out.length < limit) out.push(intToIp4(h >>> 0));
+  }
+  return out;
+}
+
 /** The address the system would send from towards the local network: a UDP
  *  connect sends nothing. */
 async function routeAddress() {
@@ -13726,7 +13802,8 @@ async function links() {
   return l;
 }
 
-module.exports = { VPN_PEER, VPN_KINDS, INTERNET, vpnOf, discoverVpn, interfaces, lan, discover, Links, linksOf, links, reachable, routeAddress, broadcast, isVpn };
+module.exports = { VPN_PEER, VPN_KINDS, INTERNET, SUBNET_LIMIT, vpnOf, discoverVpn, interfaces, lan, discover, Links, linksOf,
+  links, reachable, routeAddress, broadcast, subnetHosts, isVpn };
 
 };
 MODULES["src/pairing/opack.js"] = function (module, exports, require, __filename, __dirname) {
@@ -13864,7 +13941,15 @@ module.exports = { encode, decode };
 };
 MODULES["src/pairing/siphash.js"] = function (module, exports, require, __filename, __dirname) {
 'use strict';
-// SipHash-2-4 (Aumasson & Bernstein, public domain algorithm). Returns a BigInt.
+// SipHash-2-4 (Aumasson & Bernstein, public domain algorithm), and the authTag
+// an iPhone publishes in its `_remotepairing._tcp` TXT record. The identifier
+// that record publishes is opaque: neither the UDID nor the identifier pairing
+// gave. The iPhone proves who it is to the hosts paired with it through
+// authTag, SipHash-2-4 keyed with the altIRK it sent in pair-setup, over that
+// identifier (pymobiledevice3's _match_remote_pair_record, jkcoxson/idevice's
+// PeerDevice::validate_auth_tag). The a-Shell build's pairing/siphash.py.
+
+const nodeCrypto = require('crypto');
 
 const M = (1n << 64n) - 1n;
 const rotl = (x, b) => ((x << BigInt(b)) | (x >> BigInt(64 - b))) & M;
@@ -13892,7 +13977,25 @@ function siphash24(key, data) {
   return v0 ^ v1 ^ v2 ^ v3;
 }
 
-module.exports = { siphash24 };
+/** The 6-byte authTag: SipHash-2-4(key=altIRK, msg=identifier), its 8-byte
+ *  little-endian result's first six bytes in reverse order. */
+function authTag(altIrk, identifier) {
+  const tag = Buffer.alloc(8);
+  tag.writeBigUInt64LE(siphash24(altIrk, Buffer.from(identifier)), 0);
+  return Buffer.from([5, 4, 3, 2, 1, 0].map(i => tag[i]));
+}
+
+/** Whether `tag` (base64, as the TXT record has it) is the one the iPhone
+ *  holding `altIrk` publishes for `identifier`. */
+function authTagMatches(altIrk, identifier, tag) {
+  if (!Buffer.isBuffer(altIrk) || altIrk.length !== 16 || !identifier || typeof tag !== 'string' || !tag) return false;
+  const raw = Buffer.from(tag, 'base64');
+  // Buffer.from skips what isn't base64: only a tag that is, through and through.
+  if (raw.toString('base64') !== tag || raw.length !== 6) return false;
+  return nodeCrypto.timingSafeEqual(raw, authTag(altIrk, identifier));
+}
+
+module.exports = { siphash24, authTag, authTagMatches };
 
 };
 MODULES["src/pairing/tlv8.js"] = function (module, exports, require, __filename, __dirname) {
@@ -13945,6 +14048,7 @@ MODULES["src/pairing/ways.js"] = function (module, exports, require, __filename,
 
 const dgram = require('dgram');
 const mdns = require('./mdns');
+const netinfo = require('./netinfo');
 
 const WAYS = {
   'uni-wifi': ["unicast to this device's Wi-Fi IPv4 address", { family: 4, dest: 'wifi' }],
@@ -13958,12 +14062,22 @@ const WAYS = {
   uni6: ["unicast to en0's IPv6 link-local address", { family: 6, dest: 'v6-link' }],
   'uni6-global': ["unicast to each of en0's other IPv6 addresses", { family: 6, dest: 'v6-global' }],
   'uni-target': ["unicast to another iPhone's Wi-Fi IPv4 address (pairing it: Tools › Devices)", { family: 4, dest: 'target' }],
+  'uni-subnet': ['unicast to every other address of the Wi-Fi subnet (pairing another iPhone: Tools › Devices)', { family: 4, dest: 'hosts' }],
 };
 
 // One name, three independent paths: one that a network refuses does not matter. Another iPhone on the Wi-Fi gets
-// the subnet's broadcast too, and, when its address is typed (a network that drops broadcasts), a unicast of its own.
+// the subnet's broadcast too, which may never leave this iPhone, so also a unicast to every address of the subnet
+// (`uni-subnet`), and, when its address is typed, a unicast of its own (`uni-target`). Its mDNSResponder takes a
+// response that didn't come as a multicast only within 2 s of the first query of a question it has just opened
+// (Settings' Developer Mode page opening; mDNSResponder's ExpectingUnicastResponseForRecord, SET_QU_IN_FIRST_QUERY),
+// so it's sent every second (announcer.js).
 const DEFAULT = ['uni-wifi', 'bc-subnet', 'uni6'];
 const TARGET = 'uni-target';
+const OTHER = 'uni-subnet';
+// An address of the subnet that nobody has refuses a send once its ARP fails (EHOSTDOWN): it's left out that long,
+// so the Wi-Fi isn't asked for it every second.
+const DOWN_FOR = 15.0;
+const DOWN = new Set(['EHOSTDOWN', 'EHOSTUNREACH', 'ENETUNREACH']);
 
 function errText(e) {
   if (!e) return '';
@@ -13981,7 +14095,11 @@ class Net {
     this.v6 = (info && info.v6) || null;
     this.v6Global = ((info && info.inet6s) || []).filter(([i, a]) => i === this.iface && !a.toLowerCase().startsWith('fe80'))
       .map(([, a]) => a.split('%')[0]);
+    this.mask = wifi.mask || null;
   }
+
+  /** Every other address of the Wi-Fi subnet (netinfo.subnetHosts). */
+  hosts() { return this.ip && this.mask ? netinfo.subnetHosts(this.ip, this.mask) : []; }
 }
 
 class Way {
@@ -13990,6 +14108,7 @@ class Way {
     this.net = net; this.id = id;
     [this.title, this.spec] = WAYS[id];
     this.sock = null; this.dests = []; this.sent = 0; this.failed = 0; this.lastError = '';
+    this.down = new Map();          // destination: until when it's left out (uni-subnet)
   }
 
   destinations() {
@@ -13997,6 +14116,7 @@ class Way {
     if (d === 'wifi') return n.ip ? [[n.ip, mdns.PORT]] : [];
     if (d === 'subnet') return n.broadcast ? [[n.broadcast, mdns.PORT]] : [];
     if (d === 'target') return n.target ? [[n.target, mdns.PORT]] : [];
+    if (d === 'hosts') return n.hosts().map(h => [h, mdns.PORT]);
     if (d === 'v6-link') return n.v6 ? [[n.v6 + '%' + n.iface, mdns.PORT]] : [];
     return n.v6Global.map(a => [a, mdns.PORT]);
   }
@@ -14031,10 +14151,15 @@ class Way {
     }
   }
 
-  /** To every destination; the first error (text) or null. */
+  /** To every destination; the first error (text) or null. For the subnet's
+   * addresses, one nobody has (its ARP failed) is left out for DOWN_FOR, and
+   * isn't an error: most of them are nobody's. */
   async send(data) {
     let first = null;
+    const hosts = this.spec.dest === 'hosts';
+    const now = hosts ? Date.now() / 1000 : 0;
     for (const [addr, port] of this.dests) {
+      if (hosts && (this.down.get(addr) || 0) > now) continue;
       try {
         await new Promise((resolve, reject) => {
           const cb = e => (e ? reject(e) : resolve());
@@ -14042,6 +14167,7 @@ class Way {
         });
         this.sent += 1;
       } catch (e) {
+        if (hosts && DOWN.has(e && e.code)) { this.down.set(addr, now + DOWN_FOR); continue; }
         this.failed += 1;
         first = first || errText(e);
         this.lastError = first;
@@ -14058,7 +14184,7 @@ class Way {
   }
 }
 
-module.exports = { WAYS, DEFAULT, TARGET, Net, Way, errText };
+module.exports = { WAYS, DEFAULT, TARGET, OTHER, DOWN_FOR, Net, Way, errText };
 
 };
 MODULES["src/plist.js"] = function (module, exports, require, __filename, __dirname) {

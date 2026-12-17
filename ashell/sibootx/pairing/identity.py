@@ -9,7 +9,7 @@ import plistlib
 import uuid
 
 from .. import crypto
-from .siphash import siphash24
+from .siphash import auth_tag
 
 MODEL = "Mac17,7"
 WIRE_VERSION = 26
@@ -39,9 +39,8 @@ class HostIdentity:
 
     def auth_tag(self):
         """SipHash-2-4(altIRK, identifier): the first six bytes of the
-        little-endian result, in reverse order."""
-        tag = siphash24(self.alt_irk, self.identifier.encode()).to_bytes(8, "little")
-        return bytes(tag[5 - i] for i in range(6))
+        little-endian result, in reverse order (siphash.auth_tag)."""
+        return auth_tag(self.alt_irk, self.identifier)
 
     def txt(self, name):
         """The TXT keys idevice's pairable host publishes."""

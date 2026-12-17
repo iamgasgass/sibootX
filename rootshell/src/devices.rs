@@ -13,10 +13,12 @@
 //! sources) is shared.
 //!
 //! The list (devices.json) has, for each other iPhone, what pairing and the
-//! tunnel told: its name, model, iOS, UDID, its RemotePairing identifier
-//! (what its `_remotepairing._tcp` service publishes, how it's recognized on
-//! the network: mdns::browse) and the last address it answered at, with when
-//! and how that address was learned (pairing, the network, or typed).
+//! tunnel told: its name, model, iOS, UDID, the RemotePairing identifier and
+//! altIRK pairing gave (the altIRK is how it's recognized on the network: its
+//! `_remotepairing._tcp` service publishes an opaque identifier with an
+//! authTag only that key makes; `is_advert_of`) and the last address it
+//! answered at, with when and how that address was learned (pairing, the
+//! network, or typed).
 
 use std::path::PathBuf;
 
@@ -40,6 +42,8 @@ pub struct Device {
     pub model: String,
     pub ios: String,
     pub identifier: String,
+    /// The altIRK it sent as it paired, 32 hex digits ("" when not known).
+    pub alt_irk: String,
     pub ip: String,
     pub ip_at: u64,
     pub how: String,
@@ -94,7 +98,7 @@ fn read_registry() -> Vec<Device> {
         let time = |k: &str| d.get(k).and_then(Json::as_u64).unwrap_or(0);
         let mut e = Device {
             udid: udid.to_string(), name: text("name"), model: text("model"), ios: text("ios"),
-            identifier: text("identifier"), ip: text("ip"), ip_at: time("ip_at"), how: text("how"), seen: time("seen"),
+            identifier: text("identifier"), alt_irk: text("alt_irk"), ip: text("ip"), ip_at: time("ip_at"), how: text("how"), seen: time("seen"),
             paired_at: time("paired_at"),
         };
         if !e.ip.is_empty() && !valid_ipv4(&e.ip) {
@@ -102,6 +106,9 @@ fn read_registry() -> Vec<Device> {
         }
         if !HOW.contains(&e.how.as_str()) {
             e.how.clear();
+        }
+        if !hex32(&e.alt_irk) {
+            e.alt_irk.clear();
         }
         out.push(e);
     }
@@ -120,6 +127,46 @@ pub fn listed() -> Vec<Device> {
 
 pub fn find(udid: &str) -> Option<Device> {
     read_registry().into_iter().find(|d| d.udid == udid)
+}
+
+/// 32 lower-case hex digits: an altIRK as the list keeps it.
+fn hex32(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
+/// The altIRK another iPhone sent as it paired (16 bytes), empty when it's
+/// not known: the list's, else its pairing file's (`peer_alt_irk`, kept
+/// there by every pairing siboot X made).
+pub fn alt_irk(d: &Device) -> Vec<u8> {
+    if let Ok(irk) = hex::decode(&d.alt_irk).map_err(|_| ()).and_then(|v| if v.len() == 16 { Ok(v) } else { Err(()) }) {
+        return irk;
+    }
+    if !valid_udid(&d.udid) {
+        return Vec::new();
+    }
+    std::fs::read(folder(&d.udid).join(PAIRING)).ok()
+        .and_then(|b| crate::pairing::record::PairingRecord::from_bytes(&b))
+        .map(|r| r.peer.alt_irk).filter(|k| k.len() == 16).unwrap_or_default()
+}
+
+/// Whether `svc` (mdns::browse's) is another iPhone `d`'s RemotePairing
+/// service. Its identifier is opaque, so its authTag decides: the one only
+/// `d`'s altIRK makes for it. Without an altIRK (an imported file), an
+/// identifier the same as the one pairing gave.
+pub fn is_advert_of(d: &Device, svc: &crate::mdns::Service) -> bool {
+    let irk = alt_irk(d);
+    if !irk.is_empty() {
+        return crate::siphash::auth_tag_matches(&irk, &svc.identifier, &svc.auth_tag);
+    }
+    !svc.identifier.is_empty() && svc.identifier == d.identifier
+}
+
+/// The iPhone in `known` whose service `svc` is (`is_advert_of`), else the
+/// one without an altIRK last at `svc`'s address (paired before siboot X
+/// kept it), else None.
+pub fn which<'a>(svc: &crate::mdns::Service, known: &'a [Device]) -> Option<&'a Device> {
+    known.iter().find(|x| is_advert_of(x, svc))
+        .or_else(|| known.iter().find(|x| !x.ip.is_empty() && x.ip == svc.ip && alt_irk(x).is_empty()))
 }
 
 /// The pairing file's name: idevice's RemotePairing file (pairing::flow).
@@ -171,6 +218,7 @@ pub struct Fields<'a> {
     pub model: Option<&'a str>,
     pub ios: Option<&'a str>,
     pub identifier: Option<&'a str>,
+    pub alt_irk: Option<&'a str>,
     pub ip: Option<&'a str>,
     pub ip_at: Option<u64>,
     pub how: Option<&'a str>,
@@ -187,6 +235,9 @@ pub fn remember(udid: &str, f: Fields) -> Result<Device, String> {
     if let Some(ip) = f.ip.filter(|ip| !ip.is_empty() && !valid_ipv4(ip)) {
         return Err(format!("not a LAN IPv4 address: {ip:?}"));
     }
+    if let Some(irk) = f.alt_irk.filter(|k| !k.is_empty() && !hex32(k)) {
+        return Err(format!("not an altIRK: {irk:?}"));
+    }
     let mut entries = read_registry();
     let at = match entries.iter().position(|d| d.udid == udid) {
         Some(i) => i,
@@ -201,6 +252,7 @@ pub fn remember(udid: &str, f: Fields) -> Result<Device, String> {
     set(&mut e.model, f.model);
     set(&mut e.ios, f.ios);
     set(&mut e.identifier, f.identifier);
+    set(&mut e.alt_irk, f.alt_irk);
     set(&mut e.ip, f.ip);
     set(&mut e.how, f.how);
     if let Some(v) = f.ip_at { e.ip_at = v }
@@ -351,6 +403,45 @@ pub mod tests {
         clean();
     }
 
+    /// Whose a service is: its identifier is opaque, the authTag its altIRK
+    /// makes says (pymobiledevice3, jkcoxson/idevice); paired before the
+    /// altIRK was kept, where it last answered or by the identifier pairing gave.
+    #[test]
+    fn which_iphone_a_service_is() {
+        use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+        let _home = state::test_home();
+        clean();
+        let svc = |identifier: &str, irk: Option<u8>, ip: &str| crate::mdns::Service {
+            identifier: identifier.into(), ip: ip.into(), port: 49152,
+            auth_tag: irk.map(|k| B64.encode(crate::siphash::auth_tag(&[k; 16], identifier))).unwrap_or_default(),
+            ..Default::default()
+        };
+        let (a, b) = ("00008110-00000000000000A1", "00008110-00000000000000B2");
+        paired(a, "192.168.1.50", "ID-A", "A");
+        paired(b, "192.168.1.51", "ID-B", "B");
+        remember(b, Fields { alt_irk: Some(&"62".repeat(16)), ..Fields::default() }).unwrap();   // its list has its own
+        let known = listed();
+        assert_eq!(which(&svc("Q1", Some(0x6b), "10.0.0.9"), &known).map(|d| d.udid.as_str()), Some(a));   // the file's
+        assert_eq!(which(&svc("Q2", Some(0x62), "10.0.0.9"), &known).map(|d| d.udid.as_str()), Some(b));
+        assert!(which(&svc("ID-A", Some(0x7a), "10.0.0.9"), &known).is_none());
+        assert!(which(&svc("Q3", None, "192.168.1.50"), &known).is_none());
+        assert!(remember(a, Fields { alt_irk: Some("nothex"), ..Fields::default() }).is_err());
+
+        let old = "00008110-00000000000000C3";
+        remember(old, Fields { name: Some("Old"), identifier: Some("ID-OLD"), ..Fields::default() }).unwrap();
+        note_ip(old, "192.168.1.60", "pairing").unwrap();
+        let mut r = crate::pairing::record::tests::record_for(old, "ID-OLD", "Old");
+        r.peer.alt_irk.clear();
+        state::write_private(&path_for(PAIRING, old), &r.to_xml()).unwrap();
+        let d = find(old).unwrap();
+        assert!(alt_irk(&d).is_empty());
+        let one = [d.clone()];
+        assert_eq!(which(&svc("Z", Some(1), "192.168.1.60"), &one), Some(&d));
+        assert_eq!(which(&svc("ID-OLD", None, "10.1.1.1"), &one), Some(&d));
+        assert!(which(&svc("Z", None, "192.168.1.61"), &one).is_none());
+        clean();
+    }
+
     #[test]
     fn the_file_is_the_ashell_builds() {
         let _home = state::test_home();
@@ -359,7 +450,7 @@ pub mod tests {
                                 ..Fields::default() }).unwrap();
         let raw: Json = serde_json::from_slice(&std::fs::read(state::path(REGISTRY)).unwrap()).unwrap();
         assert_eq!(raw, serde_json::json!([{"udid": UDID, "name": "Kid", "model": "", "ios": "", "identifier": "",
-            "ip": "192.168.1.5", "ip_at": 7, "how": "typed", "seen": 0, "paired_at": 0}]));
+            "alt_irk": "", "ip": "192.168.1.5", "ip_at": 7, "how": "typed", "seen": 0, "paired_at": 0}]));
         clean();
     }
 }

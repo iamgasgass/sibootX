@@ -306,13 +306,19 @@ tab, My Apps and Tools work on, and a chip at the top of every tab says which on
 - **Pair another iPhone**: siboot X announces itself on the Wi-Fi, and the other iPhone shows **Pair
   with siboot X** in Settings › Privacy & Security › Developer Mode, as this one does. The iPhone that
   pairs is told apart by the address it connects from, so its pairing is kept for it, in
-  `devices/<UDID>/`, and this iPhone's stays where it always was. **Pair at an address** announces to
-  an address typed too, for networks that drop what's announced to all.
-- **Found by itself.** Each iPhone publishes `_remotepairing._tcp` with its RemotePairing identifier;
-  siboot X asks the Wi-Fi for those services (mDNS, as unicast answers to this app's own port) and
-  recognizes a paired iPhone by its identifier, so when its address changes it's found again with no
-  one typing anything: first at its last address and port, then by its identifier, then across the
-  ports its pairing service uses. **Look on this Wi-Fi** lists what answers, paired or not.
+  `devices/<UDID>/`, and this iPhone's stays where it always was. The announcement goes every second,
+  to the subnet's broadcast address and to every other address of the subnet one at a time (a
+  broadcast may never leave the iPhone), because the other iPhone's mDNSResponder takes a response that
+  didn't come by multicast only within 2 s of the question Developer Mode opens: already on that page?
+  Go back and open it again. **Pair at an address** announces to an address typed too.
+- **Found by itself.** Each iPhone publishes `_remotepairing._tcp` with an opaque identifier and an
+  authTag: SipHash-2-4 keyed with the altIRK it sent as it paired, over that identifier (as
+  pymobiledevice3 and jkcoxson/idevice recognize it). siboot X asks the Wi-Fi for those services (mDNS,
+  as unicast answers to this app's own port, at the broadcast address and at every address of the
+  subnet) and recognizes a paired iPhone by its authTag, so when its address changes it's found again
+  with no one typing anything: first at its last address and port, then by its authTag, then across
+  the ports its pairing service uses. An iPhone paired before siboot X kept its altIRK is recognized at
+  its last address. **Look on this Wi-Fi** lists what answers, paired or not.
 - **The address, typed**, still works (**Address…**: Settings › Wi-Fi › ⓘ on the other iPhone): it's
   kept and knocked on at once, to say whether it answers there.
 - **Forget** takes another iPhone's pairing and lists away (its apps stay on it); **Export pairing
@@ -746,8 +752,11 @@ cd ashell && python3 -c "import sys; sys.path.insert(0, '.'); from sibootx impor
   UDID that isn't listed, or has no pairing, refused; the iPhone in use kept while its pairing is
   missing, so an install never falls back to this one), each iPhone's files apart, an address typed and
   learned (the saved port dropped when it changes), Forget; a stand-in RemotePairing responder on
-  127.0.0.1 found by its identifier among others, the knock at the saved port first, a moved iPhone found
-  again by its identifier; the pairing peer told apart by its address and its record placed for it. The
+  127.0.0.1 found among others, the knock at the saved port first, a moved iPhone found again by its
+  authTag (SipHash-2-4's test vector; a wrong key, identifier or tag refused; the identifier pairing gave
+  refused without its authTag; one paired before the altIRK was kept found at its last address); an
+  iPhone nobody knew the address of asked at the subnet's addresses (nearest first, an address nobody
+  has left out for 15 s), the announcement every second; the pairing peer told apart by its address and its record placed for it. The
   Info.plist options on a built IPA (the name in binary, XML and UTF-16 `InfoPlist.strings`,
   UISupportedDevices, Files, MinimumOSVersion with an extension's); the profiles that can go (expired,
   unused, replaced; a wildcard kept), Tools › Profiles as a tool of its own; `sibootx install` with a

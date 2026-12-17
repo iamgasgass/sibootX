@@ -2,8 +2,10 @@
 // One pairing: announce siboot X as a pairable host, wait for the device to
 // tap "Pair with siboot X", run pair-setup. Port of
 // ashell/sibootx/pairing/announcer.py, whose header says what every rule is
-// for: a fresh host identity each time; TTL 120 s, sent every second for the
-// first 30 s and every 3 s after; goodbyes at the end and for what the last
+// for: a fresh host identity each time; TTL 120 s, sent every second for as
+// long as it waits (mDNSResponder takes a response that didn't come as a
+// multicast only within 2 s of the first query of a question it has just
+// opened, whenever Settings' Developer Mode page opens); goodbyes at the end and for what the last
 // run left announced (live.json); the code made at M1; a suspension noticed
 // (a second that took far longer) and every socket made again after it.
 //
@@ -58,11 +60,13 @@ async function listen(prefer = null, onConnection = () => {}) {
  * stopped / wrong. Callbacks: onState(state, text), onLog(text),
  * onSuspend(seconds). */
 class Announcer {
-  constructor(dataDir, { name = 'siboot X', wayIds = ways.DEFAULT, ttl = 120, interval = 3.0, onState = null,
-    onLog = null, netInfo = null, onSuspend = null, target = null } = {}) {
+  constructor(dataDir, { name = 'siboot X', wayIds = ways.DEFAULT, ttl = 120, interval = 1.0, onState = null,
+    onLog = null, netInfo = null, onSuspend = null, target = null, other = false } = {}) {
     this.dir = dataDir; this.name = name; this.wayIds = [...wayIds]; this.ttl = ttl; this.interval = interval;
     this.target = target || null;     // another iPhone's address, announced to as well (ways.TARGET)
     if (this.target && !this.wayIds.includes(ways.TARGET)) this.wayIds.push(ways.TARGET);
+    // Another iPhone: every address of the subnet too (ways.OTHER).
+    if (other && !this.wayIds.includes(ways.OTHER)) this.wayIds.push(ways.OTHER);
     this.peerIp = '';                 // where the device that paired connected from
     this.onState = onState || (() => {}); this.log = onLog || (() => {}); this.onSuspend = onSuspend || (() => {});
     this.info = netInfo;
@@ -296,7 +300,8 @@ class Announcer {
     try {
       const a = new mdns.Announcement(r.service, r.instance, r.host, r.addresses, r.port, r.txt.map(kv => [kv[0], kv[1]]));
       const n = await this.netNow();
-      for (const id of new Set([...(r.ways || []), ...Object.keys(ways.WAYS)])) {
+      // Every address of the subnet only when that run announced to them.
+      for (const id of new Set([...(r.ways || []), ...Object.keys(ways.WAYS).filter(w => w !== ways.OTHER)])) {
         if (!ways.WAYS[id]) continue;
         const w = new ways.Way(n, id);
         try { await w.open(); } catch (e) { continue; }

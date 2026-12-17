@@ -1,4 +1,17 @@
-"""SipHash-2-4 (Aumasson & Bernstein, public domain algorithm)."""
+"""SipHash-2-4 (Aumasson & Bernstein, public domain algorithm), and the
+`authTag` an iPhone publishes in its `_remotepairing._tcp` TXT record.
+
+The `identifier` that record publishes is opaque: neither the UDID nor the
+identifier pairing gave. The iPhone proves who it is to the hosts paired
+with it through `authTag`, SipHash-2-4 keyed with the `altIRK` it sent in
+pair-setup, over that identifier (pymobiledevice3's
+`_match_remote_pair_record`, jkcoxson/idevice's
+`PeerDevice::validate_auth_tag`). A pairable host publishes its own the
+same way (identity.HostIdentity.auth_tag)."""
+
+import base64
+import binascii
+import hmac
 
 _M = 0xFFFFFFFFFFFFFFFF
 
@@ -46,3 +59,22 @@ def siphash24(key, data):
     for _ in range(4):
         v0, v1, v2, v3 = rnd(v0, v1, v2, v3)
     return v0 ^ v1 ^ v2 ^ v3
+
+
+def auth_tag(alt_irk, identifier):
+    """The 6-byte authTag: SipHash-2-4(key=altIRK, msg=identifier), its
+    8-byte little-endian result's first six bytes in reverse order."""
+    tag = siphash24(alt_irk, identifier.encode()).to_bytes(8, "little")
+    return bytes(tag[5 - i] for i in range(6))
+
+
+def auth_tag_matches(alt_irk, identifier, tag):
+    """Whether `tag` (base64, as the TXT record has it) is the one the iPhone
+    holding `alt_irk` publishes for `identifier`."""
+    if not isinstance(alt_irk, (bytes, bytearray)) or len(alt_irk) != 16 or not identifier or not tag:
+        return False
+    try:
+        raw = base64.b64decode(tag, validate=True)
+    except (ValueError, binascii.Error):
+        return False
+    return len(raw) == 6 and hmac.compare_digest(raw, auth_tag(bytes(alt_irk), identifier))

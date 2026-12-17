@@ -116,9 +116,11 @@ class Failed(Exception):
     pass
 
 
-def run(on_event, cancelled=None, target=None, where=None):
+def run(on_event, cancelled=None, target=None, where=None, other=False):
     """Pairs; the PairingRecord, with `ip`: where the device connected from.
-    `target`: another iPhone's address, announced to as well. `where(record,
+    `target`: another iPhone's address, announced to as well. `other`:
+    another iPhone pairs, so every address of the subnet is announced to
+    too (ways.OTHER). `where(record,
     ip)`: the file the record is kept in (the selected iPhone's by
     default). `on_event(kind, value)`: ("waiting", None),
     ("code", (code, attempt)), ("wrong", tries_left), ("paired", name),
@@ -143,7 +145,8 @@ def run(on_event, cancelled=None, target=None, where=None):
 
     ann = announcer.Announcer(state.home(), DISPLAY_NAME, ways.DEFAULT, on_state=on_state,
                               on_log=lambda line: log("pair: %s" % line),
-                              on_suspend=lambda seconds: on_event("suspended", int(seconds)), target=target)
+                              on_suspend=lambda seconds: on_event("suspended", int(seconds)), target=target,
+                              other=other)
     if not ann.start():
         raise Failed(_why(ann.error))
     try:

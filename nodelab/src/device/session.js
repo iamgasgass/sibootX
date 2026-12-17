@@ -18,9 +18,10 @@
 //
 // Another iPhone on the same Wi-Fi (devices.js) is reached at its own address,
 // without the loopback: at the address it last answered at, else found on the
-// network by its RemotePairing identifier (`browse`: its `_remotepairing._tcp`
-// service, asked for through the Wi-Fi's broadcast address), so an address
-// that changed is found again by itself.
+// network (`browse`: its `_remotepairing._tcp` service, asked for through the
+// Wi-Fi's broadcast address and at every address of the subnet, recognized by
+// the authTag its altIRK makes), so an address that changed is found again by
+// itself.
 
 const fs = require('fs');
 const net = require('net');
@@ -325,17 +326,22 @@ function txt(rdata) {
 }
 
 /** Every RemotePairing service (`_remotepairing._tcp`) that answers on this
- *  Wi-Fi: [{identifier, ip, port, instance}], each iPhone once. The question
- *  goes as a legacy unicast one (from a port other than 5353, so each answers
- *  to it) to the Wi-Fi's broadcast address and to each address in `ask`. An
- *  iPhone's address is its A record's when it gives one, else where its
- *  answer came from; its identifier is what its TXT record publishes, the one
- *  it paired with. [] without Wi-Fi. */
+ *  Wi-Fi: [{identifier, authTag, ip, port, instance}], each iPhone once. The
+ *  question goes as a legacy unicast one (from a port other than 5353, so each
+ *  answers to it) to each address in `ask`, to the Wi-Fi's broadcast address
+ *  and to every other address of the subnet one by one (netinfo.subnetHosts):
+ *  Node.js Lab can't multicast, and a broadcast it sends may never leave the
+ *  iPhone, so an iPhone at an address nobody knew is still asked. An iPhone's
+ *  address is its A record's when it gives one, else where its answer came
+ *  from. Its identifier and authTag are what its TXT record publishes: the
+ *  identifier is opaque, and only the authTag says whose it is
+ *  (devices.isAdvertOf). [] without Wi-Fi. */
 async function browse(waitSec = 1.5, ask = []) {
   const wifi = (await netinfo.discover()).wifi;
   if (!wifi) return [];
   const dests = [];
-  for (const ip of [wifi.broadcast, ...ask]) if (ip && !dests.includes(ip)) dests.push(ip);
+  const sweep = wifi.mask && wifi.addr ? netinfo.subnetHosts(wifi.addr, wifi.mask) : [];
+  for (const ip of [...ask, wifi.broadcast, ...sweep]) if (ip && !dests.includes(ip)) dests.push(ip);
   const found = new Map();    // instance: {from, port, host, txt}
   const hosts = new Map();    // host name: IPv4
   const entry = (owner, from) => {
@@ -353,7 +359,13 @@ async function browse(waitSec = 1.5, ask = []) {
         parts.push(mdns.name(owner), q);
       }
       const packet = Buffer.concat(parts);
-      for (const d of to) s.send(packet, mdns.PORT, d, e => { if (e) log('device: mDNS question to ' + d + ': ' + (e.code || e.message)); });
+      // An address nobody has refuses once its ARP fails: said once.
+      let said = false;
+      for (const d of to) {
+        s.send(packet, mdns.PORT, d, e => {
+          if (e && !said) { said = true; log('device: mDNS question to ' + d + ': ' + (e.code || e.message) + (to.length > 1 ? ' (and maybe others)' : '')); }
+        });
+      }
     };
     const packets = [];
     let wake = null;
@@ -403,7 +415,7 @@ async function browse(waitSec = 1.5, ask = []) {
     const key = identifier || ip;
     if (!f.port || seen.has(key)) continue;
     seen.add(key);
-    out.push({ identifier, ip, port: f.port, instance });
+    out.push({ identifier, authTag: (f.txt || {}).authtag || '', ip, port: f.port, instance });
   }
   return out;
 }
@@ -471,10 +483,11 @@ class Search {
   }
 
   /** Another iPhone's pairing service: at the address it last answered at
-   *  (its saved port, then 49152), else wherever the network says its
-   *  identifier is now (the address is kept: a changed one is found again by
-   *  itself), else the other dynamic ports at the address it has when it
-   *  answers there at all. */
+   *  (its saved port, then 49152), else wherever the network says it is now
+   *  (the address is kept: a changed one is found again by itself), else the
+   *  other dynamic ports at the address it has when it answers there at all.
+   *  It's recognized there by the authTag its altIRK makes
+   *  (devices.isAdvertOf). */
   async findRemote(other) {
     const name = remoteName(other), udid = other.udid;
     const ip = other.ip || '';
@@ -495,9 +508,9 @@ class Search {
       }
       log('device: ' + udid + " doesn't answer at " + ip + '; looking for it on the network');
     }
-    if (other.identifier) {
+    if (devices.altIrk(other).length || other.identifier) {
       for (const svc of await module.exports.browse(1.5, ip ? [ip] : [])) {
-        if (svc.identifier !== other.identifier || was(svc.ip, svc.port)) continue;
+        if (!devices.isAdvertOf(other, svc) || was(svc.ip, svc.port)) continue;
         if (await module.exports.knock(svc.ip, svc.port, 5) === ANSWERED) {
           log('device: ' + udid + ' answers at ' + svc.ip + ':' + svc.port + ' (mDNS)');
           if (svc.ip !== ip && devices.validIpv4(svc.ip)) devices.noteIp(udid, svc.ip, 'network');

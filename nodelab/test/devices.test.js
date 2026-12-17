@@ -2,8 +2,9 @@
 // Other iPhones on the same Wi-Fi (Tools › Devices, siboot 2.10.0), as the
 // a-Shell build's tests/test_devices.py: the list and each iPhone's own files,
 // the RemotePairing services found on the network (a stand-in mDNSResponder),
-// finding an iPhone again at its new address by its identifier, and where
-// another iPhone's pairing is kept.
+// finding an iPhone again at its new address by the authTag its altIRK makes
+// (its service's identifier is opaque), what's asked and announced at every
+// address of the subnet, and where another iPhone's pairing is kept.
 const test = require('node:test');
 const assert = require('assert');
 const dgram = require('dgram');
@@ -24,8 +25,13 @@ const mdns = require('../src/pairing/mdns');
 const netinfo = require('../src/pairing/netinfo');
 const ways = require('../src/pairing/ways');
 const announcer = require('../src/pairing/announcer');
+const siphash = require('../src/pairing/siphash');
 
 const UDID = '00008110-000A1B2C3D4E5F60';
+const IRK = Buffer.alloc(16, 0x6b);     // every test pairing's altIRK (record)
+
+/** The authTag an iPhone holding `irk` publishes with `identifier`. */
+function tag(identifier, irk = IRK) { return siphash.authTag(irk, identifier).toString('base64'); }
 
 function clean() {
   for (const name of [devices.TARGET, devices.REGISTRY, 'pairing.plist', 'installed.json', 'device-port']) {
@@ -119,22 +125,22 @@ test('the file is the a-Shell build\'s', () => {
   clean();
   devices.remember(UDID, { name: 'Kid', ip: '192.168.1.5', ip_at: 7, how: 'typed' });
   const raw = JSON.parse(fs.readFileSync(state.path(devices.REGISTRY), 'utf8'));
-  assert.deepStrictEqual(raw, [{ udid: UDID, name: 'Kid', model: '', ios: '', identifier: '', ip: '192.168.1.5', ip_at: 7,
+  assert.deepStrictEqual(raw, [{ udid: UDID, name: 'Kid', model: '', ios: '', identifier: '', alt_irk: '', ip: '192.168.1.5', ip_at: 7,
     how: 'typed', seen: 0, paired_at: 0 }]);
 });
 
 /** A stand-in mDNSResponder: answers a PTR question for _remotepairing._tcp
  *  with PTR, SRV, TXT and A records (or only the PTR, then SRV and TXT when
  *  asked for the instance). */
-async function responder(identifier, ip, port, split = false) {
+async function responder(identifier, ip, port, split = false, authTag = 'AAAAAAAA', at = '127.0.0.1') {
   const s = dgram.createSocket('udp4');
-  await new Promise(r => s.bind(0, '127.0.0.1', r));
+  await new Promise(r => s.bind(0, at, r));
   const instance = 'a1b2c3d4e5f6._remotepairing._tcp.local', host = 'Other-iPhone.local';
   const asked = [];
   s.on('message', (packet, rinfo) => {
     const [, questions] = mdns.parse(packet);
     asked.push(questions.map(q => [q[0], q[1]]));
-    const txt = Buffer.concat(['identifier=' + identifier, 'authTag=AAAA', 'ver=26'].map(e => {
+    const txt = Buffer.concat(['identifier=' + identifier, 'authTag=' + authTag, 'ver=26'].map(e => {
       const b = Buffer.from(e); return Buffer.concat([Buffer.from([b.length]), b]);
     }));
     const port16 = Buffer.alloc(6); port16.writeUInt16BE(port, 4);
@@ -157,8 +163,8 @@ test('browse: services with their identifier, SRV and TXT asked for, nothing wit
   t.after(() => undo.forEach(u => u()));
   let r = await responder('5F2C1A4E-BEEF', '192.168.1.50', 49152);
   undo.push(swap(mdns, 'PORT', r.port));
-  assert.deepStrictEqual(await session.browse(0.5, ['127.0.0.1']), [{ identifier: '5F2C1A4E-BEEF', ip: '192.168.1.50', port: 49152,
-    instance: 'a1b2c3d4e5f6._remotepairing._tcp.local' }]);
+  assert.deepStrictEqual(await session.browse(0.5, ['127.0.0.1']), [{ identifier: '5F2C1A4E-BEEF', authTag: 'AAAAAAAA',
+    ip: '192.168.1.50', port: 49152, instance: 'a1b2c3d4e5f6._remotepairing._tcp.local' }]);
   r.close();
   r = await responder('ID-2', '192.168.1.60', 50111, true);
   mdns.PORT = r.port;
@@ -172,7 +178,7 @@ test('browse: services with their identifier, SRV and TXT asked for, nothing wit
   assert.deepStrictEqual([...await session.ownAddresses()], []);
 });
 
-test('the other iPhone is found again by its identifier, or said not to answer', async t => {
+test('the other iPhone is found again by its authTag, or said not to answer', async t => {
   clean();
   const DEVICE_REPLY = { message: { plain: { _0: { response: { _1: { handshake: { _0: { peerDeviceInfo: { name: 'Mock' } } } } } } } },
     originatedBy: 'device', sequenceNumber: 0 };
@@ -193,8 +199,9 @@ test('the other iPhone is found again by its identifier, or said not to answer',
   const realKnock = session.knock;
   const undo = [
     swap(session, 'knock', async (h, p, a) => { knocked.push([h, p]); return h === '192.168.1.50' ? session.SILENT : realKnock(h, p, a); }),
-    swap(session, 'browse', async () => [{ identifier: 'ID-ELSE', ip: '127.0.0.1', port: 1, instance: 'x' },
-      { identifier: 'ID-OTHER', ip: '127.0.0.1', port, instance: 'y' }]),
+    // The identifier pairing gave, with someone else's authTag, is not it; an opaque one with its own is.
+    swap(session, 'browse', async () => [{ identifier: 'ID-OTHER', authTag: tag('ID-OTHER', Buffer.alloc(16, 1)), ip: '127.0.0.1', port: 1, instance: 'x' },
+      { identifier: 'OPAQUE-1', authTag: tag('OPAQUE-1'), ip: '127.0.0.1', port, instance: 'y' }]),
   ];
   t.after(() => { undo.forEach(u => u()); device.close(); });
   assert.deepStrictEqual(await session.endpoint(), ['127.0.0.1', port]);
@@ -215,8 +222,8 @@ test('a new LAN address is kept; the route for another iPhone is Wi-Fi alone', a
   devices.select(UDID);
   const undo = [
     swap(session, 'knock', async (h, p) => (h === '192.168.1.77' && p === 49152 ? session.ANSWERED : session.SILENT)),
-    swap(session, 'browse', async () => [{ identifier: 'ID-ELSE', ip: '192.168.1.66', port: 49152, instance: 'x' },
-      { identifier: 'ID-NEW', ip: '192.168.1.77', port: 49152, instance: 'y' }]),
+    swap(session, 'browse', async () => [{ identifier: 'OPAQUE-E', authTag: tag('OPAQUE-E', Buffer.alloc(16, 2)), ip: '192.168.1.66', port: 49152, instance: 'x' },
+      { identifier: 'OPAQUE-N', authTag: tag('OPAQUE-N'), ip: '192.168.1.77', port: 49152, instance: 'y' }]),
     swap(session, 'vpnUp', async () => assert.fail('loopback asked for')),
   ];
   t.after(() => undo.forEach(u => u()));
@@ -237,6 +244,7 @@ test('pairing: another iPhone kept apart, announced to at its address, its addre
   assert.deepStrictEqual(placed, { udid: r.peer.udid });
   const d = devices.find(r.peer.udid);
   assert.deepStrictEqual([d.name, d.model, d.identifier, d.ip, d.how], ['Other', 'iPhone15,2', r.peer.identifier, '192.168.1.50', 'pairing']);
+  assert.strictEqual(d.alt_irk, IRK.toString('hex'));
   // This iPhone pairing itself connects from its own address: kept as this iPhone's.
   placed = {};
   assert.strictEqual(appMod.App.placePairing(r, '192.168.1.127', placed, own), state.path('pairing.plist'));
@@ -295,9 +303,9 @@ test('Tools › Devices: selecting, the page\'s view, a typed address, looking o
   undo.push(swap(netinfo, 'links', async () => new netinfo.Links(true, false)));
   undo.push(swap(session, 'ownAddresses', async () => new Set(['192.168.1.127'])));
   undo.push(swap(session, 'browse', async () => [
-    { identifier: 'ID-11111111', ip: '192.168.1.70', port: 49152, instance: 'a' },
-    { identifier: 'ME', ip: '192.168.1.127', port: 49152, instance: 'b' },
-    { identifier: 'STRANGER', ip: '192.168.1.90', port: 49152, instance: 'c' }]));
+    { identifier: 'OPAQUE-K', authTag: tag('OPAQUE-K'), ip: '192.168.1.70', port: 49152, instance: 'a' },
+    { identifier: 'ME', authTag: '', ip: '192.168.1.127', port: 49152, instance: 'b' },
+    { identifier: 'ID-11111111', authTag: tag('ID-11111111', Buffer.alloc(16, 3)), ip: '192.168.1.90', port: 49152, instance: 'c' }]));
   assert.strictEqual(await app.findDevices(), "2 other iPhones on this Wi-Fi. New address for Kid's iPhone.");
   assert.deepStrictEqual(app.snapshot().discovered.map(x => [x.ip, x.udid, x.this]),
     [['192.168.1.70', UDID, false], ['192.168.1.127', '', true], ['192.168.1.90', '', false]]);
@@ -312,4 +320,96 @@ test('Tools › Devices: selecting, the page\'s view, a typed address, looking o
   assert.strictEqual(devices.current(), '');
   assert.deepStrictEqual(app.snapshot().devices.others, []);
   await assert.rejects(app.forgetDevice(UDID), appMod.Failure);
+});
+
+test('whose a service is: its identifier is opaque, the authTag its altIRK makes says', () => {
+  clean();
+  // SipHash-2-4's own test vector: key 00..0f, message 00..0e.
+  const k = Buffer.from([...Array(16).keys()]), i = '5A7B2C9D-1E3F-4A5B-8C7D-9E0F1A2B3C4D';
+  assert.strictEqual(siphash.siphash24(k, Buffer.from([...Array(15).keys()])), 0xa129ca6149be45e5n);
+  assert.strictEqual(siphash.authTag(k, i).toString('base64'), 'FOfW5DSk');
+  assert.ok(siphash.authTagMatches(k, i, 'FOfW5DSk'));
+  // jkcoxson/idevice's test vector (peer_device.rs): an iPhone's altIRK, identifier and authTag.
+  assert.ok(siphash.authTagMatches(Buffer.from('Mgp6ZGPzXM2ku9br46vsiw==', 'base64'), '2BE6E510-0325-4365-923E-B14C6F57DB3A', 'kXjlTr2l'));
+  for (const [irk, ident, t] of [[Buffer.alloc(16, 0x78), i, 'FOfW5DSk'], [k, i + '0', 'FOfW5DSk'], [k, i, 'FOfW5DSl'],
+    [k, i, 'not base64!'], [k, i, ''], [k, '', 'FOfW5DSk'], [k.subarray(0, 15), i, 'FOfW5DSk'], [Buffer.alloc(0), i, 'FOfW5DSk'],
+    [k, i, Buffer.from('1234567').toString('base64')], [k, i, 'FOfW5DSk\n'], [k, i, null]]) {
+    assert.ok(!siphash.authTagMatches(irk, ident, t), JSON.stringify([ident, t]));
+  }
+  // The host's own, as it publishes it (identity.HostIdentity.txt).
+  const h = identity.HostIdentity.generate();
+  assert.ok(siphash.authTagMatches(h.altIrk, h.identifier, new Map(h.txt('x')).get('authTag')));
+
+  const a = '00008110-00000000000000A1', b = '00008110-00000000000000B2';
+  paired(a, '192.168.1.50', 'ID-A');
+  paired(b, '192.168.1.51', 'ID-B');
+  devices.remember(b, { alt_irk: Buffer.alloc(16, 0x62).toString('hex') });      // its list has its own altIRK
+  const known = devices.listed();
+  const svc = (identifier, authTag, ip) => ({ identifier, authTag, ip, port: 49152 });
+  assert.strictEqual(devices.which(svc('Q1', tag('Q1'), '10.0.0.9'), known).udid, a);     // the pairing file's
+  assert.strictEqual(devices.which(svc('Q2', tag('Q2', Buffer.alloc(16, 0x62)), '10.0.0.9'), known).udid, b);
+  // The identifier pairing gave, or the address, without the authTag: nobody.
+  assert.strictEqual(devices.which(svc('ID-A', tag('ID-A', Buffer.alloc(16, 0x7a)), '10.0.0.9'), known), null);
+  assert.strictEqual(devices.which(svc('Q3', '', '192.168.1.50'), known), null);
+  assert.throws(() => devices.remember(a, { alt_irk: 'nothex' }), RangeError);
+
+  // Paired before the altIRK was kept: where it last answered, or by the identifier pairing gave.
+  const old = '00008110-00000000000000C3';
+  devices.remember(old, { name: 'Old', identifier: 'ID-OLD' });
+  devices.noteIp(old, '192.168.1.60', 'pairing');
+  state.writePrivate(flow.recordPath(old), new identity.PairingRecord(identity.HostIdentity.generate(),
+    new identity.Peer(old, 'ID-OLD', 'Old', 'iPhone15,2', Buffer.alloc(0), Buffer.alloc(32, 0x70))).toXml());
+  const d = devices.find(old);
+  assert.strictEqual(devices.altIrk(d).length, 0);
+  assert.strictEqual(devices.which({ identifier: 'Z', authTag: 'AAAAAAAA', ip: '192.168.1.60' }, [d]), d);
+  assert.strictEqual(devices.which({ identifier: 'ID-OLD', authTag: '', ip: '10.1.1.1' }, [d]), d);
+  assert.strictEqual(devices.which({ identifier: 'Z', authTag: '', ip: '192.168.1.61' }, [d]), null);
+});
+
+test("the subnet's addresses: asked one at a time, announced to, nobody's left out a while", async t => {
+  const h = netinfo.subnetHosts('192.168.1.127', '255.255.255.0');
+  assert.deepStrictEqual([h.length, h.slice(0, 3)], [253, ['192.168.1.126', '192.168.1.128', '192.168.1.125']]);
+  assert.ok(!['192.168.1.0', '192.168.1.127', '192.168.1.255'].some(x => h.includes(x)));
+  const wide = netinfo.subnetHosts('10.0.0.5', '255.255.0.0');
+  assert.deepStrictEqual([wide.length, wide.slice(0, 2)], [netinfo.SUBNET_LIMIT, ['10.0.0.4', '10.0.0.6']]);
+  assert.deepStrictEqual(netinfo.subnetHosts('192.168.1.2', '255.255.255.252'), ['192.168.1.1']);
+  for (const [addr, mask] of [['x', '255.0.0.0'], ['1.2.3.4', '255.0.255.0'], ['1.2.3.4', '255.255.255.255'],
+    ['1.2.3.4', '0.0.0.0'], [null, null], ['1.2.3.400', '255.255.255.0']]) {
+    assert.deepStrictEqual(netinfo.subnetHosts(addr, mask), [], JSON.stringify([addr, mask]));
+  }
+
+  // An iPhone nobody knew the address of: only through the subnet (no broadcast, no address asked).
+  const r = await responder('OPAQUE-S', '127.0.0.2', 49152, true, 'AAAAAAAA', '127.0.0.2');
+  const undo = [swap(mdns, 'PORT', r.port),
+    swap(netinfo, 'discover', async () => ({ wifi: { addr: '127.0.0.1', mask: '255.255.255.252', broadcast: null }, inets: [] }))];
+  t.after(() => { undo.forEach(u => u()); r.close(); });
+  const found = await session.browse(0.4);
+  assert.deepStrictEqual(found.map(f => [f.identifier, f.ip]), [['OPAQUE-S', '127.0.0.2']]);
+
+  // Announced to every address; one nobody has isn't an error, and is left out for DOWN_FOR.
+  const n = new ways.Net({ wifi: { addr: '192.168.1.127', mask: '255.255.255.0', broadcast: '192.168.1.255' } });
+  const w = new ways.Way(n, ways.OTHER);
+  w.dests = w.destinations();
+  assert.strictEqual(w.dests.length, 253);
+  const sent = [];
+  w.sock = { send(data, port, addr, cb) {
+    sent.push(addr);
+    if (addr === '192.168.1.50') cb(null);
+    else { const e = new Error('Host is down'); e.code = 'EHOSTDOWN'; cb(e); }
+  } };
+  assert.strictEqual(await w.send(Buffer.from('x')), null);
+  assert.deepStrictEqual([sent.length, w.sent, w.failed], [253, 1, 0]);
+  sent.length = 0;
+  await w.send(Buffer.from('x'));
+  assert.deepStrictEqual(sent, ['192.168.1.50']);
+  const realNow = Date.now;
+  Date.now = () => realNow() + (ways.DOWN_FOR + 1) * 1000;
+  try { sent.length = 0; await w.send(Buffer.from('x')); } finally { Date.now = realNow; }
+  assert.strictEqual(sent.length, 253);
+
+  // Every second, and to whom.
+  const a = new announcer.Announcer(state.home(), { target: '192.168.1.50', other: true });
+  assert.strictEqual(a.interval, 1.0);
+  assert.deepStrictEqual(a.wayIds, [...ways.DEFAULT, ways.TARGET, ways.OTHER]);
+  assert.deepStrictEqual(new announcer.Announcer(state.home()).wayIds, [...ways.DEFAULT]);
 });

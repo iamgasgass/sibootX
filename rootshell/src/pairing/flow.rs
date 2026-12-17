@@ -23,30 +23,20 @@ pub const DISPLAY_NAME: &str = "siboot X";
 const TRIES: u32 = 3;
 const WAIT_FOR_DEVICE: Duration = Duration::from_secs(10 * 60);
 const WAIT_FOR_CODE: Duration = Duration::from_secs(5 * 60);
-/// How often the announcement goes out again while pairing waits. In iSH,
-/// as siboot 2.0.0 in a-Shell: every second for the first 30 seconds, every
-/// 3 after. A datagram that didn't come by multicast is taken by the
-/// iPhone's mDNSResponder only while a question of its own is open, which
-/// Settings' Developer Mode page asks only while it is shown, so the
-/// announcement has to be there when it asks.
+/// How often the announcement goes out again while pairing waits. In iSH
+/// every second, for as long as it waits: a datagram that didn't come by
+/// multicast is taken by the iPhone's mDNSResponder only within 2 s of the
+/// first query of a question it has just opened (Settings' Developer Mode
+/// page opening: mDNSResponder's ExpectingUnicastResponseForRecord and
+/// SET_QU_IN_FIRST_QUERY), so the announcement has to come within that
+/// window, however long after the start the page opens (every 3 s after the
+/// first 30, as before, could miss it). rootshell's multicast is taken
+/// whenever it comes.
 #[cfg(not(feature = "ish"))]
 const ANNOUNCE_EVERY: Duration = Duration::from_secs(20);
 #[cfg(feature = "ish")]
-const ANNOUNCE_EVERY: Duration = Duration::from_secs(3);
-#[cfg(feature = "ish")]
-const ANNOUNCE_FAST: Duration = Duration::from_secs(1);
-#[cfg(feature = "ish")]
-const FAST_FOR: Duration = Duration::from_secs(30);
+const ANNOUNCE_EVERY: Duration = Duration::from_secs(1);
 
-/// When the announcement goes out next, `since` the pairing started.
-fn announce_every(since: Duration) -> Duration {
-    #[cfg(feature = "ish")]
-    if since < FAST_FOR {
-        return ANNOUNCE_FAST;
-    }
-    let _ = since;
-    ANNOUNCE_EVERY
-}
 
 #[derive(Clone, Debug)]
 pub enum Event {
@@ -166,9 +156,11 @@ pub fn new_code() -> String {
 pub type Place<'a> = &'a dyn Fn(&PairingRecord, Option<std::net::Ipv4Addr>) -> Result<std::path::PathBuf, String>;
 
 /// Pairs, announced to `target` as well (another iPhone's address: Tools ›
-/// Devices), the record kept where `place` says (`record_path` for the
-/// selected iPhone); the record and where the iPhone connected from.
-pub async fn run_with(events: mpsc::UnboundedSender<Event>, target: Option<[u8; 4]>, place: Place<'_>)
+/// Devices) and, pairing another iPhone (`other`), to every address of the
+/// subnet in iSH (mdns::Advert), the record kept where `place` says
+/// (`record_path` for the selected iPhone); the record and where the iPhone
+/// connected from.
+pub async fn run_with(events: mpsc::UnboundedSender<Event>, target: Option<[u8; 4]>, other: bool, place: Place<'_>)
                       -> Result<(PairingRecord, Option<std::net::Ipv4Addr>), String> {
     // A fresh host identity for every pairing, as siboot 2.0.0 makes one:
     // the iPhone doesn't list again a host whose identity it already holds
@@ -192,10 +184,10 @@ pub async fn run_with(events: mpsc::UnboundedSender<Event>, target: Option<[u8; 
     };
     let listener = TcpListener::bind_network(port).map_err(|e| format!("cannot listen for the device: {e}"))?;
     let label = format!("sibootx-{}", &identity.identifier.to_lowercase().replace('-', "")[..8]);
-    let mut advert = mdns::Advert::start_to(mdns::Announcement {
+    let mut advert = mdns::Advert::start(mdns::Announcement {
         service: format!("{}.local", host::SERVICE_TYPE), instance: identity.identifier.clone(),
         host: format!("{label}.local"), addresses, port, txt: host::txt_records(&identity, DISPLAY_NAME),
-    }, target).map_err(|e| if cfg!(feature = "ish") {
+    }, target, other).map_err(|e| if cfg!(feature = "ish") {
         format!("Couldn't announce \"Pair with siboot X\" to Settings from iSH ({e}). Check Wi-Fi, or import a \
                  pairing file instead: Tools › Pairing › Import pairing file.")
     } else {
@@ -208,16 +200,14 @@ pub async fn run_with(events: mpsc::UnboundedSender<Event>, target: Option<[u8; 
     let mut attempt = 0;
     let mut announced = Instant::now();
     let mut woke = Instant::now();
-    // Every second again for 30 s from here: the start, or a suspension.
-    let mut fast_since = Instant::now();
     loop {
         let left = WAIT_FOR_DEVICE.checked_sub(started.elapsed())
             .ok_or("Settings did not connect within 10 minutes")?;
-        let accepted = rt::time::timeout(announce_every(fast_since.elapsed()).min(left), listener.accept()).await;
+        let accepted = rt::time::timeout(ANNOUNCE_EVERY.min(left), listener.accept()).await;
         // Nothing goes out while iOS holds the program: in iSH, without
         // Location for iSH: Always, that is the whole time Settings is in
         // front.
-        if woke.elapsed() > announce_every(fast_since.elapsed()) + Duration::from_millis(2500) {
+        if woke.elapsed() > ANNOUNCE_EVERY + Duration::from_millis(2500) {
             let gone = woke.elapsed().as_secs();
             logf!("pair: suspended for {gone} s: nothing was announced meanwhile; announcing again");
             let _ = events.send(Event::Suspended { seconds: gone });
@@ -231,11 +221,10 @@ pub async fn run_with(events: mpsc::UnboundedSender<Event>, target: Option<[u8; 
                     .map(|a| std::net::Ipv4Addr::from(*a).to_string()).collect::<Vec<_>>().join(", "));
                 advert.readdress(now_addresses);
             }
-            fast_since = Instant::now();
             announced = Instant::now() - Duration::from_secs(60);
         }
         woke = Instant::now();
-        if announced.elapsed() >= announce_every(fast_since.elapsed()) {
+        if announced.elapsed() >= ANNOUNCE_EVERY {
             if let Err(e) = advert.announce() {
                 logf!("pair: announcing again failed: {e}");
             }

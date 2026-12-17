@@ -935,7 +935,7 @@ impl App {
             *placed.borrow_mut() = udid;
             Ok(path)
         };
-        let result = flow::run_with(tx, target, &place).await;
+        let result = flow::run_with(tx, target, other, &place).await;
         let _ = watcher.await;
         lock(&self.inner).pairing = None;
         let (record, _) = result?;
@@ -1003,8 +1003,9 @@ impl App {
     }
 
     /// Tools › Devices › Look on this Wi-Fi: the RemotePairing services that
-    /// answer (session::browse). A paired iPhone is recognized by its
-    /// identifier, and the address it has now is kept.
+    /// answer (session::browse). A paired iPhone is recognized by the
+    /// authTag its altIRK makes (devices::which), and the address it has now
+    /// is kept.
     pub async fn find_devices(&self) -> Result<String, String> {
         if crate::netlinks::links().wifi == Some(false) {
             return Err("Join Wi-Fi first: siboot X looks for iPhones on it.".into());
@@ -1015,7 +1016,7 @@ impl App {
         let found = session::browse(Duration::from_secs(2), ask).await;
         let own: Vec<String> = crate::mdns::own_addresses().0.iter().map(|a| std::net::Ipv4Addr::from(*a).to_string()).collect();
         let this = flow::load_record_for("");
-        let (listed, moved) = discovered(&found, &known, &own, this.as_ref().map(|r| r.peer.identifier.as_str()));
+        let (listed, moved) = discovered(&found, &known, &own, this.as_ref().map_or(&[][..], |r| &r.peer.alt_irk[..]));
         let others = listed.iter().filter(|x| x["this"] != json!(true)).count();
         lock(&self.inner).discovered = Some(listed);
         if !moved.is_empty() {
@@ -3550,15 +3551,15 @@ fn devices_view() -> Json {
 }
 
 /// What Look on this Wi-Fi found, for the page, and the iPhones it found at
-/// a new address (kept): each service with the paired iPhone it is, by its
-/// identifier, and whether it's this iPhone (one of its own addresses, or
-/// this iPhone's own identifier).
-fn discovered(found: &[crate::mdns::Service], known: &[devices::Device], own: &[String], this: Option<&str>)
+/// a new address (kept): each service with the paired iPhone it is (the
+/// authTag its altIRK makes: devices::which), and whether it's this iPhone
+/// (one of its own addresses, or the authTag this iPhone's altIRK makes).
+fn discovered(found: &[crate::mdns::Service], known: &[devices::Device], own: &[String], this_irk: &[u8])
               -> (Vec<Json>, Vec<String>) {
     let (mut listed, mut moved) = (Vec::new(), Vec::new());
     for svc in found {
-        let d = known.iter().find(|x| !svc.identifier.is_empty() && x.identifier == svc.identifier);
-        let mine = own.contains(&svc.ip) || (!svc.identifier.is_empty() && this == Some(svc.identifier.as_str()));
+        let mine = own.contains(&svc.ip) || crate::siphash::auth_tag_matches(this_irk, &svc.identifier, &svc.auth_tag);
+        let d = if mine { None } else { devices::which(svc, known) };
         if let Some(d) = d.filter(|d| d.ip != svc.ip && devices::valid_ipv4(&svc.ip)) {
             let _ = devices::note_ip(&d.udid, &svc.ip, "network");
             moved.push(if d.name.is_empty() { d.udid.clone() } else { d.name.clone() });
@@ -3573,7 +3574,7 @@ fn discovered(found: &[crate::mdns::Service], known: &[devices::Device], own: &[
 /// Where another iPhone's pairing is kept (flow::run_with's `place`): this
 /// iPhone's own place when it was this iPhone that paired (it connected
 /// from one of its own addresses), else devices/<UDID>/, with the iPhone
-/// noted in the list (name, model, identifier, address). The path and the
+/// noted in the list (name, model, identifier, altIRK, address). The path and the
 /// UDID it's kept under ("" for this iPhone).
 fn place_pairing(record: &PairingRecord, from: Option<std::net::Ipv4Addr>) -> Result<(std::path::PathBuf, String), String> {
     let own: Vec<std::net::Ipv4Addr> = crate::mdns::own_addresses().0.into_iter().map(std::net::Ipv4Addr::from).collect();
@@ -3590,9 +3591,11 @@ fn place_pairing_among(record: &PairingRecord, from: Option<std::net::Ipv4Addr>,
     if !devices::valid_udid(&key) {
         return Err("The other iPhone didn't say who it is: pair it again.".into());
     }
+    // The altIRK is how it's recognized on the network (devices::is_advert_of).
+    let irk = if record.peer.alt_irk.len() == 16 { hex::encode(&record.peer.alt_irk) } else { String::new() };
     devices::remember(&key, devices::Fields {
         name: Some(&record.peer.name), model: Some(&record.peer.model), identifier: Some(&record.peer.identifier),
-        paired_at: Some(devices::unix_now()), ..Default::default() })?;
+        alt_irk: Some(&irk), paired_at: Some(devices::unix_now()), ..Default::default() })?;
     let ip = ip.to_string();
     if devices::valid_ipv4(&ip) {
         devices::note_ip(&key, &ip, "pairing")?;
@@ -3844,6 +3847,8 @@ fn other_pairing_question() -> Question {
             "Enter the code this page shows.".into(),
         ],
         notes: vec![
+            "Developer Mode already open on the other iPhone? Go back and open it again: it lists siboot X as it \
+             opens.".into(),
             "Not listed there? Type the other iPhone's address (Settings › Wi-Fi › ⓘ) in Tools › Devices and pair \
              from there: some networks drop what siboot X announces to all.".into(),
             "siboot X keeps its address and finds it again when it changes.".into(),
@@ -3967,6 +3972,7 @@ mod tests {
         let d = devices::find(UDID).unwrap();
         assert_eq!((d.name.as_str(), d.model.as_str(), d.identifier.as_str(), d.ip.as_str(), d.how.as_str()),
                    ("Other", "iPhone15,2", "5F2C1A4E-BEEF", "192.168.1.50", "pairing"));
+        assert_eq!(d.alt_irk, "6b".repeat(16));
         assert!(d.paired_at > 0);
         // This iPhone pairing itself connects from its own address: kept as this iPhone's.
         for from in [Some("192.168.1.127".parse().unwrap()), Some("127.0.0.1".parse().unwrap()), None] {
@@ -3992,16 +3998,22 @@ mod tests {
         assert_eq!((d.udid.as_str(), d.name.as_str(), d.ios.as_str(), d.paired), (UDID, "Kid's iPhone", "27.1", true));
         assert_eq!(route_guide("x").title, "Reach the other iPhone");
 
-        let found = vec![
-            crate::mdns::Service { identifier: "ID-11111111".into(), ip: "192.168.1.70".into(), port: 49152, instance: "a".into() },
-            crate::mdns::Service { identifier: "ME".into(), ip: "192.168.1.127".into(), port: 49152, instance: "b".into() },
-            crate::mdns::Service { identifier: "STRANGER".into(), ip: "192.168.1.90".into(), port: 49152, instance: "c".into() },
-        ];
-        let (listed, moved) = discovered(&found, &devices::listed(), &["192.168.1.127".into()], None);
+        // The paired one by its authTag at a new address, this one by its own address and by its own
+        // altIRK's authTag, and one with the identifier pairing gave but another's authTag.
+        let svc = |identifier: &str, irk: u8, ip: &str| {
+            let tag = base64::Engine::encode(&base64::engine::general_purpose::STANDARD,
+                                             crate::siphash::auth_tag(&[irk; 16], identifier));
+            crate::mdns::Service { identifier: identifier.into(), auth_tag: tag, ip: ip.into(), port: 49152,
+                                   instance: identifier.into() }
+        };
+        let found = vec![svc("OPAQUE-K", 0x6b, "192.168.1.70"), svc("ME", 9, "192.168.1.127"),
+                         svc("OPAQUE-T", 7, "192.168.1.80"), svc("ID-11111111", 3, "192.168.1.90")];
+        let (listed, moved) = discovered(&found, &devices::listed(), &["192.168.1.127".into()], &[7; 16]);
         assert_eq!(moved, ["Kid's iPhone"]);
         assert_eq!(listed.iter().map(|x| (x["ip"].as_str().unwrap(), x["udid"].as_str().unwrap(), x["this"] == true))
                    .collect::<Vec<_>>(),
-                   [("192.168.1.70", UDID, false), ("192.168.1.127", "", true), ("192.168.1.90", "", false)]);
+                   [("192.168.1.70", UDID, false), ("192.168.1.127", "", true), ("192.168.1.80", "", true),
+                    ("192.168.1.90", "", false)]);
         let d = devices::find(UDID).unwrap();
         assert_eq!((d.ip.as_str(), d.how.as_str()), ("192.168.1.70", "network"));
         devices::select("").unwrap();

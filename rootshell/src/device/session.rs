@@ -6,9 +6,11 @@
 //!
 //! Another iPhone on the same Wi-Fi (crate::devices) is reached at its own
 //! address, without the loopback: at the address it last answered at, else
-//! found on the network by its RemotePairing identifier (mdns::browse: its
-//! `_remotepairing._tcp` service, asked for through the Wi-Fi's broadcast
-//! address), so an address that changed is found again by itself.
+//! found on the network (mdns::browse: its `_remotepairing._tcp` service,
+//! asked for through the Wi-Fi's broadcast address and at every address of
+//! the subnet, recognized by the authTag its altIRK makes:
+//! devices::is_advert_of), so an address that changed is found again by
+//! itself.
 
 use std::collections::BTreeMap;
 use std::net::Ipv6Addr;
@@ -663,10 +665,11 @@ pub async fn knock_word(host: &str, port: u16) -> &'static str {
 }
 
 /// Another iPhone's pairing service: at the address it last answered at
-/// (its saved port, then 49152), else wherever the network says its
-/// identifier is now (the address is kept: a changed one is found again by
-/// itself), else the other dynamic ports at the address it has when it
-/// answers there at all.
+/// (its saved port, then 49152), else wherever the network says it is now
+/// (the address is kept: a changed one is found again by itself), else the
+/// other dynamic ports at the address it has when it answers there at all.
+/// It's recognized there by the authTag its altIRK makes
+/// (devices::is_advert_of).
 async fn find_remote(other: &crate::devices::Device, progress: &dyn Fn(u32)) -> Result<(String, u16), OpenError> {
     let (name, udid, ip) = (remote_name(other), other.udid.clone(), other.ip.clone());
     let mut reachable = false;
@@ -687,10 +690,10 @@ async fn find_remote(other: &crate::devices::Device, progress: &dyn Fn(u32)) -> 
         }
         logf!("device: {udid} doesn't answer at {ip}; looking for it on the network");
     }
-    if !other.identifier.is_empty() {
+    if !crate::devices::alt_irk(other).is_empty() || !other.identifier.is_empty() {
         let ask = if ip.is_empty() { Vec::new() } else { vec![ip.clone()] };
         for svc in browse(Duration::from_millis(1500), ask).await {
-            if svc.identifier != other.identifier || tried.contains(&(svc.ip.clone(), svc.port)) {
+            if !crate::devices::is_advert_of(other, &svc) || tried.contains(&(svc.ip.clone(), svc.port)) {
                 continue;
             }
             if knock_at(&svc.ip, svc.port, Duration::from_secs(5)).await == Knock::Answered {
@@ -1175,8 +1178,9 @@ mod ports {
 }
 
 /// Another iPhone on the same Wi-Fi (Tools › Devices), as the a-Shell
-/// build's tests/test_devices.py: found again by its identifier, said not to
-/// answer when it's nowhere, and reached on Wi-Fi alone.
+/// build's tests/test_devices.py: found again by the authTag its altIRK
+/// makes (its service's identifier is opaque), said not to answer when it's
+/// nowhere, and reached on Wi-Fi alone.
 #[cfg(test)]
 mod other_iphones {
     use super::*;
@@ -1200,23 +1204,28 @@ mod other_iphones {
         port
     }
 
+    /// A service as the iPhone holding `irk` publishes it (devices::tests::paired's is 0x6b × 16).
+    fn svc(identifier: &str, irk: u8, ip: &str, port: u16) -> Service {
+        let tag = crate::siphash::auth_tag(&[irk; 16], identifier);
+        Service { identifier: identifier.into(), auth_tag: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, tag),
+                  ip: ip.into(), port, instance: identifier.to_lowercase() }
+    }
+
     fn fake(browse: Option<Vec<Service>>, silent: &[&str]) {
         *FAKE_BROWSE.lock().unwrap() = browse;
         *FAKE_SILENT.lock().unwrap() = silent.iter().map(|s| s.to_string()).collect();
     }
 
     #[test]
-    fn found_again_by_its_identifier_or_said_not_to_answer() {
+    fn found_again_by_its_auth_tag_or_said_not_to_answer() {
         let _home = state::test_home();
         clean();
         let port = service();
         paired(UDID, "192.168.1.50", "ID-OTHER", "Other");
         devices::select(UDID).unwrap();
         // Its old address answers no more; the network says where it is now.
-        fake(Some(vec![
-            Service { identifier: "ID-ELSE".into(), ip: "127.0.0.1".into(), port: 1, instance: "x".into() },
-            Service { identifier: "ID-OTHER".into(), ip: "127.0.0.1".into(), port, instance: "y".into() },
-        ]), &["192.168.1.50"]);
+        // The identifier pairing gave, with someone else's authTag, is not it; an opaque one with its own is.
+        fake(Some(vec![svc("ID-OTHER", 1, "127.0.0.1", 1), svc("OPAQUE-1", 0x6b, "127.0.0.1", port)]), &["192.168.1.50"]);
         let r = rt::block_on(endpoint());
         assert_eq!(r.ok(), Some(("127.0.0.1".to_string(), port)));
         // Not a LAN address (a test's): kept as it was; the port is the one found.
@@ -1224,7 +1233,7 @@ mod other_iphones {
         assert_eq!(std::fs::read_to_string(devices::path("device-port")).unwrap(), port.to_string());
         assert!(devices::find(UDID).unwrap().seen > 0);
         // A new LAN address is kept (how: the network), and the saved port goes with the old one.
-        let moved = Service { identifier: "ID-OTHER".into(), ip: "192.168.1.77".into(), port: 49152, instance: "y".into() };
+        let moved = svc("OPAQUE-2", 0x6b, "192.168.1.77", 49152);
         fake(Some(vec![moved]), &["192.168.1.50"]);
         *FAKE_ANSWERS.lock().unwrap() = vec![("192.168.1.77".into(), 49152)];
         let r = rt::block_on(endpoint());
@@ -1235,8 +1244,7 @@ mod other_iphones {
         assert!(!devices::path("device-port").exists());
         // Back at the old one, which answers no more: the network doesn't know it either.
         devices::note_ip(UDID, "192.168.1.50", "typed").unwrap();
-        fake(Some(vec![Service { identifier: "ID-OTHER".into(), ip: "192.168.1.88".into(), port: 49152,
-                                 instance: "y".into() }]), &["192.168.1.50", "192.168.1.88"]);
+        fake(Some(vec![svc("OPAQUE-3", 0x6b, "192.168.1.88", 49152)]), &["192.168.1.50", "192.168.1.88"]);
         let r = rt::block_on(endpoint());
         assert!(matches!(&r, Err(OpenError::NoVpn(why)) if why.contains("Other doesn't answer on this Wi-Fi")), "{r:?}");
         // Nowhere on the network either: said in words, not a sweep of a silent address.

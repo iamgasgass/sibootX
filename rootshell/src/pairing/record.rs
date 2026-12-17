@@ -13,7 +13,7 @@
 use ed25519_dalek::SigningKey;
 use plist::{Dictionary, Value};
 
-use crate::siphash::siphash24;
+use crate::siphash::auth_tag;
 
 #[derive(Clone)]
 pub struct HostIdentity {
@@ -52,12 +52,7 @@ impl HostIdentity {
     /// authTag for the TXT record: SipHash-2-4(altIRK, identifier), first six
     /// bytes of the little-endian result in reverse order.
     pub fn auth_tag(&self) -> [u8; 6] {
-        let tag = siphash24(&self.alt_irk, self.identifier.as_bytes()).to_le_bytes();
-        let mut out = [0u8; 6];
-        for (i, byte) in out.iter_mut().enumerate() {
-            *byte = tag[5 - i];
-        }
-        out
+        auth_tag(&self.alt_irk, &self.identifier)
     }
 
     pub(crate) fn base_dict(&self) -> Dictionary {

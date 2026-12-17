@@ -21,8 +21,9 @@ LocalDevVPN (10.7.0.1), the cellular or ipsec interfaces, utun or awdl."""
 import errno
 import select
 import socket
+import time
 
-from . import mdns
+from . import mdns, netinfo
 
 IP_BOUND_IF = 25        # Darwin <netinet/in.h>: send by this interface only
 
@@ -46,14 +47,28 @@ WAYS = {
     "uni6-global": ("unicast to each of en0's other IPv6 addresses", dict(family=6, dest="v6-global")),
     "uni-target": ("unicast to another iPhone's Wi-Fi IPv4 address (pairing it: Tools › Devices)",
                    dict(family=4, dest="target")),
+    "uni-subnet": ("unicast to every other address of the Wi-Fi subnet (pairing another iPhone: Tools › Devices)",
+                   dict(family=4, dest="hosts")),
 }
 
 # What siboot X announces through: one name, three independent paths, so
 # one that a network refuses does not matter. Another iPhone on the Wi-Fi
-# gets the subnet's broadcast too, and, when its address is typed (a network
-# that drops broadcasts), a unicast of its own (`uni-target`).
+# gets the subnet's broadcast too, which may never leave this iPhone, so
+# also a unicast to every address of the subnet (`uni-subnet`), and, when
+# its address is typed, a unicast of its own (`uni-target`). Its
+# mDNSResponder takes a response that didn't come as a multicast only
+# within 2 s of the first query of a question it has just opened (Settings'
+# Developer Mode page opening; mDNSResponder's
+# ExpectingUnicastResponseForRecord, SET_QU_IN_FIRST_QUERY), so it's sent
+# every second (announcer.py).
 DEFAULT = ("uni-wifi", "bc-subnet", "uni6")
 TARGET = "uni-target"
+OTHER = "uni-subnet"
+# An address of the subnet that nobody has refuses a send once its ARP
+# fails (EHOSTDOWN): it's left out that long, so the Wi-Fi isn't asked for
+# it every second.
+DOWN_FOR = 15.0
+_DOWN = {errno.EHOSTDOWN, errno.EHOSTUNREACH, errno.ENETUNREACH}
 
 
 def err_text(e):
@@ -75,6 +90,11 @@ class Net:
         self.v6 = info.get("v6")
         self.v6_global = [a.split("%")[0] for i, a in info.get("inet6s", [])
                           if i == self.iface and not a.lower().startswith("fe80")]
+        self.mask = wifi.get("mask")
+
+    def hosts(self):
+        """Every other address of the Wi-Fi subnet (netinfo.subnet_hosts)."""
+        return netinfo.subnet_hosts(self.ip, self.mask) if self.ip and self.mask else []
 
 
 class Way:
@@ -87,6 +107,7 @@ class Way:
         self.sent = 0
         self.failed = 0
         self.last_error = ""
+        self.down = {}              # destination: until when it's left out (uni-subnet)
 
     def destinations(self):
         d, n = self.spec["dest"], self.net
@@ -96,6 +117,8 @@ class Way:
             return [(n.broadcast, mdns.PORT)] if n.broadcast else []
         if d == "target":
             return [(n.target, mdns.PORT)] if n.target else []
+        if d == "hosts":
+            return [(h, mdns.PORT) for h in n.hosts()]
         if d == "v6-link":
             return [(n.v6, mdns.PORT, 0, n.ifindex)] if n.v6 and n.ifindex else []
         return [(a, mdns.PORT, 0, 0) for a in n.v6_global]
@@ -129,9 +152,15 @@ class Way:
             raise
 
     def send(self, data):
-        """To every destination; the first error (text) or None."""
+        """To every destination; the first error (text) or None. For the
+        subnet's addresses, one nobody has (its ARP failed) is left out for
+        DOWN_FOR, and isn't an error: most of them are nobody's."""
         first = None
+        hosts = self.spec["dest"] == "hosts"
+        now = time.monotonic() if hosts else 0.0
         for dest in self.dests:
+            if hosts and self.down.get(dest, 0.0) > now:
+                continue
             try:
                 if self.spec.get("connect"):
                     self.sock.send(data)
@@ -139,6 +168,9 @@ class Way:
                     self.sock.sendto(data, dest)
                 self.sent += 1
             except OSError as e:
+                if hosts and getattr(e, "errno", None) in _DOWN:
+                    self.down[dest] = now + DOWN_FOR
+                    continue
                 self.failed += 1
                 self.last_error = first = first or err_text(e)
         return first

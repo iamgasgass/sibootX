@@ -1,5 +1,13 @@
 'use strict';
-// SipHash-2-4 (Aumasson & Bernstein, public domain algorithm). Returns a BigInt.
+// SipHash-2-4 (Aumasson & Bernstein, public domain algorithm), and the authTag
+// an iPhone publishes in its `_remotepairing._tcp` TXT record. The identifier
+// that record publishes is opaque: neither the UDID nor the identifier pairing
+// gave. The iPhone proves who it is to the hosts paired with it through
+// authTag, SipHash-2-4 keyed with the altIRK it sent in pair-setup, over that
+// identifier (pymobiledevice3's _match_remote_pair_record, jkcoxson/idevice's
+// PeerDevice::validate_auth_tag). The a-Shell build's pairing/siphash.py.
+
+const nodeCrypto = require('crypto');
 
 const M = (1n << 64n) - 1n;
 const rotl = (x, b) => ((x << BigInt(b)) | (x >> BigInt(64 - b))) & M;
@@ -27,4 +35,22 @@ function siphash24(key, data) {
   return v0 ^ v1 ^ v2 ^ v3;
 }
 
-module.exports = { siphash24 };
+/** The 6-byte authTag: SipHash-2-4(key=altIRK, msg=identifier), its 8-byte
+ *  little-endian result's first six bytes in reverse order. */
+function authTag(altIrk, identifier) {
+  const tag = Buffer.alloc(8);
+  tag.writeBigUInt64LE(siphash24(altIrk, Buffer.from(identifier)), 0);
+  return Buffer.from([5, 4, 3, 2, 1, 0].map(i => tag[i]));
+}
+
+/** Whether `tag` (base64, as the TXT record has it) is the one the iPhone
+ *  holding `altIrk` publishes for `identifier`. */
+function authTagMatches(altIrk, identifier, tag) {
+  if (!Buffer.isBuffer(altIrk) || altIrk.length !== 16 || !identifier || typeof tag !== 'string' || !tag) return false;
+  const raw = Buffer.from(tag, 'base64');
+  // Buffer.from skips what isn't base64: only a tag that is, through and through.
+  if (raw.toString('base64') !== tag || raw.length !== 6) return false;
+  return nodeCrypto.timingSafeEqual(raw, authTag(altIrk, identifier));
+}
+
+module.exports = { siphash24, authTag, authTagMatches };

@@ -12,17 +12,21 @@ devices/<UDID>/. What isn't an iPhone's (the Apple ID, the team, the
 certificate, the downloads, the sources) is shared.
 
 The list (devices.json) has, for each other iPhone, what pairing and the
-tunnel told: its name, model, iOS, UDID, its RemotePairing identifier (what
-its `_remotepairing._tcp` service publishes, how it's recognized on the
-network: session.browse) and the last address it answered at, with when and
-how that address was learned (pairing, the network, or typed)."""
+tunnel told: its name, model, iOS, UDID, the RemotePairing identifier and
+altIRK pairing gave (the altIRK is how it's recognized on the network: its
+`_remotepairing._tcp` service publishes an opaque identifier with an
+authTag only that key makes; is_advert_of) and the last address it answered
+at, with when and how that address was learned (pairing, the network, or
+typed)."""
 
 import json
 import os
+import plistlib
 import re
 import time
 
 from . import state
+from .pairing.siphash import auth_tag_matches
 
 TARGET = "device-target"
 REGISTRY = "devices.json"
@@ -32,7 +36,8 @@ PER_DEVICE = ("pairing.plist", "device-port", "installed.json", "lc-apps.json")
 HOW = ("pairing", "network", "typed")
 
 _UDID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,63}$")
-_FIELDS = ("name", "model", "ios", "identifier", "ip", "ip_at", "how", "seen", "paired_at")
+_FIELDS = ("name", "model", "ios", "identifier", "alt_irk", "ip", "ip_at", "how", "seen", "paired_at")
+_HEX32 = re.compile(r"^[0-9a-f]{32}$")
 
 
 def valid_udid(udid):
@@ -81,6 +86,8 @@ def _read_registry():
             e["ip"] = ""
         if e["how"] not in HOW:
             e["how"] = ""
+        if not _HEX32.match(e["alt_irk"]):
+            e["alt_irk"] = ""
         out.append(e)
     return out
 
@@ -96,6 +103,41 @@ def listed():
 
 def find(udid):
     return next((d for d in _read_registry() if d["udid"] == udid), None)
+
+
+def alt_irk(d):
+    """The altIRK another iPhone sent as it paired (16 bytes), b"" when it's
+    not known: the list's, else its pairing file's (`peer_alt_irk`, kept
+    there by every pairing siboot X made)."""
+    if d.get("alt_irk"):
+        return bytes.fromhex(d["alt_irk"])
+    try:
+        with open(os.path.join(folder(d["udid"]), "pairing.plist"), "rb") as f:
+            irk = plistlib.load(f).get("peer_alt_irk")
+    except (OSError, ValueError, KeyError, AttributeError, plistlib.InvalidFileException):
+        return b""
+    return bytes(irk) if isinstance(irk, bytes) and len(irk) == 16 else b""
+
+
+def is_advert_of(d, svc):
+    """Whether `svc` (session.browse's) is another iPhone `d`'s RemotePairing
+    service. Its identifier is opaque, so its authTag decides: the one only
+    `d`'s altIRK makes for it. Without an altIRK (an imported file), an
+    identifier the same as the one pairing gave."""
+    irk = alt_irk(d)
+    if irk:
+        return auth_tag_matches(irk, svc.get("identifier", ""), svc.get("auth_tag", ""))
+    return bool(svc.get("identifier")) and svc["identifier"] == d.get("identifier")
+
+
+def which(svc, known):
+    """The iPhone in `known` whose service `svc` is (is_advert_of), else
+    the one without an altIRK last at `svc`'s address (paired before
+    siboot X kept it), else None."""
+    d = next((x for x in known if is_advert_of(x, svc)), None)
+    if d is None:
+        d = next((x for x in known if not alt_irk(x) and x["ip"] and x["ip"] == svc.get("ip")), None)
+    return d
 
 
 def has_pairing(udid):
@@ -150,6 +192,8 @@ def remember(udid, **fields):
             raise KeyError(k)
         if k == "ip" and v and not valid_ipv4(v):
             raise ValueError("not a LAN IPv4 address: %r" % (v,))
+        if k == "alt_irk" and v and not _HEX32.match(v):
+            raise ValueError("not an altIRK: %r" % (v,))
         e[k] = v
     _write_registry(entries)
     return dict(e)
