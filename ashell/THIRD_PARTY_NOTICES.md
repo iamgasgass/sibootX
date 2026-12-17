@@ -77,7 +77,8 @@ MIT. siboot X's changes to them are MIT too. So are siboot 2.4.0's
 lockdown route through lockdownd's heartbeat and CoreDeviceProxy, and the
 personalized disk image below iOS 26.4 (`pairing/imported.py`,
 `device/lockdown.py`, `device/jit.py`, `tests/test_import.py`), taken into
-siboot X 2.11.0 and written again in JavaScript for Node.js Lab.
+siboot X 2.10.0 and written again in JavaScript for Node.js Lab and in Rust
+for iSH.
 
 ## iLoader X
 

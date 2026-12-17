@@ -269,7 +269,7 @@ uses, and LiveContainer2/3 copies from it).
   is never sent back to the page, and the log never holds an email, a password,
   a code or the page's key.
 
-## What's new in 2.11.0
+## What's new in 2.10.0
 
 **siboot 2.4.0: Import pairing file, for iOS 17 to 26**, as iLoader X's Import pairing file. iOS 17
 to 26 can't pair with themselves, so siboot X connects with a pairing file made on a computer
@@ -279,10 +279,10 @@ no Pair with siboot X there); Tools › Pairing imports, exports and forgets it.
 mounts Xcode's personalized disk image ([JIT](#jit-below-ios-264-the-personalized-disk-image)).
 Apps get the imported file: SideStore each record as a file of its own, with the protocol this iOS
 takes; iLoader X the file and its name. The same in Node.js Lab ([`../nodelab`](../nodelab#readme));
-siboot 2.4.0 left its rootshell build as it was; siboot X takes it into iSH too (1.10.0,
-[`../ish`](../ish/README.md#whats-new-in-1100)).
+siboot 2.4.0 left its rootshell build as it was; siboot X takes it into iSH too (1.9.0,
+[`../ish`](../ish/README.md#whats-new-in-190)).
 
-What siboot X adds to it, for Tools › Devices (2.10.0):
+What siboot X adds to it, for Tools › Devices (below):
 
 - The imported file is **this iPhone's**. Another iPhone selected is reached over Wi-Fi by
   RemotePairing alone (lockdownd answers through this iPhone's loopback only): its file needs a
@@ -294,51 +294,6 @@ What siboot X adds to it, for Tools › Devices (2.10.0):
 - Pairing with Settings on iOS 27 replaces the imported file, and **Forget** removes it.
 - A file is up to 1 MB (siboot 2.4.0's size), picked with its name, which Tools › Pairing and
   Settings show while siboot X connects with it.
-
-### Below iOS 27: a pairing file from a computer
-
-Below iOS 27, Settings has no "Pair with …", so siboot X can't pair with the
-iPhone it runs on. It connects with a pairing file made on a computer instead,
-as iLoader X's **Import pairing file** does
-([`sibootx/pairing/imported.py`](sibootx/pairing/imported.py)): the **Import a
-pairing file** card on the Install tab, or Tools › Pairing, picks it in Files.
-A file holds one record or both:
-
-- **RemotePairing** (`public_key`, `private_key`, `identifier`): idevice_pair's
-  "Remote pairing", or iLoader X's file. It works through Loopback from iOS 17.4,
-  and it's the only kind that works there from iOS 26.4.
-- **Lockdown** (`HostCertificate`, `HostID`, `SystemBUID` and the rest):
-  idevice_pair's "Lockdown", jitterbugpair, pymobiledevice3, or the file
-  StikDebug and SideStore use. siboot X opens a lockdown session at
-  10.7.0.1:62078 in TLS with the file's host certificate, and answers
-  lockdownd's heartbeat for as long as a tunnel is open. Tunnels share one
-  heartbeat, since iOS keeps a single one for each pairing. Then siboot X starts
-  CoreDeviceProxy, which speaks the same CDTunnel as the RemotePairing route
-  ([`sibootx/device/lockdown.py`](sibootx/device/lockdown.py)). From iOS 26.4
-  lockdownd hangs up on Loopback at the first request.
-
-Below iOS 26.4 a file with both records tries lockdown first; from iOS 26.4 it
-tries RemotePairing first. If the first route fails, siboot X tries the other.
-siboot X gets this iPhone's iOS version from its Darwin kernel (`os.uname()`;
-`SIBOOTX_IOS=18.5` overrides it, for tests). The iPhone refuses a file made for
-another iPhone, or one made before it was erased or its trusted computers were
-reset; siboot X then says to make a new one.
-
-To make one: on a computer, open idevice_pair with this iPhone plugged in and
-unlocked, choose "Remote pairing" (iOS 26.4 and later need it; "Lockdown" works
-below), click Create, then Save to file…; put the file in Files on this iPhone
-(AirDrop, iCloud Drive), and import it in Tools › Pairing.
-
-### JIT below iOS 26.4: the personalized disk image
-
-JIT needs the developer disk image. From iOS 26.4 that's the cryptex. On iOS
-17 to 26.3 it's Xcode's personalized image (17 MB, from
-doronz88/DeveloperDiskImage on GitHub or jsDelivr, kept in `~/Documents/.sibootx/ddi-personalized`),
-which the image mounter takes with a ticket Apple's TSS signs for this iPhone's
-nonce, as idevice and pymobiledevice3 mount it. On the lockdown route the
-tunnel's own heartbeat keeps the session, so JIT starts no second one.
-
-## What's new in 2.10.0
 
 **Other iPhones on the same Wi-Fi: Tools › Devices.** siboot X installs on another iPhone too, the
 way a Mac reaches a paired iPhone over Wi-Fi, from the same app, with no second copy, file or port.
@@ -398,12 +353,12 @@ App ID that StosSign's updateAppID sends):
   Only capabilities as Apple names them are sent.
 
 **Import pairing file in a-Shell and Node.js Lab, as in iSH.** Tools › Pairing has **Import pairing file**
-next to Export, and the **Pair this iPhone** popup has it under Start pairing: an `rp_pairing_file.plist`
-(a RemotePairing file, with private_key and identifier: from LL Pair: Developer Mode, SideStore,
-StikDebug, a computer, or siboot X itself) is kept in place of siboot X's own and used from the next
-connection on. A pairing file needs no network: the popup is shown first, and only Start pairing checks
-Wi-Fi and Loopback, as iSH does. An older `.mobiledevicepairing` file is refused with a word; Import
-waits while siboot X works with the pairing it would replace.
+next to Export, and the **Pair this iPhone** popup has it under Start pairing: a pairing file (a
+RemotePairing record, a lockdown record or both, [below](#below-ios-27-a-pairing-file-from-a-computer):
+from idevice_pair, jitterbugpair, LL Pair: Developer Mode, SideStore, StikDebug, or siboot X itself) is
+kept in place of siboot X's own and used from the next connection on. A pairing file needs no network:
+the popup is shown first, and only Start pairing checks Wi-Fi and Loopback, as iSH does. Import waits
+while siboot X works with the pairing it would replace.
 
 **Tools › Devices said "expired" of apps My Apps gave days to.** It went by the expiry siboot X noted at
 install, which an app refreshed since (by iLoader X, SideStore or another siboot X), or a newer profile,
@@ -417,6 +372,49 @@ installed as the Install tab's Custom, with the install options kept; `--lc` han
 instead (a link LiveContainer downloads itself, a file siboot X serves it). Through the running siboot X
 when there is one, else without the page: a question the install asks is said in one line, as
 `sibootx refresh` does. It can be typed in siboot X's own window too (quotes keep a path's spaces).
+
+### Below iOS 27: a pairing file from a computer
+
+Below iOS 27, Settings has no "Pair with …", so siboot X can't pair with the
+iPhone it runs on. It connects with a pairing file made on a computer instead,
+as iLoader X's **Import pairing file** does
+([`sibootx/pairing/imported.py`](sibootx/pairing/imported.py)): the **Import a
+pairing file** card on the Install tab, or Tools › Pairing, picks it in Files.
+A file holds one record or both:
+
+- **RemotePairing** (`public_key`, `private_key`, `identifier`): idevice_pair's
+  "Remote pairing", or iLoader X's file. It works through Loopback from iOS 17.4,
+  and it's the only kind that works there from iOS 26.4.
+- **Lockdown** (`HostCertificate`, `HostID`, `SystemBUID` and the rest):
+  idevice_pair's "Lockdown", jitterbugpair, pymobiledevice3, or the file
+  StikDebug and SideStore use. siboot X opens a lockdown session at
+  10.7.0.1:62078 in TLS with the file's host certificate, and answers
+  lockdownd's heartbeat for as long as a tunnel is open. Tunnels share one
+  heartbeat, since iOS keeps a single one for each pairing. Then siboot X starts
+  CoreDeviceProxy, which speaks the same CDTunnel as the RemotePairing route
+  ([`sibootx/device/lockdown.py`](sibootx/device/lockdown.py)). From iOS 26.4
+  lockdownd hangs up on Loopback at the first request.
+
+Below iOS 26.4 a file with both records tries lockdown first; from iOS 26.4 it
+tries RemotePairing first. If the first route fails, siboot X tries the other.
+siboot X gets this iPhone's iOS version from its Darwin kernel (`os.uname()`;
+`SIBOOTX_IOS=18.5` overrides it, for tests). The iPhone refuses a file made for
+another iPhone, or one made before it was erased or its trusted computers were
+reset; siboot X then says to make a new one.
+
+To make one: on a computer, open idevice_pair with this iPhone plugged in and
+unlocked, choose "Remote pairing" (iOS 26.4 and later need it; "Lockdown" works
+below), click Create, then Save to file…; put the file in Files on this iPhone
+(AirDrop, iCloud Drive), and import it in Tools › Pairing.
+
+### JIT below iOS 26.4: the personalized disk image
+
+JIT needs the developer disk image. From iOS 26.4 that's the cryptex. On iOS
+17 to 26.3 it's Xcode's personalized image (17 MB, from
+doronz88/DeveloperDiskImage on GitHub or jsDelivr, kept in `~/Documents/.sibootx/ddi-personalized`),
+which the image mounter takes with a ticket Apple's TSS signs for this iPhone's
+nonce, as idevice and pymobiledevice3 mount it. On the lockdown route the
+tunnel's own heartbeat keeps the session, so JIT starts no second one.
 
 ## What's new in 2.9.1
 
@@ -744,23 +742,13 @@ cd ashell && python3 -c "import sys; sys.path.insert(0, '.'); from sibootx impor
 
 ## What's been tested
 
-- **siboot X 2.11.0** (17 December 2026): siboot 2.4.0's Import pairing file, for iOS 17 to 26. Its
-  tests, ported (a stand-in lockdownd with TLS on the file's host certificate, the heartbeat, two tunnels
-  under one, a file it doesn't know, the hang-up of iOS 26.4; a stand-in image mounter and the TSS
-  request; the routes' order and fallback; what SideStore and iLoader X are handed), and siboot X's own:
-  another iPhone selected (no lockdown route, a lockdown-only file refused, a RemotePairing file kept as
-  its pairing, no fall back to this iPhone's file), the popup below iOS 27 taking a file only, a refused
-  file asked for again, Settings' pairing replacing an imported file. 305 tests passed (11 skipped) on
-  Python 3 with `cryptography` 50 (the SHA-1 fixture signed with the openssl command); Node.js Lab's 232
-  pass. The page in Chromium at 390 px as iOS 18.5 (`SIBOOTX_IOS`): the Import a pairing file card, a
-  file picked and imported, the card gone. Not yet run on an iPhone.
-- **siboot X 2.10.0** (16 December 2026): other iPhones on the same Wi-Fi. The list and the selection
-  (a UDID that isn't listed, or has no pairing, refused; the iPhone in use kept while its pairing is
-  missing, so an install never falls back to this one), each iPhone's files apart, an address typed
-  and learned (the saved port dropped when it changes), Forget; a stand-in RemotePairing responder on
-  127.0.0.1 found by its identifier among others, the knock at the saved port first, a moved iPhone
-  found again by its identifier; the pairing peer told apart by its address and its record placed for
-  it. The Info.plist options on a built IPA (the name in binary, XML and UTF-16 `InfoPlist.strings`,
+- **siboot X 2.10.0** (17 December 2026): other iPhones on the same Wi-Fi. The list and the selection (a
+  UDID that isn't listed, or has no pairing, refused; the iPhone in use kept while its pairing is
+  missing, so an install never falls back to this one), each iPhone's files apart, an address typed and
+  learned (the saved port dropped when it changes), Forget; a stand-in RemotePairing responder on
+  127.0.0.1 found by its identifier among others, the knock at the saved port first, a moved iPhone found
+  again by its identifier; the pairing peer told apart by its address and its record placed for it. The
+  Info.plist options on a built IPA (the name in binary, XML and UTF-16 `InfoPlist.strings`,
   UISupportedDevices, Files, MinimumOSVersion with an extension's); the profiles that can go (expired,
   unused, replaced; a wildcard kept), Tools › Profiles as a tool of its own; `sibootx install` with a
   link, a file and `--lc`. Increased Memory Limit: GetMoreRam's request, attribute for attribute; Madeira
@@ -768,9 +756,18 @@ cd ashell && python3 -c "import sys; sys.path.insert(0, '.'); from sibootx impor
   note; Tools › Entitlements in one request, one by one when refused together. Import pairing file: a
   record, a bare host (binary plist too), what isn't one, too big; from the popup with no network
   checked, Start pairing checking Wi-Fi first, the page action and while busy. Tools › Devices' days left
-  from the iPhone's profiles. 276 tests passed (11 skipped), and the PNG check. The page in Chromium at
-  390 px: Tools › Devices, both tabs, the chip, the days left before and after, Tools › Profiles, Tools ›
-  Pairing, the popup's Import pairing file with a file picked, no errors.
+  from the iPhone's profiles. The page in Chromium at 390 px: Tools › Devices, both tabs, the chip, the
+  days left before and after, Tools › Profiles, Tools › Pairing, the popup's Import pairing file with a
+  file picked, no errors. siboot 2.4.0's Import pairing file, for iOS 17 to 26: its tests, ported (a
+  stand-in lockdownd with TLS on the file's host certificate, the heartbeat, two tunnels under one, a
+  file it doesn't know, the hang-up of iOS 26.4; a stand-in image mounter and the TSS request; the
+  routes' order and fallback; what SideStore and iLoader X are handed), and siboot X's own: another
+  iPhone selected (no lockdown route, a lockdown-only file refused, a RemotePairing file kept as its
+  pairing, no fall back to this iPhone's file), the popup below iOS 27 taking a file only, a refused file
+  asked for again, Settings' pairing replacing an imported file. 305 tests passed (11 skipped), and the
+  PNG check, on Python 3 with `cryptography` 50 (the SHA-1 fixture signed with the openssl command);
+  Node.js Lab's 232 pass. The page in Chromium at 390 px as iOS 18.5 (`SIBOOTX_IOS`): the Import a
+  pairing file card, a file picked and imported, the card gone. Not yet run on an iPhone.
 - **siboot X 2.9.1** (15 December 2026): Xcode's certificates left out. A team's list with iOS ones
   (by `certificatePlatform` and by `certificateType`'s platform), an "Apple Development" one, a Mac one
   and one that says nothing: the iOS ones and the last listed, 2 counted as left out, the one made from

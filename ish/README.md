@@ -12,9 +12,9 @@
 > ([below](#whats-new-in-173)), 1.7.4 waits for it in Airplane Mode instead of searching
 > ([below](#whats-new-in-174)), 1.8.0 opens an app inside LiveContainer with JIT in one tap
 > ([below](#whats-new-in-180)), 1.8.1 leaves out the Xcode certificates Apple won't let it revoke
-> ([below](#whats-new-in-181)), 1.9.0 installs on other iPhones on the same Wi-Fi, found by themselves
-> ([below](#whats-new-in-190)), 1.10.0 connects on iOS 17 to 26 with a pairing file made on a computer
-> (siboot 2.4.0, [below](#whats-new-in-1100)), and
+> ([below](#whats-new-in-181)), 1.9.0 installs on other iPhones on the same Wi-Fi, found by themselves,
+> and connects on iOS 17 to 26 with a pairing file made on a computer (siboot 2.4.0)
+> ([below](#whats-new-in-190)), and
 > keeps the iPhone through an install (a tunnel that goes is opened again and the upload goes on where it
 > stopped), with iLoader X 1.6's JIT ([below](#whats-new-in-140)).
 
@@ -172,10 +172,34 @@ its own lookups through the servers the iPhone had
 ([`src/pairing/dnssd.rs`](../rootshell/src/pairing/dnssd.rs)). Set it back
 anyway: Settings › Wi-Fi › ⓘ › Configure DNS › **Automatic**.
 
-## What's new in 1.10.0
+## What's new in 1.9.0
 
-**siboot 2.4.0: Import pairing file, for iOS 17 to 26**, as siboot X 2.11.0 for a-Shell
-([details](../ashell/README.md#whats-new-in-2110)): siboot 2.4.0 changed only its a-Shell build, and
+As siboot X 2.10.0 for a-Shell ([details](../ashell/README.md#whats-new-in-2100)):
+
+- **Tools › Devices**: other iPhones on the same Wi-Fi, from the same siboot X. **This iPhone** and
+  **Other devices**, each with its name, model, iOS, UDID, last address, pairing file, and the apps
+  siboot X installed on it with the days they have left; the one in use is what the tunnel, Install, My
+  Apps and Tools work on. **Pair another iPhone** (at an address too); each iPhone is recognized on the
+  network by the identifier its `_remotepairing._tcp` service publishes, so a changed address is found
+  again by itself; an address typed still works. In iSH the question goes to the Wi-Fi's broadcast
+  address, as iSH can't join a multicast group. Another iPhone's files are in `~/.sibootx/devices/<UDID>/`.
+- **Install options** for the app's Info.plist: a name, every device (UISupportedDevices left out),
+  Documents in Files, a minimum iOS.
+- **Tools › Profiles**, a new tool: the iPhone's provisioning profiles, and Remove for those that
+  can go.
+- **`sibootx install IPA [--lc]`** in iSH's terminal.
+- **Tools › Devices' days left** go by the iPhone's profiles, as My Apps does: an app refreshed elsewhere
+  no longer says "expired" there. The This iPhone card shows the name, model, iOS and UDID read from the
+  iPhone when the pairing file has none.
+- **Import pairing file** as a-Shell and Node.js Lab now have it: waits while siboot X is busy, takes a
+  file with line breaks (up to 1 MB, as siboot 2.4.0 below); a file for another iPhone forgets the last
+  one's iOS.
+- **Increased Memory Limit**, checked against GetMoreRam: Madeira judged by the profile Apple issues (an
+  App ID that has it goes on, a profile without it stops the install), Apple's words when it's left out,
+  and Tools › Entitlements asking for every capability chosen in one request.
+
+**siboot 2.4.0: Import pairing file, for iOS 17 to 26**, as in siboot X 2.10.0 for a-Shell
+([details](../ashell/README.md#whats-new-in-2100)): siboot 2.4.0 changed only its a-Shell build, and
 siboot X takes it into iSH too, from the same Rust source. iOS 17 to 26 can't pair with themselves
 (Settings has no "Pair with siboot X" before iOS 27), so siboot X connects with a pairing file made on a
 computer ([how](../ashell/README.md#below-ios-27-a-pairing-file-from-a-computer)):
@@ -202,31 +226,6 @@ computer ([how](../ashell/README.md#below-ios-27-a-pairing-file-from-a-computer)
 `~/.sibootx/this-ios`: what Safari says opening its page (`Version/18.5`, Safari being part of iOS;
 `OS 18_5` without it, except iOS 26's frozen `18_6`), and what the iPhone says over its tunnel. Until
 either has been seen it pairs as before; `SIBOOTX_IOS=18.5` stands in for both.
-
-## What's new in 1.9.0
-
-As siboot X 2.10.0 for a-Shell ([details](../ashell/README.md#whats-new-in-2100)):
-
-- **Tools › Devices**: other iPhones on the same Wi-Fi, from the same siboot X. **This iPhone** and
-  **Other devices**, each with its name, model, iOS, UDID, last address, pairing file, and the apps
-  siboot X installed on it with the days they have left; the one in use is what the tunnel, Install, My
-  Apps and Tools work on. **Pair another iPhone** (at an address too); each iPhone is recognized on the
-  network by the identifier its `_remotepairing._tcp` service publishes, so a changed address is found
-  again by itself; an address typed still works. In iSH the question goes to the Wi-Fi's broadcast
-  address, as iSH can't join a multicast group. Another iPhone's files are in `~/.sibootx/devices/<UDID>/`.
-- **Install options** for the app's Info.plist: a name, every device (UISupportedDevices left out),
-  Documents in Files, a minimum iOS.
-- **Tools › Profiles**, a new tool: the iPhone's provisioning profiles, and Remove for those that
-  can go.
-- **`sibootx install IPA [--lc]`** in iSH's terminal.
-- **Tools › Devices' days left** go by the iPhone's profiles, as My Apps does: an app refreshed elsewhere
-  no longer says "expired" there. The This iPhone card shows the name, model, iOS and UDID read from the
-  iPhone when the pairing file has none.
-- **Import pairing file** as a-Shell and Node.js Lab now have it: waits while siboot X is busy, takes a
-  file with line breaks, refuses one over 256 KB; a file for another iPhone forgets the last one's iOS.
-- **Increased Memory Limit**, checked against GetMoreRam: Madeira judged by the profile Apple issues (an
-  App ID that has it goes on, a profile without it stops the install), Apple's words when it's left out,
-  and Tools › Entitlements asking for every capability chosen in one request.
 
 ## What's new in 1.8.1
 
@@ -671,27 +670,24 @@ cd root && ../ish/build/ish -r . /bin/sh -c '/bin/siboot-tests --test-threads=1 
 
 ## What's been tested
 
-- **siboot X 1.10.0 for iSH** (17 December 2026): siboot 2.4.0's Import pairing file, as a-Shell's
-  2.11.0. The lockdown route in real TLS (rustls with a client certificate) against a stand-in lockdownd:
-  QueryType, StartSession, the session's TLS, the heartbeat shared by two tunnels and answered,
-  CoreDeviceProxy's port; a record lockdownd doesn't know, a hang-up, a refusal told apart; host keys in
-  each format the tools write. Files of each kind, the routes' order on 18.5 and 26.4, the import
-  replacing the pairing and Forget, what SideStore and iLoader X are given, the TSS request (build,
-  rules, entries), another iPhone refusing a lockdown-only file and keeping a RemotePairing one, this
-  iPhone's popup asking for a file only below 27 and keeping its name, the iOS read from Safari's
-  User-Agent. 166 tests natively, 171 with `ish` natively and for i586 musl; the WebAssembly build
-  builds clean. The page in Chromium as Safari on iOS 18.5: the Import a pairing file card, a file
-  imported from it, Tools › Pairing, no errors. Not yet run on an iPhone.
-
-- **siboot X 1.9.0 for iSH** (16 December 2026): as a-Shell's 2.10.0, other iPhones on the same Wi-Fi
-  (the list, the selection kept while its pairing is missing, each iPhone's files apart, an address
-  typed and learned, Forget; a stand-in RemotePairing responder found by its identifier with the
-  browse iSH uses, a moved iPhone found again; the pairing peer's address), the Info.plist options,
-  Tools › Profiles, `sibootx install`, Increased Memory Limit judged by the profile and GetMoreRam's
-  request; Tools › Devices' days left from the iPhone's profiles, a pairing file imported (line breaks,
-  too big, another iPhone's). 155 tests natively, 160 with `ish` natively and for i586 musl; the
-  WebAssembly build checks clean. The page in Chromium at 390 px: Tools › Devices, both tabs, Tools ›
-  Profiles, no errors.
+- **siboot X 1.9.0 for iSH** (17 December 2026): as a-Shell's 2.10.0, other iPhones on the same Wi-Fi
+  (the list, the selection kept while its pairing is missing, each iPhone's files apart, an address typed
+  and learned, Forget; a stand-in RemotePairing responder found by its identifier with the browse iSH
+  uses, a moved iPhone found again; the pairing peer's address), the Info.plist options, Tools ›
+  Profiles, `sibootx install`, Increased Memory Limit judged by the profile and GetMoreRam's request;
+  Tools › Devices' days left from the iPhone's profiles, a pairing file imported (line breaks, too big,
+  another iPhone's); the page in Chromium at 390 px: Tools › Devices, both tabs, Tools › Profiles, no
+  errors. And siboot 2.4.0's Import pairing file: the lockdown route in real TLS (rustls with a client
+  certificate) against a stand-in lockdownd: QueryType, StartSession, the session's TLS, the heartbeat
+  shared by two tunnels and answered, CoreDeviceProxy's port; a record lockdownd doesn't know, a hang-up,
+  a refusal told apart; host keys in each format the tools write. Files of each kind, the routes' order
+  on 18.5 and 26.4, the import replacing the pairing and Forget, what SideStore and iLoader X are given,
+  the TSS request (build, rules, entries), another iPhone refusing a lockdown-only file and keeping a
+  RemotePairing one, this iPhone's popup asking for a file only below 27 and keeping its name, the iOS
+  read from Safari's User-Agent. 166 tests natively, 171 with `ish` natively and for i586 musl; the
+  WebAssembly build builds clean (not republished). The page in Chromium as Safari on iOS 18.5: the
+  Import a pairing file card, a file imported from it, Tools › Pairing, no errors. Not yet run on an
+  iPhone.
 - **siboot X 1.8.1 for iSH** (15 December 2026): as a-Shell's 2.9.1, Xcode's certificates left out of
   the list and counted, the one made from the key marked, an imported Xcode certificate still found for
   signing, the question's words; ani2.iloader.app among the macOS-library servers. 138 tests natively,
