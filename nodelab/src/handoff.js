@@ -1,7 +1,8 @@
 'use strict';
 // What an install hands the app it put on the iPhone, as iLoader X does, and
 // what Tools › Pairing writes into the apps that read a pairing file: on iOS
-// 27 the RemotePairing record, where each app reads it; SideStore's anisette
+// 27 the RemotePairing record, where each app reads it (a file imported below it
+// as it came; SideStore each record in its own file); SideStore's anisette
 // settings and its certificate; Madeira's sign-in. Port of
 // ashell/sibootx/handoff.py.
 
@@ -164,7 +165,10 @@ async function ignore(p) { try { await p; } catch (e) { if (!isServiceError(e)) 
  * notes, unless the app can't work without the pairing (SideStore). */
 async function handOver(session, build, bundleId, record, signed, signIn = null) {
   const handed = new Handed();
-  const rp = record.remoteOnlyXml();
+  const udid = (session && session.udid) || '';
+  // The whole pairing file, which each app reads its record of (an imported
+  // one may hold a lockdown record besides the RemotePairing one).
+  const rp = record.handedOver(udid);
   if (build === catalog.ILOADERX) {
     const [afc] = await container(session, bundleId);
     try {
@@ -172,7 +176,8 @@ async function handOver(session, build, bundleId, record, signed, signIn = null)
       await writeChecked(afc, ILOADERX_PAIRING, rp);
       await ignore(afc.remove(ILOADERX_MERGED));
       handed.pairing = true;
-      const prefs = { [ILOADERX_PAIRING_NAME_KEY]: ILOADERX_PAIRING_NAME };
+      // An imported file keeps its name, as iLoader X shows it.
+      const prefs = { [ILOADERX_PAIRING_NAME_KEY]: record.imported || ILOADERX_PAIRING_NAME };
       if (signIn) {
         // The certificate siboot X signed iLoader X with: both then sign with one and never revoke each other's.
         try {
@@ -196,19 +201,28 @@ async function handOver(session, build, bundleId, record, signed, signIn = null)
     const [afc, whole] = await container(session, bundleId);
     try {
       const docs = documentsOf(home);
-      for (const name of ['ALTPairingFile.mobiledevicepairing', 'PairingFile_RemoteRP.plist']) {
+      // Nightlies keep one file per record and reject one holding both; older
+      // builds read ALTPairingFile, lockdown first (minimuxer).
+      const [lockdownXml, remoteXml] = record.split(udid);
+      const files = [['ALTPairingFile.mobiledevicepairing', lockdownXml || remoteXml],
+        ['PairingFile_RemoteRP.plist', remoteXml], ['PairingFile_Lockdown.plist', lockdownXml]];
+      for (const [name, data] of files) {
+        if (!data) continue;
         const p = vended(docs + name, whole);
         if (p === null) throw new services.ServiceError("SideStore's Documents can't be reached");
-        await writeChecked(afc, p, rp);
+        await writeChecked(afc, p, data);
       }
       handed.pairing = true;
+      // The record SideStore loads: lockdown where lockdownd still takes the
+      // loopback (below iOS 26.4) or it's the only one.
+      const protocol = lockdownXml && (require('./pairing/flow').lockdownWorks() || !remoteXml) ? 'lockdown' : 'rppairing';
       const prefs = vended(preferencesOf(home, bundleId), whole);
       if (prefs) {
         const changed = [];
         try {
           await updatePlist(afc, prefs, p => {
             p.isPairingReset = false;
-            p.activePairingProtocol = 'rppairing';
+            p.activePairingProtocol = protocol;
             changed.push(...sidestoreAnisette(p));
           });
           if (changed.length) log("handoff: SideStore's anisette: " + changed.join(', '));
@@ -310,7 +324,7 @@ async function writeInto(session, target, bundleId, record) {
   try {
     const p = vended('Documents/' + target.path, whole);
     if (p === null) throw new services.ServiceError("the app's Documents can't be reached");
-    await writeChecked(afc, p, record.remoteOnlyXml());
+    await writeChecked(afc, p, record.handedOver((session && session.udid) || ''));
   } finally { afc.close(); }
 }
 

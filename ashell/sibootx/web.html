@@ -798,7 +798,7 @@ const ui = {
   route: 'install', settings: false, picker: false, advanced: false,
   link: '', sourceUrl: '', anisetteUrl: '',
   caps: new Set(RECOMMENDED), appId: null, versionsAsked: null,
-  log: null, local: null, localId: 0, upload: null, runPopup: false, loaded: {},
+  log: null, local: null, localId: 0, upload: null, runPopup: false, loaded: {}, importing: false,
 };
 
 const busy = () => !!(S && (S.run.running || (S.task && S.task.running)));
@@ -1158,7 +1158,7 @@ function render() {
     fill('top', targetSig(), topBar);
     fill('header', J([S.device, S.run.running, (S.devices || {}).target]), installHeader);
     fill('app', J([S.choice, S.builds, S.custom, S.run.running, taskFor('install'), taskFor('lc'), ui.picker, ui.upload, busy()]), appCard);
-    fill('req', J([S.device.vpn, S.device.via, S.run.running, (S.devices || {}).target]), requirement);
+    fill('req', J([S.device.vpn, S.device.via, S.device.paired, S.self_pair, S.lockdown_works, S.run.running, busy(), ui.importing, (S.devices || {}).target]), requirement);
     fill('surface', J([S.run, S.choice, S.custom, busy(), !!ui.upload, S.builds, ui.runPopup]), surface);
     fill('options', J([ui.options, ui.appIdMode, S.options, S.choice, S.custom, S.app_ids, S.account.team, S.run.running, busy()]), installOptions);
     fill('advanced', J([ui.advanced, S.choice, S.versions, S.builds, S.run.running]), advanced);
@@ -1437,18 +1437,24 @@ function upload(file) {
 }
 
 function requirement() {
-  if (S.run.running || S.device.vpn !== false) return null;
+  if (S.run.running) return null;
   const other = selectedOther();
-  if (other) return card(h('div', {class: 'req'}, icon('wifi', 'negative'), h('div', {class: 'text'},
+  if (other) return S.device.vpn !== false ? null : card(h('div', {class: 'req'}, icon('wifi', 'negative'), h('div', {class: 'text'},
     h('div', {class: 'strong'}, 'Keep both iPhones on the same Wi-Fi'),
     meta('siboot X reaches ' + (other.name || 'the other iPhone') + ' over Wi-Fi. Unlock it, then check again.'),
     h('div', {class: 'btns'}, secondary('Check again', () => act('check', null, true), {small: true, icon: 'refresh'}),
       secondary('Devices', () => { ui.devTab = 'others'; go('tools/devices'); }, {small: true, icon: 'phone'})))));
-  return card(h('div', {class: 'req'}, icon('warn', 'negative'), h('div', {class: 'text'},
+  // Below iOS 27 a pairing file must be imported first (iLoader X's pairing card).
+  const pairing = !S.self_pair && !S.device.paired && card(h('div', {class: 'req'}, icon('warn', 'negative'), h('div', {class: 'text'},
+    h('div', {class: 'strong'}, 'Import a pairing file'),
+    meta('iOS ' + S.this_ios + ' can’t pair with itself, so siboot X connects with a pairing file made on a computer. ' + pairingFileHelp()),
+    h('div', {class: 'btns'}, importPairingButton({small: true})))));
+  const loopback = S.device.vpn === false && card(h('div', {class: 'req'}, icon('warn', 'negative'), h('div', {class: 'text'},
     h('div', {class: 'strong'}, 'Turn on Loopback'),
     meta('siboot X reaches this iPhone through Loopback, a VPN in WireGuard.'),
     h('div', {class: 'btns'}, secondary('Set up Loopback', loopbackLocal, {small: true, icon: 'link'}),
       secondary('Check again', () => act('check', null, true), {small: true, icon: 'refresh'})))));
+  return [pairing, loopback].filter(Boolean);
 }
 
 function surface() {
@@ -1986,20 +1992,14 @@ function pickPairingFile(done) {
     const file = input.files[0];
     input.remove();
     if (!file) return;
-    if (file.size > 256 * 1024) { toast('That’s too big for a pairing file.', true); return; }
+    if (file.size > 1 << 20) { toast(file.name + ' isn’t a pairing file.', true); return; }
     const reader = new FileReader();
-    reader.onload = () => done(String(reader.result).replace(/^data:[^,]*,/, ''));
+    reader.onload = () => done(String(reader.result).replace(/^data:[^,]*,/, ''), file.name);
     reader.onerror = () => toast('That file couldn’t be read.', true);
     reader.readAsDataURL(file);
   };
   document.body.appendChild(input);
   input.click();
-}
-async function importPairing() {
-  pickPairingFile(async data => {
-    const j = await act('import_pairing', {data});
-    if (j.ok) toast(j.message || 'Imported.');
-  });
 }
 
 /** A small file picked in Files, as base64 (a .p12). */
@@ -2053,20 +2053,57 @@ async function askSideStore() {
   if (!j.ok) stopPip();
 }
 
+/** Import pairing file, as iLoader X has it: a pairing file a computer made, picked in Files and sent whole (a
+ *  few KB, in base64). Below iOS 27, which can't pair with itself, the way to pair; from 27 on, optional. A label
+ *  around the file input, as the IPA picker: no `accept`, which would grey out .mobiledevicepairing files. */
+function importPairingButton(o = {}) {
+  const label = o.label || 'Import pairing file';
+  if (busy() || ui.importing) return button(label, null, Object.assign({icon: 'file', disabled: true}, o));
+  const file = h('input', {type: 'file', onchange: e => { importPairing(e.target.files[0]); e.target.value = ''; }});
+  return h('label', {class: 'btn pick ' + (o.primary ? 'primary' : 'secondary') + (o.small ? ' small' : ''),
+                     'data-k': 'import-pairing'}, file, icon('file'), h('span', null, label));
+}
+
+function importPairing(file) {
+  if (!file) return;
+  if (busy()) return toast('siboot X is busy.', true);
+  if (file.size > 1 << 20) return toast(file.name + ' isn’t a pairing file.', true);
+  ui.importing = true;
+  const reader = new FileReader();
+  reader.onload = async () => {
+    const j = await act('import_pairing', {name: file.name, data: String(reader.result).split(',')[1] || ''});
+    ui.importing = false;
+    if (j.ok) toast(j.message);
+    render();
+  };
+  reader.onerror = () => { ui.importing = false; toast('Couldn’t read ' + file.name + '.', true); };
+  reader.readAsDataURL(file);
+}
+
+/** Where a pairing file comes from, for this iPhone's iOS. */
+function pairingFileHelp() {
+  return S.lockdown_works
+    ? 'Make it with idevice_pair (“Remote pairing” or “Lockdown”) or jitterbugpair; the one StikDebug or SideStore uses works too. Put it in Files, then import it here.'
+    : 'In idevice_pair on a computer, choose “Remote pairing”, click “Create”, then “Save to file…”. Put it in Files, then import it here.';
+}
+
 function pairingBody() {
-  const d = S.device, t = S.targets;
+  // Another iPhone pairs with Settings as ever; this one below iOS 27 takes a pairing file only.
+  const d = S.device, t = S.targets, other = selectedOther(), own = S.self_pair || !!other;
   return [
     taskBox('pairing'),
     card(sectionTitle('phone', 'This iPhone'),
-      d.paired ? h('div', {class: 'rows'}, kv('Name', d.name || 'iPhone'), kv('Model', d.model), kv('iOS', d.ios), kv('UDID', d.udid))
-               : meta('Not paired yet.'),
+      d.paired ? h('div', {class: 'rows'}, kv('Name', d.name || 'iPhone'), kv('Model', d.model), kv('iOS', d.ios), kv('UDID', d.udid),
+                   kv('Pairing file', d.imported))
+               : meta(own ? 'Not paired yet.' : 'iOS ' + S.this_ios + ' can’t pair with itself: that takes iOS 27. Import a pairing file made on a computer instead.'),
       h('div', {class: 'btns'},
-        primary(d.paired ? 'Pair again' : 'Pair this iPhone', () => act('pair_again'), {disabled: busy()}),
-        secondary('Import pairing file', importPairing, {icon: 'link', disabled: busy()}),
+        own && primary(d.paired ? 'Pair again' : 'Pair this iPhone', () => act('pair_again'), {disabled: busy()}),
+        importPairingButton({primary: !own}),
         d.paired && secondary('Export pairing file', async () => {
           const j = await act('export_pairing');
           if (j.ok && j.file) offerFile(j.file);
-        }, {icon: 'share'}))),
+        }, {icon: 'share'})),
+      !own && meta(pairingFileHelp())),
     card(sectionTitle('share', 'Apps'),
       meta('Apps like SideStore and StikDebug need the pairing file.'),
       t == null ? h('div', {class: 'btns'}, secondary('Find apps', () => act('targets'), {disabled: busy() || !d.paired}))
@@ -2466,7 +2503,7 @@ function settingsBody() {
       a.email && meta('Used from the next sign-in.')),
     card(sectionTitle('phone', 'iPhone'),
       h('div', {class: 'rows'},
-        kv('Paired', d.paired ? d.name || 'Yes' : 'No'),
+        kv('Paired', d.paired ? d.name || d.imported || 'Yes' : 'No'),
         selectedOther() ? kv('Reached', d.vpn == null ? 'Over Wi-Fi · not checked' : d.vpn ? 'Over Wi-Fi' : 'Not on this Wi-Fi')
           : kv('Loopback', d.vpn == null ? 'Not checked' : d.vpn ? (d.via ? 'On · ' + d.via : 'On') : 'Off'),
         S.loopback.wireguard && S.loopback.wireguard.error && kv('WireGuard', 'Another app answers it'),
@@ -2480,7 +2517,8 @@ function settingsBody() {
         secondary('Check Loopback', () => act('check'), {disabled: busy()}),
         secondary('Set up Loopback', loopbackLocal),
         d.paired && secondary('Forget pairing', () => localPopup({title: 'Forget the pairing?', ok: 'Forget', danger: true,
-          message: 'siboot X pairs again next time.', onok: () => act('forget_pairing')}), {danger: true, disabled: busy()}))),
+          message: S.self_pair || selectedOther() ? 'siboot X pairs again next time.' : 'siboot X needs a pairing file imported again.',
+          onok: () => act('forget_pairing')}), {danger: true, disabled: busy()}))),
     card(sectionTitle('file', 'Downloads'),
       S.downloads.length ? h('div', {class: 'rows'}, S.downloads.map(f => h('div', {class: 'row', 'data-k': f.file},
         h('div', {class: 'grow text'}, h('div', {class: 'strong'}, f.name + ' ' + f.version),
@@ -2823,10 +2861,10 @@ function questionPopup(q) {
                   body: [q.message && h('p', {class: 'msg'}, q.message), steps(q.steps), notes(q.notes)],
                   actions: q.import && q.button
                     ? [primary(q.button, go),
-                       secondary('Import pairing file', () => pickPairingFile(data => answer(q.id, {import: data}))),
+                       secondary('Import pairing file', () => pickPairingFile((data, name) => answer(q.id, {import: data, name}))),
                        secondary('Cancel', cancel)]
                     : q.import
-                    ? [primary('Import pairing file', () => pickPairingFile(data => answer(q.id, {import: data}))),
+                    ? [primary('Import pairing file', () => pickPairingFile((data, name) => answer(q.id, {import: data, name}))),
                        secondary('Cancel', cancel)]
                     : [primary(q.button || 'Continue', go), secondary('Cancel', cancel)]});
   }

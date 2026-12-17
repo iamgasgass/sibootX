@@ -9,8 +9,10 @@
 const fs = require('fs');
 const state = require('../state');
 const { line: log } = require('../log');
+const host = require('../host');
 const announcer = require('./announcer');
 const identity = require('./identity');
+const imported = require('./imported');
 const ways = require('./ways');
 
 const DISPLAY_NAME = 'siboot X';
@@ -23,11 +25,72 @@ const LOCAL_NETWORK_WAIT = 20;
 const CANCELLED = 'Pairing cancelled.';
 const LOCAL_NETWORK = APP_NAME + ' may not use the local network: turn it on in Settings › Privacy & Security › Local Network.';
 
+// iOS 27 is the first to list a pairable host (Pair with siboot X) in
+// Settings; below it a pairing file made on a computer is imported
+// (imported.js), for this iPhone. Another iPhone (Tools › Devices) pairs as
+// ever, or takes a RemotePairing file.
+const SELF_PAIRING_IOS = [27, 0];
+// From iOS 26.4 on lockdownd hangs up on the loopback (device/lockdown.js).
+const LOCKDOWN_CLOSED_IOS = [26, 4];
+const REMOTE = 'RemotePairing', LOCKDOWN = 'lockdown';
+const atLeast = (v, w) => v[0] > w[0] || (v[0] === w[0] && v[1] >= w[1]);
+
+/** Whether `udid` (null: the selected iPhone) is this iPhone (""). */
+function thisIphone(udid) {
+  if (udid === null || udid === undefined) udid = require('../devices').current();
+  return !udid;
+}
+
 /** The selected iPhone's pairing file (devices.path), or `udid`'s. */
 function recordPath(udid = null) { return require('../devices').path('pairing.plist', udid); }
 
+/** The pairing siboot X connects with to the selected iPhone (or `udid`'s):
+ *  its own pairing.plist; for this iPhone, without one, a pairing file
+ *  imported from Files (imported.js). null without either. */
 function loadRecord(udid = null) {
-  try { return identity.PairingRecord.fromBytes(fs.readFileSync(recordPath(udid))); } catch (e) { return null; }
+  let own = null;
+  try { own = identity.PairingRecord.fromBytes(fs.readFileSync(recordPath(udid))); } catch (e) { own = null; }
+  if (own || !thisIphone(udid)) return own;
+  return imported.loadRecord();
+}
+
+/** Whether Settings lists Pair with siboot X on this iPhone: iOS 27 and
+ *  later. When iOS can't be told, yes, as before there was an import. */
+function canSelfPair() {
+  const v = host.iosVersion();
+  return !v || atLeast(v, SELF_PAIRING_IOS);
+}
+
+/** Whether lockdownd still takes a connection through the loopback: below
+ *  iOS 26.4 (lockdownWorksOverLoopback). No when iOS can't be told. */
+function lockdownWorks() {
+  const v = host.iosVersion();
+  return !!v && !atLeast(v, LOCKDOWN_CLOSED_IOS);
+}
+
+/** The ways `record` opens a tunnel, the likeliest first: RemotePairing with
+ *  its RemotePairing keys, lockdown with a lockdown record (an imported
+ *  file, this iPhone's); with both, lockdown first below iOS 26.4, where
+ *  lockdownd still takes the loopback (DeviceConnection.connect). */
+function routes(record) {
+  const out = record.host ? [REMOTE] : [];
+  if (record.lockdown) out.splice(lockdownWorks() ? 0 : out.length, 0, LOCKDOWN);
+  return out;
+}
+
+/** Makes a pairing file from Files the pairing siboot X connects with to this
+ *  iPhone, in place of the one before (its own too); its imported.Kind.
+ *  Throws Error when it isn't a pairing file. */
+function importFile(data, name) {
+  const k = imported.save(data, name);
+  try { fs.unlinkSync(recordPath('')); } catch (e) { /* none */ }
+  return k;
+}
+
+/** No pairing left for this iPhone: siboot X's own and an imported file. */
+function forget() {
+  for (const f of [recordPath(''), state.path('device-port')]) { try { fs.unlinkSync(f); } catch (e) { /* none */ } }
+  imported.clear();
 }
 
 class Failed extends Error {}
@@ -77,7 +140,10 @@ async function run(onEvent, cancelled = null, options = {}) {
     if (ann.state === 'paired' && ann.record) {
       const record = ann.record;
       record.ip = ann.peerIp;
-      state.writePrivate(options.where ? options.where(record, record.ip) : recordPath(), record.toXml());
+      const kept = options.where ? options.where(record, record.ip) : recordPath();
+      state.writePrivate(kept, record.toXml());
+      // This iPhone paired with itself: that replaces a file imported before.
+      if (require('path').resolve(kept) === require('path').resolve(recordPath(''))) imported.clear();
       onEvent('paired', record.peer.name);
       return record;
     }
@@ -88,5 +154,6 @@ async function run(onEvent, cancelled = null, options = {}) {
   }
 }
 
-module.exports = { DISPLAY_NAME, TRIES, WAIT_FOR_DEVICE, LOCAL_NETWORK_WAIT, CANCELLED, LOCAL_NETWORK, recordPath, loadRecord,
+module.exports = { DISPLAY_NAME, TRIES, WAIT_FOR_DEVICE, LOCAL_NETWORK_WAIT, CANCELLED, LOCAL_NETWORK, SELF_PAIRING_IOS,
+  LOCKDOWN_CLOSED_IOS, REMOTE, LOCKDOWN, recordPath, loadRecord, canSelfPair, lockdownWorks, routes, importFile, forget,
   Failed, run };

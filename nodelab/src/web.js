@@ -252,8 +252,8 @@ async function action(app, r, web) {
         // Tools › Pairing › Import pairing file (as siboot X for iSH); not while an install or a tool works on the
         // pairing it replaces.
         if (app.busy()) return { ok: false, message: appMod.BUSY };
-        const record = app.importPairing(r.data);
-        return { ok: true, message: `Imported the pairing${record.peer.name ? ' with ' + record.peer.name : ''}.` };
+        const [, said] = app.importPairing(r.data, typeof r.name === 'string' ? r.name : '');
+        return { ok: true, message: said };
       }
       case 'pair_again': return task('pairing', 'Pairing', x => x.pairAgain());
       case 'app_ids': return task('entitlements', 'Reading the App IDs', x => x.loadAppIds());

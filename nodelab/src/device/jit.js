@@ -22,6 +22,7 @@ const path = require('path');
 const crypto = require('crypto');
 const plist = require('../plist');
 const state = require('../state');
+const host = require('../host');
 const http = require('../http');
 const awake = require('../awake');
 const { line: log } = require('../log');
@@ -30,6 +31,14 @@ const services = require('./services');
 const { I64, FileTransfer, RemoteXpc } = require('./xpc');
 
 const DDI_PATH = 'PersonalizedImages/Xcode_iOS_DDI_Cryptex';
+const PERSONALIZED_PATH = 'PersonalizedImages/Xcode_iOS_DDI_Personalized';
+// Each disk image: its folder in doronz88/DeveloperDiskImage, and in ~/.sibootx.
+const CRYPTEX_DDI = [DDI_PATH, 'ddi'];
+const PERSONALIZED_DDI = [PERSONALIZED_PATH, 'ddi-personalized'];
+const PERSONALIZED_FILES = ['BuildManifest.plist', 'Image.dmg', 'Image.dmg.trustcache'];
+// The first iOS that takes the disk image as a cryptex only.
+const CRYPTEX_FROM = [26, 4];
+const IMAGE_MOUNTER = ['com.apple.mobile.mobile_image_mounter.shim.remote'];
 const DDI_MIRRORS = ['https://raw.githubusercontent.com/doronz88/DeveloperDiskImage/main',
   'https://cdn.jsdelivr.net/gh/doronz88/DeveloperDiskImage@main'];
 const TSS_URL = 'http://gs.apple.com/TSS/controller?action=2';
@@ -72,7 +81,24 @@ async function cryptexd(session, routine, argv, files = []) {
   return reply.argv;
 }
 
+function version(text) {
+  const parts = String(text).split('.').slice(0, 2);
+  if (!parts[0] || parts.some(p => !/^\d+$/.test(p))) return null;
+  return [parseInt(parts[0], 10), parts.length > 1 ? parseInt(parts[1], 10) : 0];
+}
+
+/** Whether the disk image goes on as a cryptex (iOS 26.4 and later) or is
+ *  mounted personalized (iOS 17 to 26.3), by the iOS RSD gives, else this
+ *  iPhone's own (the same iPhone, through the loopback). */
+function usesCryptex(session) {
+  const props = (session && session.properties) || {};
+  let v = version(props.OSVersion || props.ProductVersion || '');
+  if (!v) v = host.iosVersion();
+  return !v || v[0] > CRYPTEX_FROM[0] || (v[0] === CRYPTEX_FROM[0] && v[1] >= CRYPTEX_FROM[1]);
+}
+
 async function ddiInstalled(session) {
+  if (!usesCryptex(session)) return (await imagesMounted(session)).length > 0;
   const listed = d(await cryptexd(session, 'copy-installed', {}), 'remote-cryptex-array');
   return (Array.isArray(listed) ? listed : []).some(c => d(c, 'remote-cryptex-identifier') === DDI_IDENTIFIER);
 }
@@ -108,10 +134,10 @@ function number(v, key) {
 }
 
 /** Where a disk image file comes from, in the order tried. */
-function ddiUrls(name) { return DDI_MIRRORS.map(m => m + '/' + DDI_PATH + '/' + name); }
+function ddiUrls(name, variant = CRYPTEX_DDI) { return DDI_MIRRORS.map(m => m + '/' + variant[0] + '/' + name); }
 
-function keptFile(name) {
-  const p = path.join(state.path('ddi'), name);
+function keptFile(name, variant = CRYPTEX_DDI) {
+  const p = path.join(state.path(variant[1]), name);
   try { if (fs.statSync(p).size > 0) return p; } catch (e) { /* not kept */ }
   return null;
 }
@@ -122,8 +148,33 @@ async function manifest(client) {
   return plist.loads(fs.readFileSync(await fetchFile(client, 'BuildManifest.plist')));
 }
 
-/** How many bytes the disk image still needs to download (0 when kept). */
-async function ddiDownloadSize(client) {
+/** Whether the disk image this device takes was downloaded already. */
+function ddiKept(session) {
+  if (usesCryptex(session)) return !!keptFile('BuildManifest.plist');
+  return PERSONALIZED_FILES.every(n => keptFile(n, PERSONALIZED_DDI));
+}
+
+async function size(client, name, variant) {
+  for (const url of ddiUrls(name, variant)) {
+    let r;
+    try { r = await client.head(url); await r.read(); } catch (e) {
+      if (e instanceof http.HttpError) continue;
+      throw e;
+    }
+    if (r.ok) return r.contentLength() || 0;
+  }
+  return 0;
+}
+
+/** How many bytes the disk image still needs to download (0 when kept): the
+ *  cryptex's manifest, then the size each payload's server gives; the
+ *  personalized image's three files (`session` on iOS 17 to 26.3). */
+async function ddiDownloadSize(client, session = null) {
+  if (session && !usesCryptex(session)) {
+    let total = 0;
+    for (const n of PERSONALIZED_FILES) if (!keptFile(n, PERSONALIZED_DDI)) total += await size(client, n, PERSONALIZED_DDI);
+    return total;
+  }
   let identity;
   try { identity = cryptexIdentity(await manifest(client)); } catch (e) {
     if (e instanceof http.HttpError || e instanceof plist.PlistError) throw new JitError('disk image: ' + e.message);
@@ -133,29 +184,22 @@ async function ddiDownloadSize(client) {
   for (const key of PAYLOADS) {
     const name = payloadName(identity, key);
     if (!name || keptFile(name)) continue;
-    for (const url of ddiUrls(name)) {
-      let r;
-      try { r = await client.head(url); await r.read(); } catch (e) {
-        if (e instanceof http.HttpError) continue;
-        throw e;
-      }
-      if (r.ok) { total += r.contentLength() || 0; break; }
-    }
+    total += await size(client, name, CRYPTEX_DDI);
   }
   return total;
 }
 
-/** A disk image file, downloaded once into ~/.sibootx/ddi (streamed to disk,
- * not held in memory): its path. */
-async function fetchFile(client, name, onBytes = () => {}) {
-  const dir = state.path('ddi');
+/** A disk image file, downloaded once into ~/.sibootx/ddi (the personalized
+ * image's in ddi-personalized; streamed to disk, not held in memory): its path. */
+async function fetchFile(client, name, onBytes = () => {}, variant = CRYPTEX_DDI) {
+  const dir = state.path(variant[1]);
   fs.mkdirSync(dir, { recursive: true });
-  const kept = keptFile(name);
+  const kept = keptFile(name, variant);
   if (kept) return kept;
   const target = path.join(dir, name), tmp = target + '.part';
   const failed = [];
   let ok = false;
-  for (const url of ddiUrls(name)) {
+  for (const url of ddiUrls(name, variant)) {
     const host = url.split('/')[2];
     try {
       const r = await client.get(url, { timeout: 900000 });
@@ -232,6 +276,14 @@ async function cryptexTicket(client, identity, chip, nonce) {
       req[key] = { Digest: entry.Digest };
     }
   }
+  const reply = await tss(client, req);
+  const ticket = (reply['Cryptex1,Ticket'] || reply.ApImg4Ticket) || null;
+  if (!Buffer.isBuffer(ticket)) throw new JitError("Apple's answer has no Cryptex1 ticket");
+  return ticket;
+}
+
+/** Apple's TSS answer to `req`, a dictionary. */
+async function tss(client, req) {
   let text;
   try {
     const r = await client.post(TSS_URL, { headers: { 'Cache-Control': 'no-cache', 'Content-type': 'text/xml; charset="utf-8"',
@@ -247,15 +299,15 @@ async function cryptexTicket(client, identity, chip, nonce) {
   try { reply = plist.loads(Buffer.from(text.slice(at + 'REQUEST_STRING='.length), 'utf8')); } catch (e) {
     throw new JitError('TSS answer: ' + e.message);
   }
-  const ticket = (isDict(reply) && (reply['Cryptex1,Ticket'] || reply.ApImg4Ticket)) || null;
-  if (!Buffer.isBuffer(ticket)) throw new JitError("Apple's answer has no Cryptex1 ticket");
-  return ticket;
+  if (!isDict(reply)) throw new JitError('TSS answered without a dictionary');
+  return reply;
 }
 
 /** Installs the developer disk image unless it already is. true when it was
  * installed now (the RSD service list then needs a fresh session). */
 async function ensureDdi(session, client, progress) {
   if (await ddiInstalled(session)) return false;
+  if (!usesCryptex(session)) return mountPersonalized(session, client, progress);
   const [identity, payloads] = await ddiFiles(client, progress);
   progress('Asking Apple to sign the disk image for this device');
   const chip = await cryptexd(session, 'read-personalization-id', {});
@@ -283,6 +335,154 @@ async function ensureDdi(session, client, progress) {
   ['image', 'trustcache', 'im4m', 'info', 'volumehash'].forEach((key, i) => { argv[key] = new FileTransfer(i + 1, files[i].length); });
   await cryptexd(session, 'install', argv, files.map((f, i) => [i + 1, f]));
   log('jit: developer disk image installed');
+  return true;
+}
+
+// --- the personalized image (iOS 17 to 26.3) ----------------------------------
+
+/** What the image mounter has mounted (CopyDevices): the developer disk image
+ *  once it's on (mountedDeveloperImageCount). */
+async function imagesMounted(session) {
+  const s = await services.ServiceConn.open(session, IMAGE_MOUNTER);
+  let reply;
+  try { reply = await s.request({ Command: 'CopyDevices' }); } finally { s.close(); }
+  if ('Error' in reply && !('EntryList' in reply)) throw new JitError('the image mounter: ' + reply.Error);
+  return Array.isArray(reply.EntryList) ? reply.EntryList : [];
+}
+
+// What a restore request rule's condition reads (idevice's tss.rs,
+// pymobiledevice3's apply_restore_request_rules).
+const RULE_PARAMETERS = { ApRawProductionMode: 'ApProductionMode', ApCurrentProductionMode: 'ApProductionMode',
+  ApRawSecurityMode: 'ApSecurityMode', ApRequiresImage4: 'ApSupportsImg4', ApDemotionPolicyOverride: 'DemotionPolicy',
+  ApInRomDFU: 'ApInRomDFU' };
+
+const kindOf = v => (typeof v === 'boolean' ? 'bool' : isInt(v) ? 'int' : typeof v);
+const same = (a, b) => kindOf(a) === kindOf(b) && (isInt(a) ? BigInt(a) === BigInt(b) : a === b);
+
+/** A manifest entry as its restore request rules have it: each rule whose
+ *  conditions all hold sets its actions (255 meaning leave it). */
+function applyRules(entry, parameters, rules) {
+  for (const rule of rules) {
+    if (!isDict(rule) || !isDict(rule.Conditions)) continue;
+    let holds = true;
+    for (const [key, want] of Object.entries(rule.Conditions)) {
+      const have = parameters[RULE_PARAMETERS[key] || ''];
+      if (have === undefined || have === null || !same(have, want)) { holds = false; break; }
+    }
+    if (!holds || !isDict(rule.Actions)) continue;
+    for (const [key, value] of Object.entries(rule.Actions)) {
+      if (isInt(value) && typeof value !== 'boolean' && Number(value) === 255) continue;
+      entry[key] = value;
+    }
+  }
+  return entry;
+}
+
+/** The TSS request for the personalized image's ApImg4Ticket: the build
+ *  identity for this device's board and chip, its trusted entries with their
+ *  digests (idevice's get_manifest_from_tss). */
+function personalizedRequest(manifest, identifiers, ecid, nonce) {
+  const board = identifiers.BoardId, chip = identifiers.ChipID;
+  if (!isInt(board) || typeof board === 'boolean' || !isInt(chip) || typeof chip === 'boolean') {
+    throw new JitError('the image mounter sent no board or chip');
+  }
+  let identity = null;
+  for (const i of (isDict(manifest) && manifest.BuildIdentities) || []) {
+    try {
+      if (number(i.ApBoardID, 'ApBoardID') === Number(board) && number(i.ApChipID, 'ApChipID') === Number(chip)) { identity = i; break; }
+    } catch (e) {
+      if (!(e instanceof JitError)) throw e;
+    }
+  }
+  if (!identity) {
+    throw new JitError('the disk image has no build for this device (board 0x' + Number(board).toString(16) + ', chip 0x' +
+      Number(chip).toString(16) + ')');
+  }
+  const req = { '@HostPlatformInfo': 'mac', '@VersionInfo': 'libauthinstall-1033.0.2',
+    '@UUID': crypto.randomUUID().toUpperCase(), '@ApImg4Ticket': true, '@BBTicket': true,
+    ApBoardID: board, ApChipID: chip, ApECID: ecid, ApNonce: nonce, ApProductionMode: true,
+    ApSecurityDomain: 1, ApSecurityMode: true, SepNonce: Buffer.alloc(20), UID_MODE: false };
+  for (const [k, v] of Object.entries(identifiers)) if (k.startsWith('Ap,')) req[k] = v;
+  const parameters = { ApProductionMode: true, ApSecurityDomain: 1, ApSecurityMode: true, ApSupportsImg4: true };
+  const entries = isDict(identity.Manifest) ? identity.Manifest : {};
+  const rules = d(entries, 'LoadableTrustCache', 'Info', 'RestoreRequestRules') || [];
+  for (const [key, item] of Object.entries(entries)) {
+    if (!isDict(item) || item.Info === undefined || item.Info === null || item.Trusted !== true) continue;
+    const entry = {};
+    for (const [k, v] of Object.entries(item)) if (k !== 'Info') entry[k] = v;
+    if (Array.isArray(rules) && rules.length) applyRules(entry, parameters, rules);
+    if (!('Digest' in item)) entry.Digest = Buffer.alloc(0);
+    req[key] = entry;
+  }
+  return req;
+}
+
+/** The device's ECID (UniqueChipID), which the image is signed for. */
+async function ecid(session) {
+  const ok = v => isInt(v) && typeof v !== 'boolean' && BigInt(v) > 0n;
+  let v = ((session && session.properties) || {}).UniqueChipID;
+  if (!ok(v)) v = (await services.deviceValues(session)).UniqueChipID;
+  if (!ok(v)) throw new JitError("the device didn't give its UniqueChipID");
+  return v;
+}
+
+const mounterError = reply => reply.DetailedError || reply.Error || reply.Status || 'no answer';
+
+/** Mounts the personalized developer disk image (iOS 17 to 26.3): the ticket
+ *  the device keeps for it, else one from Apple's TSS, then the image sent
+ *  and mounted with its trust cache. true once it's on. */
+async function mountPersonalized(session, client, progress) {
+  progress('Downloading the developer disk image');
+  const manifest = plist.loads(fs.readFileSync(await fetchFile(client, 'BuildManifest.plist', () => {}, PERSONALIZED_DDI)));
+  const image = fs.readFileSync(await fetchFile(client, 'Image.dmg', () => {}, PERSONALIZED_DDI));
+  const trustcache = fs.readFileSync(await fetchFile(client, 'Image.dmg.trustcache', () => {}, PERSONALIZED_DDI));
+  progress('Asking Apple to sign the disk image for this device');
+  let s = await services.ServiceConn.open(session, IMAGE_MOUNTER);
+  try {
+    let kept = {};
+    try {
+      kept = await s.request({ Command: 'QueryPersonalizationManifest', PersonalizedImageType: 'DeveloperDiskImage',
+        ImageType: 'DeveloperDiskImage', ImageSignature: crypto.createHash('sha384').update(image).digest() });
+    } catch (e) { kept = {}; }
+    let ticket = kept.ImageSignature;
+    if (!Buffer.isBuffer(ticket) || !ticket.length) {
+      // The mounter closes the connection when it has none (idevice).
+      s.close();
+      s = await services.ServiceConn.open(session, IMAGE_MOUNTER);
+      const ids = (await s.request({ Command: 'QueryPersonalizationIdentifiers',
+        PersonalizedImageType: 'DeveloperDiskImage' })).PersonalizationIdentifiers;
+      if (!isDict(ids)) throw new JitError('the image mounter sent no personalization identifiers');
+      const nonce = (await s.request({ Command: 'QueryNonce', PersonalizedImageType: 'DeveloperDiskImage' })).PersonalizationNonce;
+      if (!Buffer.isBuffer(nonce)) throw new JitError('the image mounter sent no nonce');
+      ticket = (await tss(client, personalizedRequest(manifest, ids, await ecid(session), nonce))).ApImg4Ticket;
+      if (!Buffer.isBuffer(ticket)) throw new JitError("Apple's answer has no ApImg4Ticket");
+    }
+    progress('Sending the developer disk image');
+    let reply = await s.request({ Command: 'ReceiveBytes', ImageType: 'Personalized', ImageSize: image.length, ImageSignature: ticket });
+    if (reply.Status !== 'ReceiveBytesAck') throw new JitError("the image mounter didn't take the disk image: " + mounterError(reply));
+    const step = 1 << 20;
+    let shown = -1;
+    for (let at = 0; at < image.length; at += step) {
+      await s.conn.writeAll(image.subarray(at, at + step));
+      const pct = Math.floor((at + step) * 100 / image.length);
+      if (Math.floor(pct / 10) !== shown) {
+        shown = Math.floor(pct / 10);
+        progress('Sending the developer disk image ' + Math.min(pct, 100) + '%');
+      }
+    }
+    reply = await s.recv(300);
+    if (reply.Status !== 'Complete') throw new JitError("the image mounter didn't take the disk image: " + mounterError(reply));
+    progress('Mounting the developer disk image');
+    await s.send({ Command: 'MountImage', ImageType: 'Personalized', ImageSignature: ticket, ImageTrustCache: trustcache });
+    reply = await s.recv(300);
+    if (String(reply.DetailedError || '').includes('Developer mode is not enabled')) {
+      throw new JitError('Developer Mode is off: turn it on in Settings › Privacy & Security, then try again.');
+    }
+    if (reply.Status !== 'Complete') throw new JitError('mounting the developer disk image failed: ' + mounterError(reply));
+  } finally {
+    s.close();
+  }
+  log('jit: developer disk image mounted (personalized)');
   return true;
 }
 
@@ -746,7 +946,9 @@ async function heartbeatOn(own, done) {
  * everything served on it ends. */
 async function serveOn(own, gdb, script, name, bundleId, pid, follow, owns = true) {
   const beating = new Event();
-  const beat = owns ? heartbeatOn(own, beating) : Promise.resolve();
+  // One heartbeat per tunnel: a multitask window shares LiveContainer's. On the
+  // lockdown route lockdownd's answers already, and a second would end it.
+  const beat = owns && !own.onLockdown ? heartbeatOn(own, beating) : Promise.resolve();
   const release = awake.hold();
   let apps = null, proc = null, spare = null, watcher = Promise.resolve();
   const watching = new Event();
@@ -917,7 +1119,9 @@ async function enable(session, openOwn, bundleId, name, progress, script, args =
   return name + ' started with JIT. Keep ' + APP_NAME + ' open in the background (Picture in Picture on).';
 }
 
-module.exports = { DDI_PATH, DDI_MIRRORS, TSS_URL, CRYPTEXD, APP_SERVICE, DEBUG_PROXY, DDI_IDENTIFIER, PAYLOADS, JitError,
+module.exports = { DDI_PATH, PERSONALIZED_PATH, CRYPTEX_DDI, PERSONALIZED_DDI, PERSONALIZED_FILES, CRYPTEX_FROM, IMAGE_MOUNTER,
+  DDI_MIRRORS, TSS_URL, CRYPTEXD, APP_SERVICE, DEBUG_PROXY, DDI_IDENTIFIER, PAYLOADS, JitError, usesCryptex, ddiKept,
+  imagesMounted, RULE_PARAMETERS, applyRules, personalizedRequest, mountPersonalized, tss,
   cryptexd, ddiInstalled, cryptexIdentity, payloadName, number, ddiUrls, ddiDownloadSize, fetchFile, cryptexTicket,
   ensureDdi, AppService, parseProcesses, processName, launch, Gdb, packetBytes, openGdb, isOutput, resume, attach,
   exitStatus, register, threadOf, leHex, prepareRegion, copyMemory, DETACH, UNIVERSAL_JS, LEGACY_JS, GEODE_JS,

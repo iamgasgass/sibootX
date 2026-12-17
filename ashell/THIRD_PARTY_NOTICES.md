@@ -72,7 +72,12 @@ siboot's own parts (`sibootx/app.py`, `catalog.py`, `install.py`,
 `web.html`, `build.py`, `install.sh`, `tests/test_siboot.py`,
 `tests/test_install.py`) are [siboot by FrizzleM](https://github.com/FrizzleM/siboot)'s
 rootshell build written again in Python for a-Shell (siboot 2.0.0, `c1a963e`),
-MIT. siboot X's changes to them are MIT too.
+MIT. siboot X's changes to them are MIT too. So are siboot 2.4.0's
+(`8ca90ee`, MIT): its Import pairing file, the two kinds of record, the
+lockdown route through lockdownd's heartbeat and CoreDeviceProxy, and the
+personalized disk image below iOS 26.4 (`pairing/imported.py`,
+`device/lockdown.py`, `device/jit.py`, `tests/test_import.py`), taken into
+siboot X 2.11.0 and written again in JavaScript for Node.js Lab.
 
 ## iLoader X
 

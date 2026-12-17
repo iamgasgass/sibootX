@@ -31,6 +31,7 @@ const devices = require('../devices');
 const { line: log } = require('../log');
 const mdns = require('../pairing/mdns');
 const netinfo = require('../pairing/netinfo');
+const lockdown = require('./lockdown');
 const rppairing = require('./rppairing');
 const tlsPsk = require('./tls_psk');
 const wireguard = require('./wireguard');
@@ -62,6 +63,11 @@ const SEARCHING = "Looking for the device's pairing service (%d%%).";
 const REMOTE_NEEDS_WIFI = "%s is reached over Wi-Fi: join the Wi-Fi it's on, then try again.";
 const REMOTE_NOT_FOUND = "%s doesn't answer on this Wi-Fi. Check that it's on the same Wi-Fi, unlocked, with Developer " +
   'Mode on, or type its address (Settings › Wi-Fi › ⓘ) in Tools › Devices.';
+const LOCKDOWN_CLOSED = 'This iPhone hung up on the connection as soon as it opened. From iOS 26.4 on it does that to ' +
+  "lockdown pairing files, like this one, when they come through Loopback, so a new one of the same kind won't help. " +
+  'A remote pairing file works: on a computer, open idevice_pair, choose “Remote pairing”, click “Create”, then ' +
+  '“Save to file…”, and import that file in siboot X.';
+const LOCKDOWN_REFUSED = 'lockdownd refused the connection: %s';
 
 class OpenError extends Error {}
 /** The loopback doesn't answer, or the iPhone is on mobile data alone: the message says which. */
@@ -74,6 +80,9 @@ class Searching extends OpenError {}
 class NotPaired extends OpenError {
   constructor() { super("this device no longer accepts siboot X's pairing; pair again"); }
 }
+/** lockdownd hung up at once, as iOS 26.4 and later do through the loopback:
+ *  a RemotePairing file is what it takes. */
+class LockdownClosed extends OpenError {}
 
 /** The host UUID every RemoteXPC handshake presents (fixed per install). */
 function hostUuid() {
@@ -92,6 +101,22 @@ function overrideEndpoint() {
   const at = v.lastIndexOf(':');
   if (at <= 0 || !/^\d+$/.test(v.slice(at + 1))) return null;
   return [v.slice(0, at), parseInt(v.slice(at + 1), 10)];
+}
+
+/** Where lockdownd answers, for the lockdown route (a pairing file with a
+ *  lockdown record): Tunnel takes it in place of the RemotePairing service's
+ *  [host, port]. */
+class LockdownAt {
+  constructor(host, port) { this.host = host; this.port = port; }
+}
+
+/** lockdownd through the loopback, 10.7.0.1:62078 (its port is fixed);
+ *  SIBOOTX_LOCKDOWN=host:port points at a mock in tests. */
+function lockdownEndpoint() {
+  const v = process.env.SIBOOTX_LOCKDOWN || '';
+  const at = v.lastIndexOf(':');
+  if (at > 0 && /^\d+$/.test(v.slice(at + 1))) return new LockdownAt(v.slice(0, at), parseInt(v.slice(at + 1), 10));
+  return new LockdownAt(LOOPBACK, lockdown.PORT);
 }
 
 /** Whether a connection to host:P reaches siboot X's own listener on P: the
@@ -606,10 +631,55 @@ function connects(ports, window, rate, waitSec, silent, answered, done, host = n
   });
 }
 
-/** Pair-verify, createListener, TLS-PSK, CDTunnel, and our TCP stack on it. */
+/** The CDTunnel to the device and our TCP stack on it, by one of two routes.
+ *  `where` the RemotePairing service's [host, port], as `endpoint` found it:
+ *  pair-verify, createListener, then TLS-PSK. `where` a LockdownAt
+ *  (`lockdownEndpoint`): a lockdown session with the record's lockdown keys,
+ *  then CoreDeviceProxy in TLS, under lockdownd's heartbeat (lockdown.js). */
 class Tunnel {
   static async open(record, where) {
     const t = new Tunnel();
+    t.heartbeat = null;
+    let reader, writer;
+    if (where instanceof LockdownAt) {
+      t.route = 'lockdown';
+      [reader, writer] = await t.openLockdown(record, where);
+    } else {
+      t.route = 'RemotePairing';
+      [reader, writer] = await t.openRppairing(record, where);
+    }
+    return t.start(reader, writer);
+  }
+
+  async openLockdown(record, where) {
+    if (!record.lockdown) throw new OpenError('this pairing has no lockdown record');
+    let stream;
+    try {
+      [stream, this.heartbeat] = await lockdown.coreDeviceProxy(where.host, where.port, record.lockdown);
+    } catch (e) {
+      if (e instanceof lockdown.NotPaired) { log('device: ' + e.message); throw new NotPaired(); }
+      if (e instanceof lockdown.HungUp) { log('device: ' + e.message); throw new LockdownClosed(LOCKDOWN_CLOSED); }
+      if (e instanceof lockdown.Refused) {
+        log('device: ' + e.message);
+        const links = netinfo.links();
+        if (links.mobileOnly) {
+          log('device: on mobile data, not Wi-Fi (' + links.summary() + ')');
+          throw new RefusedOnMobileData(REFUSED_ON_MOBILE_DATA.replace('%s', where.host).replace('%d', where.port));
+        }
+        throw new OpenError(LOCKDOWN_REFUSED.replace('%s', e.message));
+      }
+      if (e instanceof TimeoutError) throw new NoRoute(NO_ROUTE);
+      if (e instanceof lockdown.LockdownError || e instanceof sock.ConnError) throw new OpenError('lockdown: ' + e.message);
+      throw e;
+    }
+    this.conn = stream;
+    log('device: CoreDeviceProxy up through lockdownd (' + (stream.tls ? 'TLS' : 'plain') + ')');
+    return [stream, stream];
+  }
+
+  async openRppairing(record, where) {
+    if (!record.host) throw new OpenError('this pairing has no RemotePairing record');
+    const t = this;
     const [host, pairingPort] = where;
     try {
       t.control = await rppairing.Control.open(host, pairingPort, record);
@@ -641,6 +711,12 @@ class Tunnel {
       throw new OpenError('tunnel port ' + port + ': ' + e.message);
     }
     log('device: TLS-PSK tunnel up on port ' + port);
+    return [reader, writer];
+  }
+
+  /** The CDTunnel handshake on the stream, then our TCP stack on it. */
+  async start(reader, writer) {
+    const t = this;
     let info, rest;
     try {
       const request = Buffer.from(pyJson({ mtu: 16000, type: 'clientHandshakeRequest' }, false));
@@ -724,6 +800,11 @@ class Tunnel {
     this.closed = true;
     if (this.stack) this.stack.linkDown('the tunnel closed');
     for (const c of [this.conn, this.control]) if (c) { try { c.close(); } catch (e) { /* gone */ } }
+    // Last: iOS closes the tunnel once its heartbeat stops, which it does here
+    // unless another tunnel is open under it.
+    const beat = this.heartbeat;
+    this.heartbeat = null;
+    lockdown.release(beat);
   }
 }
 
@@ -731,6 +812,9 @@ class Session {
   static async open(record, where) {
     const s = new Session();
     s.tunnel = await Tunnel.open(record, where);
+    // On the lockdown route lockdownd's heartbeat is answered already, and
+    // another (JIT's, over RSD) would end it (startDebugHeartbeat).
+    s.onLockdown = s.tunnel.route === 'lockdown';
     try { await s.discover(); } catch (e) { s.close(); throw e; }
     const udid = s.properties.UniqueDeviceID;
     s.udid = typeof udid === 'string' && udid ? udid : record.peer.udid;
@@ -764,7 +848,7 @@ class Session {
 
 module.exports = { LOOPBACK, PAIRING_PORT, WIREGUARD, LOCALDEVVPN, NO_VPN, NO_ROUTE, WIREGUARD_TAKEN, MOBILE_DATA,
   MOBILE_DATA_WIREGUARD, REFUSED_ON_MOBILE_DATA, NO_ANSWER, NOT_FOUND, MOVED, SEARCHING, REMOTE_NEEDS_WIFI,
-  REMOTE_NOT_FOUND, remote, remoteName, browse, ownAddresses, txt, Search, OpenError, NoRoute,
+  REMOTE_NOT_FOUND, LOCKDOWN_CLOSED, LOCKDOWN_REFUSED, LockdownClosed, LockdownAt, lockdownEndpoint, remote, remoteName, browse, ownAddresses, txt, Search, OpenError, NoRoute,
   RefusedOnMobileData, Searching, NotPaired, hostUuid, overrideEndpoint, tcpEcho, vpnUp, loopbackKind, notUpWhy, route,
   knock, ANSWERED, CLOSED, SILENT, advertisedPorts, endpoint, searching, sweep, Tunnel, Session, savedPort, savePort,
   forgetPort };

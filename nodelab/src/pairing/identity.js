@@ -51,10 +51,20 @@ class Peer {
   }
 }
 
-/** Our host identity and the device it paired with (pairing.plist). */
+// The RemotePairing keys of a pairing file: what's left is its lockdown record.
+const REMOTE_KEYS = ['public_key', 'private_key', 'identifier', 'alt_irk'];
+
+/** Our host identity and the device it paired with (pairing.plist), or a
+ *  pairing file made on a computer and imported (imported.js): its
+ *  RemotePairing keys as `host` (null without them), its lockdown record as
+ *  `lockdown` (a dictionary; null without one), `imported` the file's name
+ *  and `raw` its bytes. */
 class PairingRecord {
   // ip: where the device connected from as it paired (flow.run); not kept in the file.
-  constructor(host, peer) { this.host = host; this.peer = peer; this.ip = ''; }
+  constructor(host, peer, { lockdown = null, imported = null, raw = null } = {}) {
+    this.host = host; this.peer = peer; this.ip = '';
+    this.lockdown = lockdown; this.imported = imported; this.raw = raw;
+  }
   static fromBytes(data) {
     let d;
     try { d = plist.loads(data); } catch (e) { return null; }
@@ -67,6 +77,38 @@ class PairingRecord {
   }
   toXml() { return recordXml(this.host, this.peer); }
   remoteOnlyXml() { return remoteOnlyXml(this.host); }
+  /** The pairing file apps are given and Export saves. siboot X's own
+   *  pairing: the RemotePairing keys alone. An imported file: as it came,
+   *  each app reading the record it knows (CompositePairingFile), with the
+   *  device's UDID put in when its lockdown record has none, which minimuxer
+   *  needs (pymobiledevice3 and idevicepair leave it out). */
+  handedOver(udid = '') {
+    if (!this.raw) return this.remoteOnlyXml();
+    udid = udid || this.peer.udid;
+    if (!this.lockdown || this.lockdown.UDID || !udid) return this.raw;
+    const d = plist.loads(this.raw);
+    d.UDID = udid;
+    return plist.dumps(d);
+  }
+  /** [lockdown, remote]: each record alone as an XML plist, or null without
+   *  it. SideStore nightlies keep one file per protocol and reject a file
+   *  holding both (SideStorePairingHandoff). */
+  split(udid = '') {
+    if (!this.raw) return [null, this.remoteOnlyXml()];
+    const d = plist.loads(this.raw);
+    let remote = null;
+    if (this.host) {
+      remote = {};
+      for (const k of REMOTE_KEYS) if (d[k] !== undefined) remote[k] = d[k];
+    }
+    let lockdown = null;
+    if (this.lockdown) {
+      lockdown = Object.assign({}, this.lockdown);
+      udid = udid || this.peer.udid;
+      if (udid && !lockdown.UDID) lockdown.UDID = udid;
+    }
+    return [lockdown ? plist.dumps(lockdown) : null, remote ? plist.dumps(remote) : null];
+  }
 }
 
 function recordXml(identity, peer) {
@@ -77,4 +119,4 @@ function recordXml(identity, peer) {
 /** Only the RemotePairing keys: what apps import. */
 function remoteOnlyXml(identity) { return plist.dumps(identity.baseDict()); }
 
-module.exports = { MODEL, WIRE_VERSION, SERVICE_TYPE, HostIdentity, Peer, PairingRecord, recordXml, remoteOnlyXml };
+module.exports = { MODEL, WIRE_VERSION, SERVICE_TYPE, REMOTE_KEYS, HostIdentity, Peer, PairingRecord, recordXml, remoteOnlyXml };

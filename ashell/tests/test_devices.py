@@ -28,7 +28,7 @@ WIFI = """en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
 
 
 def clean():
-    for name in (devices.TARGET, devices.REGISTRY, "pairing.plist", "installed.json", "device-port"):
+    for name in (devices.TARGET, devices.REGISTRY, "pairing.plist", "installed.json", "device-port", "imported.plist", "imported-name"):
         try:
             os.remove(state.path(name))
         except OSError:
@@ -377,7 +377,7 @@ class ImportPairing(unittest.TestCase):
     def test_a_pairing_file_kept_in_place_of_this_iphones(self):
         r = record("00008120-0011223344556677", "Nick's iPhone")
         self.app.i["device"].update(udid="00008120-OLD", ios="18.5")
-        got = self.app.import_pairing(self.b64(r.to_xml()))
+        got, _ = self.app.import_pairing(self.b64(r.to_xml()))
         self.assertEqual(self.app.i["device"]["ios"], "", "another iPhone's: read at the next connection")
         self.assertEqual(got.peer.name, "Nick's iPhone")
         kept = flow.load_record("")
@@ -388,13 +388,13 @@ class ImportPairing(unittest.TestCase):
         # One from elsewhere (LL Pair, SideStore) has only our side: it's enough. A binary plist too.
         import plistlib
         bare = plistlib.dumps(r.host.base_dict(), fmt=plistlib.FMT_BINARY)
-        self.assertEqual(self.app.import_pairing(self.b64(bare) + "\n").peer.name, "")
+        self.assertEqual(self.app.import_pairing(self.b64(bare) + "\n")[0].peer.name, "")
         self.assertEqual(flow.load_record("").host.identifier, r.host.identifier)
 
     def test_what_isnt_one(self):
         for data, words in (("not base64!", "couldn't be read"), (self.b64(b"hello"), "isn't a pairing file"),
                             (self.b64(b'<?xml version="1.0"?><plist><dict><key>HostID</key><string>x</string>'
-                                      b'</dict></plist>'), "not an older .mobiledevicepairing file"),
+                                      b'</dict></plist>'), "isn't a pairing file"),
                             ("A" * (self.app.PAIRING_FILE_B64 + 100), "couldn't be read"), (None, "couldn't be read")):
             with self.assertRaises(app_mod.Failure) as e:
                 self.app.import_pairing(data)
@@ -434,11 +434,12 @@ class ImportPairing(unittest.TestCase):
     def test_the_page_action(self):
         r = record("00008120-0011223344556677", "Nick's iPhone")
         reply = web.action(self.app, {"action": "import_pairing", "data": self.b64(r.to_xml())}, None)
-        self.assertEqual(reply, {"ok": True, "message": "Imported the pairing with Nick's iPhone."})
+        self.assertEqual(reply, {"ok": True, "message": "Imported pairing file (Nick's iPhone). siboot X connects with "
+                                                        "it from now on."})
         import plistlib
         bare = self.b64(plistlib.dumps(identity.HostIdentity.generate().base_dict()))
-        self.assertEqual(web.action(self.app, {"action": "import_pairing", "data": bare}, None),
-                         {"ok": True, "message": "Imported the pairing."})
+        self.assertEqual(web.action(self.app, {"action": "import_pairing", "data": bare, "name": "rp.plist"}, None),
+                         {"ok": True, "message": "Imported rp.plist. siboot X connects with it from now on."})
         self.assertFalse(web.action(self.app, {"action": "import_pairing", "data": "x"}, None)["ok"])
         # Not while siboot X works with the pairing it would replace.
         with mock.patch.object(app_mod.App, "busy", lambda s: True):

@@ -587,9 +587,8 @@ def action(app, r, web):
             # the pairing it replaces.
             if app.busy():
                 return {"ok": False, "message": app_mod.BUSY}
-            record = app.import_pairing(r.get("data"))
-            return {"ok": True, "message": "Imported the pairing%s." % (
-                " with %s" % record.peer.name if record.peer.name else "")}
+            _, said = app.import_pairing(r.get("data"), _s(r, "name"))
+            return {"ok": True, "message": said}
         if a == "pair_again":
             return task("pairing", "Pairing", lambda x: x.pair_again())
         if a == "app_ids":

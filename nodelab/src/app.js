@@ -41,6 +41,7 @@ const xpc = require('./device/xpc');
 const http = require('./http');
 const flow = require('./pairing/flow');
 const identity = require('./pairing/identity');
+const imported = require('./pairing/imported');
 const netinfo = require('./pairing/netinfo');
 const bundle = require('./sign/bundle');
 const codesign = require('./sign/codesign');
@@ -55,6 +56,23 @@ const PENDING = 'pending', ACTIVE = 'active', WAITING = 'waiting', DONE = 'done'
 
 const DEVMODE_OFF = 'Developer Mode is off.';
 const NO_DEVICE = "This iPhone isn't paired yet. Pair it in Tools › Pairing.";
+// Below iOS 27 Settings has no Pair with siboot X: a pairing file made on a
+// computer is imported instead (pairing/imported.js), as iLoader X asks.
+const NEEDS_PAIRING_FILE = "iOS %s can't pair with itself: that needs iOS 27. Import a pairing file made on a computer " +
+  'in Tools › Pairing.';
+const IMPORTED_REFUSED = "This iPhone doesn't take the pairing file you imported (%s): it's for another iPhone, or this " +
+  "one was erased or its computers' trust reset since. Make a new one on a computer and import it.";
+const IMPORT_STEPS = [
+  'On a computer, open idevice_pair with this iPhone plugged in and unlocked.',
+  'Choose “Remote pairing” (iOS 26.4 and later need it; “Lockdown” works below), click “Create”, then ' +
+  '“Save to file…”. A jitterbugpair or StikDebug pairing file works below iOS 26.4 too.',
+  'Put the file in Files on this iPhone (AirDrop, iCloud Drive).',
+  'In siboot X, open Tools › Pairing and tap Import pairing file.'];
+const IMPORT_GUIDE = { title: 'Import a pairing file', action: ['Open Tools › Pairing', '#tools/pairing'], steps: IMPORT_STEPS };
+// What only another iPhone's RemotePairing record reaches: lockdownd answers
+// through this iPhone's loopback alone.
+const LOCKDOWN_THIS_IPHONE = '%s holds only a lockdown record, which works for this iPhone alone, through Loopback. For ' +
+  'another iPhone import a remote pairing file (idevice_pair › Remote pairing), or pair it in Tools › Devices.';
 const BUSY = 'siboot X is busy. Try again when it’s done.';
 const PAIRING_NEEDS_WIFI = 'Pairing needs Wi-Fi: siboot X shows itself to Settings over Wi-Fi. Join Wi-Fi and pair once; ' +
   'after that, Mobile Data Mode (beta) works on mobile data.';
@@ -81,6 +99,20 @@ function routeGuide(why) {
 
 /** A task's end, in words for the page, with iLoader X's guide for it when
  *  there's one ({title, steps, action: [label, what] or null}). */
+/** What the page knows of the iPhone before a pairing. `imported`: the
+ *  pairing file's name when siboot X connects with one imported. */
+function unpairedDevice() {
+  return { paired: false, name: '', udid: '', model: '', ios: '', devmode: null, vpn: null, via: null, mobile: null,
+    imported: '' };
+}
+
+/** Why there's no device yet: not paired, or (this iPhone below iOS 27, which
+ *  can't pair with itself) no pairing file imported. */
+function notPaired() {
+  if (sessionMod.remote() !== null) return NO_DEVICE;
+  return flow.canSelfPair() ? NO_DEVICE : NEEDS_PAIRING_FILE.replace('%s', host.iosText());
+}
+
 class Failure extends Error {
   constructor(message, guide = null) { super(message); this.guide = guide; }
 }
@@ -279,7 +311,7 @@ class App {
   /** What the page shows at the start (and after a reset), from what's kept. */
   freshInner() {
     const i = {
-      device: { paired: false, name: '', udid: '', model: '', ios: '', devmode: null, vpn: null, via: null, mobile: null },
+      device: unpairedDevice(),
       mobile: { on: false, connecting: false, note: false },
       account: { email: '', team: '', team_name: '', free: null },
       choice: null, custom: null, custom_source: null, options: {},
@@ -303,9 +335,12 @@ class App {
   /** What's known of the selected iPhone before a tunnel says more: its
    *  pairing file's, and for another iPhone what Tools › Devices noted. */
   static deviceAtRest() {
-    const d = { paired: false, name: '', udid: '', model: '', ios: '' };
+    const d = { paired: false, name: '', udid: '', model: '', ios: '', imported: '' };
     const record = flow.loadRecord();
-    if (record !== null) Object.assign(d, { paired: true, udid: record.peer.udid, name: record.peer.name, model: record.peer.model });
+    if (record !== null) {
+      Object.assign(d, { paired: true, udid: record.peer.udid, name: record.peer.name, model: record.peer.model,
+        imported: record.imported || '' });
+    }
     const other = sessionMod.remote();
     if (other !== null) {
       Object.assign(d, { udid: d.udid || other.udid, name: d.name || other.name, model: d.model || other.model, ios: other.ios });
@@ -360,6 +395,7 @@ class App {
       anisette: anisette.chosen() || '', anisette_servers: anisette.SERVERS, anisette_added: anisette.added(),
       enterprise: i.enterprise, self_update: i.self_update, keep_awake: require('./awake').held(),
       mobile: { ...i.mobile }, loopback: loopback.info(),
+      self_pair: flow.canSelfPair(), lockdown_works: flow.lockdownWorks(), this_ios: host.iosText(),
     };
   }
 
@@ -634,7 +670,7 @@ class App {
         }
       }
       const record = flow.loadRecord();
-      if (record === null) throw new NotPairedYet(NO_DEVICE);
+      if (record === null) throw new NotPairedYet(notPaired());
       s = await this.dial(record, wait, kept);
       let values = {}, dm = null;
       try { values = await services.deviceValues(s); } catch (e) { values = {}; }
@@ -646,7 +682,7 @@ class App {
       };
       Object.assign(this.i.device, { devmode: dm, paired: true, udid: field('UniqueDeviceID', 'UniqueDeviceID') || s.udid,
         name: field('DeviceName', 'DeviceName') || record.peer.name, model: field('ProductType', 'ProductType') || record.peer.model,
-        ios: field('ProductVersion', 'OSVersion') });
+        ios: field('ProductVersion', 'OSVersion'), imported: record.imported || '' });
       const other = sessionMod.remote();
       if (other !== null) {
         // Tools › Devices shows what the tunnel said last.
@@ -699,11 +735,28 @@ class App {
    *  minute or more: the install or task shows how far, and it isn't bounded;
    *  the tunnel then has 45 s. */
   async openSession(record, wait = true) {
-    const where = await sessionMod.endpoint(pct => {
-      try { this.progress(sessionMod.SEARCHING.replace('%d%%', pct + '%'), pct); } catch (e) { /* cancelled: seen next */ }
-    }, wait);
-    this.checkCancel();
-    return bounded(() => sessionMod.Session.open(record, where), 45, sessionMod.NO_ANSWER);
+    // An imported file may open two ways (flow.routes): the likeliest first,
+    // then the other; what the first said is what's reported, unless the
+    // loopback itself doesn't carry it (NoRoute), which the other wouldn't
+    // change. Another iPhone's pairing is RemotePairing alone: lockdownd
+    // answers through this iPhone's loopback only.
+    let ways = flow.routes(record);
+    if (sessionMod.remote() !== null) ways = ways.filter(w => w !== flow.LOCKDOWN);
+    let first = null;
+    for (let at = 0; at < ways.length; at++) {
+      const where = ways[at] === flow.LOCKDOWN ? sessionMod.lockdownEndpoint() : await sessionMod.endpoint(pct => {
+        try { this.progress(sessionMod.SEARCHING.replace('%d%%', pct + '%'), pct); } catch (e) { /* cancelled: seen next */ }
+      }, wait);
+      this.checkCancel();
+      try {
+        return await bounded(() => sessionMod.Session.open(record, where), 45, sessionMod.NO_ANSWER);
+      } catch (e) {
+        if (e instanceof sessionMod.NoRoute || !(e instanceof sessionMod.OpenError)) throw e;
+        first = first || e;
+        if (at + 1 < ways.length) log(`device: the ${ways[at]} route didn't open (${e.message}); trying ${ways[at + 1]}`);
+      }
+    }
+    throw first || new sessionMod.OpenError('this pairing file holds no record siboot X can use');
   }
 
   async dropSession() {
@@ -716,7 +769,7 @@ class App {
   /** The device for a tool: a pairing is needed already. */
   async deviceForTool() {
     try { return await this.device(); } catch (e) {
-      if (e instanceof sessionMod.NotPaired || e instanceof NotPairedYet) throw new Failure(NO_DEVICE);
+      if (e instanceof sessionMod.NotPaired || e instanceof NotPairedYet) throw new Failure(notPaired());
       throw e;
     }
   }
@@ -738,14 +791,23 @@ class App {
     }
   }
 
-  /** A new pairing: announced to Settings, or a pairing file picked on the page (as siboot X for iSH). `other`:
-   *  another iPhone on this Wi-Fi (Tools › Devices), announced to at `ip` too when it's given; it's kept apart
-   *  (placePairing) and selected once paired. `route`: Loopback is checked too before pairing with Settings
-   *  (Tools › Pairing). */
-  async pairNow(other = false, ip = '', route = false) {
+  /** A new pairing: announced to Settings, or a pairing file picked on the page (as siboot X for iSH). Below iOS
+   *  27 Settings has no Pair with siboot X: this iPhone takes a pairing file only (`why`: what the popup says
+   *  first). `other`: another iPhone on this Wi-Fi (Tools › Devices), announced to at `ip` too when it's given;
+   *  it's kept apart (placePairing) and selected once paired. `route`: Loopback is checked too before pairing
+   *  with Settings (Tools › Pairing). */
+  async pairNow(other = false, ip = '', route = false, why = '') {
     // A pairing file needs no network: only pairing with Settings needs Wi-Fi (and Loopback), so that's said when
     // it's asked for.
     if (other) await this.pairingNetwork();
+    if (!other && !flow.canSelfPair()) {
+      // Only a pairing file (iLoader X's pairing card below iOS 27).
+      const a = await this.ask('pairing', 'Import a pairing file', { message: why ||
+        `iOS ${host.iosText()} can't pair with itself: that needs iOS 27. siboot X connects with a pairing file made ` +
+        'on a computer instead.', steps: IMPORT_STEPS.slice(0, 3), import: true });
+      if (!a || typeof a !== 'object' || typeof a.import !== 'string') throw new Cancelled('Pairing cancelled.');
+      return this.importPairing(a.import, typeof a.name === 'string' ? a.name : '')[0];
+    }
     let answer;
     const go = (other
       ? await this.ask('pairing', 'Pair another iPhone', { button: 'Start pairing', steps: [
@@ -755,8 +817,10 @@ class App {
         'Enter the code this page shows.'], notes: [
         "Not listed there? Type the other iPhone's address (Settings › Wi-Fi › ⓘ) in Tools › Devices " +
         'and pair from there: some networks drop what siboot X announces to all.',
-        'siboot X keeps its address and finds it again when it changes.'] })
-      : (answer = await this.ask('pairing', 'Pair this iPhone', { button: 'Start pairing', import: true, steps: [
+        'siboot X keeps its address and finds it again when it changes.',
+        'Below iOS 27 an iPhone has no Pair with siboot X: import a remote pairing file made for it on a computer ' +
+        'in Tools › Pairing instead, with it selected.'] })
+      : (answer = await this.ask('pairing', 'Pair this iPhone', { message: why, button: 'Start pairing', import: true, steps: [
         'Tap Start pairing, then open Settings › Privacy & Security › Developer Mode.',
         'Tap Pair with siboot X at the bottom.',
         "Enter your passcode, then siboot X's code.",
@@ -764,9 +828,9 @@ class App {
         'No Developer Mode in Settings? It appears once pairing starts.',
         "A Picture in Picture keeps siboot X running while you're in Settings, and shows the code.",
         'No Pair with siboot X after a minute? Import a pairing file instead (from LL Pair: Developer ' +
-        'Mode, SideStore or StikDebug).'] }))) === true;
+        'Mode, SideStore or StikDebug, or one a computer made).'] }))) === true;
     if (!other && answer && typeof answer === 'object' && typeof answer.import === 'string') {
-      return this.importPairing(answer.import);
+      return this.importPairing(answer.import, typeof answer.name === 'string' ? answer.name : '')[0];
     }
     if (!go) throw new Cancelled('Pairing cancelled.');
     if (!other) {
@@ -813,7 +877,8 @@ class App {
       await this.deviceChanged();
       return record;
     }
-    Object.assign(this.i.device, { paired: true, udid: record.peer.udid, name: record.peer.name, model: record.peer.model });
+    Object.assign(this.i.device, { paired: true, udid: record.peer.udid, name: record.peer.name, model: record.peer.model,
+      imported: '' });
     this.i.targets = null;
     return record;
   }
@@ -1284,12 +1349,13 @@ class App {
     this.setStep('network', DONE);
 
     // 2 · Get pairing file, 3 · Open the device link.
-    let pairedNow = false, session;
+    let pairedNow = false, session, why = '';
     for (;;) {
       if (flow.loadRecord() === null) {
+        // Below iOS 27 this iPhone's popup takes a pairing file only (pairNow).
         this.setStep('pair', WAITING);
         const other = sessionMod.remote();
-        await this.pairNow(other !== null, (other || {}).ip || '');
+        await this.pairNow(other !== null, (other || {}).ip || '', false, why);
         pairedNow = true;
       }
       this.setStep('pair', DONE);
@@ -1304,12 +1370,25 @@ class App {
         }
       }
       if (last === null) { session = s; break; }
+      const record = last instanceof sessionMod.NotPaired ? flow.loadRecord() : null;
+      if (record && record.imported && pairedNow) {
+        // A file imported just now that this iPhone refuses: made for another one.
+        throw new Failure(IMPORTED_REFUSED.replace('%s', record.imported), IMPORT_GUIDE);
+      }
       if (last instanceof sessionMod.NotPaired && !pairedNow) {
-        log('install: the iPhone no longer takes the saved pairing; pairing again');
-        remove(flow.recordPath());
+        if (record && record.imported) {
+          // Below iOS 27 another file is asked for; from it on, Settings pairs it.
+          log(`install: the iPhone doesn't take the imported pairing file (${record.imported})`);
+          if (!flow.canSelfPair()) why = IMPORTED_REFUSED.replace('%s', record.imported);
+          imported.clear();
+        } else {
+          log('install: the iPhone no longer takes the saved pairing; pairing again');
+          remove(flow.recordPath());
+        }
         this.setStep('connect', PENDING);
         continue;
       }
+      if (last instanceof sessionMod.LockdownClosed) throw new Failure(last.message, IMPORT_GUIDE);
       if (last instanceof sessionMod.NoRoute) throw new Failure(last.message);
       const other = sessionMod.remote();
       if (other !== null) {
@@ -2072,7 +2151,7 @@ class App {
   async writePairing(only = null) {
     const s = await this.deviceForTool();
     const record = flow.loadRecord();
-    if (record === null) throw new Failure(NO_DEVICE);
+    if (record === null) throw new Failure(notPaired());
     const written = [];
     for (const [target, bid, shown] of handoff.matchTargets(await services.installedApps(s))) {
       if (only !== null && bid !== only) continue;
@@ -2084,10 +2163,18 @@ class App {
     return `Written to ${written.join(', ')}. Reopen it to use it.`;
   }
 
+  /** The pairing file as apps get it: siboot X's own RemotePairing record, or the file imported, under its own
+   *  name (as a .plist, which Files opens and siboot X saves). */
   exportPairing() {
     const record = flow.loadRecord();
-    if (record === null) throw new Failure(NO_DEVICE);
-    return { name: 'rp_pairing_file.plist', type: 'application/x-plist', data: Buffer.from(record.remoteOnlyXml()).toString('base64') };
+    if (record === null) throw new Failure(notPaired());
+    let name = 'rp_pairing_file.plist';
+    if (record.imported) {
+      const base = require('path').basename(record.imported);
+      const dot = base.lastIndexOf('.');
+      name = ((dot > 0 ? base.slice(0, dot) : base) || 'pairing_file') + '.plist';
+    }
+    return { name, type: 'application/x-plist', data: Buffer.from(record.handedOver(this.i.device.udid)).toString('base64') };
   }
 
   /** Tools › Pairing › Pair again: with Settings, or a pairing file picked in its popup, which needs no network
@@ -2103,34 +2190,63 @@ class App {
     return `Paired with ${record.peer.name}.`;
   }
 
-  /** A pairing file from elsewhere (siboot X in iSH or rootshell, SideStore, StikDebug, LL Pair, a computer), as
-   *  base64: idevice's RemotePairing file, the one siboot X itself keeps and exports. Kept in place of the pairing
-   *  of the iPhone in use, and used from the next connection on (as siboot X for iSH). */
-  importPairing(dataB64) {
+  /** A pairing file picked in Files (the page sends it whole, in base64, with its name), as iLoader X's Import
+   *  pairing file and siboot X for iSH: the pairing siboot X connects with from now on to the iPhone in use, in
+   *  place of the one before; [its PairingRecord, the page's words].
+   *
+   *  For this iPhone it may hold a RemotePairing record, a lockdown record or both (pairing/imported.js:
+   *  idevice_pair, jitterbugpair, LL Pair, SideStore, StikDebug, siboot X in iSH), kept as it came. Another iPhone
+   *  (Tools › Devices) is reached over Wi-Fi by RemotePairing only: its file needs that record, kept as its
+   *  pairing.plist. */
+  importPairing(dataB64, name = '') {
     if (typeof dataB64 !== 'string' || dataB64.length > PAIRING_FILE_B64 + 16) throw new Failure("That file couldn't be read.");
     const compact = dataB64.replace(/\s+/g, '');
     if (!/^[A-Za-z0-9+/]*={0,2}$/.test(compact) || compact.length % 4 !== 0) throw new Failure("That file couldn't be read.");
-    const record = identity.PairingRecord.fromBytes(Buffer.from(compact, 'base64'));
-    if (!record) {
-      throw new Failure("That isn't a pairing file siboot X can use: it needs an rp_pairing_file.plist (a " +
-        'RemotePairing file, with private_key and identifier), not an older .mobiledevicepairing file.');
+    const raw = Buffer.from(compact, 'base64');
+    const filename = require('path').basename(String(name || '')).trim() || 'pairing file';
+    const k = imported.kindOf(raw);
+    if (!k.usable) {
+      log(`pairing: ${filename} isn't a pairing file (${raw.length} bytes)`);
+      throw new Failure(imported.NOT_A_PAIRING_FILE.replace('%s', filename));
     }
-    try { state.writePrivate(flow.recordPath(), record.toXml()); } catch (e) {
-      throw new Failure("The pairing file couldn't be saved: " + e.message);
+    const other = sessionMod.remote();
+    let record;
+    if (other !== null) {
+      if (!k.remote) throw new Failure(LOCKDOWN_THIS_IPHONE.replace('%s', filename));
+      record = identity.PairingRecord.fromBytes(raw);
+      if (!record) throw new Failure(imported.NOT_A_PAIRING_FILE.replace('%s', filename));
+      try { state.writePrivate(flow.recordPath(), record.toXml()); } catch (e) {
+        throw new Failure("The pairing file couldn't be saved: " + e.message);
+      }
+    } else {
+      try { flow.importFile(raw, filename); } catch (e) {
+        throw new Failure(e.code ? "The pairing file couldn't be saved: " + e.message : e.message);
+      }
+      record = flow.loadRecord('');
+      if (!record) throw new Failure(imported.NOT_A_PAIRING_FILE.replace('%s', filename));
     }
     // The port stays: it's the iPhone's, not the file's (a file for another iPhone finds its own once this one
     // refuses).
-    log(`pair: imported a pairing file (${record.host.identifier})`);
+    log(`pairing: imported ${filename} (${raw.length} bytes, ${k.records()} record${k.remote && k.lockdown ? 's' : ''}` +
+      `${k.udid ? ', UDID ' + k.udid : ''})${other ? ' for ' + other.udid : ''}`);
     // The connection made with the pairing it replaces goes; one in use (a task) is left to end, as in iSH.
     if (!this.sessionLock.locked) {
       if (this.session !== null) this.session.close();
       this.session = null;
     }
-    // Another iPhone's file: its iOS is read at the next connection.
-    if (this.i.device.udid !== record.peer.udid) this.i.device.ios = '';
-    Object.assign(this.i.device, { paired: true, udid: record.peer.udid, name: record.peer.name, model: record.peer.model });
-    this.i.targets = null;
-    return record;
+    const udid = record.peer.udid || k.udid;
+    // Another iPhone's file: what's read of it comes with the next connection.
+    if (this.i.device.udid !== udid) Object.assign(this.i.device, { ios: '', devmode: null });
+    Object.assign(this.i.device, { paired: true, udid, name: record.peer.name, model: record.peer.model,
+      imported: record.imported || '' });
+    this.i.targets = this.i.apps = this.i.jit_apps = this.i.lc_apps = null;
+    let said = `Imported ${filename}${record.peer.name ? ' (' + record.peer.name + ')' : ''}. siboot X connects with it from now on.`;
+    if (other === null && !k.remote && host.iosVersion() !== null && !flow.lockdownWorks()) {
+      // Nothing stops the import: the connection says it again, with the way out.
+      said += ` It holds only a lockdown record, which iOS ${host.iosText()} refuses through Loopback: make a remote ` +
+        'pairing file instead (idevice_pair › Remote pairing).';
+    }
+    return [record, said];
   }
 
   /** The team's App IDs, for Tools › Entitlements and My Apps › App IDs. */
@@ -2233,9 +2349,11 @@ class App {
   async jitDevice() {
     let s = await this.deviceForTool();
     if (!(await jit.ddiInstalled(s))) {
-      if (!isFile(path.join(state.path('ddi'), 'BuildManifest.plist'))) {
+      // iOS 26.4 and later take a cryptex; iOS 17 to 26.3 (an imported pairing file) the personalized image
+      // (jit.usesCryptex).
+      if (!jit.ddiKept(s)) {
         let size = 0;
-        try { size = await jit.ddiDownloadSize(sources.client()); } catch (e) { size = 0; }
+        try { size = await jit.ddiDownloadSize(sources.client(), s); } catch (e) { size = 0; }
         const mb = size > 0 ? ` (${MB(size)} MB)` : '';
         if (!(await this.confirm('Download the Developer Disk Image?', `JIT needs it on this iPhone. siboot X downloads it once${mb}.`, 'Download'))) {
           throw new Cancelled('JIT cancelled.');
@@ -2517,8 +2635,10 @@ class App {
       await this.deviceChanged();
       return;
     }
-    for (const f of [flow.recordPath(), devices.path('device-port'), devices.path(lcapps.SAVED)]) remove(f);
-    this.i.device = { paired: false, name: '', udid: '', model: '', ios: '', devmode: null, vpn: null, via: null, mobile: null };
+    // This iPhone: its own pairing and a file imported for it.
+    flow.forget();
+    remove(devices.path(lcapps.SAVED));
+    this.i.device = unpairedDevice();
     this.i.targets = this.i.apps = this.i.profiles = this.i.jit_apps = this.i.lc_apps = null;
   }
 
@@ -2714,7 +2834,8 @@ function profileRows(plists, apps, now) {
 }
 
 /** A pairing file's size at most (as the page picks it: 256 KB), in base64. */
-const PAIRING_FILE_B64 = Math.floor(4 * (256 * 1024 + 2) / 3);
+// A pairing file's size at most (imported.MOST, as the page picks it), in base64.
+const PAIRING_FILE_B64 = Math.floor(4 * (imported.MOST + 2) / 3);
 
 /** What siboot X noted of each app's profile, made what the iPhone has now (loadApps): an app refreshed elsewhere
  *  (by iLoader X, SideStore or another siboot X), or whose profile siboot X noted before a later one, lasts as its
@@ -2851,7 +2972,8 @@ function labelAppIds(ids, apps, entries) {
   return out;
 }
 
-module.exports = { memoryNote, STEPS, PENDING, ACTIVE, WAITING, DONE, FAILED, DEVMODE_OFF, NO_DEVICE, BUSY, PAIRING_NEEDS_WIFI,
+module.exports = { memoryNote, STEPS, PENDING, ACTIVE, WAITING, DONE, FAILED, DEVMODE_OFF, NO_DEVICE, NEEDS_PAIRING_FILE,
+  IMPORTED_REFUSED, IMPORT_STEPS, IMPORT_GUIDE, LOCKDOWN_THIS_IPHONE, unpairedDevice, notPaired, BUSY, PAIRING_NEEDS_WIFI,
   WAITING_LOOPBACK, routeGuide, Failure, Cancelled,
   NotPairedYet, bounded, words, bootId, displayName, stepsFor, signFailure, day, savedTeam, offer, tracks, sourcesUpdates,
   percentEncode, livecontainerCertificateUrl, App, certificateOnly, jitRequestsOf, forgetMissing, syncExpiry, profileRows, SIGNING_WORDS, resigned,

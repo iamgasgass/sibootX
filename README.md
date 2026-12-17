@@ -7,7 +7,7 @@
 **iLoader X from a terminal. Sideload straight from your iPhone. No PC, no certificate.**
 
 [![Install](https://img.shields.io/badge/Install-siboot%20X-AC1A32?style=for-the-badge)](#how-to-use-it)
-[![Version](https://img.shields.io/badge/a--Shell-2.10.0-AC1A32?style=for-the-badge)](ashell#whats-been-tested)
+[![Version](https://img.shields.io/badge/a--Shell-2.11.0-AC1A32?style=for-the-badge)](ashell#whats-been-tested)
 [![Platform](https://img.shields.io/badge/platform-iOS%2027%2B-lightgrey?style=for-the-badge&logo=apple)](#requirements)
 [![Runs in](https://img.shields.io/badge/runs%20in-a--Shell-orange?style=for-the-badge)](https://apps.apple.com/app/id1473805438)
 [![Runs in](https://img.shields.io/badge/runs%20in-iSH-orange?style=for-the-badge)](https://apps.apple.com/app/id1436902243)
@@ -40,7 +40,8 @@ official siboot and is not affiliated with FrizzleM.
 
 [iLoader X](https://github.com/iamgasgass/iLoaderX) installs SideStore and LiveContainer on an iPhone
 without a PC. But iLoader X is itself a sideloaded app, so something has to install it first. On
-iOS 27 that something can be siboot X.
+iOS 27 that something can be siboot X, and on iOS 17 to 26 too, with a pairing file made on a
+computer (a-Shell and Node.js Lab).
 
 siboot X is one small program that runs in [a-Shell](https://apps.apple.com/app/id1473805438) or
 [a-Shell mini](https://apps.apple.com/app/id1543537943), free terminals on the App Store (or in
@@ -72,7 +73,8 @@ tools:
 
 ## Requirements
 
-- An iPhone or iPad on **iOS 27 or later**
+- An iPhone or iPad on **iOS 27 or later**, or on iOS 17 to 26 with a pairing file made on a computer, in
+  a-Shell or Node.js Lab ([how](ashell#below-ios-27-a-pairing-file-from-a-computer))
 - Wi-Fi (once paired, mobile data works too in a-Shell, Node.js Lab and iSH, through Airplane Mode, with
   Loopback in Clash Mi: [Mobile Data Mode, beta](ashell#mobile-data-mode-beta))
 - [a-Shell](https://apps.apple.com/app/id1473805438) or [a-Shell mini](https://apps.apple.com/app/id1543537943)
@@ -159,7 +161,7 @@ keeps Node.js Lab running meanwhile. Later, run `app.js` again; About › **Chec
 newest build. It's the a-Shell version written again in JavaScript, with the same page and tools.
 Details: [nodelab/README.md](nodelab#readme).
 
-The iSH version (1.9.0), the a-Shell version (2.10.0) and the Node.js Lab version (2.10.0) all have BariStore 1.3.3's extras: themes (OLED black included), your own
+The iSH version (1.9.0), the a-Shell version (2.11.0) and the Node.js Lab version (2.11.0) all have BariStore 1.3.3's extras: themes (OLED black included), your own
 anisette servers, install options (extensions, Increased Memory Limit, your own icon, App ID,
 LiveContainer copies), an app's own options and Sign again, updates from sources, Install to
 LiveContainer, a certificate imported from Files, an enterprise certificate instead of the Apple ID,
@@ -183,7 +185,7 @@ that can't tell, it asks once the pairing port refused, with **This iPhone Is on
 ([how](ish/README.md#mobile-data-mode-beta)). Confirmed working on an iPhone with Clash Mi in siboot X,
 in a-Shell, iSH and the Node.js Lab, as in iLoader X (December 2026).
 
-The a-Shell version (2.10.0), the Node.js Lab version (2.10.0) and the iSH version (1.9.0) also install
+The a-Shell version (2.11.0), the Node.js Lab version (2.11.0) and the iSH version (1.9.0) also install
 on **other iPhones on the same Wi-Fi**, from the same siboot X: **Tools › Devices** lists this iPhone and
 the others paired, each with its UDID, last address, pairing file and the apps installed on it with the
 days they have left, and the one picked is what Install, My Apps and Tools work on. Another iPhone is
@@ -306,7 +308,8 @@ image falls back to jsDelivr's copy too (siboot 2.1.1).
 | iOS 27+ in Node.js Lab | ✅ Yes: confirmed on an iPhone ([`nodelab/`](nodelab#readme)) |
 | iOS 27+ in Open Minis 1.16+ | ⚠️ Discontinued (Open Minis left the App Store): still works where it is installed ([`minis/`](minis#readme)) |
 | iOS 27+ in a current rootshell | ❌ No: rootshell turned WebAssembly off ([`rootshell/`](rootshell#readme), discontinued) |
-| iOS 26 and older | ❌ No: use [iLoader X's other ways](https://iamgasgass.github.io/iLoaderX/install.html) |
+| iOS 17–26 in a-Shell, a-Shell mini or Node.js Lab | ⚠️ With a pairing file made on a computer (idevice_pair, jitterbugpair, or StikDebug's or SideStore's), imported in siboot X ([how](ashell#below-ios-27-a-pairing-file-from-a-computer)); not yet run on an iPhone |
+| iOS 16 and older | ❌ No: use [iLoader X's other ways](https://iamgasgass.github.io/iLoaderX/install.html) |
 
 ## Is siboot X safe?
 
@@ -329,8 +332,8 @@ and keep and run nothing that doesn't match.
 | Path | What's in it |
 | :-- | :-- |
 | `ish/` | siboot X 1.9.0 for iSH: the Rust source in `rootshell/` built as a 32-bit x86 Linux program (`bin/sibootx-i586`), and its `install.sh` |
-| `ashell/` | siboot X 2.10.0 for a-Shell and a-Shell mini (recommended): a Python package (`sibootx/`), built into `bin/sibootx.zip` by `build.py`, its page, tests and `install.sh` |
-| `nodelab/` | siboot X 2.10.0 for Node.js Lab: the a-Shell version written again in JavaScript (`src/`), built into one file, `bin/sibootx.js` (its SHA-256 in `bin/latest.json`), by `build.js`, its page, tests, and `bin/app.js`, the file kept in Node.js Lab that downloads and starts it |
+| `ashell/` | siboot X 2.11.0 for a-Shell and a-Shell mini (recommended): a Python package (`sibootx/`), built into `bin/sibootx.zip` by `build.py`, its page, tests and `install.sh` |
+| `nodelab/` | siboot X 2.11.0 for Node.js Lab: the a-Shell version written again in JavaScript (`src/`), built into one file, `bin/sibootx.js` (its SHA-256 in `bin/latest.json`), by `build.js`, its page, tests, and `bin/app.js`, the file kept in Node.js Lab that downloads and starts it |
 | `rootshell/` | siboot X's Rust source (the iSH build's too); for rootshell a WebAssembly program (`bin/sibootx.wasm`), discontinued there |
 | `minis/` | siboot X 0.23.0 for Open Minis (discontinued): its own Rust program on SideInstaller's vendored idevice and isideload, built for aarch64 Linux (`bin/sibootx-aarch64`), and its `install.sh` |
 

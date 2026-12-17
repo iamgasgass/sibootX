@@ -314,8 +314,13 @@ class Flow(unittest.TestCase):
             mock_device.pair("127.0.0.1", port, lambda: wait(lambda: any(k == "code" for k, _ in events), "code")
                              or next(v for k, v in events if k == "code")[0])
 
+        # A pairing file imported before (siboot 2.4.0): pairing with itself takes its place.
+        from sibootx.pairing import imported
+        k = identity.HostIdentity.generate().base_dict()
+        imported.save(plistlib.dumps(k), "old.plist")
         events, out = self.run_flow(device)
         self.assertNotIn("error", out)
+        self.assertFalse(os.path.exists(imported.path()), "the imported file is gone")
         self.assertEqual([k for k, _ in events], ["waiting", "code", "paired"])
         self.assertEqual(events[-1], ("paired", "Test device"))
         saved = flow.load_record()

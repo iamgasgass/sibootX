@@ -382,7 +382,7 @@ async function sign(ctx, sh, ipaPath, build, record, opts = null) {
       addFiles.push([`${target.dir}/${name}`, p12.pkcs12(cert.der, cert.key, cert.machineId, 'siboot X')]);
     }
     if (special === ALTSTORE && cert.machineId && record) {
-      addFiles.push([`${main.dir}/ALTPairingFile.dat`, sealPairing(record.remoteOnlyXml(), cert.machineId)]);
+      addFiles.push([`${main.dir}/ALTPairingFile.dat`, sealPairing(record.handedOver(), cert.machineId)]);
     }
   }
 

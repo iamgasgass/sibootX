@@ -19,7 +19,8 @@ const identity = require('../src/pairing/identity');
 const { App, Failure, Cancelled } = appMod;
 
 function clean() {
-  for (const name of [devices.TARGET, devices.REGISTRY, 'pairing.plist', 'installed.json', 'device-port']) {
+  for (const name of [devices.TARGET, devices.REGISTRY, 'pairing.plist', 'installed.json', 'device-port', 'imported.plist',
+    'imported-name']) {
     try { fs.unlinkSync(state.path(name)); } catch (e) { /* none */ }
   }
   state.removeTree(state.path(devices.DIR));
@@ -42,22 +43,22 @@ test("a pairing file kept in place of this iPhone's", () => {
   const siboot = fresh();
   const r = record();
   Object.assign(siboot.i.device, { udid: '00008120-OLD', ios: '18.5' });
-  assert.strictEqual(siboot.importPairing(b64(r.toXml())).peer.name, "Nick's iPhone");
+  assert.strictEqual(siboot.importPairing(b64(r.toXml()))[0].peer.name, "Nick's iPhone");
   assert.strictEqual(siboot.i.device.ios, '', "another iPhone's: read at the next connection");
   const kept = flow.loadRecord('');
   assert.deepStrictEqual([kept.host.identifier, kept.peer.udid], [r.host.identifier, '00008120-0011223344556677']);
   const d = siboot.i.device;
   assert.deepStrictEqual([d.paired, d.udid, d.name, d.model], [true, '00008120-0011223344556677', "Nick's iPhone", 'iPhone15,2']);
   // One from elsewhere (LL Pair, SideStore) has only our side: it's enough.
-  assert.strictEqual(siboot.importPairing(b64(plist.dumps(r.host.baseDict())) + '\n').peer.name, '');
+  assert.strictEqual(siboot.importPairing(b64(plist.dumps(r.host.baseDict())) + '\n')[0].peer.name, '');
   assert.strictEqual(flow.loadRecord('').host.identifier, r.host.identifier);
 });
 
 test("what isn't one", () => {
   const siboot = fresh();
   for (const [data, words] of [['not base64!', "couldn't be read"], [b64('hello'), "isn't a pairing file"],
-    [b64('<?xml version="1.0"?><plist><dict><key>HostID</key><string>x</string></dict></plist>'), 'not an older .mobiledevicepairing file'],
-    ['A'.repeat(400000), "couldn't be read"], [null, "couldn't be read"]]) {
+    [b64('<?xml version="1.0"?><plist><dict><key>HostID</key><string>x</string></dict></plist>'), "isn't a pairing file"],
+    ['A'.repeat(1500000), "couldn't be read"], [null, "couldn't be read"]]) {
     assert.throws(() => siboot.importPairing(data), e => e instanceof Failure && e.message.includes(words));
   }
   assert.strictEqual(flow.loadRecord(''), null);
@@ -92,9 +93,10 @@ test('the page action', async () => {
   const siboot = fresh();
   const r = record();
   assert.deepStrictEqual(await web.action(siboot, { action: 'import_pairing', data: b64(r.toXml()) }, null),
-    { ok: true, message: "Imported the pairing with Nick's iPhone." });
-  assert.deepStrictEqual(await web.action(siboot, { action: 'import_pairing', data: b64(plist.dumps(identity.HostIdentity.generate().baseDict())) }, null),
-    { ok: true, message: 'Imported the pairing.' });
+    { ok: true, message: "Imported pairing file (Nick's iPhone). siboot X connects with it from now on." });
+  assert.deepStrictEqual(await web.action(siboot, { action: 'import_pairing', name: 'rp.plist',
+    data: b64(plist.dumps(identity.HostIdentity.generate().baseDict())) }, null),
+    { ok: true, message: 'Imported rp.plist. siboot X connects with it from now on.' });
   assert.strictEqual((await web.action(siboot, { action: 'import_pairing', data: 'x' }, null)).ok, false);
   // Not while siboot X works with the pairing it would replace.
   siboot.busy = () => true;

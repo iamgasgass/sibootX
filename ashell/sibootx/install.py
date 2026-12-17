@@ -517,7 +517,7 @@ def sign(ctx, sh, ipa_path, build, record, opts=None):
             info_edits.setdefault(target.dir, {})[key] = cert.serial
             add_files.append(("%s/%s" % (target.dir, name), p12.pkcs12(cert.der, cert.key, cert.machine_id, "siboot X")))
         if special == ALTSTORE and cert.machine_id and record is not None:
-            add_files.append(("%s/ALTPairingFile.dat" % main.dir, seal_pairing(record.remote_only_xml(),
+            add_files.append(("%s/ALTPairingFile.dat" % main.dir, seal_pairing(record.handed_over(),
                                                                                 cert.machine_id)))
 
     if opts.icon:
