@@ -57,6 +57,9 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
 rustls-rustcrypto = "0.1.0-pre.0"
 webpki-roots = { version = "1", optional = true }
+# iSH's build: dlmalloc (pure Rust) in place of musl's allocator, which maps
+# and unmaps memory at many allocations; every such call is emulated by iSH.
+dlmalloc = { version = "0.2", features = ["global"], optional = true }
 
 [features]
 default = ["zlib-rs"]
@@ -64,7 +67,7 @@ default = ["zlib-rs"]
 # emulates only part of it, so iSH's build inflates with miniz_oxide.
 zlib-rs = ["flate2/zlib-rs"]
 # siboot X for iSH (App Store): a 32-bit x86 Linux binary (../ish/README.md).
-ish = ["dep:webpki-roots"]
+ish = ["dep:webpki-roots", "dep:dlmalloc"]
 
 [profile.release]
 opt-level = 3

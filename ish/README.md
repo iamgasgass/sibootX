@@ -203,6 +203,39 @@ As siboot X 2.10.0 for a-Shell ([details](../ashell/README.md#whats-new-in-2100)
   App ID that has it goes on, a profile without it stops the install), Apple's words when it's left out,
   and Tools › Entitlements asking for every capability chosen in one request.
 
+**Faster, and no more freezes in iSH.** siboot X runs on one thread, and in iSH a few of its waits could
+hold that thread far longer than they should, some for ever; the page then stopped answering and the
+tunnel to the iPhone dropped. Each is gone ([`src/rt/io.rs`](../rootshell/src/rt/io.rs),
+[`src/rootshell/native.rs`](../rootshell/src/rootshell/native.rs)):
+
+- **One `poll` for everything.** The page's listener, every socket a task reads and every socket a task
+  writes to are watched by one `poll`, and a connection is taken the moment it comes. Before, siboot X
+  connected to its own listener every 150–400 ms to learn whether Safari was waiting (rootshell has no
+  `poll`; iSH does). Each request to the page took about 150 ms; now it takes about 8 ms (measured with the
+  i586 binary, 100 requests). With nothing to do, siboot X now wakes about 8 times less often, which saves
+  battery and leaves iSH's emulator alone.
+- **A peer that stops reading holds up only its own connection.** iSH's sockets no longer block. A send
+  that would wait gives the thread back and goes on when there is room; after 60 s without room it fails
+  and the connection counts as lost. Before, a suspended Safari or an iPhone that left the Wi-Fi could
+  freeze siboot X for ever in the middle of a send.
+- **Waits with an end.** iSH can't put a time limit on a socket (a 32-bit timeval is not iOS's), so these
+  waits now go through `poll`, and none of them can last for ever any more:
+  - the TLS handshake with Apple's servers, GitHub and the anisette servers (60 s at most);
+  - the last answer of a Look on this Wi-Fi search;
+  - a port of the iPhone's pairing search that takes the connection and says nothing;
+  - the WireGuard thread, which siboot X waits for as it quits or updates.
+- **Off the main thread.** These run on threads of their own, each on one of the iPhone's cores, while
+  the page and the tunnel go on:
+  - connecting (the DNS lookup included) and TLS's handshake;
+  - Look on this Wi-Fi's question, and the pairing ports mDNSResponder lists;
+  - the 2048-bit signing key;
+  - pairing another iPhone's announcement to each address of the subnet.
+- **No Nagle on taken connections.** The page's head and body, and the pairing host's messages, go
+  together at once, without waiting for the peer's delayed acknowledgement.
+- **dlmalloc in place of musl's allocator.** musl maps and unmaps memory at many allocations, and every
+  such call is emulated by iSH. With dlmalloc, 100 requests to the page made 18 such calls instead of
+  about 2,900.
+
 **siboot 2.4.0: Import pairing file, for iOS 17 to 26**, as in siboot X 2.10.0 for a-Shell
 ([details](../ashell/README.md#whats-new-in-2100)): siboot 2.4.0 changed only its a-Shell build, and
 siboot X takes it into iSH too, from the same Rust source. iOS 17 to 26 can't pair with themselves
@@ -675,6 +708,18 @@ cd root && ../ish/build/ish -r . /bin/sh -c '/bin/siboot-tests --test-threads=1 
 
 ## What's been tested
 
+- **siboot X 1.9.0 for iSH, speed and freezes** (17 December 2026), all on the i586 binary on Linux:
+  - **Page requests:** 100 requests to the page took 150 ms each before and 7.6 ms each now.
+  - **Idle:** with nothing to do, 58 system calls in 5 s instead of 446, and CPU time from 15 ticks in
+    20 s to 1.
+  - **Allocator:** 18 calls that map or unmap memory instead of about 2,900.
+  - **New tests:** a peer that stops reading holds up only the task sending to it, while timers and
+    another connection go on; ten connections taken within 500 ms; the runtime's own probe of a listener
+    is never handed to the page.
+  - **Test totals:** 177 tests with `ish`, natively and for i586 musl; 169 natively without it. The
+    WebAssembly build checks clean.
+
+  Not run in iSH's emulator, and not yet on an iPhone.
 - **siboot X 1.9.0 for iSH** (17 December 2026): as a-Shell's 2.10.0, other iPhones on the same Wi-Fi
   (the list, the selection kept while its pairing is missing, each iPhone's files apart, an address typed
   and learned, Forget; a stand-in RemotePairing responder found with the browse iSH uses, a moved iPhone

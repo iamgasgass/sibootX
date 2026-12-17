@@ -465,8 +465,9 @@ fn load_or_create_key() -> Result<RsaPrivateKey, String> {
     }
     let path = state::path("signing-key.der");
     logf!("portal: generating a 2048-bit signing key");
-    // Seconds of work: the allocator keeps rootshell's web view going.
-    let key = crate::rt::block_in_place(|| RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048)).map_err(|e| e.to_string())?;
+    // Seconds of work: the allocator keeps rootshell's web view going; in
+    // iSH a thread of its own does it, beside the page and the tunnel.
+    let key = crate::rt::wait_beside(|| RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048)).map_err(|e| e.to_string())?;
     let der = key.to_pkcs8_der().map_err(|e| e.to_string())?;
     state::write_private(&path, der.as_bytes()).map_err(|e| e.to_string())?;
     Ok(key)

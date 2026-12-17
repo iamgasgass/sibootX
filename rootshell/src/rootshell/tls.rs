@@ -47,24 +47,87 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// TLS to `host` over `stream`, handshake done.
+/// TLS to `host` over `stream` (one that doesn't block: native.rs
+/// `unblocked`), handshake done within `HANDSHAKE`. Each wait is poll's, as
+/// iSH can't put a time limit on a socket: a server that stops answering
+/// ends the handshake instead of holding up siboot X's one thread.
 pub fn connect(host: &str, stream: TcpStream) -> Result<Shared, String> {
+    use std::io::ErrorKind as K;
     let name = ServerName::try_from(host.to_string()).map_err(|e| e.to_string())?;
-    let conn = ClientConnection::new(config(), name).map_err(|e| e.to_string())?;
-    let _ = stream.set_read_timeout(Some(HANDSHAKE));
-    let _ = stream.set_write_timeout(Some(HANDSHAKE));
-    let mut tls = StreamOwned::new(conn, stream);
-    while tls.conn.is_handshaking() {
-        tls.conn.complete_io(&mut tls.sock).map_err(|e| e.to_string())?;
+    let mut conn = ClientConnection::new(config(), name).map_err(|e| e.to_string())?;
+    let _ = stream.set_nonblocking(true);
+    let mut sock = stream;
+    let deadline = std::time::Instant::now() + HANDSHAKE;
+    let left = || deadline.saturating_duration_since(std::time::Instant::now());
+    while conn.is_handshaking() {
+        if left().is_zero() {
+            return Err("the TLS handshake took too long".into());
+        }
+        if conn.wants_write() {
+            flush_tls(&mut conn, &mut sock, left()).map_err(|e| e.to_string())?;
+            continue;
+        }
+        super::native::readable(&sock, Some(left())).map_err(|e| e.to_string())?;
+        match conn.read_tls(&mut sock) {
+            Ok(0) => return Err("the server closed the connection during the TLS handshake".into()),
+            Ok(_) => {}
+            Err(e) if matches!(e.kind(), K::WouldBlock | K::Interrupted) => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+        if let Err(e) = conn.process_new_packets() {
+            let _ = flush_tls(&mut conn, &mut sock, Duration::from_secs(1));
+            return Err(e.to_string());
+        }
     }
-    let _ = tls.sock.set_write_timeout(None);
-    Ok(Arc::new(Mutex::new(tls)))
+    flush_tls(&mut conn, &mut sock, left().max(Duration::from_secs(1))).map_err(|e| e.to_string())?;
+    Ok(Arc::new(Mutex::new(StreamOwned::new(conn, sock))))
 }
 
+/// What rustls has to send, sent: a wait in poll while the socket takes
+/// nothing, `limit` without progress at most.
+fn flush_tls(conn: &mut ClientConnection, sock: &mut TcpStream, limit: Duration) -> std::io::Result<()> {
+    use std::io::ErrorKind as K;
+    let mut since = std::time::Instant::now();
+    while conn.wants_write() {
+        match conn.write_tls(sock) {
+            Ok(0) => return Err(K::WriteZero.into()),
+            Ok(_) => since = std::time::Instant::now(),
+            Err(e) if e.kind() == K::Interrupted => {}
+            Err(e) if e.kind() == K::WouldBlock => {
+                let left = limit.saturating_sub(since.elapsed());
+                if left.is_zero() || !super::native::writable(&*sock, left)? {
+                    return Err(K::TimedOut.into());
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// `data` encrypted and sent, `SEND_STALL` without progress at most.
 pub fn write_all(t: &Shared, data: &[u8]) -> std::io::Result<()> {
-    let mut tls = lock(t);
-    tls.write_all(data)?;
-    tls.flush()
+    let mut guard = lock(t);
+    let tls = &mut *guard;
+    let mut data = data;
+    // rustls keeps a limited buffer: what it doesn't take now goes once
+    // what it has is sent.
+    while !data.is_empty() {
+        let n = tls.conn.writer().write(data)?;
+        data = &data[n..];
+        flush_tls(&mut tls.conn, &mut tls.sock, super::native::SEND_STALL)?;
+    }
+    Ok(())
+}
+
+/// Whether rustls holds decrypted bytes not read yet (the runtime's poll
+/// would wait on the socket for nothing). A stream in use elsewhere counts
+/// as ready: the read that follows says.
+pub fn has_plain(t: &Shared) -> bool {
+    match t.try_lock() {
+        Ok(mut tls) => tls.conn.process_new_packets().map(|io| io.plaintext_bytes_to_read() > 0).unwrap_or(true),
+        Err(_) => true,
+    }
 }
 
 /// One read of plain bytes: Ok(0) at the end, WouldBlock once `timeout`
@@ -95,11 +158,11 @@ pub fn read(t: &Shared, buf: &mut [u8], timeout: Option<Duration>) -> std::io::R
         }
         if let Err(e) = tls.conn.process_new_packets() {
             // Tell the server why, as rustls's own stream does.
-            let _ = tls.conn.write_tls(&mut tls.sock);
+            let _ = flush_tls(&mut tls.conn, &mut tls.sock, Duration::from_secs(1));
             return Err(std::io::Error::new(K::InvalidData, e));
         }
-        while tls.conn.wants_write() {
-            tls.conn.write_tls(&mut tls.sock)?;
+        if tls.conn.wants_write() {
+            flush_tls(&mut tls.conn, &mut tls.sock, super::native::SEND_STALL)?;
         }
     }
 }
@@ -108,11 +171,6 @@ pub fn close(t: &Shared) {
     let mut guard = lock(t);
     let tls = &mut *guard;
     tls.conn.send_close_notify();
-    let _ = tls.sock.set_write_timeout(Some(Duration::from_secs(1)));
-    while tls.conn.wants_write() {
-        if tls.conn.write_tls(&mut tls.sock).is_err() {
-            break;
-        }
-    }
+    let _ = flush_tls(&mut tls.conn, &mut tls.sock, Duration::from_millis(500));
     let _ = tls.sock.shutdown(std::net::Shutdown::Both);
 }

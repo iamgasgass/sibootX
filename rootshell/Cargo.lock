@@ -567,6 +567,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "dlmalloc"
+version = "0.2.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ad5208a115eaba24916f7456929832e310a81518c641f93fee4f89aa93aa3675"
+dependencies = [
+ "cfg-if",
+ "libc",
+ "windows-sys",
+]
+
+[[package]]
 name = "ecdsa"
 version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1597,6 +1608,7 @@ dependencies = [
  "cbc",
  "chacha20poly1305 0.10.1",
  "des",
+ "dlmalloc",
  "ed25519-dalek 2.2.0",
  "flate2",
  "futures-util",

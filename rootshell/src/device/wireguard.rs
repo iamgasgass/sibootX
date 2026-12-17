@@ -555,6 +555,13 @@ fn run(shared: &Shared, address: SocketAddrV4) {
             }
             continue;
         };
+        // iSH can't put a time limit on a socket (rootshell/native.rs
+        // `readable`): without this wait a receive would hold the thread for
+        // ever, and siboot X's exit (state::end, which waits for it) with it.
+        #[cfg(feature = "ish")]
+        if crate::rootshell::readable(sock, Some(READ_WAIT)).is_err() {
+            continue;
+        }
         match sock.recv_from(&mut buffer) {
             Ok((n, from)) => {
                 let handled = catch_unwind(AssertUnwindSafe(|| noise.handle(&buffer[..n])));

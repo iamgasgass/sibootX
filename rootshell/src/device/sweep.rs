@@ -84,7 +84,28 @@ pub fn knock(addr: SocketAddr, frame: &[u8], wait: Duration) -> bool {
     let Ok(mut s) = TcpStream::connect_timeout(&addr, wait) else { return false };
     let _ = s.set_read_timeout(Some(wait));
     let mut magic = [0u8; 9];
-    s.write_all(frame).is_ok() && s.read_exact(&mut magic).is_ok() && &magic == b"RPPairing"
+    if s.write_all(frame).is_err() {
+        return false;
+    }
+    // iSH can't put a time limit on a socket (rootshell/native.rs
+    // `readable`): a listener that takes the connection and says nothing
+    // would hold this search for ever. poll waits there.
+    let until = std::time::Instant::now() + wait;
+    let mut have = 0;
+    while have < magic.len() {
+        #[cfg(feature = "ish")]
+        if crate::rootshell::readable(&s, Some(until.saturating_duration_since(std::time::Instant::now()))).is_err() {
+            return false;
+        }
+        match s.read(&mut magic[have..]) {
+            Ok(0) | Err(_) => return false,
+            Ok(n) => have += n,
+        }
+        if std::time::Instant::now() > until && have < magic.len() {
+            return false;
+        }
+    }
+    &magic == b"RPPairing"
 }
 
 /// The first of `ports` on `host` that answers as the RemotePairing

@@ -29,8 +29,9 @@ enum Entry {
     Listener(Arc<TcpListener>),
     Stream(Arc<TcpStream>),
     Udp(Option<Arc<UdpSocket>>, u16),
+    /// rustls's stream and its TCP socket's own number, for `poll`.
     #[cfg(feature = "ish")]
-    Tls(super::tls::Shared),
+    Tls(super::tls::Shared, std::os::raw::c_int),
 }
 
 struct Socket {
@@ -85,26 +86,32 @@ extern "C" {
     fn poll(fds: *mut PollFd, nfds: std::os::raw::c_ulong, timeout: std::os::raw::c_int) -> std::os::raw::c_int;
 }
 
-/// Waits until `sock` has something to read, for `timeout` at most
-/// (WouldBlock after it). In iSH the receive time limit can't be set: iSH
-/// hands `SO_RCVTIMEO` to iOS untranslated, and a 32-bit program's timeval
-/// is not iOS's, so iOS refuses it and a receive would wait for ever,
-/// holding up siboot X's one thread. iSH does emulate `poll`, so siboot X
-/// waits there first. Elsewhere the socket's own time limit does it.
 #[cfg(feature = "ish")]
-pub fn readable(sock: &impl std::os::fd::AsRawFd, timeout: Option<Duration>) -> std::io::Result<()> {
-    use std::os::raw::{c_int, c_short};
-    const POLLIN: c_short = 1;
-    let Some(timeout) = timeout else { return Ok(()) };
-    let deadline = std::time::Instant::now() + timeout;
+const POLLIN: std::os::raw::c_short = 1;
+#[cfg(feature = "ish")]
+const POLLOUT: std::os::raw::c_short = 4;
+/// What a listener or stream that iOS took back (an app suspended in the
+/// background loses its sockets) says to `poll`: POLLERR, POLLHUP, POLLNVAL.
+#[cfg(feature = "ish")]
+pub const POLL_BROKEN: std::os::raw::c_short = 8 | 16 | 32;
+
+/// One `poll` on one socket for `events`, `timeout` at most (None: for as
+/// long as it takes). Whether it came.
+#[cfg(feature = "ish")]
+fn wait_for(raw: std::os::raw::c_int, events: std::os::raw::c_short, timeout: Option<Duration>)
+            -> std::io::Result<bool> {
+    use std::os::raw::c_int;
+    let deadline = timeout.map(|t| std::time::Instant::now() + t);
     loop {
-        let left = deadline.saturating_duration_since(std::time::Instant::now());
-        let ms = left.as_millis().min(c_int::MAX as u128) as c_int;
-        let mut p = PollFd { fd: sock.as_raw_fd(), events: POLLIN, revents: 0 };
+        let ms = match deadline {
+            Some(d) => d.saturating_duration_since(std::time::Instant::now()).as_millis().min(c_int::MAX as u128) as c_int,
+            None => -1,
+        };
+        let mut p = PollFd { fd: raw, events, revents: 0 };
         // SAFETY: one pollfd, alive for the call.
         match unsafe { poll(&mut p, 1, ms) } {
-            0 => return Err(std::io::ErrorKind::WouldBlock.into()),
-            n if n > 0 => return Ok(()),
+            0 => return Ok(false),
+            n if n > 0 => return Ok(true),
             _ => {
                 let e = std::io::Error::last_os_error();
                 if e.kind() != std::io::ErrorKind::Interrupted {
@@ -115,50 +122,130 @@ pub fn readable(sock: &impl std::os::fd::AsRawFd, timeout: Option<Duration>) -> 
     }
 }
 
-/// Which of `fds` (rootshell's socket numbers) have something to read,
-/// waiting `ms` at most for any of them: one `poll` over all of them, in
-/// place of a short wait on each in turn (runtime `io::turn`), so the
-/// tunnel's acknowledgements are read the moment they come while Safari
-/// keeps its own connections to the page open. A TLS socket counts as
-/// ready (rustls may hold bytes already decrypted); one that isn't a
-/// connected socket never is.
+/// Waits until `sock` has something to read, for `timeout` at most
+/// (WouldBlock after it; None: for as long as it takes). In iSH the receive
+/// time limit can't be set: iSH hands `SO_RCVTIMEO` to iOS untranslated,
+/// and a 32-bit program's timeval is not iOS's, so iOS refuses it and a
+/// receive would wait for ever, holding up siboot X's one thread. iSH does
+/// emulate `poll`, so siboot X waits there first (its TCP sockets don't
+/// block either: `unblocked`). Elsewhere the socket's own time limit does it.
 #[cfg(feature = "ish")]
-pub fn ready(fds: &[i32], ms: u32) -> Vec<bool> {
+pub fn readable(sock: &impl std::os::fd::AsRawFd, timeout: Option<Duration>) -> std::io::Result<()> {
+    if wait_for(sock.as_raw_fd(), POLLIN, timeout)? { Ok(()) } else { Err(std::io::ErrorKind::WouldBlock.into()) }
+}
+
+/// Until `sock` takes more bytes, `timeout` at most.
+#[cfg(feature = "ish")]
+pub fn writable(sock: &impl std::os::fd::AsRawFd, timeout: Duration) -> std::io::Result<bool> {
+    wait_for(sock.as_raw_fd(), POLLOUT, Some(timeout))
+}
+
+/// How long a send may make no progress before the connection counts as
+/// lost: a peer that stopped reading (a suspended Safari, an iPhone gone
+/// from the Wi-Fi) would otherwise hold up siboot X's one thread for ever.
+#[cfg(feature = "ish")]
+pub const SEND_STALL: Duration = Duration::from_secs(30);
+
+/// TCP in iSH doesn't block: a receive is only made once `poll` said there
+/// is something (`readable`), a send that would wait gives the thread back
+/// (`try_send`, or `write_bounded`'s wait with a limit).
+#[cfg(feature = "ish")]
+fn unblocked(stream: &TcpStream) {
+    let _ = stream.set_nonblocking(true);
+}
+
+#[cfg(not(feature = "ish"))]
+fn unblocked(_: &TcpStream) {}
+
+/// `data` whole on a socket that doesn't block, waiting in `poll` while it
+/// takes nothing, for `SEND_STALL` without progress at most.
+#[cfg(feature = "ish")]
+pub fn write_bounded(w: &TcpStream, mut data: &[u8]) -> std::io::Result<()> {
+    use std::io::ErrorKind as K;
+    let mut since = std::time::Instant::now();
+    while !data.is_empty() {
+        match (&*w).write(data) {
+            Ok(0) => return Err(K::WriteZero.into()),
+            Ok(n) => {
+                data = &data[n..];
+                since = std::time::Instant::now();
+            }
+            Err(e) if e.kind() == K::Interrupted => {}
+            Err(e) if e.kind() == K::WouldBlock => {
+                let left = SEND_STALL.saturating_sub(since.elapsed());
+                if left.is_zero() {
+                    return Err(K::TimedOut.into());
+                }
+                writable(w, left)?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// How a socket is looked at by `poll_set`.
+#[cfg(feature = "ish")]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Want {
+    /// Bytes to read (a datagram, a stream's bytes, its end or error).
+    Read,
+    /// Room to send.
+    Write,
+    /// A connection waiting on a listener.
+    Accept,
+}
+
+/// One `poll` over every socket the runtime waits for (`crate::rt::io`):
+/// for each of `items`, what poll said (0: nothing; POLL_BROKEN bits for a
+/// socket iOS took back). A TLS stream whose rustls already holds decrypted
+/// bytes is ready at once; else its TCP socket is looked at. A socket
+/// rootshell's table doesn't have reads as broken.
+#[cfg(feature = "ish")]
+pub fn poll_set(items: &[(i32, Want)], ms: u32) -> Vec<std::os::raw::c_short> {
     use std::os::fd::AsRawFd;
     use std::os::raw::{c_int, c_short};
-    const POLLIN: c_short = 1;
-    let mut out = vec![false; fds.len()];
+    let mut out: Vec<c_short> = vec![0; items.len()];
     let mut polled: Vec<PollFd> = Vec::new();
     let mut at: Vec<usize> = Vec::new();
     {
         let t = lock();
-        for (i, fd) in fds.iter().enumerate() {
-            let raw = match t.get(fd).map(|s| &s.entry) {
-                Some(Entry::Stream(st)) => st.as_raw_fd(),
-                Some(Entry::Udp(Some(u), _)) => u.as_raw_fd(),
-                Some(Entry::Tls(_)) => {
-                    out[i] = true;
+        for (i, (fd, want)) in items.iter().enumerate() {
+            let raw = match (t.get(fd).map(|s| &s.entry), want) {
+                (Some(Entry::Stream(st)), Want::Read | Want::Write) => st.as_raw_fd(),
+                (Some(Entry::Udp(Some(u), _)), Want::Read | Want::Write) => u.as_raw_fd(),
+                (Some(Entry::Listener(l)), Want::Accept) => l.as_raw_fd(),
+                (Some(Entry::Tls(tls, raw)), Want::Read) => {
+                    if super::tls::has_plain(tls) {
+                        out[i] = POLLIN;
+                        continue;
+                    }
+                    *raw
+                }
+                (Some(Entry::Tls(_, raw)), Want::Write) => *raw,
+                (None, _) => {
+                    out[i] = POLL_BROKEN;
                     continue;
                 }
                 _ => continue,
             };
-            polled.push(PollFd { fd: raw, events: POLLIN, revents: 0 });
+            let events = if *want == Want::Write { POLLOUT } else { POLLIN };
+            polled.push(PollFd { fd: raw, events, revents: 0 });
             at.push(i);
         }
     }
+    let wait = if out.iter().any(|r| *r != 0) { 0 } else { ms.min(c_int::MAX as u32) as c_int };
     if polled.is_empty() {
+        if wait > 0 {
+            nap(Duration::from_millis(wait as u64));
+        }
         return out;
     }
-    // Something to read already: only a look at the others.
-    let wait = if out.iter().any(|r| *r) { 0 } else { ms.min(c_int::MAX as u32) as c_int };
     // SAFETY: `polled` is alive and its length is passed.
     let n = unsafe { poll(polled.as_mut_ptr(), polled.len() as std::os::raw::c_ulong, wait) };
     if n > 0 {
         for (p, i) in polled.iter().zip(at) {
-            // Readable, closed or failed: a receive says which.
-            if p.revents != 0 {
-                out[i] = true;
-            }
+            out[i] = p.revents;
         }
     }
     out
@@ -231,7 +318,7 @@ fn handle(fd: i32) -> Result<Handle, i32> {
         }
         Entry::Tcp(_) => return Err(EINVAL),
         #[cfg(feature = "ish")]
-        Entry::Tls(t) => Handle::Tls(t.clone(), s.timeout),
+        Entry::Tls(t, _) => Handle::Tls(t.clone(), s.timeout),
     })
 }
 
@@ -279,6 +366,9 @@ pub unsafe fn rootshell_socket_listen(fd: i32, _backlog: i32) -> i32 {
     let ip = if cfg!(all(feature = "ish", not(test))) { Ipv4Addr::from(s.ip) } else { Ipv4Addr::LOCALHOST };
     match TcpListener::bind((ip, port)) {
         Ok(l) => {
+            // iSH: `accept` only once poll saw a connection (`try_accept`).
+            #[cfg(feature = "ish")]
+            let _ = l.set_nonblocking(true);
             s.entry = Entry::Listener(Arc::new(l));
             0
         }
@@ -286,16 +376,67 @@ pub unsafe fn rootshell_socket_listen(fd: i32, _backlog: i32) -> i32 {
     }
 }
 
+/// A connection taken: no Nagle (the page's head and body, the tunnel's
+/// small packets go at once, not after the peer's delayed acknowledgement),
+/// and in iSH a socket that doesn't block (`unblocked`).
+fn taken(stream: TcpStream) -> i32 {
+    let _ = stream.set_nodelay(true);
+    // A listener that doesn't block may give a stream that doesn't either
+    // (BSD's, under iSH): blocking or not is said here, once.
+    #[cfg(feature = "ish")]
+    unblocked(&stream);
+    #[cfg(not(feature = "ish"))]
+    let _ = stream.set_nonblocking(false);
+    insert(Entry::Stream(Arc::new(stream)))
+}
+
 pub unsafe fn rootshell_socket_accept(fd: i32, fd_out: *mut i32) -> i32 {
     let Handle::Listener(l) = (match handle(fd) { Ok(h) => h, Err(e) => return e }) else { return EINVAL };
-    match l.accept() {
-        Ok((stream, _)) => {
-            // SAFETY: the caller's out-parameter.
-            unsafe { *fd_out = insert(Entry::Stream(Arc::new(stream))) };
-            0
+    loop {
+        match l.accept() {
+            Ok((stream, _)) => {
+                // SAFETY: the caller's out-parameter.
+                unsafe { *fd_out = taken(stream) };
+                return 0;
+            }
+            // iSH's listener doesn't block: the wait is poll's.
+            #[cfg(feature = "ish")]
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                use std::os::fd::AsRawFd;
+                if let Err(e) = wait_for(l.as_raw_fd(), POLLIN, None) {
+                    return errno_of(&e);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return errno_of(&e),
         }
-        Err(e) => errno_of(&e),
     }
+}
+
+/// A connection waiting on listener `fd`, taken without waiting: Ok(None)
+/// when there is none (any more).
+#[cfg(feature = "ish")]
+pub fn try_accept(fd: i32) -> Result<Option<i32>, i32> {
+    let Handle::Listener(l) = handle(fd)? else { return Err(EINVAL) };
+    loop {
+        return match l.accept() {
+            Ok((stream, _)) => Ok(Some(taken(stream))),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            // Gone before it was taken: the next one, if any.
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::ConnectionReset) => continue,
+            Err(e) => Err(errno_of(&e)),
+        };
+    }
+}
+
+/// A stream's own port and its peer's: tells the runtime's own probe of a
+/// listener (`crate::rt::io`) from a real connection.
+#[cfg(feature = "ish")]
+pub fn ports(fd: i32) -> Option<(u16, u16)> {
+    let t = lock();
+    let Some(Socket { entry: Entry::Stream(st), .. }) = t.get(&fd) else { return None };
+    Some((st.local_addr().ok()?.port(), st.peer_addr().ok()?.port()))
 }
 
 pub unsafe fn rootshell_socket_connect_host(fd: i32, host: *const u8, host_len: i32, port: u16) -> i32 {
@@ -327,6 +468,7 @@ pub unsafe fn rootshell_socket_connect_host(fd: i32, host: *const u8, host_len: 
         match TcpStream::connect_timeout(&addr, Duration::from_secs(10)) {
             Ok(stream) => {
                 let _ = stream.set_nodelay(true);
+                unblocked(&stream);
                 if let Some(s) = lock().get_mut(&fd) {
                     s.entry = Entry::Stream(Arc::new(stream));
                 }
@@ -355,8 +497,11 @@ pub unsafe fn rootshell_socket_tls_connect_host(fd: i32, host: *const u8, host_l
     }
     // SAFETY: as above.
     let host = unsafe { text(host, host_len) };
-    let stream = match lock().remove(&fd) {
-        Some(Socket { entry: Entry::Stream(s), .. }) => match Arc::try_unwrap(s) {
+    // The number stays taken meanwhile (a TCP socket not connected): closed
+    // during the handshake, the TLS stream is dropped instead of kept.
+    let taken = lock().get_mut(&fd).map(|s| std::mem::replace(&mut s.entry, Entry::Tcp(0)));
+    let stream = match taken {
+        Some(Entry::Stream(s)) => match Arc::try_unwrap(s) {
             Ok(s) => s,
             Err(shared) => match shared.try_clone() {
                 Ok(s) => s,
@@ -365,9 +510,20 @@ pub unsafe fn rootshell_socket_tls_connect_host(fd: i32, host: *const u8, host_l
         },
         _ => return EBADF,
     };
+    use std::os::fd::AsRawFd;
+    let raw = stream.as_raw_fd();
     match super::tls::connect(host, stream) {
         Ok(tls) => {
-            lock().insert(fd, Socket { entry: Entry::Tls(tls), timeout: None, ip: [127, 0, 0, 1] });
+            match lock().get_mut(&fd) {
+                Some(s) => {
+                    s.entry = Entry::Tls(tls, raw);
+                    s.timeout = None;
+                }
+                None => {
+                    super::tls::close(&tls);
+                    return EBADF;
+                }
+            }
             0
         }
         Err(e) => {
@@ -381,7 +537,7 @@ pub unsafe fn rootshell_socket_send(fd: i32, buf: *const u8, len: i32, sent: *mu
     // SAFETY: the caller's buffer.
     let data = unsafe { std::slice::from_raw_parts(buf, len as usize) };
     match handle(fd) {
-        Ok(Handle::Stream(s, _)) => match (&*s).write_all(data) {
+        Ok(Handle::Stream(s, _)) => match send_stream(&s, data) {
             Ok(()) => {
                 // SAFETY: the caller's out-parameter.
                 unsafe { *sent = len as u32 };
@@ -408,6 +564,58 @@ pub unsafe fn rootshell_socket_send(fd: i32, buf: *const u8, len: i32, sent: *mu
         },
         Ok(_) => EINVAL,
         Err(e) => e,
+    }
+}
+
+#[cfg(feature = "ish")]
+fn send_stream(s: &TcpStream, data: &[u8]) -> std::io::Result<()> {
+    write_bounded(s, data)
+}
+
+#[cfg(not(feature = "ish"))]
+fn send_stream(s: &TcpStream, data: &[u8]) -> std::io::Result<()> {
+    let mut s = s;
+    s.write_all(data)
+}
+
+/// What a send without waiting did: Ok(Some(n)) for `n` bytes taken (a TLS
+/// stream's are all taken, `write_bounded`), Ok(None) when the socket has
+/// no room now.
+#[cfg(feature = "ish")]
+pub fn try_send(fd: i32, data: &[u8]) -> Result<Option<usize>, i32> {
+    use std::io::ErrorKind as K;
+    match handle(fd)? {
+        Handle::Stream(s, _) => loop {
+            return match (&*s).write(data) {
+                Ok(0) if !data.is_empty() => Err(EPIPE),
+                Ok(n) => Ok(Some(n)),
+                Err(e) if e.kind() == K::WouldBlock => Ok(None),
+                Err(e) if e.kind() == K::Interrupted => continue,
+                Err(e) if matches!(e.kind(), K::BrokenPipe | K::ConnectionReset | K::ConnectionAborted) => Err(EPIPE),
+                Err(_) => Err(EIO),
+            };
+        },
+        Handle::Tls(t, _) => super::tls::write_all(&t, data).map(|()| Some(data.len())).map_err(|_| EIO),
+        Handle::Udp(u, _) => u.send(data).map(Some).map_err(|e| errno_of(&e)),
+        Handle::Listener(_) => Err(EINVAL),
+    }
+}
+
+/// One receive of what is there already, without waiting (the runtime's
+/// poll said there is something): Ok(0) the end, EAGAIN nothing after all.
+#[cfg(feature = "ish")]
+pub fn recv_now(fd: i32, buf: &mut [u8]) -> Result<usize, i32> {
+    use std::io::ErrorKind as K;
+    let result = match handle(fd)? {
+        Handle::Stream(s, _) => (&*s).read(buf),
+        Handle::Udp(u, _) => readable(&*u, Some(Duration::ZERO)).and_then(|()| u.recv(buf)),
+        Handle::Tls(t, _) => super::tls::read(&t, buf, Some(Duration::ZERO)),
+        Handle::Listener(_) => return Err(EINVAL),
+    };
+    match result {
+        Ok(n) => Ok(n),
+        Err(e) if matches!(e.kind(), K::ConnectionReset | K::ConnectionAborted) => Ok(0),
+        Err(e) => Err(errno_of(&e)),
     }
 }
 
@@ -511,7 +719,7 @@ pub unsafe fn rootshell_socket_close(fd: i32) -> i32 {
             0
         }
         #[cfg(feature = "ish")]
-        Some(Socket { entry: Entry::Tls(t), .. }) => {
+        Some(Socket { entry: Entry::Tls(t, _), .. }) => {
             super::tls::close(&t);
             0
         }

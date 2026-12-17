@@ -322,6 +322,64 @@ pub fn block_in_place<R>(work: impl FnOnce() -> R) -> R {
     work()
 }
 
+/// Work that blocks (a connection and its TLS handshake, an mDNS question,
+/// an RSA key), on a thread of its own in iSH, which runs each thread on
+/// one of the iPhone's cores: awaited without holding up the page and the
+/// tunnel, and in parallel with them. Elsewhere (rootshell has no threads)
+/// in place. A panic in it is the awaiting task's.
+pub async fn off_thread<R: Send + 'static>(work: impl FnOnce() -> R + Send + 'static) -> R {
+    #[cfg(feature = "ish")]
+    match beside(work) {
+        Ok(handle) => {
+            let mut wait = Duration::from_millis(1);
+            while !handle.is_finished() {
+                time::sleep(wait).await;
+                wait = (wait * 2).min(Duration::from_millis(20));
+            }
+            handle.join().unwrap_or_else(|e| std::panic::resume_unwind(e))
+        }
+        Err(work) => work(),
+    }
+    #[cfg(not(feature = "ish"))]
+    work()
+}
+
+/// `off_thread` for a function that isn't async: the thread is waited for
+/// with `check_in`, so the page and the tunnel keep going meanwhile.
+pub fn wait_beside<R: Send + 'static>(work: impl FnOnce() -> R + Send + 'static) -> R {
+    #[cfg(feature = "ish")]
+    {
+        match beside(work) {
+            Ok(handle) => {
+                while !handle.is_finished() {
+                    check_in();
+                    crate::rootshell::nap(Duration::from_millis(5));
+                }
+                handle.join().unwrap_or_else(|e| std::panic::resume_unwind(e))
+            }
+            Err(work) => work(),
+        }
+    }
+    #[cfg(not(feature = "ish"))]
+    work()
+}
+
+/// A thread for `work`, or `work` back when none can start.
+#[cfg(feature = "ish")]
+fn beside<R: Send + 'static, F: FnOnce() -> R + Send + 'static>(work: F)
+    -> Result<std::thread::JoinHandle<R>, F>
+{
+    let kept = Arc::new(Mutex::new(Some(work)));
+    let taken = kept.clone();
+    match std::thread::Builder::new().name("beside".into()).spawn(move || {
+        let work = lock(&taken).take().expect("the work, given once");
+        work()
+    }) {
+        Ok(handle) => Ok(handle),
+        Err(_) => Err(lock(&kept).take().expect("the work, not started")),
+    }
+}
+
 /// From inside a long computation, every 50 ms at most: due timers, a
 /// short look at the sockets, and up to 32 woken tasks (never the one
 /// computing: it is the one being polled). This keeps WebKit going too.

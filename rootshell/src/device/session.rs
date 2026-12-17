@@ -546,7 +546,7 @@ pub async fn endpoint_dial(progress: &dyn Fn(u32), stop_at_refusal: bool, airpla
         return Err(OpenError::MaybeMobile);
     }
     #[cfg(feature = "ish")]
-    let listed = crate::rt::block_in_place(|| crate::mdns::advertised_ports(Duration::from_secs(1)));
+    let listed = crate::rt::off_thread(|| crate::mdns::advertised_ports(Duration::from_secs(1))).await;
     #[cfg(not(feature = "ish"))]
     let listed = bonjour_ports();
     let listed: Vec<u16> = listed.into_iter().filter(|p| !tried.contains(p)).collect();
@@ -635,7 +635,7 @@ pub async fn browse(wait: Duration, ask: Vec<String>) -> Vec<crate::mdns::Servic
         return found;
     }
     #[cfg(feature = "ish")]
-    return crate::rt::block_in_place(move || crate::mdns::browse(wait, &ask));
+    return crate::rt::off_thread(move || crate::mdns::browse(wait, &ask)).await;
     #[cfg(not(feature = "ish"))]
     crate::mdns::browse(wait, &ask)
 }

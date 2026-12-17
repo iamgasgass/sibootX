@@ -29,6 +29,26 @@ fn opened(fd: i32, connected: rs::Result<()>) -> io::Result<TcpStream> {
     }
 }
 
+/// `dial` (a connection, its name looked up first, and TLS's handshake
+/// for `connect_tls`) on a thread of its own in iSH (`rt::off_thread`): the
+/// seconds a slow DNS, a far server or the handshake's arithmetic take
+/// don't hold up the page and the tunnel. A connection given up on (its
+/// task stopped, a timeout) is closed, even one the thread still makes.
+async fn dialled(fd: i32, dial: impl FnOnce() -> rs::Result<()> + Send + 'static) -> io::Result<TcpStream> {
+    struct Closing(i32, bool);
+    impl Drop for Closing {
+        fn drop(&mut self) {
+            if !self.1 {
+                rs::close(self.0);
+            }
+        }
+    }
+    let mut guard = Closing(fd, false);
+    let connected = crate::rt::off_thread(dial).await;
+    guard.1 = true;
+    opened(fd, connected)
+}
+
 impl TcpStream {
     /// Where it came from, as IPv4 (a pairing iPhone's address), when that can be told.
     pub fn peer_ip(&self) -> Option<std::net::Ipv4Addr> {
@@ -38,14 +58,16 @@ impl TcpStream {
     /// To a host name or an address literal.
     pub async fn connect(host: &str, port: u16) -> io::Result<TcpStream> {
         let fd = rs::socket(rs::SOCK_STREAM).map_err(Errno::io)?;
-        opened(fd, rs::connect(fd, host, port))
+        let host = host.to_string();
+        dialled(fd, move || rs::connect(fd, &host, port)).await
     }
 
     /// TLS to `host`, rootshell's: SNI and the certificate checked with
     /// Apple's trust store. Reads and writes are then the plain bytes.
     pub async fn connect_tls(host: &str, port: u16) -> io::Result<TcpStream> {
         let fd = rs::socket(rs::SOCK_STREAM).map_err(Errno::io)?;
-        opened(fd, rs::connect_tls(fd, host, port))
+        let host = host.to_string();
+        dialled(fd, move || rs::connect_tls(fd, &host, port)).await
     }
 
     pub fn into_split(self) -> (OwnedReadHalf, OwnedWriteHalf) {
@@ -57,8 +79,16 @@ fn read(sock: &Arc<Sock>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<i
     sock.poll_read(cx, buf)
 }
 
-fn write(sock: &Sock, buf: &[u8]) -> Poll<io::Result<usize>> {
+/// rootshell: a send blocks until it is done. iSH: what the socket takes
+/// now, else a wait in the runtime's poll (`Sock::poll_send`).
+#[cfg(not(feature = "ish"))]
+fn write(sock: &Arc<Sock>, _: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
     Poll::Ready(sock.send(buf).map(|()| buf.len()))
+}
+
+#[cfg(feature = "ish")]
+fn write(sock: &Arc<Sock>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+    sock.poll_send(cx, buf)
 }
 
 impl AsyncRead for TcpStream {
@@ -68,8 +98,8 @@ impl AsyncRead for TcpStream {
 }
 
 impl AsyncWrite for TcpStream {
-    fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-        write(&self.sock, buf)
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        write(&self.sock, cx, buf)
     }
     fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
@@ -94,8 +124,8 @@ impl AsyncRead for OwnedReadHalf {
 }
 
 impl AsyncWrite for OwnedWriteHalf {
-    fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-        write(&self.sock, buf)
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        write(&self.sock, cx, buf)
     }
     fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
@@ -381,6 +411,109 @@ mod tests {
             c.read_to_end(&mut got).await.unwrap();
             server.await.unwrap();
             assert!(got == data, "{} of {} bytes", got.len(), data.len());
+        });
+    }
+
+    /// iSH: a peer that stops reading holds up only the task sending to it
+    /// (a send that would wait gives the thread back): timers, and other
+    /// connections, go on.
+    #[cfg(feature = "ish")]
+    #[test]
+    fn a_peer_that_stops_reading_holds_up_only_its_sender() {
+        rt::block_on(async {
+            let listener = TcpListener::bind(port()).unwrap();
+            let p = listener.port();
+            let held = rt::spawn(async move {
+                let s = listener.accept().await.unwrap();
+                rt::time::sleep(Duration::from_secs(30)).await;
+                drop(s);
+            });
+            let mut c = TcpStream::connect("127.0.0.1", p).await.unwrap();
+            let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counted = sent.clone();
+            let writer = rt::spawn(async move {
+                let piece = vec![7u8; 64 * 1024];
+                loop {
+                    c.write_all(&piece).await.unwrap();
+                    counted.fetch_add(piece.len(), std::sync::atomic::Ordering::SeqCst);
+                }
+            });
+            let started = std::time::Instant::now();
+            let mut ticks = 0;
+            while started.elapsed() < Duration::from_millis(600) {
+                rt::time::sleep(Duration::from_millis(20)).await;
+                ticks += 1;
+            }
+            assert!(ticks >= 15, "{ticks} ticks");
+            let stuck = sent.load(std::sync::atomic::Ordering::SeqCst);
+            assert!(stuck < 64 * 1024 * 1024, "{stuck} bytes sent to a peer that reads nothing");
+            // And another connection is still served meanwhile.
+            let other = TcpListener::bind(port()).unwrap();
+            let q = other.port();
+            let echo = rt::spawn(async move {
+                let mut s = other.accept().await.unwrap();
+                let mut b = [0u8; 2];
+                s.read_exact(&mut b).await.unwrap();
+                s.write_all(&b).await.unwrap();
+            });
+            let mut d = TcpStream::connect("127.0.0.1", q).await.unwrap();
+            d.write_all(b"ok").await.unwrap();
+            let mut b = [0u8; 2];
+            d.read_exact(&mut b).await.unwrap();
+            assert_eq!(&b, b"ok");
+            echo.await.unwrap();
+            writer.abort();
+            held.abort();
+        });
+    }
+
+    /// iSH: a connection is taken the moment it comes (poll on the
+    /// listener), not at the next knock.
+    #[cfg(feature = "ish")]
+    #[test]
+    fn connections_are_taken_at_once() {
+        rt::block_on(async {
+            let listener = TcpListener::bind(port()).unwrap();
+            let p = listener.port();
+            let server = rt::spawn(async move {
+                for _ in 0..10 {
+                    let mut s = listener.accept().await.unwrap();
+                    s.write_all(b"!").await.unwrap();
+                }
+            });
+            // The first after a while without connections.
+            rt::time::sleep(Duration::from_millis(500)).await;
+            let started = std::time::Instant::now();
+            for _ in 0..10 {
+                let mut c = TcpStream::connect("127.0.0.1", p).await.unwrap();
+                let mut b = [0u8; 1];
+                c.read_exact(&mut b).await.unwrap();
+            }
+            let took = started.elapsed();
+            server.await.unwrap();
+            assert!(took < Duration::from_millis(500), "10 connections in {took:?}");
+        });
+    }
+
+    /// iSH: the runtime's own probe of a listener nothing came to is not
+    /// given to the task accepting there.
+    #[cfg(feature = "ish")]
+    #[test]
+    fn a_probe_is_not_a_connection() {
+        rt::block_on(async {
+            let listener = TcpListener::bind(port()).unwrap();
+            let p = listener.port();
+            let server = rt::spawn(async move {
+                let mut s = listener.accept().await.unwrap();
+                let mut b = [0u8; 4];
+                s.read_exact(&mut b).await.unwrap();
+                b
+            });
+            // A probe comes after 5 s without connections.
+            rt::time::sleep(Duration::from_millis(6500)).await;
+            let mut c = TcpStream::connect("127.0.0.1", p).await.unwrap();
+            c.write_all(b"real").await.unwrap();
+            assert_eq!(&server.await.unwrap(), b"real");
         });
     }
 }

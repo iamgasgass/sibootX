@@ -121,7 +121,10 @@ pub struct Advert {
     other: bool,
     /// An address of the subnet nobody has (its ARP failed): left out until then.
     #[cfg_attr(not(feature = "ish"), allow(dead_code))]
-    down: std::sync::Mutex<std::collections::HashMap<std::net::Ipv4Addr, std::time::Instant>>,
+    down: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<std::net::Ipv4Addr, std::time::Instant>>>,
+    /// A round to the subnet is on its way (on a thread of its own).
+    #[cfg_attr(not(feature = "ish"), allow(dead_code))]
+    sweeping: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// How long an address of the subnet that refused a send (nobody has it:
@@ -143,7 +146,8 @@ impl Advert {
     /// Announced, to `target` too when there's one, and to every address of
     /// the subnet when pairing another iPhone (`other`).
     pub fn start(announcement: Announcement, target: Option<[u8; 4]>, other: bool) -> std::io::Result<Advert> {
-        let advert = Advert { socket: UdpSocket::bind(0)?, announcement, target, other, down: Default::default() };
+        let advert = Advert { socket: UdpSocket::bind(0)?, announcement, target, other, down: Default::default(),
+                             sweeping: Default::default() };
         #[cfg(feature = "ish")]
         ways::log_ways(&advert.announcement.addresses);
         advert.announce()?;
@@ -167,9 +171,10 @@ impl Advert {
         for _ in 0..3 {
             self.send(&packet)?;
         }
-        // Once to each address of the subnet (hundreds of datagrams).
+        // Once to each address of the subnet (hundreds of datagrams, on a
+        // thread of their own: the page and the tunnel go on meanwhile).
         #[cfg(feature = "ish")]
-        self.send_hosts(&packet);
+        self.send_hosts(&packet, false);
         Ok(())
     }
 
@@ -190,31 +195,50 @@ impl Advert {
     /// One nobody has isn't an error (most are nobody's): it's left out for
     /// DOWN_FOR.
     #[cfg(feature = "ish")]
-    fn send_hosts(&self, packet: &[u8]) {
+    fn send_hosts(&self, packet: &[u8], wait: bool) {
+        use std::sync::atomic::Ordering;
         if !self.other {
             return;
         }
-        let Ok(s) = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)) else { return };
-        let now = std::time::Instant::now();
-        let mut down = self.down.lock().unwrap_or_else(|e| e.into_inner());
-        down.retain(|_, until| *until > now);
-        let mut failed = None;
-        for a in &self.announcement.addresses {
-            for h in subnet_hosts(*a, own_mask(*a), SUBNET_LIMIT) {
-                if down.contains_key(&h) {
-                    continue;
-                }
-                match s.send_to(packet, (h, PORT)) {
-                    Ok(_) => {}
-                    Err(e) if nobody_there(&e) => {
-                        down.insert(h, now + DOWN_FOR);
+        let (addresses, down, packet) = (self.announcement.addresses.clone(), self.down.clone(), packet.to_vec());
+        let round = move || {
+            let Ok(s) = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)) else { return };
+            let now = std::time::Instant::now();
+            let mut down = down.lock().unwrap_or_else(|e| e.into_inner());
+            down.retain(|_, until| *until > now);
+            let mut failed = None;
+            for a in &addresses {
+                for h in subnet_hosts(*a, own_mask(*a), SUBNET_LIMIT) {
+                    if down.contains_key(&h) {
+                        continue;
                     }
-                    Err(e) => failed = failed.or(Some((h, e))),
+                    match s.send_to(&packet, (h, PORT)) {
+                        Ok(_) => {}
+                        Err(e) if nobody_there(&e) => {
+                            down.insert(h, now + DOWN_FOR);
+                        }
+                        Err(e) => failed = failed.or(Some((h, e))),
+                    }
                 }
             }
+            if let Some((h, e)) = failed {
+                logf!("pair: to {h}:{PORT} (and maybe others): {e}");
+            }
+        };
+        if wait {
+            return round();
         }
-        if let Some((h, e)) = failed {
-            logf!("pair: to {h}:{PORT} (and maybe others): {e}");
+        // One round at a time: a round still on its way skips this one.
+        if self.sweeping.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let sweeping = self.sweeping.clone();
+        let spawned = std::thread::Builder::new().name("mdns-subnet".into()).stack_size(256 * 1024).spawn(move || {
+            round();
+            sweeping.store(false, Ordering::SeqCst);
+        });
+        if spawned.is_err() {
+            self.sweeping.store(false, Ordering::SeqCst);
         }
     }
 
@@ -235,7 +259,7 @@ impl Drop for Advert {
             let _ = self.send(&goodbye);
         }
         #[cfg(feature = "ish")]
-        self.send_hosts(&goodbye);
+        self.send_hosts(&goodbye, true);
         logf!("pair: announcement withdrawn");
     }
 }
@@ -668,7 +692,12 @@ pub fn browse_at(dests: &[String], port: u16, wait: Duration) -> Vec<Service> {
     browse_through(dests, wait,
         &|q: &[u8], d: &str| socket.send_to(q, (d, port)).map(|_| ()),
         &mut |buf: &mut [u8], left: Duration| {
-            let _ = socket.set_read_timeout(Some(left.max(Duration::from_millis(1))));
+            let left = left.max(Duration::from_millis(1));
+            // iSH can't put a time limit on a socket (rootshell/native.rs
+            // `readable`): poll waits, or the last receive would never end.
+            #[cfg(feature = "ish")]
+            crate::rootshell::readable(&socket, Some(left)).ok()?;
+            let _ = socket.set_read_timeout(Some(left));
             socket.recv_from(buf).ok().map(|(n, from)| (n, from.ip().to_string()))
         })
 }

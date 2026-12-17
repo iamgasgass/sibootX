@@ -55,6 +55,13 @@ use rootshell::osc::{say, style, BOLD, CYAN, DIM, GREEN};
 #[global_allocator]
 static ALLOCATOR: rootshell::Nudging = rootshell::Nudging;
 
+/// iSH: dlmalloc keeps the memory it got from the system and hands it out
+/// again, where musl's allocator maps and unmaps at many allocations, each
+/// a system call iSH emulates at a cost.
+#[cfg(feature = "ish")]
+#[global_allocator]
+static ALLOCATOR: dlmalloc::GlobalDlmalloc = dlmalloc::GlobalDlmalloc;
+
 /// Terminal lines are 34 columns at most: the smallest iPhone upright, in
 /// rootshell's 13 pt font.
 pub const COLUMNS: usize = 34;

@@ -13,6 +13,16 @@
 //!   cannot connect means iOS took the listener (an app suspended in the
 //!   background loses its sockets): it is opened again on its port.
 //!   (atelier-install found this way, `door.rs`; written anew here.)
+//!
+//! In iSH, which emulates `poll` and lends sockets that need not block, one
+//! `poll` waits for everything at once instead (`turn` there): the bytes of
+//! every socket a task reads, the room of every socket a task writes to
+//! (a send that would wait gives the thread back: `Sock::poll_send`), and
+//! the connections of every listener a task accepts on, taken the moment
+//! they come. No knocks, no receive time limits, no waiting on one socket
+//! while another has something; a listener iOS took back is opened again
+//! when poll says so, or when the runtime's own connection to it (a probe,
+//! every few seconds while nothing comes) is refused.
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -26,9 +36,17 @@ use crate::rootshell::{self as rs, errno, Errno};
 /// The longest single wait, so knocks and timers stay on time.
 const SLICE: Duration = Duration::from_millis(400);
 /// How long each of several waiting sockets is given in a turn.
+#[cfg_attr(feature = "ish", allow(dead_code))]
 const SHARED_WAIT_MS: u32 = 4;
 /// How long a new connection may take to say its first bytes.
 const FIRST_BYTES_MS: u32 = 300;
+/// iSH: how often a listener nothing came to is tried (`Door::probe`).
+#[cfg(feature = "ish")]
+const PROBE_EVERY: Duration = Duration::from_secs(5);
+/// iSH: how long a send may wait for room before it fails (the peer
+/// stopped reading: a suspended Safari, an iPhone gone from the Wi-Fi).
+#[cfg(feature = "ish")]
+const SEND_STALL: Duration = Duration::from_secs(60);
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -49,11 +67,17 @@ pub struct Sock {
     wanted: AtomicBool,
     /// The receive time limit rootshell has for it (u32::MAX: unknown).
     limit_ms: Mutex<u32>,
+    /// iSH: the task waiting for room to send, and since when it waits.
+    #[cfg_attr(not(feature = "ish"), allow(dead_code))]
+    outgoing: Mutex<(Option<Waker>, Option<Instant>)>,
+    #[cfg_attr(not(feature = "ish"), allow(dead_code))]
+    wanted_out: AtomicBool,
 }
 
 impl Sock {
     pub fn new(fd: i32) -> Arc<Sock> {
-        Arc::new(Sock { fd, incoming: Mutex::default(), wanted: AtomicBool::new(false), limit_ms: Mutex::new(0) })
+        Arc::new(Sock { fd, incoming: Mutex::default(), wanted: AtomicBool::new(false), limit_ms: Mutex::new(0),
+                        outgoing: Mutex::default(), wanted_out: AtomicBool::new(false) })
     }
 
     /// Bytes already received for it (by the knock that found it).
@@ -74,9 +98,37 @@ impl Sock {
     }
 
     /// One receive, waiting `ms` at most. Whether anything happened.
+    #[cfg_attr(feature = "ish", allow(dead_code))]
     fn fill(&self, ms: u32) -> bool {
         let mut chunk = [0u8; rs::MOST_RECEIVED];
         let got = self.set_limit(ms.max(1)).and_then(|()| rs::recv(self.fd, &mut chunk));
+        self.took(got, &chunk)
+    }
+
+    /// iSH: what poll said is there, read without waiting: a few receives
+    /// while each fills the buffer (a burst), so a big answer doesn't take
+    /// a turn for every 32 KB. Whether anything happened.
+    #[cfg(feature = "ish")]
+    fn fill_now(&self) -> bool {
+        let mut chunk = vec![0u8; rs::MOST_RECEIVED];
+        let mut any = false;
+        for _ in 0..8 {
+            let got = rs::recv_now(self.fd, &mut chunk);
+            let full = matches!(got, Ok(n) if n == chunk.len());
+            if !self.took(got, &chunk) {
+                break;
+            }
+            any = true;
+            if !full {
+                break;
+            }
+        }
+        any
+    }
+
+    /// What a receive brought, kept, and the reading task woken. Whether it
+    /// brought anything (EAGAIN: nothing).
+    fn took(&self, got: rs::Result<usize>, chunk: &[u8]) -> bool {
         let waker = {
             let mut i = lock(&self.incoming);
             match got {
@@ -123,8 +175,54 @@ impl Sock {
         Poll::Pending
     }
 
+    #[cfg_attr(feature = "ish", allow(dead_code))]
     pub fn send(&self, data: &[u8]) -> std::io::Result<()> {
         rs::send_all(self.fd, data).map_err(Errno::io)
+    }
+
+    /// AsyncWrite's poll, in iSH: what the socket takes now, else a wait in
+    /// `turn` for room, so a peer that reads slowly holds up only the task
+    /// sending to it; after `SEND_STALL` without room, a timeout.
+    #[cfg(feature = "ish")]
+    pub fn poll_send(self: &Arc<Self>, cx: &mut Context<'_>, data: &[u8]) -> Poll<std::io::Result<usize>> {
+        if data.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        match rs::try_send(self.fd, data) {
+            Ok(Some(n)) => {
+                lock(&self.outgoing).1 = None;
+                Poll::Ready(Ok(n))
+            }
+            Ok(None) => {
+                let mut out = lock(&self.outgoing);
+                let since = *out.1.get_or_insert_with(Instant::now);
+                if since.elapsed() >= SEND_STALL {
+                    out.1 = None;
+                    return Poll::Ready(Err(std::io::ErrorKind::TimedOut.into()));
+                }
+                out.0 = Some(cx.waker().clone());
+                drop(out);
+                if !self.wanted_out.swap(true, Ordering::SeqCst) {
+                    WRITERS.with(|w| w.borrow_mut().push(Arc::downgrade(self)));
+                }
+                Poll::Pending
+            }
+            Err(e) => Poll::Ready(Err(e.io())),
+        }
+    }
+
+    /// iSH: room came (or the wait is over): the sending task tries again.
+    #[cfg(feature = "ish")]
+    fn wake_sender(&self) {
+        self.wanted_out.store(false, Ordering::SeqCst);
+        if let Some(w) = lock(&self.outgoing).0.take() {
+            w.wake();
+        }
+    }
+
+    #[cfg(feature = "ish")]
+    fn stalled(&self) -> bool {
+        lock(&self.outgoing).1.is_some_and(|since| since.elapsed() >= SEND_STALL)
     }
 }
 
@@ -153,6 +251,12 @@ pub struct Door {
     /// A connection came lately: knock often.
     lively_until: Mutex<Instant>,
     opened: Mutex<Instant>,
+    /// iSH: when a connection last came or the last probe was made, and
+    /// the ports the probes came from (not real connections).
+    #[cfg_attr(not(feature = "ish"), allow(dead_code))]
+    seen: Mutex<Instant>,
+    #[cfg_attr(not(feature = "ish"), allow(dead_code))]
+    probes: Mutex<VecDeque<u16>>,
 }
 
 impl Door {
@@ -174,7 +278,7 @@ impl Door {
             port, ip, fd: AtomicI32::new(fd), word: rand::random(), knocks: AtomicU64::new(0),
             waiting: Mutex::default(), waker: Mutex::default(), wanted: AtomicBool::new(false),
             next_knock: Mutex::new(now), lively_until: Mutex::new(now + Duration::from_secs(10)),
-            opened: Mutex::new(now),
+            opened: Mutex::new(now), seen: Mutex::new(now), probes: Mutex::default(),
         }))
     }
 
@@ -189,16 +293,91 @@ impl Door {
         Poll::Pending
     }
 
+    /// iSH: every connection waiting, taken (poll said one came). A probe's
+    /// is closed. Whether a real one came.
+    #[cfg(feature = "ish")]
+    fn take_waiting(&self) -> bool {
+        let mut found = Vec::new();
+        for _ in 0..64 {
+            match rs::try_accept(self.fd.load(Ordering::SeqCst)) {
+                Ok(Some(fd)) => {
+                    let probe = rs::ports(fd).is_some_and(|(_, peer)| {
+                        let mut probes = lock(&self.probes);
+                        let at = probes.iter().position(|p| *p == peer);
+                        at.map(|i| probes.remove(i)).is_some()
+                    });
+                    if probe {
+                        rs::close(fd);
+                    } else {
+                        found.push(Sock::new(fd));
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    crate::logf!("web: accept on port {}: {e}; listening again", self.port);
+                    self.reopen();
+                    break;
+                }
+            }
+        }
+        *lock(&self.seen) = Instant::now();
+        if found.is_empty() {
+            return false;
+        }
+        lock(&self.waiting).extend(found);
+        self.wanted.store(false, Ordering::SeqCst);
+        if let Some(w) = lock(&self.waker).take() {
+            w.wake();
+        }
+        true
+    }
+
+    /// iSH: a connection to the listener itself when nothing came for
+    /// `PROBE_EVERY`: refused, iOS took the listener (an app suspended in
+    /// the background loses its sockets) and it is opened again. The
+    /// probe's connection is told from real ones by its port.
+    #[cfg(feature = "ish")]
+    fn probe(&self) {
+        *lock(&self.seen) = Instant::now();
+        let Ok(client) = rs::socket(rs::SOCK_STREAM) else { return };
+        match rs::connect(client, "127.0.0.1", self.port) {
+            Ok(()) => {
+                if let Some((own, _)) = rs::ports(client) {
+                    let mut probes = lock(&self.probes);
+                    probes.push_back(own);
+                    while probes.len() > 8 {
+                        probes.pop_front();
+                    }
+                }
+            }
+            Err(e) => {
+                if lock(&self.opened).elapsed() > Duration::from_secs(2) {
+                    crate::logf!("web: port {} does not take connections ({e}); listening again", self.port);
+                    self.reopen();
+                }
+            }
+        }
+        rs::close(client);
+    }
+
+    #[cfg(feature = "ish")]
+    fn probe_due(&self, now: Instant) -> bool {
+        now.duration_since(*lock(&self.seen)) >= PROBE_EVERY
+    }
+
+    #[cfg_attr(feature = "ish", allow(dead_code))]
     fn due(&self, now: Instant) -> bool {
         now >= *lock(&self.next_knock)
     }
 
+    #[cfg_attr(feature = "ish", allow(dead_code))]
     fn next_knock(&self) -> Instant {
         *lock(&self.next_knock)
     }
 
     /// Knocks, and takes every connection waiting before the knock. Whether
     /// any came.
+    #[cfg_attr(feature = "ish", allow(dead_code))]
     fn knock(&self) -> bool {
         let now = Instant::now();
         let lively = now < *lock(&self.lively_until);
@@ -305,11 +484,13 @@ fn listen(ip: [u8; 4], port: u16) -> rs::Result<i32> {
 thread_local! {
     static READERS: RefCell<Vec<Weak<Sock>>> = const { RefCell::new(Vec::new()) };
     static DOORS: RefCell<Vec<Weak<Door>>> = const { RefCell::new(Vec::new()) };
+    static WRITERS: RefCell<Vec<Weak<Sock>>> = const { RefCell::new(Vec::new()) };
     static SLEEPER: Cell<i32> = const { Cell::new(-1) };
     static CURSOR: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Waits in rootshell for up to `wait` on a socket nothing is sent to.
+#[cfg_attr(feature = "ish", allow(dead_code))]
 fn idle(wait: Duration) {
     let ms = wait.as_millis().clamp(1, u32::MAX as u128) as u32;
     let mut fd = SLEEPER.with(Cell::get);
@@ -328,21 +509,76 @@ fn idle(wait: Duration) {
     }
 }
 
+/// The live ones of `list` that still want something, once each.
+fn live<T>(list: &'static std::thread::LocalKey<RefCell<Vec<Weak<T>>>>, wants: impl Fn(&T) -> bool) -> Vec<Arc<T>> {
+    list.with(|l| {
+        let mut l = l.borrow_mut();
+        let mut live: Vec<Arc<T>> = l.iter().filter_map(Weak::upgrade).filter(|x| wants(x)).collect();
+        live.sort_by_key(|x| Arc::as_ptr(x) as usize);
+        live.dedup_by_key(|x| Arc::as_ptr(x) as usize);
+        *l = live.iter().map(Arc::downgrade).collect();
+        live
+    })
+}
+
+/// iSH: one `poll` over every listener, reader and writer a task waits on,
+/// until something happens or `deadline` (at once when it has passed;
+/// `SLICE` at most).
+#[cfg(feature = "ish")]
+pub fn turn(deadline: Option<Instant>) {
+    use rs::Want;
+    let now = Instant::now();
+    let end = deadline.unwrap_or(now + SLICE).min(now + SLICE);
+    let doors = live(&DOORS, |d: &Door| d.wanted.load(Ordering::SeqCst));
+    for door in &doors {
+        if door.probe_due(now) {
+            door.probe();
+        }
+    }
+    let readers = live(&READERS, |s: &Sock| s.wanted.load(Ordering::SeqCst));
+    let writers = live(&WRITERS, |s: &Sock| s.wanted_out.load(Ordering::SeqCst));
+    let mut items: Vec<(i32, Want)> = Vec::with_capacity(doors.len() + readers.len() + writers.len());
+    items.extend(doors.iter().map(|d| (d.fd.load(Ordering::SeqCst), Want::Accept)));
+    items.extend(readers.iter().map(|s| (s.fd, Want::Read)));
+    items.extend(writers.iter().map(|s| (s.fd, Want::Write)));
+    let ms = end.saturating_duration_since(Instant::now()).as_millis().min(60_000) as u32;
+    if items.is_empty() {
+        if ms > 0 {
+            rs::nap(Duration::from_millis(ms.into()));
+        }
+        return;
+    }
+    let got = rs::poll_set(&items, ms);
+    let (for_doors, rest) = got.split_at(doors.len());
+    let (for_readers, for_writers) = rest.split_at(readers.len());
+    for (door, r) in doors.iter().zip(for_doors) {
+        if *r & rs::POLL_BROKEN != 0 && *r & 1 == 0 {
+            crate::logf!("web: port {} was taken back; listening again", door.port);
+            door.reopen();
+        } else if *r != 0 {
+            door.take_waiting();
+        }
+    }
+    for (s, r) in readers.iter().zip(for_readers) {
+        if *r != 0 {
+            s.fill_now();
+        }
+    }
+    for (s, r) in writers.iter().zip(for_writers) {
+        if *r != 0 || s.stalled() {
+            s.wake_sender();
+        }
+    }
+}
+
 /// One wait for sockets, until something happens or `deadline` (at once
 /// when it has passed; `SLICE` at most).
+#[cfg(not(feature = "ish"))]
 pub fn turn(deadline: Option<Instant>) {
     let now = Instant::now();
     let end = deadline.unwrap_or(now + SLICE).min(now + SLICE);
     let quick = end <= now;
-    let doors: Vec<Arc<Door>> = DOORS.with(|d| {
-        let mut d = d.borrow_mut();
-        let mut live: Vec<Arc<Door>> = d.iter().filter_map(Weak::upgrade)
-            .filter(|door| door.wanted.load(Ordering::SeqCst)).collect();
-        live.sort_by_key(|door| Arc::as_ptr(door) as usize);
-        live.dedup_by_key(|door| Arc::as_ptr(door) as usize);
-        *d = live.iter().map(Arc::downgrade).collect();
-        live
-    });
+    let doors = live(&DOORS, |d: &Door| d.wanted.load(Ordering::SeqCst));
     let mut limit = end;
     for door in &doors {
         if door.due(now) && door.knock() {
@@ -350,15 +586,7 @@ pub fn turn(deadline: Option<Instant>) {
         }
         limit = limit.min(door.next_knock());
     }
-    let readers: Vec<Arc<Sock>> = READERS.with(|r| {
-        let mut r = r.borrow_mut();
-        let mut live: Vec<Arc<Sock>> = r.iter().filter_map(Weak::upgrade)
-            .filter(|s| s.wanted.load(Ordering::SeqCst)).collect();
-        live.sort_by_key(|s| Arc::as_ptr(s) as usize);
-        live.dedup_by_key(|s| Arc::as_ptr(s) as usize);
-        *r = live.iter().map(Arc::downgrade).collect();
-        live
-    });
+    let readers = live(&READERS, |s: &Sock| s.wanted.load(Ordering::SeqCst));
     let now = Instant::now();
     if readers.is_empty() {
         if !quick && limit > now {
@@ -367,18 +595,6 @@ pub fn turn(deadline: Option<Instant>) {
         return;
     }
     let ms = |until: Instant| until.saturating_duration_since(Instant::now()).as_millis().clamp(1, 60_000) as u32;
-    // iSH: one wait over every socket (rootshell has no such call).
-    #[cfg(feature = "ish")]
-    if readers.len() > 1 {
-        let fds: Vec<i32> = readers.iter().map(|s| s.fd).collect();
-        let ready = rs::ready(&fds, if quick { 0 } else { ms(limit) });
-        for (s, r) in readers.iter().zip(ready) {
-            if r {
-                s.fill(1);
-            }
-        }
-        return;
-    }
     let start = CURSOR.with(|c| {
         let s = c.get();
         c.set(s.wrapping_add(1));

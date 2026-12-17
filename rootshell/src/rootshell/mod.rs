@@ -31,7 +31,27 @@ mod tls;
 #[cfg(feature = "ish")]
 pub mod keepalive;
 #[cfg(feature = "ish")]
-pub use native::{local_address_toward, readable, ready};
+pub use native::{local_address_toward, poll_set, ports, readable, Want, POLL_BROKEN};
+
+/// iSH: a send that doesn't wait (native.rs `try_send`): Ok(None) when
+/// the socket has no room now.
+#[cfg(feature = "ish")]
+pub fn try_send(fd: i32, data: &[u8]) -> Result<Option<usize>> {
+    native::try_send(fd, &data[..data.len().min(MOST_SENT)]).map_err(Errno)
+}
+
+/// iSH: a receive of what is there already (native.rs `recv_now`).
+#[cfg(feature = "ish")]
+pub fn recv_now(fd: i32, buf: &mut [u8]) -> Result<usize> {
+    let len = buf.len().min(MOST_RECEIVED);
+    native::recv_now(fd, &mut buf[..len]).map_err(Errno)
+}
+
+/// iSH: a connection waiting on listener `fd`, if any (native.rs `try_accept`).
+#[cfg(feature = "ish")]
+pub fn try_accept(fd: i32) -> Result<Option<i32>> {
+    native::try_accept(fd).map_err(Errno)
+}
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::nap;
 #[cfg(not(target_arch = "wasm32"))]
