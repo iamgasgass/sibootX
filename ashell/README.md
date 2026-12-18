@@ -90,8 +90,10 @@ Ctrl-C.
 | `sibootx` | Opens siboot X. Typed in another a-Shell window while siboot X runs, it opens that one's page. |
 | `sibootx update` | Puts the published build in place of this one (also: About › Check for updates, which starts siboot X again into it; or the install line again). |
 | `sibootx refresh` | Refreshes every app siboot X installed (`sibootx refresh <bundle ID>`: one of them) and answers in one line. With siboot X running, that one refreshes; otherwise it refreshes in this window, without the page. For a Shortcut: [below](#refreshing-from-shortcuts), or Settings › Shortcuts. |
-| `sibootx openjit APP` | Enables JIT for an app (its name or bundle id) and opens it. |
-| `sibootx openjit lc APP` | Opens an app inside LiveContainer with JIT at once (APP: its identifier, as Tools › JIT › In LiveContainer shows it). |
+| `sibootx openjit APP` | Enables JIT for an app (its name or bundle id) and opens it; a script name after it (detach, universal, legacy, geode or macios) picks the script. |
+| `sibootx openjit lc APP` | Opens an app inside LiveContainer with JIT at once (APP: its identifier, as Tools › JIT › In LiveContainer shows it); a script name after it picks the script. |
+| `sibootx install IPA` | Signs and installs an IPA, by its https link or a file, as the Install tab's Custom with the install options kept; through the running siboot X when there is one, else in this window without the page ([more](#whats-new-in-2100)). |
+| `sibootx install IPA --lc` | Hands the IPA to LiveContainer instead: a link LiveContainer downloads itself; a file needs siboot X running (type `sibootx` first, then this in another window). |
 | `sibootx log` | Prints siboot X's log, to share when something goes wrong. |
 | `sibootx --version` | Its version. |
 
@@ -764,7 +766,7 @@ cd ashell && python3 -c "import sys; sys.path.insert(0, '.'); from sibootx impor
 - **siboot X 2.10.0, quicker answers** (17 December 2026): with strace, three requests to the page made
   three writes with TCP_NODELAY on, where they made six before. New tests: a tunnel that opens too late
   is closed, and the ticker doesn't tick while no connection is open. 321 tests, one file at a time;
-  the TCP stack against smoltcp too. Not yet run on an iPhone.
+  the TCP stack against smoltcp too. Confirmed working on an iPhone (18 December 2026): every change listed under this version works.
 - **siboot X 2.10.0** (17 December 2026): other iPhones on the same Wi-Fi. The list and the selection (a
   UDID that isn't listed, or has no pairing, refused; the iPhone in use kept while its pairing is
   missing, so an install never falls back to this one), each iPhone's files apart, an address typed and
@@ -793,7 +795,7 @@ cd ashell && python3 -c "import sys; sys.path.insert(0, '.'); from sibootx impor
   asked for again, Settings' pairing replacing an imported file. 305 tests passed (11 skipped), and the
   PNG check, on Python 3 with `cryptography` 50 (the SHA-1 fixture signed with the openssl command);
   Node.js Lab's 232 pass. The page in Chromium at 390 px as iOS 18.5 (`SIBOOTX_IOS`): the Import a
-  pairing file card, a file picked and imported, the card gone. Not yet run on an iPhone.
+  pairing file card, a file picked and imported, the card gone. Confirmed working on an iPhone (18 December 2026): every change listed under this version works.
 - **siboot X 2.9.1** (15 December 2026): Xcode's certificates left out. A team's list with iOS ones
   (by `certificatePlatform` and by `certificateType`'s platform), an "Apple Development" one, a Mac one
   and one that says nothing: the iOS ones and the last listed, 2 counted as left out, the one made from

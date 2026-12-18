@@ -616,6 +616,8 @@ command in `/usr/local/bin`.
 | `sibootx refresh` | Refreshes every app siboot X installed (`sibootx refresh <bundle ID>`: one of them) and answers in one line. With siboot X running, that one refreshes; otherwise it refreshes without the page. For a Shortcut: [below](#refreshing-from-shortcuts). |
 | `sibootx openjit APP` | Opens APP (its bundle ID) with JIT; a script name after it picks the script. |
 | `sibootx openjit lc APP` | Opens an app inside LiveContainer with JIT at once (APP: its identifier, as Tools › JIT › In LiveContainer shows it); a script name after it picks the script. |
+| `sibootx install IPA` | Signs and installs an IPA, by its https link or a file, as the Install tab's Custom with the install options kept; through the running siboot X when there is one, else without the page ([more](#whats-new-in-190)). |
+| `sibootx install IPA --lc` | Hands the IPA to LiveContainer instead (a link or a file). LiveContainer opens from siboot X's page, so siboot X must be running: open it, then run this again. |
 | `sibootx update` | Puts the published build in place of this one (also About › Check for updates). |
 | `sibootx log` | Prints siboot X's log. |
 | `sibootx --version` | Its version. |
@@ -719,7 +721,7 @@ cd root && ../ish/build/ish -r . /bin/sh -c '/bin/siboot-tests --test-threads=1 
   - **Test totals:** 177 tests with `ish`, natively and for i586 musl; 169 natively without it. The
     WebAssembly build checks clean.
 
-  Not run in iSH's emulator, and not yet on an iPhone.
+  Not run in iSH's emulator. Confirmed working on an iPhone (18 December 2026): every change listed under this version works.
 - **siboot X 1.9.0 for iSH** (17 December 2026): as a-Shell's 2.10.0, other iPhones on the same Wi-Fi
   (the list, the selection kept while its pairing is missing, each iPhone's files apart, an address typed
   and learned, Forget; a stand-in RemotePairing responder found with the browse iSH uses, a moved iPhone
@@ -738,8 +740,7 @@ cd root && ../ish/build/ish -r . /bin/sh -c '/bin/siboot-tests --test-threads=1 
   RemotePairing one, this iPhone's popup asking for a file only below 27 and keeping its name, the iOS
   read from Safari's User-Agent. 166 tests natively, 171 with `ish` natively and for i586 musl; the
   WebAssembly build builds clean (not republished). The page in Chromium as Safari on iOS 18.5: the
-  Import a pairing file card, a file imported from it, Tools › Pairing, no errors. Not yet run on an
-  iPhone.
+  Import a pairing file card, a file imported from it, Tools › Pairing, no errors. Confirmed working on an iPhone (18 December 2026): every change listed under this version works.
 - **siboot X 1.8.1 for iSH** (15 December 2026): as a-Shell's 2.9.1, Xcode's certificates left out of
   the list and counted, the one made from the key marked, an imported Xcode certificate still found for
   signing, the question's words; ani2.iloader.app among the macOS-library servers. 138 tests natively,

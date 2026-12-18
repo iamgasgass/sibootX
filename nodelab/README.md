@@ -112,8 +112,10 @@ the same from Node.js Lab's terminal.
 |---|---|
 | `node sibootx.js` | Opens siboot X (what `app.js` runs). With siboot X running, prints its page's address. |
 | `node sibootx.js refresh` | Refreshes every app siboot X installed (`refresh <bundle ID>`: one of them), in the running siboot X if there is one. |
-| `node sibootx.js openjit APP` | Enables JIT for an app (its name or bundle id) and opens it. |
-| `node sibootx.js openjit lc APP` | Opens an app inside LiveContainer with JIT at once (APP: its identifier, as Tools › JIT › In LiveContainer shows it). |
+| `node sibootx.js openjit APP` | Enables JIT for an app (its name or bundle id) and opens it; a script name after it (detach, universal, legacy, geode or macios) picks the script. |
+| `node sibootx.js openjit lc APP` | Opens an app inside LiveContainer with JIT at once (APP: its identifier, as Tools › JIT › In LiveContainer shows it); a script name after it picks the script. |
+| `node sibootx.js install IPA` | Signs and installs an IPA, by its https link or a file, as the Install tab's Custom with the install options kept; in the running siboot X if there is one, else without the page. |
+| `node sibootx.js install IPA --lc` | Hands the IPA to LiveContainer instead (a link or a file). LiveContainer opens from siboot X's page, so siboot X must be running: open it, then type this in its console. |
 | `node sibootx.js update` | Puts the published build in place of this one. |
 | `node sibootx.js log` | Prints siboot X's log, to share when something goes wrong. |
 | `node sibootx.js --version` | Its version. |
@@ -141,7 +143,7 @@ never had iSH's freezes; these are what still applied:
 - **`noDelay` is set explicitly** on the page's server and on port 80's.
 
 Tests: 236 with `node --test`, the new ones included (a tunnel that opens too late is closed; the ticker
-stops when no connection is open). Not yet run on an iPhone.
+stops when no connection is open). Confirmed working on an iPhone (18 December 2026): every change listed under this version works.
 
 ## Building and testing
 

@@ -195,7 +195,9 @@ address typed. They also have more install options for the app's Info.plist (a n
 Documents in Files, a minimum iOS), **Tools › Profiles** to remove the provisioning profiles that can go,
 **Import pairing file** in Tools › Pairing and in the pairing popup (a-Shell and Node.js Lab as iSH), and
 `sibootx install IPA [--lc]` from the command line
-([how](ashell/README.md#whats-new-in-2100)).
+([how](ashell/README.md#whats-new-in-2100)). Confirmed working on an iPhone, in a-Shell, iSH and the
+Node.js Lab (18 December 2026), with quicker answers and, in iSH, no more freezes
+([how](ish/README.md#whats-new-in-190)).
 
 #### Loopback
 
@@ -280,6 +282,24 @@ Details: [minis/README.md](minis#readme).
 A free account's apps last 7 days (**My apps** refreshes them); a paid team's last a year. Later, type
 `sibootx` in the terminal (in Node.js Lab, run `app.js`). `sibootx update` gets the newest build (in
 Node.js Lab, About › **Check for updates**).
+
+### Commands
+
+The same in a-Shell and iSH; in Node.js Lab, `node sibootx.js` in place of `sibootx` (no Shortcut runs it there).
+
+| Command | |
+|---|---|
+| `sibootx` | Opens siboot X. |
+| `sibootx refresh` | Refreshes every app siboot X installed and answers in one line (for Shortcuts); `sibootx refresh <bundle ID>`: one of them. |
+| `sibootx openjit APP [script]` | Enables JIT for an app (its name or bundle ID) and opens it; the script (detach, universal, legacy, geode or macios) is optional. |
+| `sibootx openjit lc APP [script]` | Opens an app inside LiveContainer with JIT at once (its identifier, as Tools › JIT › In LiveContainer shows it). |
+| `sibootx install IPA` | Signs and installs an IPA, by its https link or a file, as the Install tab's Custom with the install options kept. |
+| `sibootx install IPA --lc` | Hands the IPA to LiveContainer instead; with siboot X running (in a-Shell, a link works without it). |
+| `sibootx update` | Puts the published build in place of this one. |
+| `sibootx log` | Prints siboot X's log, to share when something goes wrong. |
+| `sibootx --version` | Its version. |
+
+Each version's own table: [a-Shell](ashell#readme), [iSH](ish#readme), [Node.js Lab](nodelab#readme).
 
 ### Where GitHub is blocked
 
