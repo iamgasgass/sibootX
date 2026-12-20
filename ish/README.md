@@ -14,7 +14,8 @@
 > ([below](#whats-new-in-180)), 1.8.1 leaves out the Xcode certificates Apple won't let it revoke
 > ([below](#whats-new-in-181)), 1.9.0 installs on other iPhones on the same Wi-Fi, found by themselves,
 > and connects on iOS 17 to 26 with a pairing file made on a computer (siboot 2.4.0)
-> ([below](#whats-new-in-190)), and
+> ([below](#whats-new-in-190)), 1.9.1 renews apps' profiles alone when it can (Quick refresh), has Full
+> screen as a Home Screen web app and keeps the other iPhones steadier ([below](#whats-new-in-191)), and
 > keeps the iPhone through an install (a tunnel that goes is opened again and the upload goes on where it
 > stopped), with iLoader X 1.6's JIT ([below](#whats-new-in-140)).
 
@@ -174,7 +175,7 @@ its own lookups through the servers the iPhone had
 ([`src/pairing/dnssd.rs`](../rootshell/src/pairing/dnssd.rs)). Set it back
 anyway: Settings › Wi-Fi › ⓘ › Configure DNS › **Automatic**.
 
-## What's new in 1.9.0
+## What's new in 1.9.1
 
 - **Quick refresh** (Settings › Refresh, on by default), as AltStore, SideStore and BariStore 1.5.3
   renew: an app signed with the current certificate whose App IDs all still exist gets new
@@ -207,6 +208,8 @@ anyway: Settings › Wi-Fi › ⓘ › Configure DNS › **Automatic**.
 
 Tests: `cargo test --features ish` and `cargo test` pass, the new ones included; clippy has no new
 warnings. Quick refresh, Full screen and the Devices fixes have not yet run on an iPhone.
+
+## What's new in 1.9.0
 
 As siboot X 2.10.0 for a-Shell ([details](../ashell/README.md#whats-new-in-2100)):
 

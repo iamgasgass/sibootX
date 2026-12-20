@@ -271,7 +271,7 @@ uses, and LiveContainer2/3 copies from it).
   is never sent back to the page, and the log never holds an email, a password,
   a code or the page's key.
 
-## What's new in 2.10.0
+## What's new in 2.10.1
 
 - **Quick refresh** (Settings › Refresh, on by default), as AltStore, SideStore and BariStore 1.5.3
   renew: an app signed with the current certificate whose App IDs all still exist gets new
@@ -302,6 +302,8 @@ uses, and LiveContainer2/3 copies from it).
 Tests: every a-Shell test file passes, the new ones included (quick refresh, the full-screen view on a
 stand-in runtime, the devices list written by threads at once, ports kept per iPhone, the address given
 to another device). Quick refresh, Full screen and the Devices fixes have not yet run on an iPhone.
+
+## What's new in 2.10.0
 
 **Quicker answers, and no tunnel left open.** These fixes follow siboot X for iSH 1.9.0
 ([details](../ish/README.md#whats-new-in-190)). a-Shell runs threads, so it never had iSH's freezes;
