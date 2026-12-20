@@ -262,6 +262,90 @@ class Browse(unittest.TestCase):
             self.assertEqual(session.route(), session.REMOTE_NEEDS_WIFI % "Other")
 
 
+class Stability(unittest.TestCase):
+    """What made Tools › Devices unstable: a search still running for one
+    iPhone noting a port on the one selected since; the list written by two
+    threads at once; an address the Wi-Fi gave to another device; an
+    iPhone's A record of another network."""
+
+    def setUp(self):
+        clean()
+
+    def test_a_search_keeps_the_port_to_the_iphone_it_looks_for(self):
+        udid = "00008110-000A1B2C3D4E5F70"
+        paired(udid, "192.168.1.50")
+        devices.select(udid)
+        # This iPhone's search, done after another iPhone was selected.
+        session._save_port(50123, "")
+        self.assertEqual(state.read_text("device-port").strip(), "50123")
+        self.assertFalse(os.path.exists(devices.path("device-port", udid)))
+        self.assertIsNone(session._saved_port(udid))
+        self.assertEqual(session._saved_port(""), 50123)
+        session._save_port(50999, udid)
+        self.assertEqual(session._saved_port(), 50999)
+        session._forget_port("")
+        self.assertIsNone(session._saved_port(""))
+        self.assertEqual(session._saved_port(udid), 50999)
+
+    def test_the_list_written_by_threads_at_once_loses_nothing(self):
+        udids = ["00008110-0000000000000%03d" % i for i in range(8)]
+        errors = []
+
+        def note(u):
+            try:
+                for n in range(15):
+                    devices.remember(u, name="N%d" % n, seen=n + 1)
+            except Exception as e:
+                errors.append(e)
+        threads = [threading.Thread(target=note, args=(u,)) for u in udids]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        self.assertEqual(sorted(d["udid"] for d in devices.listed()), udids)
+        self.assertTrue(all(d["seen"] == 15 and d["name"] == "N14" for d in devices.listed()))
+        self.assertEqual([f for f in os.listdir(state.home()) if f.endswith(".tmp")], [])
+
+    def test_the_a_record_on_this_wifi(self):
+        wifi = {"addr": "192.168.1.127", "mask": "255.255.255.0"}
+        self.assertEqual(session._on_wifi(["172.20.10.1", "192.168.1.50"], wifi, "192.168.1.9"), "192.168.1.50")
+        self.assertEqual(session._on_wifi(["172.20.10.1"], wifi, "192.168.1.9"), "192.168.1.9")
+        self.assertEqual(session._on_wifi([], wifi, "192.168.1.9"), "192.168.1.9")
+        self.assertEqual(session._on_wifi(["10.0.0.5"], {"addr": "10.0.0.2"}, "10.0.0.9"), "10.0.0.5")
+
+    def test_an_address_given_to_another_device_is_left_for_where_the_iphone_is(self):
+        udid = "00008110-000A1B2C3D4E5F71"
+        paired(udid, "192.168.1.50", identifier="ID-MOVED")
+        devices.select(udid)
+        app = app_mod.App()
+        opened = []
+
+        class Session:
+            def __init__(self, record, where):
+                opened.append(tuple(where))
+                if tuple(where) == ("192.168.1.50", 49152):
+                    raise session.NotPaired("not paired")
+        found = [{"identifier": "OPAQUE-M", "auth_tag": tag("OPAQUE-M"), "ip": "192.168.1.51", "port": 49152,
+                  "instance": "m"}]
+        with mock.patch.object(session, "Session", Session), \
+                mock.patch.object(session, "endpoint", lambda *a, **kw: ("192.168.1.50", 49152)), \
+                mock.patch.object(session, "browse", lambda wait=1.5, ask=(): found), \
+                mock.patch.object(session, "knock", lambda host, p, answer: session.ANSWERED):
+            s = app._open_session(flow.load_record())
+        self.assertIsInstance(s, Session)
+        self.assertEqual(opened, [("192.168.1.50", 49152), ("192.168.1.51", 49152)])
+        self.assertEqual((devices.find(udid)["ip"], devices.find(udid)["how"]), ("192.168.1.51", "network"))
+        # Nowhere else: what the first said is what's reported.
+        opened.clear()
+        with mock.patch.object(session, "Session", Session), \
+                mock.patch.object(session, "endpoint", lambda *a, **kw: ("192.168.1.50", 49152)), \
+                mock.patch.object(session, "browse", lambda wait=1.5, ask=(): []):
+            with self.assertRaises(session.NotPaired):
+                app._open_session(flow.load_record())
+        self.assertEqual(opened, [("192.168.1.50", 49152)])
+
+
 class Pairing(unittest.TestCase):
     def setUp(self):
         clean()

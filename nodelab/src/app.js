@@ -208,6 +208,20 @@ const signingError = e => SIGNING_ERRORS.some(c => e instanceof c);
 
 const day = unix => new Date(unix * 1000).toISOString().slice(0, 10);
 
+/** A refresh's answer in one line: the apps refreshed, the ones signed again and why (BariStore's issue 56), the
+ *  old copies to delete, and the day the apps it refreshed last until. */
+function refreshLine(done, again, moved) {
+  if (!done.length) return '';
+  const parts = [`Refreshed ${done.map(e => e.name).join(', ')}.`];
+  const whys = new Map();
+  for (const [name, why] of again) { if (!whys.has(why)) whys.set(why, []); whys.get(why).push(name); }
+  for (const [why, names] of whys) parts.push(`${names.join(', ')} ${names.length === 1 ? 'was' : 'were'} signed again: ${why}.`);
+  if (moved.length) parts.push(`Delete the old ${moved.length === 1 ? 'copy' : 'copies'} of ${moved.join(', ')}.`);
+  const until = done.map(e => e.expires).filter(Boolean);
+  if (until.length) parts.push(`${done.length === 1 ? 'It lasts' : 'They last'} until ${day(Math.min(...until))}.`);
+  return parts.join(' ');
+}
+
 /** The team saved for the signed-in Apple ID: [id, name, free or null]. */
 function savedTeam() {
   const lines = state.readText('team').split(/\r?\n/).map(l => l.trim());
@@ -753,6 +767,7 @@ class App {
     let ways = flow.routes(record);
     if (sessionMod.remote() !== null) ways = ways.filter(w => w !== flow.LOCKDOWN);
     let first = null;
+    const other = sessionMod.remote();
     for (let at = 0; at < ways.length; at++) {
       const where = ways[at] === flow.LOCKDOWN ? sessionMod.lockdownEndpoint() : await sessionMod.endpoint(pct => {
         try { this.progress(sessionMod.SEARCHING.replace('%d%%', pct + '%'), pct); } catch (e) { /* cancelled: seen next */ }
@@ -760,8 +775,25 @@ class App {
       this.checkCancel();
       try {
         return await bounded(() => sessionMod.Session.open(record, where), 45, sessionMod.NO_ANSWER);
-      } catch (e) {
+      } catch (e0) {
+        let e = e0;
         if (e instanceof sessionMod.NoRoute || !(e instanceof sessionMod.OpenError)) throw e;
+        if (other !== null && !sessionMod.overrideEndpoint()) {
+          // What answered at the address kept for another iPhone may be
+          // another device now (the Wi-Fi gave the address to it): the iPhone
+          // is looked for by its authTag once, and opened where it is.
+          const moved = await sessionMod.onNetwork(other, [[where[0], where[1]]]);
+          this.checkCancel();
+          if (moved !== null) {
+            log(`device: ${other.udid} didn't open at ${where[0]}:${where[1]} (${e.message}); it's at ${moved[0]}:${moved[1]} now`);
+            try {
+              return await bounded(() => sessionMod.Session.open(record, moved), 45, sessionMod.NO_ANSWER);
+            } catch (again) {
+              if (again instanceof sessionMod.NoRoute || !(again instanceof sessionMod.OpenError)) throw again;
+              e = again;
+            }
+          }
+        }
         first = first || e;
         if (at + 1 < ways.length) log(`device: the ${ways[at]} route didn't open (${e.message}); trying ${ways[at + 1]}`);
       }
@@ -1631,7 +1663,13 @@ class App {
   /** Refreshes apps siboot X installed: a new profile when it's signed with the
    *  certificate siboot X signs with, else signed and installed again from
    *  the IPA it was installed from. */
+  /** Refreshes apps siboot X installed. With Quick refresh (Settings › Refresh; on unless turned off), as AltStore,
+   *  SideStore and BariStore do: every app signed with the certificate siboot X signs with gets new profiles, all
+   *  asked of Apple at the same time and installed in one pass, and nothing is signed or sent (BariStore 1.5.3's).
+   *  The others, and every app with Quick refresh off, are signed and installed again from their IPAs, one after
+   *  another, and the answer says why. One line for all, with the day the apps last until. */
   async refresh(only = null) {
+    const started = Date.now();
     const entries = install.installed().filter(e => only === null || e.bundle_id === only);
     if (!entries.length) {
       throw new Failure(only ? "siboot X didn't install this app, so it has no IPA to sign it again from."
@@ -1640,9 +1678,12 @@ class App {
     const session = await this.deviceForTool();
     if (enterprise.load() === null) await this.mobile.requireInternet('refresh');
     const [sign, team, ent] = await this.signer();
-    let onDevice = [];
-    try { onDevice = (await services.installedApps(session)).map(a => text(a, 'CFBundleIdentifier')); } catch (e) { onDevice = []; }
-    const done = [], failed = [], moved = [];
+    let listed = [];
+    try { listed = await services.installedApps(session); } catch (e) { log(`refresh: the iPhone's apps weren't listed (${words(e)})`); }
+    const onDevice = listed.map(a => text(a, 'CFBundleIdentifier'));
+    const entitlements = {};
+    for (const a of listed) entitlements[text(a, 'CFBundleIdentifier')] = a.Entitlements;
+    const done = [], failed = [], moved = [], again = [], todo = [];
     for (const entry of entries) {
       if (onDevice.length && !onDevice.includes(entry.bundle_id)) {
         log(`refresh: ${entry.bundle_id} is gone from the iPhone; forgetting it`);
@@ -1650,32 +1691,52 @@ class App {
         continue;
       }
       if (ent !== null && entry.cert_serial === ent.serial) continue;   // signed with it already
-      this.status('Refreshing ' + entry.name);
-      try {
-        let expires;
-        try {
-          if (ent !== null) throw new install.InstallError('signed before the enterprise certificate');
-          expires = await install.refreshProfile(sign.ctx, session, sign.sh, entry);
-        } catch (why) {
-          if (!(why instanceof install.InstallError)) throw why;
-          log(`refresh: ${entry.name} needs signing again: ${why.message}`);
-          if (!isFile(entry.ipa)) throw new Failure(`${entry.name}: its IPA is gone; install it again from the Install tab`);
-          let opts = install.Options.of(entry.options.json());
-          if (ent !== null && entry.team === ent.team) opts.appId = entry.bundle_id;
-          else if (ent !== null) {
-            // Signed by another team (an Apple ID's): iOS refuses it under the same identifier with another
-            // application-identifier, so it's installed anew beside that copy (BariStore 1.3.3).
-            moved.push(entry.name);
-          }
-          let prepared = await sign(entry.ipa, catalog.fromKey(entry.build), opts);
-          [prepared, opts] = await this.installOrAsk(session, prepared, opts, ent, o => sign(entry.ipa, catalog.fromKey(entry.build), o));
-          entry.options = opts;
-          resigned(entry, prepared, team);
-          expires = prepared.expires;
+      todo.push(entry);
+    }
+    let slow;
+    if (ent !== null) slow = todo.map(e => [e, '']);              // an enterprise certificate has no profile to renew
+    else if (state.settings().quick_refresh === false) {
+      log('refresh: Quick refresh is off: every app is signed again');
+      slow = todo.map(e => [e, '']);
+    } else {
+      slow = [];
+      const plans = install.quickPlans(sign.sh, todo, entitlements);
+      this.status('Getting new profiles');
+      const fetched = await install.fetchQuick(sign.ctx, sign.sh, plans.filter(p => !p.why));
+      const results = await install.installQuick(session, plans, fetched, t => this.status(t));
+      plans.forEach((plan, n) => {
+        const e = plan.entry, r = results[n];
+        if (r[0] === 'ok') {
+          log(`refresh: ${e.name}: new profiles installed, nothing signed again`);
+          e.expires = r[1] || e.expires;
+          install.remember(e);
+          done.push(e);
+        } else {
+          log(`refresh: ${e.name}: no quick refresh (${r[1]}): signed again`);
+          slow.push([e, r[2]]);
         }
-        entry.expires = expires;
-        done.push(entry.name);
+      });
+      if (done.length) log(`refresh: ${done.length} app(s) by new profiles in ${((Date.now() - started) / 1000).toFixed(1)} s`);
+    }
+    for (const [n, [entry, why]] of slow.entries()) {
+      this.status(slow.length > 1 ? `Signing again: ${n + 1} of ${slow.length}` : 'Refreshing ' + entry.name);
+      try {
+        if (!isFile(entry.ipa)) throw new Failure(`${entry.name}: its IPA is gone; install it again from the Install tab`);
+        let opts = install.Options.of(entry.options.json());
+        if (ent !== null && entry.team === ent.team) opts.appId = entry.bundle_id;
+        else if (ent !== null) {
+          // Signed by another team (an Apple ID's): iOS refuses it under the same identifier with another
+          // application-identifier, so it's installed anew beside that copy (BariStore 1.3.3).
+          moved.push(entry.name);
+        }
+        let prepared = await sign(entry.ipa, catalog.fromKey(entry.build), opts);
+        [prepared, opts] = await this.installOrAsk(session, prepared, opts, ent, o => sign(entry.ipa, catalog.fromKey(entry.build), o));
+        entry.options = opts;
+        resigned(entry, prepared, team);
+        entry.expires = prepared.expires;
         install.remember(entry);
+        done.push(entry);
+        if (why) again.push([entry.name, why]);
       } catch (e) {
         if (e instanceof Cancelled) throw e;
         failed.push(`${entry.name}: ${words(e)}`);
@@ -1683,15 +1744,16 @@ class App {
     }
     // Read again, so the list shows the new days.
     try { await this.loadApps(); } catch (e) { this.i.apps = this.i.profiles = null; }
+    const line = refreshLine(done, again, moved);
+    log(`refresh: ${line || 'nothing'} (${((Date.now() - started) / 1000).toFixed(1)} s)`);
     if (!failed.length) {
-      const old = moved.length ? ` Delete the old ${moved.length === 1 ? 'copy' : 'copies'} of ${moved.join(', ')}.` : '';
       if (ent !== null && !done.length) {
         return ent.until() ? `Every app is signed with the enterprise certificate, until ${day(ent.until())}.`
           : 'Every app is signed with the enterprise certificate.';
       }
-      return `Refreshed ${done.length ? done.join(', ') : 'nothing'}.${old}`;
+      return line || 'Refreshed nothing.';
     }
-    throw new Failure(`Refreshed ${done.length} of ${done.length + failed.length}. ${failed.join(' ')}`);
+    throw new Failure(`Refreshed ${done.length} of ${done.length + failed.length}. ${failed.join(' ')}${line ? ' ' + line : ''}`);
   }
 
   // --- Install to LiveContainer (BariStore's) ------------------------------------------------------

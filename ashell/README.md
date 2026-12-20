@@ -89,7 +89,7 @@ Ctrl-C.
 |---|---|
 | `sibootx` | Opens siboot X. Typed in another a-Shell window while siboot X runs, it opens that one's page. |
 | `sibootx update` | Puts the published build in place of this one (also: About › Check for updates, which starts siboot X again into it; or the install line again). |
-| `sibootx refresh` | Refreshes every app siboot X installed (`sibootx refresh <bundle ID>`: one of them) and answers in one line. With siboot X running, that one refreshes; otherwise it refreshes in this window, without the page. For a Shortcut: [below](#refreshing-from-shortcuts), or Settings › Shortcuts. |
+| `sibootx refresh` | Refreshes every app siboot X installed (`sibootx refresh <bundle ID>`: one of them) and answers in one line. Quick refresh (Settings › Refresh) renews profiles only where it can. With siboot X running, that one refreshes; otherwise it refreshes in this window, without the page. For a Shortcut: [below](#refreshing-from-shortcuts), or Settings › Shortcuts. |
 | `sibootx openjit APP` | Enables JIT for an app (its name or bundle id) and opens it; a script name after it (detach, universal, legacy, geode or macios) picks the script. |
 | `sibootx openjit lc APP` | Opens an app inside LiveContainer with JIT at once (APP: its identifier, as Tools › JIT › In LiveContainer shows it); a script name after it picks the script. |
 | `sibootx install IPA` | Signs and installs an IPA, by its https link or a file, as the Install tab's Custom with the install options kept; through the running siboot X when there is one, else in this window without the page ([more](#whats-new-in-2100)). |
@@ -272,6 +272,36 @@ uses, and LiveContainer2/3 copies from it).
   a code or the page's key.
 
 ## What's new in 2.10.0
+
+- **Quick refresh** (Settings › Refresh, on by default), as AltStore, SideStore and BariStore 1.5.3
+  renew: an app signed with the current certificate whose App IDs all still exist gets new
+  provisioning profiles only, fetched side by side (8 at a time) and installed through misagent on one
+  connection, in seconds and without sending the app again. A new profile must grant everything the
+  app was signed with: each app group and each `com.apple.developer.*` entitlement (a missing app group
+  or Increased Memory Limit is given back to the App ID and the profile fetched again). Anything else
+  (another certificate, an App ID gone, a profile that still lacks something, Quick refresh off, an
+  enterprise certificate) signs the app again, as before, and the answer says why in a few words:
+  "Refreshed SideStore, LiveContainer. LiveContainer was signed again: it was signed with another
+  certificate. They last until 2027-01-02."
+- **Full screen** (Settings › Appearance), as BariStore's own view: the page opens in a view of its
+  own over a-Shell, with no browser bar, and a-Shell's terminal comes back when siboot X stops or the
+  option is turned off. It's handed over across an update.
+- **Tools › Devices, steadier** (reports of it losing the other iPhone). What was wrong, line by line:
+  - a search for the pairing service still running when another iPhone was selected kept the port it
+    found for the iPhone selected *then*, so the next connection to that one knocked on a wrong port.
+    Each search now keeps its port for the iPhone it looks for;
+  - the device list was read, changed and written by the search's thread and a task at once, and both
+    wrote through the same temporary file: one could lose the other's change, or fail. Writes are now
+    one at a time, each through a temporary file of its own;
+  - an address the Wi-Fi gave to another device: what answered there wasn't the iPhone, and opening
+    the tunnel failed (or said to pair again). Now the iPhone is looked for once by its authTag and
+    opened where it is;
+  - an iPhone that publishes an A record for each network (Personal Hotspot, a cable) could be taken
+    at an address that isn't on this Wi-Fi: the one on the Wi-Fi's subnet is used.
+
+Tests: every a-Shell test file passes, the new ones included (quick refresh, the full-screen view on a
+stand-in runtime, the devices list written by threads at once, ports kept per iPhone, the address given
+to another device). Quick refresh, Full screen and the Devices fixes have not yet run on an iPhone.
 
 **Quicker answers, and no tunnel left open.** These fixes follow siboot X for iSH 1.9.0
 ([details](../ish/README.md#whats-new-in-190)). a-Shell runs threads, so it never had iSH's freezes;

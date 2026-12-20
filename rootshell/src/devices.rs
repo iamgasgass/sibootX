@@ -229,6 +229,16 @@ pub struct Fields<'a> {
 /// Notes what's known of another iPhone (pairing, the tunnel, the
 /// network); it's added to the list the first time.
 pub fn remember(udid: &str, f: Fields) -> Result<Device, String> {
+    let _list = LIST.lock().unwrap_or_else(|e| e.into_inner());
+    remember_in(udid, f)
+}
+
+/// The list is read, changed and written whole: by a task, the page and the
+/// device search (which notes when and where an iPhone answered). One at a
+/// time, so none of them writes back a list without another's change.
+static LIST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn remember_in(udid: &str, f: Fields) -> Result<Device, String> {
     if !valid_udid(udid) {
         return Err(format!("not a UDID: {udid:?}"));
     }
@@ -266,12 +276,13 @@ pub fn remember(udid: &str, f: Fields) -> Result<Device, String> {
 /// Another iPhone's address, as `how` learned it; its saved ports go with
 /// an address that changed (iOS may give its pairing service another).
 pub fn note_ip(udid: &str, ip: &str, how: &str) -> Result<(), String> {
+    let _list = LIST.lock().unwrap_or_else(|e| e.into_inner());
     let Some(e) = find(udid) else { return Ok(()) };
     if e.ip != ip {
         let _ = std::fs::remove_file(path_for("device-port", udid));
         let _ = std::fs::remove_file(path_for("device-ports", udid));
     }
-    remember(udid, Fields { ip: Some(ip), ip_at: Some(now()), how: Some(how), ..Fields::default() }).map(|_| ())
+    remember_in(udid, Fields { ip: Some(ip), ip_at: Some(now()), how: Some(how), ..Fields::default() }).map(|_| ())
 }
 
 /// The tunnel reached it now.
@@ -282,6 +293,7 @@ pub fn seen(udid: &str) {
 /// Another iPhone gone from the list, with its files; this iPhone is
 /// selected again when it was the selected one.
 pub fn forget(udid: &str) -> bool {
+    let _list = LIST.lock().unwrap_or_else(|e| e.into_inner());
     let entries = read_registry();
     if !entries.iter().any(|d| d.udid == udid) {
         return false;
@@ -323,6 +335,31 @@ pub mod tests {
         }
         let record = crate::pairing::record::tests::record_for(udid, identifier, name);
         state::write_private(&path_for(PAIRING, udid), &record.to_xml()).unwrap();
+    }
+
+    /// The list written by threads at once loses nothing, and no file is
+    /// left half-written beside it.
+    #[test]
+    fn the_list_written_by_threads_at_once_loses_nothing() {
+        let _home = state::test_home();
+        clean();
+        let udids: Vec<String> = (0..8).map(|i| format!("00008110-0000000000000{i:03}")).collect();
+        let threads: Vec<_> = udids.iter().cloned().map(|u| std::thread::spawn(move || {
+            for n in 0..15u64 {
+                remember(&u, Fields { name: Some(&format!("N{n}")), seen: Some(n + 1), ..Fields::default() }).unwrap();
+            }
+        })).collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let mut got: Vec<String> = listed().into_iter().map(|d| d.udid).collect();
+        got.sort();
+        assert_eq!(got, udids);
+        assert!(listed().iter().all(|d| d.seen == 15 && d.name == "N14"));
+        let left: Vec<_> = std::fs::read_dir(state::home()).unwrap().flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp")).collect();
+        assert!(left.is_empty(), "{left:?}");
+        clean();
     }
 
     #[test]

@@ -413,3 +413,60 @@ test("the subnet's addresses: asked one at a time, announced to, nobody's left o
   assert.deepStrictEqual(a.wayIds, [...ways.DEFAULT, ways.TARGET, ways.OTHER]);
   assert.deepStrictEqual(new announcer.Announcer(state.home()).wayIds, [...ways.DEFAULT]);
 });
+
+test('stability: a search keeps the port to the iPhone it looks for; the A record on this Wi-Fi', () => {
+  clean();
+  const udid = '00008110-000A1B2C3D4E5F70';
+  paired(udid, '192.168.1.50');
+  devices.select(udid);
+  // This iPhone's search, done after another iPhone was selected.
+  session.savePort(50123, '');
+  assert.strictEqual(fs.readFileSync(state.path('device-port'), 'utf8'), '50123');
+  assert.ok(!fs.existsSync(devices.path('device-port', udid)));
+  assert.strictEqual(session.savedPort(udid), null);
+  assert.strictEqual(session.savedPort(''), 50123);
+  session.savePort(50999, udid);
+  assert.strictEqual(session.savedPort(), 50999);
+  session.forgetPort('');
+  assert.strictEqual(session.savedPort(''), null);
+  assert.strictEqual(session.savedPort(udid), 50999);
+  const wifi = { addr: '192.168.1.127', mask: '255.255.255.0' };
+  assert.strictEqual(session.onWifi(['172.20.10.1', '192.168.1.50'], wifi, '192.168.1.9'), '192.168.1.50');
+  assert.strictEqual(session.onWifi(['172.20.10.1'], wifi, '192.168.1.9'), '192.168.1.9');
+  assert.strictEqual(session.onWifi([], wifi, '192.168.1.9'), '192.168.1.9');
+  assert.strictEqual(session.onWifi(['10.0.0.5'], { addr: '10.0.0.2' }, '10.0.0.9'), '10.0.0.5');
+  // A mask whose top bit is set: unsigned, not negative.
+  assert.strictEqual(session.onWifi(['200.1.2.3', '200.1.9.9'], { addr: '200.1.9.1', mask: '255.255.255.0' }, 'x'), '200.1.9.9');
+});
+
+test('stability: an address the Wi-Fi gave to another device is left for where the iPhone is', async t => {
+  clean();
+  const udid = '00008110-000A1B2C3D4E5F71';
+  paired(udid, '192.168.1.50', 'ID-MOVED');
+  devices.select(udid);
+  const app = new appMod.App();
+  app.status = () => {};
+  const opened = [];
+  let found = [{ identifier: 'OPAQUE-M', authTag: tag('OPAQUE-M'), ip: '192.168.1.51', port: 49152, instance: 'm' }];
+  const undo = [
+    swap(session.Session, 'open', async (r, where) => {
+      opened.push(where.join(':'));
+      if (where[0] === '192.168.1.50') throw new session.NotPaired('not paired');
+      return { opened: where };
+    }),
+    swap(session, 'endpoint', async () => ['192.168.1.50', 49152]),
+    swap(session, 'browse', async () => found),
+    swap(session, 'knock', async () => session.ANSWERED),
+  ];
+  t.after(() => undo.forEach(u => u()));
+  const s = await app.openSession(flow.loadRecord());
+  assert.deepStrictEqual(s.opened, ['192.168.1.51', 49152]);
+  assert.deepStrictEqual(opened, ['192.168.1.50:49152', '192.168.1.51:49152']);
+  assert.deepStrictEqual([devices.find(udid).ip, devices.find(udid).how], ['192.168.1.51', 'network']);
+  // Nowhere else: what the first said is what's reported.
+  opened.length = 0;
+  found = [];
+  devices.noteIp(udid, '192.168.1.50', 'typed');
+  await assert.rejects(app.openSession(flow.loadRecord()), session.NotPaired);
+  assert.deepStrictEqual(opened, ['192.168.1.50:49152']);
+});

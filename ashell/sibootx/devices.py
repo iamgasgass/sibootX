@@ -23,6 +23,7 @@ import json
 import os
 import plistlib
 import re
+import threading
 import time
 
 from . import state
@@ -38,6 +39,10 @@ HOW = ("pairing", "network", "typed")
 _UDID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,63}$")
 _FIELDS = ("name", "model", "ios", "identifier", "alt_irk", "ip", "ip_at", "how", "seen", "paired_at")
 _HEX32 = re.compile(r"^[0-9a-f]{32}$")
+# The list is read, changed and written whole: by a task, the page and the
+# device search's thread (which notes when and where an iPhone answered).
+# One at a time, so none of them writes back a list without another's change.
+_LOCK = threading.RLock()
 
 
 def valid_udid(udid):
@@ -157,16 +162,17 @@ def current():
 
 def select(udid):
     """Selects another iPhone by its UDID, or this one with ""."""
-    if not udid:
-        try:
-            os.remove(state.path(TARGET))
-        except OSError:
-            pass
-        return ""
-    if not valid_udid(udid) or find(udid) is None or not has_pairing(udid):
-        raise ValueError("siboot X has no pairing for that iPhone.")
-    state.write_private(state.path(TARGET), udid)
-    return udid
+    with _LOCK:
+        if not udid:
+            try:
+                os.remove(state.path(TARGET))
+            except OSError:
+                pass
+            return ""
+        if not valid_udid(udid) or find(udid) is None or not has_pairing(udid):
+            raise ValueError("siboot X has no pairing for that iPhone.")
+        state.write_private(state.path(TARGET), udid)
+        return udid
 
 
 def path(name, udid=None):
@@ -180,48 +186,51 @@ def path(name, udid=None):
 def remember(udid, **fields):
     """Notes what's known of another iPhone (pairing, the tunnel, the
     network); it's added to the list the first time."""
-    if not valid_udid(udid):
-        raise ValueError("not a UDID: %r" % (udid,))
-    entries = _read_registry()
-    e = next((d for d in entries if d["udid"] == udid), None)
-    if e is None:
-        e = dict({k: "" for k in _FIELDS}, udid=udid, ip_at=0, seen=0, paired_at=0)
-        entries.append(e)
-    for k, v in fields.items():
-        if k not in _FIELDS:
-            raise KeyError(k)
-        if k == "ip" and v and not valid_ipv4(v):
-            raise ValueError("not a LAN IPv4 address: %r" % (v,))
-        if k == "alt_irk" and v and not _HEX32.match(v):
-            raise ValueError("not an altIRK: %r" % (v,))
-        e[k] = v
-    _write_registry(entries)
-    return dict(e)
+    with _LOCK:
+        if not valid_udid(udid):
+            raise ValueError("not a UDID: %r" % (udid,))
+        entries = _read_registry()
+        e = next((d for d in entries if d["udid"] == udid), None)
+        if e is None:
+            e = dict({k: "" for k in _FIELDS}, udid=udid, ip_at=0, seen=0, paired_at=0)
+            entries.append(e)
+        for k, v in fields.items():
+            if k not in _FIELDS:
+                raise KeyError(k)
+            if k == "ip" and v and not valid_ipv4(v):
+                raise ValueError("not a LAN IPv4 address: %r" % (v,))
+            if k == "alt_irk" and v and not _HEX32.match(v):
+                raise ValueError("not an altIRK: %r" % (v,))
+            e[k] = v
+        _write_registry(entries)
+        return dict(e)
 
 
 def note_ip(udid, ip, how):
     """Another iPhone's address, as `how` learned it; its saved port goes
     with an address that changed (iOS may give its pairing service another)."""
-    e = find(udid)
-    if e is None:
-        return
-    if e["ip"] != ip:
-        try:
-            os.remove(path("device-port", udid))
-        except OSError:
-            pass
-    remember(udid, ip=ip, ip_at=int(time.time()), how=how)
+    with _LOCK:
+        e = find(udid)
+        if e is None:
+            return
+        if e["ip"] != ip:
+            try:
+                os.remove(path("device-port", udid))
+            except OSError:
+                pass
+        remember(udid, ip=ip, ip_at=int(time.time()), how=how)
 
 
 def forget(udid):
     """Another iPhone gone from the list, with its files; this iPhone is
     selected again when it was the selected one."""
-    entries = _read_registry()
-    if not any(d["udid"] == udid for d in entries):
-        return False
-    if state.read_text(TARGET).strip() == udid:
-        select("")
-    _write_registry([d for d in entries if d["udid"] != udid])
-    if valid_udid(udid):
-        state.remove_tree(folder(udid))
-    return True
+    with _LOCK:
+        entries = _read_registry()
+        if not any(d["udid"] == udid for d in entries):
+            return False
+        if state.read_text(TARGET).strip() == udid:
+            select("")
+        _write_registry([d for d in entries if d["udid"] != udid])
+        if valid_udid(udid):
+            state.remove_tree(folder(udid))
+        return True

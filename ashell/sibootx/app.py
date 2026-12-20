@@ -219,6 +219,26 @@ def day(unix):
     return time.strftime("%Y-%m-%d", time.gmtime(unix))
 
 
+def refresh_line(done, again, moved):
+    """A refresh's answer in one line: the apps refreshed, the ones signed again and why (BariStore's issue 56),
+    the old copies to delete, and the day the apps it refreshed last until."""
+    if not done:
+        return ""
+    parts = ["Refreshed %s." % ", ".join(e.name for e in done)]
+    if again:
+        whys = {}
+        for name, why in again:
+            whys.setdefault(why, []).append(name)
+        parts += ["%s %s signed again: %s." % (", ".join(names), "was" if len(names) == 1 else "were", why)
+                  for why, names in whys.items()]
+    if moved:
+        parts.append("Delete the old %s of %s." % ("copy" if len(moved) == 1 else "copies", ", ".join(moved)))
+    until = min((e.expires for e in done if e.expires), default=0)
+    if until:
+        parts.append("%s until %s." % ("It lasts" if len(done) == 1 else "They last", day(until)))
+    return " ".join(parts)
+
+
 def saved_team():
     """The team saved for the signed-in Apple ID: (id, name, free or None)."""
     lines = [l.strip() for l in state.read_text("team").splitlines()]
@@ -824,6 +844,7 @@ class App:
         if session_mod.remote() is not None:
             ways = [w for w in ways if w != flow.LOCKDOWN]
         first = None
+        other = session_mod.remote()
         for at, way in enumerate(ways):
             where = session_mod.lockdown_endpoint() if way == flow.LOCKDOWN else session_mod.endpoint(searching, wait)
             try:
@@ -831,6 +852,21 @@ class App:
             except session_mod.NoRoute:
                 raise
             except session_mod.OpenError as e:
+                if other is not None and not session_mod.override_endpoint():
+                    # What answered at the address kept for another iPhone may
+                    # be another device now (the Wi-Fi gave the address to it):
+                    # the iPhone is looked for by its authTag once, and opened
+                    # where it is.
+                    moved = session_mod.on_network(other, [tuple(where)])
+                    if moved is not None:
+                        log("device: %s didn't open at %s:%d (%s); it's at %s:%d now" % (
+                            other["udid"], where[0], where[1], e, moved[0], moved[1]))
+                        try:
+                            return _bounded(lambda: session_mod.Session(record, moved), 45, session_mod.NO_ANSWER)
+                        except session_mod.NoRoute:
+                            raise
+                        except session_mod.OpenError as again:
+                            e = again
                 first = first or e
                 if at + 1 < len(ways):
                     log("device: the %s route didn't open (%s); trying %s" % (way, e, ways[at + 1]))
@@ -1786,9 +1822,13 @@ class App:
         return "Removed %d profile%s." % (done, "" if done == 1 else "s")
 
     def refresh(self, only=None):
-        """Refreshes apps siboot X installed: a new profile when it's signed with
-        the certificate siboot X signs with, else signed and installed again
-        from the IPA it was installed from."""
+        """Refreshes apps siboot X installed. With Quick refresh (Settings › Refresh; on unless turned off), as
+        AltStore, SideStore and BariStore do: every app signed with the certificate siboot X signs with gets new
+        profiles, all asked of Apple at the same time and installed in one pass, and nothing is signed or sent
+        (BariStore 1.5.3's). The others, and every app with Quick refresh off, are signed and installed again from
+        the IPA they were installed from, one after another, and the answer says why. One line for all, with the
+        day the apps last until."""
+        started = time.monotonic()
         entries = [e for e in install.installed() if only is None or e.bundle_id == only]
         if not entries:
             raise Failure("siboot X didn't install this app, so it has no IPA to sign it again from." if only else
@@ -1798,10 +1838,14 @@ class App:
             self.mobile.require_internet("refresh")
         sign, team, ent = self.signer()
         try:
-            on_device = [_text(a, "CFBundleIdentifier") for a in services.installed_apps(session)]
-        except Exception:
-            on_device = []
-        done, failed, moved = [], [], []
+            listed = services.installed_apps(session)
+        except Exception as e:
+            log("refresh: the iPhone's apps weren't listed (%s)" % e)
+            listed = []
+        on_device = [_text(a, "CFBundleIdentifier") for a in listed]
+        entitlements = {_text(a, "CFBundleIdentifier"): a.get("Entitlements") for a in listed}
+        done, failed, moved, again = [], [], [], []
+        todo = []
         for entry in entries:
             if on_device and entry.bundle_id not in on_device:
                 log("refresh: %s is gone from the iPhone; forgetting it" % entry.bundle_id)
@@ -1809,32 +1853,53 @@ class App:
                 continue
             if ent is not None and entry.cert_serial == ent.serial:
                 continue        # signed with it already: nothing to renew before the profile ends
-            self.status("Refreshing %s" % entry.name)
+            todo.append(entry)
+        quick = state.settings().get("quick_refresh") is not False
+        if ent is not None:
+            slow = [(e, "") for e in todo]          # an enterprise certificate has no profile to renew
+        elif not quick:
+            log("refresh: Quick refresh is off: every app is signed again")
+            slow = [(e, "") for e in todo]
+        else:
+            slow = []
+            plans = install.quick_plans(sign.sh, todo, entitlements)
+            self.status("Getting new profiles")
+            fetched = install.fetch_quick(sign.ctx, sign.sh, [p for p in plans if not p.why])
+            for plan, result in zip(plans, install.install_quick(session, plans, fetched, self.status)):
+                e = plan.entry
+                if result[0] == "ok":
+                    log("refresh: %s: new profiles installed, nothing signed again" % e.name)
+                    e.expires = result[1] or e.expires
+                    install.remember(e)
+                    done.append(e)
+                else:
+                    log("refresh: %s: no quick refresh (%s): signed again" % (e.name, result[1]))
+                    slow.append((e, result[2]))
+            if done:
+                log("refresh: %d app(s) by new profiles in %.1f s" % (len(done), time.monotonic() - started))
+        for n, (entry, why) in enumerate(slow):
+            self.status("Signing again: %d of %d" % (n + 1, len(slow)) if len(slow) > 1 else
+                        "Refreshing %s" % entry.name)
             try:
-                try:
-                    if ent is not None:
-                        raise install.InstallError("signed before the enterprise certificate")
-                    expires = install.refresh_profile(sign.ctx, session, sign.sh, entry)
-                except install.InstallError as why:
-                    log("refresh: %s needs signing again: %s" % (entry.name, why))
-                    if not os.path.isfile(entry.ipa):
-                        raise Failure("%s: its IPA is gone; install it again from the Install tab" % entry.name)
-                    opts = install.Options.of(entry.options.json())
-                    if ent is not None and entry.team == ent.team:
-                        opts.app_id = entry.bundle_id
-                    elif ent is not None:
-                        # Signed by another team (an Apple ID's): iOS refuses it under the same identifier with
-                        # another application-identifier, so it's installed anew beside that copy (BariStore 1.3.3).
-                        moved.append(entry.name)
-                    prepared = sign(entry.ipa, catalog.from_key(entry.build), opts)
-                    prepared, opts = self.install_or_ask(session, prepared, opts, ent,
-                                                         lambda o: sign(entry.ipa, catalog.from_key(entry.build), o))
-                    entry.options = opts
-                    resigned(entry, prepared, team)
-                    expires = prepared.expires
-                entry.expires = expires
-                done.append(entry.name)
+                if not os.path.isfile(entry.ipa):
+                    raise Failure("%s: its IPA is gone; install it again from the Install tab" % entry.name)
+                opts = install.Options.of(entry.options.json())
+                if ent is not None and entry.team == ent.team:
+                    opts.app_id = entry.bundle_id
+                elif ent is not None:
+                    # Signed by another team (an Apple ID's): iOS refuses it under the same identifier with
+                    # another application-identifier, so it's installed anew beside that copy (BariStore 1.3.3).
+                    moved.append(entry.name)
+                prepared = sign(entry.ipa, catalog.from_key(entry.build), opts)
+                prepared, opts = self.install_or_ask(session, prepared, opts, ent,
+                                                     lambda o: sign(entry.ipa, catalog.from_key(entry.build), o))
+                entry.options = opts
+                resigned(entry, prepared, team)
+                entry.expires = prepared.expires
                 install.remember(entry)
+                done.append(entry)
+                if why:
+                    again.append((entry.name, why))
             except Cancelled:
                 raise
             except Exception as e:
@@ -1845,14 +1910,15 @@ class App:
         except Exception:
             with self.lock:
                 self.i["apps"] = self.i["profiles"] = None
+        line = refresh_line(done, again, moved)
+        log("refresh: %s (%.1f s)" % (line or "nothing", time.monotonic() - started))
         if not failed:
-            old = " Delete the old %s of %s." % ("copy" if len(moved) == 1 else "copies", ", ".join(moved)) \
-                if moved else ""
             if ent is not None and not done:
                 return "Every app is signed with the enterprise certificate, until %s." % day(ent.until()) \
                     if ent.until() else "Every app is signed with the enterprise certificate."
-            return "Refreshed %s.%s" % (", ".join(done) if done else "nothing", old)
-        raise Failure("Refreshed %d of %d. %s" % (len(done), len(done) + len(failed), " ".join(failed)))
+            return line or "Refreshed nothing."
+        raise Failure("Refreshed %d of %d. %s%s" % (len(done), len(done) + len(failed), " ".join(failed),
+                                                  " " + line if line else ""))
 
     # --- Install to LiveContainer (BariStore's) ------------------------------------------------------
 

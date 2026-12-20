@@ -408,14 +408,17 @@ pub fn searching() -> Option<u32> {
     None
 }
 
-fn save_port(port: u16) {
-    let _ = state::write_private(&crate::devices::path("device-port"), port.to_string().as_bytes());
-    let mut seen = seen_ports();
+/// Keeps the port `udid`'s ("" is this iPhone) pairing service answered on.
+/// The search names the iPhone it looks for, so one still running when
+/// another was selected keeps to its own.
+fn save_port(port: u16, udid: &str) {
+    let _ = state::write_private(&crate::devices::path_for("device-port", udid), port.to_string().as_bytes());
+    let mut seen = seen_ports(udid);
     seen.retain(|p| *p != port);
     seen.insert(0, port);
     seen.truncate(PORTS_KEPT);
     let text: Vec<String> = seen.iter().map(u16::to_string).collect();
-    let _ = state::write_private(&crate::devices::path(PORTS_FILE), (text.join("\n") + "\n").as_bytes());
+    let _ = state::write_private(&crate::devices::path_for(PORTS_FILE, udid), (text.join("\n") + "\n").as_bytes());
 }
 
 /// The ports the pairing service was found on, latest first: iOS picks one
@@ -425,8 +428,8 @@ fn save_port(port: u16) {
 pub const PORTS_FILE: &str = "device-ports";
 const PORTS_KEPT: usize = 6;
 
-fn seen_ports() -> Vec<u16> {
-    std::fs::read_to_string(crate::devices::path(PORTS_FILE)).unwrap_or_default()
+fn seen_ports(udid: &str) -> Vec<u16> {
+    std::fs::read_to_string(crate::devices::path_for(PORTS_FILE, udid)).unwrap_or_default()
         .lines().filter_map(|l| l.trim().parse().ok()).filter(|p| *p != PAIRING_PORT).collect()
 }
 
@@ -482,7 +485,7 @@ pub async fn endpoint_dial(progress: &dyn Fn(u32), stop_at_refusal: bool, airpla
     let saved = std::fs::read_to_string(state::path("device-port")).ok()
         .and_then(|s| s.trim().parse::<u16>().ok()).filter(|p| *p != PAIRING_PORT);
     let mut known: Vec<u16> = saved.into_iter().collect();
-    for p in seen_ports() {
+    for p in seen_ports("") {
         if !known.contains(&p) {
             known.push(p);
         }
@@ -500,7 +503,7 @@ pub async fn endpoint_dial(progress: &dyn Fn(u32), stop_at_refusal: bool, airpla
                         let _ = std::fs::remove_file(state::path("device-port"));
                     } else if port != PAIRING_PORT && Some(port) != saved {
                         logf!("device: the pairing service answers on {port} (seen before)");
-                        save_port(port);
+                        save_port(port, "");
                     }
                     if rounds > 1 {
                         logf!("device: {port} answers in Airplane Mode after {:.1} s", started.elapsed().as_secs_f64());
@@ -553,7 +556,7 @@ pub async fn endpoint_dial(progress: &dyn Fn(u32), stop_at_refusal: bool, airpla
     for port in listed {
         if knock(LOOPBACK, port, Duration::from_secs(5)).await == Knock::Answered {
             logf!("device: the pairing service answers on {port} (mDNS)");
-            save_port(port);
+            save_port(port, "");
             return Ok((LOOPBACK.to_string(), port));
         }
         tried.push(port);
@@ -581,7 +584,7 @@ pub async fn endpoint_dial(progress: &dyn Fn(u32), stop_at_refusal: bool, airpla
         match found {
             Found::Port(port) => {
                 logf!("device: the pairing service answers on {port}");
-                save_port(port);
+                save_port(port, "");
                 Ok((LOOPBACK.to_string(), port))
             }
             Found::NoRoute => Err(OpenError::NoVpn(NO_ROUTE.into())),
@@ -600,7 +603,7 @@ pub async fn endpoint_dial(progress: &dyn Fn(u32), stop_at_refusal: bool, airpla
             let results = futures_util::future::join_all(probes).await;
             if let Some((port, _)) = results.iter().find(|(_, k)| *k == Knock::Answered) {
                 logf!("device: the pairing service answers on {port}");
-                save_port(*port);
+                save_port(*port, "");
                 return Ok((LOOPBACK.to_string(), *port));
             }
             if results.iter().all(|(_, k)| *k == Knock::Silent) {
@@ -611,9 +614,9 @@ pub async fn endpoint_dial(progress: &dyn Fn(u32), stop_at_refusal: bool, airpla
     }
 }
 
-/// The selected iPhone's saved port, when it wasn't 49152.
-fn saved_port() -> Option<u16> {
-    std::fs::read_to_string(crate::devices::path("device-port")).ok()
+/// `udid`'s saved port ("" is this iPhone), when it wasn't 49152.
+fn saved_port(udid: &str) -> Option<u16> {
+    std::fs::read_to_string(crate::devices::path_for("device-port", udid)).ok()
         .and_then(|s| s.trim().parse::<u16>().ok()).filter(|p| *p != PAIRING_PORT)
 }
 
@@ -664,6 +667,39 @@ pub async fn knock_word(host: &str, port: u16) -> &'static str {
     }
 }
 
+/// Where another iPhone's RemotePairing service is on this Wi-Fi now, by its
+/// authTag (devices::is_advert_of), leaving out the (ip, port) in `tried`
+/// (each knocked here is added): the address and port found are kept. None
+/// when it doesn't answer, or nothing says which service is its own (no
+/// altIRK nor identifier).
+pub async fn on_network(other: &crate::devices::Device, tried: &mut Vec<(String, u16)>) -> Option<(String, u16)> {
+    if crate::devices::alt_irk(other).is_empty() && other.identifier.is_empty() {
+        return None;
+    }
+    let (udid, ip) = (&other.udid, &other.ip);
+    let ask = if ip.is_empty() { Vec::new() } else { vec![ip.clone()] };
+    for svc in browse(Duration::from_millis(1500), ask).await {
+        if !crate::devices::is_advert_of(other, &svc) || tried.contains(&(svc.ip.clone(), svc.port)) {
+            continue;
+        }
+        if knock_at(&svc.ip, svc.port, Duration::from_secs(5)).await == Knock::Answered {
+            logf!("device: {udid} answers at {}:{} (mDNS)", svc.ip, svc.port);
+            if svc.ip != *ip && crate::devices::valid_ipv4(&svc.ip) {
+                let _ = crate::devices::note_ip(udid, &svc.ip, "network");
+            }
+            if svc.port != PAIRING_PORT {
+                save_port(svc.port, udid);
+            } else {
+                let _ = std::fs::remove_file(crate::devices::path_for("device-port", udid));
+            }
+            crate::devices::seen(udid);
+            return Some((svc.ip, svc.port));
+        }
+        tried.push((svc.ip, svc.port));
+    }
+    None
+}
+
 /// Another iPhone's pairing service: at the address it last answered at
 /// (its saved port, then 49152), else wherever the network says it is now
 /// (the address is kept: a changed one is found again by itself), else the
@@ -675,12 +711,12 @@ async fn find_remote(other: &crate::devices::Device, progress: &dyn Fn(u32)) -> 
     let mut reachable = false;
     let mut tried: Vec<(String, u16)> = Vec::new();
     if !ip.is_empty() {
-        let saved = saved_port();
+        let saved = saved_port(&udid);
         for port in saved.into_iter().chain([PAIRING_PORT]) {
             let k = knock_at(&ip, port, Duration::from_secs(5)).await;
             if k == Knock::Answered {
                 if port == PAIRING_PORT && saved.is_some() {
-                    let _ = std::fs::remove_file(crate::devices::path("device-port"));
+                    let _ = std::fs::remove_file(crate::devices::path_for("device-port", &udid));
                 }
                 crate::devices::seen(&udid);
                 return Ok((ip, port));
@@ -690,27 +726,8 @@ async fn find_remote(other: &crate::devices::Device, progress: &dyn Fn(u32)) -> 
         }
         logf!("device: {udid} doesn't answer at {ip}; looking for it on the network");
     }
-    if !crate::devices::alt_irk(other).is_empty() || !other.identifier.is_empty() {
-        let ask = if ip.is_empty() { Vec::new() } else { vec![ip.clone()] };
-        for svc in browse(Duration::from_millis(1500), ask).await {
-            if !crate::devices::is_advert_of(other, &svc) || tried.contains(&(svc.ip.clone(), svc.port)) {
-                continue;
-            }
-            if knock_at(&svc.ip, svc.port, Duration::from_secs(5)).await == Knock::Answered {
-                logf!("device: {udid} answers at {}:{} (mDNS)", svc.ip, svc.port);
-                if svc.ip != ip && crate::devices::valid_ipv4(&svc.ip) {
-                    let _ = crate::devices::note_ip(&udid, &svc.ip, "network");
-                }
-                if svc.port != PAIRING_PORT {
-                    save_port(svc.port);
-                } else {
-                    let _ = std::fs::remove_file(crate::devices::path("device-port"));
-                }
-                crate::devices::seen(&udid);
-                return Ok((svc.ip, svc.port));
-            }
-            tried.push((svc.ip, svc.port));
-        }
+    if let Some(at) = on_network(other, &mut tried).await {
+        return Ok(at);
     }
     if ip.is_empty() || !reachable {
         return Err(OpenError::NoVpn(remote_not_found(&name)));
@@ -737,7 +754,7 @@ async fn find_remote(other: &crate::devices::Device, progress: &dyn Fn(u32)) -> 
         };
         match found {
             Found::Port(port) => {
-                save_port(port);
+                save_port(port, &udid);
                 crate::devices::seen(&udid);
                 Ok((ip, port))
             }
@@ -756,7 +773,7 @@ async fn find_remote(other: &crate::devices::Device, progress: &dyn Fn(u32)) -> 
             let probes = chunk.iter().map(|&p| { let ip = ip.clone(); async move { (p, knock(&ip, p, Duration::from_millis(300)).await) } });
             let results = futures_util::future::join_all(probes).await;
             if let Some((port, _)) = results.iter().find(|(_, k)| *k == Knock::Answered) {
-                save_port(*port);
+                save_port(*port, &udid);
                 crate::devices::seen(&udid);
                 return Ok((ip, *port));
             }
@@ -1130,7 +1147,7 @@ mod airplane {
         });
         let _ = std::fs::remove_file(state::path("device-port"));
         let _ = std::fs::remove_file(state::path(PORTS_FILE));
-        save_port(port);
+        save_port(port, "");
         rt::block_on(async {
             netlinks::fake(Some(Links { online: false, wifi: None, addr: None }));
             let started = std::time::Instant::now();
@@ -1141,7 +1158,7 @@ mod airplane {
             // A port nothing listens on: refused to the end, then said, without a search.
             let gone = std::net::TcpListener::bind("0.0.0.0:0").unwrap().local_addr().unwrap().port();
             let _ = std::fs::remove_file(state::path(PORTS_FILE));
-            save_port(gone);
+            save_port(gone, "");
             let started = std::time::Instant::now();
             let r = endpoint_dial(&|p| panic!("searched ({p}%)"), true, true).await;
             assert!(matches!(&r, Err(OpenError::NoVpn(why)) if *why == refused_in_airplane_mode(gone)), "{r:?}");
@@ -1157,6 +1174,38 @@ mod airplane {
 mod ports {
     use super::*;
 
+    /// A search keeps the port to the iPhone it looks for, whichever is
+    /// selected when it ends.
+    #[test]
+    fn a_search_keeps_the_port_to_the_iphone_it_looks_for() {
+        let _home = state::test_home();
+        crate::devices::tests::clean();
+        let udid = "00008110-000A1B2C3D4E5F70";
+        crate::devices::tests::paired(udid, "192.168.1.50", "ID-1", "Other");
+        crate::devices::select(udid).unwrap();
+        save_port(50123, "");
+        assert_eq!(std::fs::read_to_string(state::path("device-port")).unwrap(), "50123");
+        assert_eq!(saved_port(udid), None);
+        assert_eq!(saved_port(""), Some(50123));
+        assert_eq!(seen_ports(""), vec![50123]);
+        assert!(seen_ports(udid).is_empty());
+        save_port(50999, udid);
+        assert_eq!(saved_port(&crate::devices::current()), Some(50999));
+        assert_eq!(saved_port(""), Some(50123));
+        crate::devices::tests::clean();
+    }
+
+    /// Of an iPhone's A records, the one on this Wi-Fi.
+    #[test]
+    fn the_a_record_on_this_wifi() {
+        let wifi = Some(([192, 168, 1, 127], [255, 255, 255, 0]));
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(crate::mdns::pick_address(&a(&["172.20.10.1", "192.168.1.50"]), wifi, "192.168.1.9".into()), "192.168.1.50");
+        assert_eq!(crate::mdns::pick_address(&a(&["172.20.10.1"]), wifi, "192.168.1.9".into()), "192.168.1.9");
+        assert_eq!(crate::mdns::pick_address(&[], wifi, "192.168.1.9".into()), "192.168.1.9");
+        assert_eq!(crate::mdns::pick_address(&a(&["10.0.0.5", "10.0.0.6"]), None, "x".into()), "10.0.0.6");
+    }
+
     /// The ports the service was found on are kept, latest first, six of
     /// them; the search starts next to the latest.
     #[test]
@@ -1164,9 +1213,9 @@ mod ports {
         let _home = state::test_home();
         let _ = std::fs::remove_file(state::path(PORTS_FILE));
         for p in [59871, 65068, 50000, 50001, 50002, 50003, 50004, 65068] {
-            save_port(p);
+            save_port(p, "");
         }
-        assert_eq!(seen_ports(), vec![65068, 50004, 50003, 50002, 50001, 50000]);
+        assert_eq!(seen_ports(""), vec![65068, 50004, 50003, 50002, 50001, 50000]);
         assert_eq!(std::fs::read_to_string(state::path("device-port")).unwrap(), "65068");
         let order = nearest_first((49153..=65535).collect(), Some(65068));
         assert_eq!(&order[..5], &[65068, 65067, 65069, 65066, 65070]);

@@ -71,7 +71,9 @@ function readText(name, dflt = '') {
 
 // What settings.json may hold, with the defaults (as the a-Shell build's).
 const DEFAULTS = { theme: 'system', oled: false, increased_memory: true, remove_extensions: false,
-  main_profile: true, anisette: '', anisette_servers: [], jit_scripts: {} };
+  main_profile: true, anisette: '', anisette_servers: [], jit_scripts: {},
+  // quick_refresh: a refresh renews profiles only where it can (AltStore's, SideStore's, BariStore 1.5.3's).
+  quick_refresh: true };
 
 function typeOf(v) { return Array.isArray(v) ? 'array' : v === null ? 'null' : typeof v; }
 

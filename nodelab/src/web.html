@@ -2566,6 +2566,12 @@ function settingsBody() {
           h('div', {class: 'meta'}, [cap(f.channel), fmtSize(f.size)].filter(Boolean).join(' · '))),
         secondary('Delete', () => act('delete_download', {file: f.file}), {small: true, danger: true, disabled: busy()}))))
       : meta('No downloads yet.')),
+    card(sectionTitle('refresh', 'Refresh'),
+      h('div', {class: 'rows'},
+        toggleRow('quick_refresh', 'Quick refresh', 'Only new profiles are installed, as AltStore, SideStore and ' +
+          'BariStore do: nothing is signed or sent again, so every app is done in seconds. An app signed with another ' +
+          'certificate, or whose App ID expired, is signed again. Off: every refresh signs each app again from its IPA.',
+          (S.settings || {}).quick_refresh !== false, v => { saveSetting({quick_refresh: v}); }))),
     card(sectionTitle('sliders', 'Install options'),
       meta('The defaults for new installs; the Install tab changes them for one.'),
       h('div', {class: 'rows'},

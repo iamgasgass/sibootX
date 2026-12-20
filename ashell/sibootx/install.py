@@ -644,31 +644,149 @@ def now():
     return int(time.time())
 
 
-def refresh_profile(ctx, session, sh, entry):
-    """The quick refresh AltStore and SideStore do: an app signed with the
-    certificate siboot X still signs with only needs new profiles for its App
-    IDs (the app's, and its extensions' when they have their own), which
-    misagent installs; nothing is signed or sent. The soonest expiry;
-    InstallError says why it needs signing again."""
-    if entry.cert_serial != sh.cert.serial:
-        raise InstallError("it's signed with another certificate")
-    expires = 0
-    for identifier in [entry.bundle_id] + entry.ext_ids:
-        app_id = next((a for a in sh.app_ids if a.identifier == identifier), None)
-        if app_id is None:
-            raise InstallError("its App ID %s expired" % identifier if identifier != entry.bundle_id
-                               else "its App ID expired")
-        try:
-            profile = ctx.portal.profile(ctx.team.id, app_id)
-        except portal_mod.PortalError as e:
-            raise InstallError(str(e))
-        p = bundle.profile_plist(profile)
+APP_GROUPS = "com.apple.security.application-groups"
+QUICK_AT_ONCE = 8       # profiles asked of Apple at the same time (BariStore 1.5.3)
+# Why a refresh signs an app again, in short for its answer (BariStore's issue 56).
+ANOTHER_CERTIFICATE = "it was signed with another certificate"
+APP_ID_EXPIRED = "its App ID had expired"
+NO_NEW_PROFILE = "its new profile could not be installed"
+QUICK_OFF = "Quick refresh is off"
+
+
+class Quick:
+    """One app's quick refresh: the App IDs whose new profiles it needs (`app_ids`, with what each profile must
+    grant), or why it can't have one (`why`, for the log; `short`, for the answer)."""
+
+    def __init__(self, entry, app_ids=None, why="", short=""):
+        self.entry, self.app_ids, self.why, self.short = entry, app_ids or [], why, short
+
+
+def wanted_by(entitlements):
+    """What an app's new profile has to grant, from the entitlements the app was signed with (as the iPhone lists
+    them): its app groups, Increased Memory Limit, and every other capability (com.apple.developer.*) turned on.
+    A profile without one of them leaves an app iOS won't open; a key the signing adds itself (the team, the
+    application identifier, keychain groups) is no capability."""
+    e = entitlements if isinstance(entitlements, dict) else {}
+    groups = [g for g in e.get(APP_GROUPS) or [] if isinstance(g, str)]
+    caps = sorted(k for k, v in e.items() if isinstance(k, str) and k.startswith("com.apple.developer.")
+                  and k != "com.apple.developer.team-identifier" and v not in (False, None, "", []))
+    return groups, caps
+
+
+def quick_plans(sh, entries, entitlements):
+    """The apps a quick refresh can renew, as AltStore, SideStore and BariStore do: one signed with the certificate
+    siboot X still signs with, and whose App IDs (the app's, and its extensions' when they have their own) are all
+    still there, only needs new profiles. `entitlements`: each app's own, by bundle ID, as the iPhone lists them
+    ({} when it didn't list them)."""
+    plans = []
+    for e in entries:
+        if e.cert_serial != sh.cert.serial:
+            plans.append(Quick(e, why="it's signed with another certificate", short=ANOTHER_CERTIFICATE))
+            continue
+        groups, caps = wanted_by(entitlements.get(e.bundle_id))
+        ids, missing = [], None
+        for identifier in [e.bundle_id] + e.ext_ids:
+            a = next((x for x in sh.app_ids if x.identifier == identifier), None)
+            if a is None:
+                missing = identifier
+                break
+            # The app's capabilities are its own profile's; its extensions keep theirs as Apple issues them.
+            ids.append((a, groups, caps) if identifier == e.bundle_id else (a, [], []))
+        if missing:
+            plans.append(Quick(e, why="its App ID %s expired" % missing, short=APP_ID_EXPIRED))
+        else:
+            plans.append(Quick(e, ids))
+    return plans
+
+
+def fetch_quick(ctx, sh, plans):
+    """Apple's part of the quick refresh: every profile the plans need, asked at the same time (QUICK_AT_ONCE),
+    each checked against what its app was signed with. A profile without an app group the app has gets the group
+    back on its App ID, and one without Increased Memory Limit gets it turned on again, then is asked for again.
+    App ID id -> ((profile, expires), None) or (None, why)."""
+    team = ctx.team.id
+    wanted = {}
+    for plan in plans:
+        for a, groups, caps in plan.app_ids:
+            got = wanted.setdefault(a.id, [a, set(), set()])
+            got[1].update(groups)
+            got[2].update(caps)
+    if not wanted:
+        return {}
+    ctx.status("Getting %d new profile%s" % (len(wanted), "" if len(wanted) == 1 else "s"))
+
+    def check(a, p, groups, caps):
+        e = p.get("Entitlements") if isinstance(p.get("Entitlements"), dict) else {}
+        if e.get("application-identifier") != "%s.%s" % (team, a.identifier):
+            return "the new profile is for another App ID"
+        if _unix(p.get("ExpirationDate")) <= now():
+            return "the new profile has expired already"
         if not any(c == sh.cert.der for c in p.get("DeveloperCertificates") or []):
-            raise InstallError("the new profile doesn't list its certificate")
+            return "the new profile doesn't list its certificate"
+        have = set(g for g in e.get(APP_GROUPS) or [] if isinstance(g, str))
+        lost = sorted(set(groups) - have)
+        if lost:
+            return "the new profile has no app group %s" % lost[0]
+        gone = sorted(c for c in caps if e.get(c) in (None, False, "", []))
+        if gone:
+            return "the new profile has no %s" % gone[0]
+        return ""
+
+    def fetch(item):
+        a, groups, caps = item
         try:
-            services.install_profile(session, profile)
-        except services.ServiceError as e:
-            raise InstallError(str(e))
-        until = _unix(p.get("ExpirationDate"))
-        expires = min(expires, until) if expires and until else expires or until
-    return expires
+            profile = ctx.portal.profile(team, a)
+            p = bundle.profile_plist(profile)
+            why = check(a, p, groups, caps)
+            if why.startswith("the new profile has no "):
+                e = p.get("Entitlements") if isinstance(p.get("Entitlements"), dict) else {}
+                have = set(e.get(APP_GROUPS) or [])
+                for g in sorted(set(groups) - have):
+                    gid = ctx.portal.group_id(team, g)
+                    if not gid or not ctx.portal.assign_group(team, a, gid):
+                        return None, "Apple wouldn't give its App ID the app group %s back" % g
+                    log("refresh: app group %s given back to %s" % (g, a.identifier))
+                if INCREASED_MEMORY_ENTITLEMENT in caps and e.get(INCREASED_MEMORY_ENTITLEMENT) is not True:
+                    ctx.portal.add_capability(team, a, INCREASED_MEMORY)
+                    log("refresh: Increased Memory Limit turned on again for %s" % a.identifier)
+                profile = ctx.portal.profile(team, a)
+                p = bundle.profile_plist(profile)
+                why = check(a, p, groups, caps)
+            if why:
+                return None, why
+            return (profile, _unix(p.get("ExpirationDate"))), None
+        except Exception as e:      # a profile that can't come is that app's full refresh, never the others'
+            return None, str(e) or type(e).__name__
+
+    items = [(v[0], sorted(v[1]), sorted(v[2])) for v in wanted.values()]
+    with ThreadPoolExecutor(min(len(items), QUICK_AT_ONCE)) as pool:
+        return dict(zip(wanted, pool.map(fetch, items)))
+
+
+def install_quick(session, plans, fetched, status):
+    """The iPhone's part of the quick refresh: each new profile installed once (an App ID two apps share, once),
+    through one misagent connection. Per plan, in order: ("ok", expires) or ("full", why, short)."""
+    done, out = {}, []
+    todo = [a.id for plan in plans for a, _, _ in plan.app_ids
+            if fetched.get(a.id, (None, ""))[0] is not None]
+    todo = [i for n, i in enumerate(todo) if i not in todo[:n]]
+    if todo:
+        status("Installing %d new profile%s" % (len(todo), "" if len(todo) == 1 else "s"))
+        for i, error in zip(todo, services.install_profiles(session, [fetched[i][0][0] for i in todo])):
+            done[i] = error
+    for plan in plans:
+        if plan.why:
+            out.append(("full", plan.why, plan.short))
+            continue
+        until, failed = 0, ""
+        for a, _, _ in plan.app_ids:
+            got, why = fetched.get(a.id, (None, "no profile was asked for"))
+            if got is None:
+                failed = failed or why
+                continue
+            if done.get(a.id):
+                failed = failed or done[a.id]
+                continue
+            until = min(until, got[1]) if until and got[1] else until or got[1]
+        out.append(("full", failed, NO_NEW_PROFILE) if failed else ("ok", until))
+    return out

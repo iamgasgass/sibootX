@@ -455,6 +455,7 @@ describe('Tools', { skip: !ident && 'openssl is needed for a certificate' }, () 
       .concat([{ CFBundleIdentifier: 'com.apple.store', ProfileValidated: false }]));
     profiles = [];
     patch(services, 'installProfile', async (s, profile) => { profiles.push(profile); });
+    patch(services, 'installProfiles', async (s, blobs) => blobs.map(b => { profiles.push(b); return ''; }));
     patch(services, 'profiles', async () => [await fake.profile('TEAM123456', new portal.AppId('A1', 'com.example.quick.TEAM123456', 'Q', {}, 0))]);
     signedIpas = []; options = [];
     patch(install, 'sign', async (ctx, sh, p, build, rec, opts) => {
@@ -474,10 +475,78 @@ describe('Tools', { skip: !ident && 'openssl is needed for a certificate' }, () 
   });
   afterEach(() => patch.restore());
 
+  test('with Quick refresh off every app is signed again', async () => {
+    state.saveSettings({ quick_refresh: false });
+    try {
+      const siboot = new App();
+      let t = await task(siboot, 'apps', a => a.refresh('com.example.slow.TEAM123456'));
+      assert.strictEqual(t.error, '');
+      t = await task(siboot, 'apps', a => a.refresh('com.example.quick.TEAM123456'));
+      assert.deepStrictEqual(profiles, [], 'no profile alone');
+      assert.match(t.error, /its IPA is gone/);
+      assert.strictEqual(signedIpas.length, 1);
+    } finally { state.saveSettings({ quick_refresh: true }); }
+  });
+
+  test('a quick refresh gives back an app group and Increased Memory Limit', async () => {
+    const quick = 'com.example.quick.TEAM123456';
+    const groups = new Map(), calls = [];
+    const original = fake.profile;
+    fake.profile = async (team, app) => {
+      const raw = await original(team, app);
+      const p = plist.loads(raw.subarray(8, raw.length - 8));
+      if (groups.get(app.identifier)) p.Entitlements[install.APP_GROUPS] = [...groups.get(app.identifier)].sort();
+      if (calls.some(c => c[0] === 'addCapability')) p.Entitlements[install.INCREASED_MEMORY_ENTITLEMENT] = true;
+      return Buffer.concat([Buffer.from('cms-head'), plist.dumps(p, { binary: false }), Buffer.from('cms-tail')]);
+    };
+    fake.groupId = async (team, g) => 'GRP-' + g;
+    fake.assignGroup = async (team, app, gid) => { calls.push(['assignGroup', app.identifier, gid]);
+      if (!groups.has(app.identifier)) groups.set(app.identifier, new Set()); groups.get(app.identifier).add(gid.slice(4)); return true; };
+    fake.addCapability = async (team, app, c) => { calls.push(['addCapability', app.identifier, c]); };
+    const listed = services.installedApps;
+    patch(services, 'installedApps', async s => (await listed(s)).map(a => a.CFBundleIdentifier === quick
+      ? Object.assign({}, a, { Entitlements: Object.assign({}, a.Entitlements, { [install.APP_GROUPS]: ['group.' + quick],
+        [install.INCREASED_MEMORY_ENTITLEMENT]: true }) }) : a));
+    const t = await task(new App(), 'apps', a => a.refresh(quick));
+    assert.deepStrictEqual([t.error, t.result], ['', 'Refreshed Quick. It lasts until 2030-01-02.']);
+    assert.deepStrictEqual(calls, [['assignGroup', quick, 'GRP-group.' + quick], ['addCapability', quick, install.INCREASED_MEMORY]]);
+    assert.strictEqual(profiles.length, 1);
+    assert.deepStrictEqual(signedIpas, []);
+  });
+
+  test('a profile that stays without the app group is never installed: signed again', async () => {
+    const quick = 'com.example.quick.TEAM123456';
+    fake.groupId = async (team, g) => 'GRP-' + g;
+    fake.assignGroup = async () => false;
+    const listed = services.installedApps;
+    patch(services, 'installedApps', async s => (await listed(s)).map(a => a.CFBundleIdentifier === quick
+      ? Object.assign({}, a, { Entitlements: Object.assign({}, a.Entitlements, { [install.APP_GROUPS]: ['group.x'] }) }) : a));
+    const kept = install.installed();
+    const ipa = kept.find(e => e.ipa).ipa;
+    kept.forEach(e => { if (e.bundle_id === quick) e.ipa = ipa; });
+    install.save(kept);
+    const t = await task(new App(), 'apps', a => a.refresh(quick));
+    assert.strictEqual(t.error, '');
+    assert.ok(t.result.startsWith('Refreshed Quick. Quick was signed again: its new profile could not be installed.'), t.result);
+    assert.deepStrictEqual(profiles, []);
+    assert.strictEqual(signedIpas.length, 1);
+  });
+
+  test('an App ID two apps share gets one profile, installed once', async () => {
+    const sh = new install.Shared(cert, [new portal.AppId('A1', 'com.example.quick.TEAM123456', 'Q', {}, 0)]);
+    const mk = n => new install.Installed({ bundle_id: 'com.example.quick.TEAM123456', cert_serial: 'SERIAL', name: n });
+    const plans = install.quickPlans(sh, [mk('Q'), mk('Q2')], {});
+    const ctx = { portal: fake, team: new portal.Team('TEAM123456', 'Test', '', true), status: () => {} };
+    const fetched = await install.fetchQuick(ctx, sh, plans);
+    assert.deepStrictEqual([...fetched.keys()], ['A1']);
+    assert.deepStrictEqual(await install.installQuick(fakeSession, plans, fetched, () => {}), [['ok', 1893553445], ['ok', 1893553445]]);
+    assert.strictEqual(profiles.length, 1);
+  });
+
   test('refresh all', async () => {
     const siboot = new App();
     const t = await task(siboot, 'apps', a => a.refresh());
-    assert.deepStrictEqual([t.error, t.result], ['', 'Refreshed Quick, Slow.']);
+    assert.deepStrictEqual([t.error, t.result], ['', 'Refreshed Quick, Slow. Slow was signed again: it was signed with another certificate. They last until 2030-01-02.']);
     assert.strictEqual(profiles.length, 1, 'the quick refresh: a new profile, nothing signed');
     assert.strictEqual(signedIpas.length, 1, 'the other one signed again from its IPA');
     const kept = Object.fromEntries(install.installed().map(e => [e.bundle_id, e]));
@@ -565,8 +634,8 @@ describe('Tools', { skip: !ident && 'openssl is needed for a certificate' }, () 
   }
 
   test('refresh without siboot X running', async () => {
-    assert.deepStrictEqual(await command('refresh'), [0, 'Refreshed Quick, Slow.\n']);
-    assert.deepStrictEqual(await command('refresh', 'com.example.quick.TEAM123456'), [0, 'Refreshed Quick.\n']);
+    assert.deepStrictEqual(await command('refresh'), [0, 'Refreshed Quick, Slow. Slow was signed again: it was signed with another certificate. They last until 2030-01-02.\n']);
+    assert.deepStrictEqual(await command('refresh', 'com.example.quick.TEAM123456'), [0, 'Refreshed Quick. It lasts until 2030-01-02.\n']);
     assert.strictEqual((await command('refresh', 'com.not.mine'))[0], 1);
     assert.strictEqual((await command('refresh', 'a', 'b'))[0], 2);
   });
@@ -588,8 +657,8 @@ describe('Tools', { skip: !ident && 'openssl is needed for a certificate' }, () 
     await server.start();
     try {
       new main.Running(port, key).save();
-      assert.deepStrictEqual(await command('refresh', 'com.example.quick.TEAM123456'), [0, 'Refreshed Quick.\n']);
-      assert.strictEqual(siboot.snapshot().task.result, 'Refreshed Quick.');
+      assert.deepStrictEqual(await command('refresh', 'com.example.quick.TEAM123456'), [0, 'Refreshed Quick. It lasts until 2030-01-02.\n']);
+      assert.strictEqual(siboot.snapshot().task.result, 'Refreshed Quick. It lasts until 2030-01-02.');
     } finally {
       server.stop();
       fs.unlinkSync(state.path('running'));

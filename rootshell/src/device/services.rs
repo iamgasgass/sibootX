@@ -440,20 +440,47 @@ pub async fn uninstall(session: &Session, bundle_id: &str) -> Result<(), String>
     }
 }
 
-/// Installs a provisioning profile (misagent, as idevice's MIT client and
-/// AltServer/SideStore's refresh use it): an installed app signed with a
-/// certificate the profile lists runs until the new profile expires.
-pub async fn install_profile(session: &Session, profile: &[u8]) -> Result<(), String> {
-    let mut s = ServiceConn::open(session, MISAGENT).await?;
-    let reply = s.request(&dict(&[
-        ("MessageType", Value::String("Install".into())),
-        ("Profile", Value::Data(profile.to_vec())),
-        ("ProfileType", Value::String("Provisioning".into())),
-    ])).await?;
-    match reply.get("Status").and_then(Value::as_unsigned_integer) {
-        Some(0) => Ok(()),
-        status => Err(format!("the device refused the profile (status {status:?})")),
+/// Installs several provisioning profiles through one misagent connection
+/// (the quick refresh's), each request on it after the other; a connection
+/// that ends is opened again once, for the rest. Per profile, in order: ""
+/// when the iPhone took it, else why not. An installed app signed with a
+/// certificate a profile lists runs until that profile expires (misagent,
+/// as idevice's client and AltServer/SideStore's refresh use it).
+pub async fn install_profiles(session: &Session, blobs: &[&[u8]]) -> Vec<String> {
+    let mut out = Vec::with_capacity(blobs.len());
+    let mut conn: Option<ServiceConn> = None;
+    for profile in blobs {
+        for attempt in 0..2 {
+            if conn.is_none() {
+                match ServiceConn::open(session, MISAGENT).await {
+                    Ok(s) => conn = Some(s),
+                    Err(e) => {
+                        if attempt == 1 { out.push(e); }
+                        continue;
+                    }
+                }
+            }
+            let s = conn.as_mut().expect("opened above");
+            match s.request(&dict(&[
+                ("MessageType", Value::String("Install".into())),
+                ("Profile", Value::Data(profile.to_vec())),
+                ("ProfileType", Value::String("Provisioning".into())),
+            ])).await {
+                Ok(reply) => {
+                    out.push(match reply.get("Status").and_then(Value::as_unsigned_integer) {
+                        Some(0) => String::new(),
+                        status => format!("the device refused the profile (status {status:?})"),
+                    });
+                    break;
+                }
+                Err(e) => {
+                    conn = None;
+                    if attempt == 1 { out.push(e); }
+                }
+            }
+        }
     }
+    out
 }
 
 /// Every provisioning profile on the device (misagent CopyAll), as the

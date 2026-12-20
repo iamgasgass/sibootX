@@ -156,9 +156,9 @@ test('installed apps, profiles, heartbeat', async () => {
   const apps = await services.installedApps(phone.session());
   assert.deepStrictEqual(apps.map(a => a.CFBundleIdentifier), ['a.b', 'c.d']);
   await services.installProfile(phone.session(), Buffer.from('profile'));
+  assert.deepStrictEqual(await services.installProfiles(phone.session(), [Buffer.from('p2'), Buffer.from('p3')]), ['', '']);
   const list = await services.profiles(phone.session());
-  assert.strictEqual(list.length, 1);
-  assert.strictEqual(list[0].toString(), 'profile');
+  assert.deepStrictEqual(list.map(x => x.toString()), ['profile', 'p2', 'p3']);
   await services.heartbeat(phone.session(), new Event());
   assert.ok(!phone.log.some(l => l.startsWith('error')), phone.log.join(', '));
 });

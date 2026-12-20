@@ -863,42 +863,294 @@ pub fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()
 }
 
-/// The quick refresh AltStore and SideStore do: an app signed with the
-/// certificate siboot X still signs with only needs a new profile for its
-/// App ID, which misagent installs; nothing is signed or uploaded. The
-/// profile's expiry, or why it needs signing again.
-pub async fn refresh_profile(ctx: &Context<'_>, session: &Session, shared: &Shared, entry: &Installed)
-    -> Result<u64, String>
-{
-    if entry.cert_serial != shared.cert.serial {
-        return Err("it's signed with another certificate".into());
+pub const APP_GROUPS: &str = "com.apple.security.application-groups";
+/// Profiles asked of Apple at the same time (BariStore 1.5.3).
+pub const QUICK_AT_ONCE: usize = 8;
+// Why a refresh signs an app again, in short for its answer (BariStore's issue 56).
+pub const ANOTHER_CERTIFICATE: &str = "it was signed with another certificate";
+pub const APP_ID_EXPIRED: &str = "its App ID had expired";
+pub const NO_NEW_PROFILE: &str = "its new profile could not be installed";
+
+/// One app's quick refresh: the App IDs whose new profiles it needs, each
+/// with the app groups and capabilities its profile must grant, or why it
+/// can't have one (`why` for the log, `short` for the answer).
+pub struct Quick {
+    pub entry: Installed,
+    pub app_ids: Vec<(AppId, Vec<String>, Vec<String>)>,
+    pub why: String,
+    pub short: &'static str,
+}
+
+fn lacks(v: Option<&Value>) -> bool {
+    match v {
+        None | Some(Value::Boolean(false)) => true,
+        Some(Value::String(s)) => s.is_empty(),
+        Some(Value::Array(a)) => a.is_empty(),
+        _ => false,
     }
-    let mut expires = 0u64;
-    for identifier in std::iter::once(&entry.bundle_id).chain(&entry.ext_ids) {
-        let app_id = shared.app_ids.iter().find(|a| &a.identifier == identifier).ok_or_else(||
-            if *identifier == entry.bundle_id { "its App ID expired".to_string() }
-            else { format!("its App ID {identifier} expired") })?;
-        let profile = ctx.portal.profile(&ctx.team.id, app_id).await.map_err(|e| e.to_string())?;
-        let p = bundle::profile_plist(&profile)?;
-        let lists_cert = p.get("DeveloperCertificates").and_then(Value::as_array).into_iter().flatten()
-            .any(|c| c.as_data() == Some(shared.cert.der.as_slice()));
-        if !lists_cert {
-            return Err("the new profile doesn't list its certificate".into());
+}
+
+fn strings(v: Option<&Value>) -> Vec<String> {
+    v.and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_string).map(str::to_string).collect()
+}
+
+/// A plist date as unix seconds (0 when there is none).
+fn secs(v: Option<&Value>) -> u64 {
+    match v {
+        Some(Value::Date(d)) => std::time::SystemTime::from(*d).duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs()).unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// What an app's new profile has to grant, from the entitlements the app
+/// was signed with (as the iPhone lists them): its app groups, and every
+/// capability (com.apple.developer.*) turned on, Increased Memory Limit
+/// among them. A profile without one leaves an app iOS won't open.
+pub fn wanted_by(entitlements: Option<&Dictionary>) -> (Vec<String>, Vec<String>) {
+    let Some(e) = entitlements else { return (Vec::new(), Vec::new()) };
+    let groups = strings(e.get(APP_GROUPS));
+    let mut caps: Vec<String> = e.iter()
+        .filter(|(k, v)| k.starts_with("com.apple.developer.") && k.as_str() != "com.apple.developer.team-identifier"
+                && !lacks(Some(v)))
+        .map(|(k, _)| k.clone()).collect();
+    caps.sort();
+    (groups, caps)
+}
+
+/// The apps a quick refresh can renew, as AltStore, SideStore and BariStore
+/// do: one signed with the certificate siboot X still signs with, whose App
+/// IDs (the app's, and its extensions' when they have their own) are all
+/// still there, only needs new profiles. `entitlements`: each app's own,
+/// by bundle ID, as the iPhone lists them (empty when it didn't).
+pub fn quick_plans(shared: &Shared, entries: Vec<Installed>, entitlements: &HashMap<String, Dictionary>) -> Vec<Quick> {
+    entries.into_iter().map(|entry| {
+        if entry.cert_serial != shared.cert.serial {
+            return Quick { entry, app_ids: Vec::new(), why: "it's signed with another certificate".into(),
+                           short: ANOTHER_CERTIFICATE };
         }
-        services::install_profile(session, &profile).await?;
-        let until = match p.get("ExpirationDate") {
-            Some(Value::Date(d)) => std::time::SystemTime::from(*d).duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs()).unwrap_or(0),
-            _ => 0,
-        };
-        expires = if expires > 0 && until > 0 { expires.min(until) } else { expires.max(until) };
+        let (groups, caps) = wanted_by(entitlements.get(&entry.bundle_id));
+        let mut ids = Vec::new();
+        for identifier in std::iter::once(&entry.bundle_id).chain(&entry.ext_ids) {
+            let Some(a) = shared.app_ids.iter().find(|a| &a.identifier == identifier) else {
+                let why = format!("its App ID {identifier} expired");
+                return Quick { entry, app_ids: Vec::new(), why, short: APP_ID_EXPIRED };
+            };
+            // The app's capabilities are its own profile's; its extensions keep theirs as Apple issues them.
+            ids.push(if *identifier == entry.bundle_id { (a.clone(), groups.clone(), caps.clone()) }
+                     else { (a.clone(), Vec::new(), Vec::new()) });
+        }
+        Quick { entry, app_ids: ids, why: String::new(), short: "" }
+    }).collect()
+}
+
+fn quick_check(team: &str, a: &AppId, p: &Dictionary, cert: &[u8], groups: &[String], caps: &[String]) -> String {
+    let empty = Dictionary::new();
+    let e = p.get("Entitlements").and_then(Value::as_dictionary).unwrap_or(&empty);
+    if e.get("application-identifier").and_then(Value::as_string) != Some(&format!("{team}.{}", a.identifier)) {
+        return "the new profile is for another App ID".into();
     }
-    Ok(expires)
+    if secs(p.get("ExpirationDate")) <= now() {
+        return "the new profile has expired already".into();
+    }
+    if !p.get("DeveloperCertificates").and_then(Value::as_array).into_iter().flatten().any(|c| c.as_data() == Some(cert)) {
+        return "the new profile doesn't list its certificate".into();
+    }
+    let have = strings(e.get(APP_GROUPS));
+    if let Some(g) = groups.iter().filter(|g| !have.contains(g)).min() {
+        return format!("the new profile has no app group {g}");
+    }
+    if let Some(c) = caps.iter().filter(|c| lacks(e.get(c.as_str()))).min() {
+        return format!("the new profile has no {c}");
+    }
+    String::new()
+}
+
+async fn fetch_one(ctx: &Context<'_>, shared: &Shared, a: AppId, groups: Vec<String>, caps: Vec<String>)
+    -> (String, Result<(Vec<u8>, u64), String>)
+{
+    let team = ctx.team.id.as_str();
+    let id = a.id.clone();
+    let result: Result<(Vec<u8>, u64), String> = async {
+        let mut profile = ctx.portal.profile(team, &a).await.map_err(|e| e.to_string())?;
+        let mut p = bundle::profile_plist(&profile)?;
+        let mut why = quick_check(team, &a, &p, &shared.cert.der, &groups, &caps);
+        if why.starts_with("the new profile has no ") {
+            let empty = Dictionary::new();
+            let e = p.get("Entitlements").and_then(Value::as_dictionary).unwrap_or(&empty);
+            let have = strings(e.get(APP_GROUPS));
+            let memory_gone = caps.iter().any(|c| c == INCREASED_MEMORY_ENTITLEMENT)
+                && e.get(INCREASED_MEMORY_ENTITLEMENT).and_then(Value::as_boolean) != Some(true);
+            let mut lost: Vec<&String> = groups.iter().filter(|g| !have.contains(g)).collect();
+            lost.sort();
+            for g in lost {
+                let gid = ctx.portal.group_id(team, g).await.map_err(|e| e.to_string())?;
+                let given = match &gid {
+                    Some(gid) => ctx.portal.assign_group(team, &a, gid).await.map_err(|e| e.to_string())?,
+                    None => false,
+                };
+                if !given {
+                    return Err(format!("Apple wouldn't give its App ID the app group {g} back"));
+                }
+                logf!("refresh: app group {g} given back to {}", a.identifier);
+            }
+            if memory_gone {
+                ctx.portal.add_capability(team, &a, INCREASED_MEMORY).await.map_err(|e| e.to_string())?;
+                logf!("refresh: Increased Memory Limit turned on again for {}", a.identifier);
+            }
+            profile = ctx.portal.profile(team, &a).await.map_err(|e| e.to_string())?;
+            p = bundle::profile_plist(&profile)?;
+            why = quick_check(team, &a, &p, &shared.cert.der, &groups, &caps);
+        }
+        if !why.is_empty() {
+            return Err(why);
+        }
+        let until = secs(p.get("ExpirationDate"));
+        Ok((profile, until))
+    }.await;
+    (id, result)
+}
+
+/// Apple's part of the quick refresh: every profile the plans need,
+/// QUICK_AT_ONCE at a time, each checked against what its app was signed
+/// with. A profile without an app group the app has gets the group back on
+/// its App ID, one without Increased Memory Limit gets it turned on again,
+/// then is asked for again. By App ID id: (the profile, its expiry) or why not.
+pub async fn fetch_quick(ctx: &Context<'_>, shared: &Shared, plans: &[Quick])
+    -> HashMap<String, Result<(Vec<u8>, u64), String>>
+{
+    use futures_util::stream::StreamExt;
+    let mut wanted: Vec<(AppId, Vec<String>, Vec<String>)> = Vec::new();
+    for plan in plans.iter().filter(|p| p.why.is_empty()) {
+        for (a, groups, caps) in &plan.app_ids {
+            let at = match wanted.iter().position(|w| w.0.id == a.id) {
+                Some(at) => at,
+                None => {
+                    wanted.push((a.clone(), Vec::new(), Vec::new()));
+                    wanted.len() - 1
+                }
+            };
+            for g in groups {
+                if !wanted[at].1.contains(g) { wanted[at].1.push(g.clone()); }
+            }
+            for c in caps {
+                if !wanted[at].2.contains(c) { wanted[at].2.push(c.clone()); }
+            }
+        }
+    }
+    if wanted.is_empty() {
+        return HashMap::new();
+    }
+    (ctx.status)(format!("Getting {} new profile{}", wanted.len(), if wanted.len() == 1 { "" } else { "s" }));
+    futures_util::stream::iter(wanted.into_iter().map(|(a, g, c)| fetch_one(ctx, shared, a, g, c)))
+        .buffer_unordered(QUICK_AT_ONCE).collect::<Vec<_>>().await.into_iter().collect()
+}
+
+/// The iPhone's part of the quick refresh: each new profile installed once
+/// (an App ID two apps share, once), through one misagent connection. Per
+/// plan, in order: Ok(expiry) or Err((why, why in short)).
+pub async fn install_quick(session: &Session, plans: &[Quick], fetched: &HashMap<String, Result<(Vec<u8>, u64), String>>,
+                           status: &(dyn Fn(String) + Send + Sync)) -> Vec<Result<u64, (String, &'static str)>>
+{
+    let mut todo: Vec<String> = Vec::new();
+    for plan in plans {
+        for (a, _, _) in &plan.app_ids {
+            if matches!(fetched.get(&a.id), Some(Ok(_))) && !todo.contains(&a.id) {
+                todo.push(a.id.clone());
+            }
+        }
+    }
+    let mut done: HashMap<String, String> = HashMap::new();
+    if !todo.is_empty() {
+        status(format!("Installing {} new profile{}", todo.len(), if todo.len() == 1 { "" } else { "s" }));
+        let blobs: Vec<&[u8]> = todo.iter().map(|i| match &fetched[i] { Ok((p, _)) => p.as_slice(), Err(_) => &[][..] }).collect();
+        for (i, error) in todo.iter().zip(services::install_profiles(session, &blobs).await) {
+            done.insert(i.clone(), error);
+        }
+    }
+    plans.iter().map(|plan| {
+        if !plan.why.is_empty() {
+            return Err((plan.why.clone(), plan.short));
+        }
+        let (mut until, mut failed) = (0u64, String::new());
+        for (a, _, _) in &plan.app_ids {
+            match fetched.get(&a.id) {
+                Some(Ok((_, t))) => match done.get(&a.id) {
+                    Some(e) if !e.is_empty() => if failed.is_empty() { failed = e.clone() },
+                    _ => until = if until > 0 && *t > 0 { until.min(*t) } else { until.max(*t) },
+                },
+                Some(Err(why)) => if failed.is_empty() { failed = why.clone() },
+                None => if failed.is_empty() { failed = "no profile was asked for".into() },
+            }
+        }
+        if failed.is_empty() { Ok(until) } else { Err((failed, NO_NEW_PROFILE)) }
+    }).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn quick_profile(team: &str, id: &str, cert: &[u8], extra: &[(&str, Value)], expires: u64) -> Dictionary {
+        let mut e = Dictionary::new();
+        e.insert("application-identifier".into(), Value::String(format!("{team}.{id}")));
+        for (k, v) in extra {
+            e.insert((*k).into(), v.clone());
+        }
+        let mut p = Dictionary::new();
+        p.insert("Entitlements".into(), Value::Dictionary(e));
+        p.insert("DeveloperCertificates".into(), Value::Array(vec![Value::Data(cert.to_vec())]));
+        p.insert("ExpirationDate".into(), Value::Date(plist::Date::from(
+            std::time::UNIX_EPOCH + std::time::Duration::from_secs(expires))));
+        p
+    }
+
+    #[test]
+    fn a_quick_refresh_wants_what_the_app_was_signed_with() {
+        let mut e = Dictionary::new();
+        e.insert(APP_GROUPS.into(), Value::Array(vec![Value::String("group.a".into())]));
+        e.insert(INCREASED_MEMORY_ENTITLEMENT.into(), Value::Boolean(true));
+        e.insert("com.apple.developer.team-identifier".into(), Value::String("T".into()));
+        e.insert("com.apple.developer.off".into(), Value::Boolean(false));
+        e.insert("get-task-allow".into(), Value::Boolean(true));
+        assert_eq!(wanted_by(Some(&e)), (vec!["group.a".to_string()], vec![INCREASED_MEMORY_ENTITLEMENT.to_string()]));
+        assert_eq!(wanted_by(None), (Vec::new(), Vec::new()));
+
+        let a = AppId { id: "A1".into(), identifier: "com.x.T".into(), name: "X".into(), features: Dictionary::new(), expires: 0 };
+        let cert = b"CERT";
+        let later = now() + 86400;
+        let groups = vec!["group.a".to_string()];
+        let caps = vec![INCREASED_MEMORY_ENTITLEMENT.to_string()];
+        let full = quick_profile("T", "com.x.T", cert, &[(APP_GROUPS, Value::Array(vec![Value::String("group.a".into())])),
+                                                   (INCREASED_MEMORY_ENTITLEMENT, Value::Boolean(true))], later);
+        assert_eq!(quick_check("T", &a, &full, cert, &groups, &caps), "");
+        let no_group = quick_profile("T", "com.x.T", cert, &[(INCREASED_MEMORY_ENTITLEMENT, Value::Boolean(true))], later);
+        assert_eq!(quick_check("T", &a, &no_group, cert, &groups, &caps), "the new profile has no app group group.a");
+        let no_memory = quick_profile("T", "com.x.T", cert, &[(APP_GROUPS, Value::Array(vec![Value::String("group.a".into())]))], later);
+        assert_eq!(quick_check("T", &a, &no_memory, cert, &groups, &caps),
+                   format!("the new profile has no {INCREASED_MEMORY_ENTITLEMENT}"));
+        assert_eq!(quick_check("T", &a, &full, b"OTHER", &groups, &caps), "the new profile doesn't list its certificate");
+        assert_eq!(quick_check("U", &a, &full, cert, &groups, &caps), "the new profile is for another App ID");
+        let old = quick_profile("T", "com.x.T", cert, &[], 1);
+        assert_eq!(quick_check("T", &a, &old, cert, &[], &[]), "the new profile has expired already");
+    }
+
+    #[test]
+    fn quick_plans_leave_out_another_certificate_and_an_expired_app_id() {
+        let key = rsa::RsaPrivateKey::new(&mut rand::thread_rng(), 512).unwrap();
+        let shared = Shared {
+            cert: DevCert { der: b"CERT".to_vec(), key, serial: "S1".into(), machine_id: "M".into() },
+            app_ids: vec![AppId { id: "A1".into(), identifier: "com.x.T".into(), name: "X".into(),
+                                  features: Dictionary::new(), expires: 0 }],
+        };
+        let mk = |id: &str, serial: &str, ext: &[&str]| Installed { bundle_id: id.into(), cert_serial: serial.into(),
+            ext_ids: ext.iter().map(|s| s.to_string()).collect(), ..Default::default() };
+        let plans = quick_plans(&shared, vec![mk("com.x.T", "S1", &[]), mk("com.x.T", "OLD", &[]),
+                                              mk("com.x.T", "S1", &["com.x.T.Widget"])], &HashMap::new());
+        assert!(plans[0].why.is_empty() && plans[0].app_ids.len() == 1);
+        assert_eq!((plans[1].why.as_str(), plans[1].short), ("it's signed with another certificate", ANOTHER_CERTIFICATE));
+        assert_eq!((plans[2].why.as_str(), plans[2].short), ("its App ID com.x.T.Widget expired", APP_ID_EXPIRED));
+    }
 
     #[test]
     fn increased_memory_is_judged_by_the_profile() {

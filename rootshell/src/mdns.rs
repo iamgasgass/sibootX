@@ -636,13 +636,16 @@ pub fn browse(wait: Duration, ask: &[String]) -> Vec<Service> {
     let (own, _) = own_addresses();
     let Some(a) = own.first().copied() else { return Vec::new() };
     let mut dests: Vec<String> = Vec::new();
-    let sweep = subnet_hosts(a, own_mask(a), SUBNET_LIMIT).into_iter().map(|h| h.to_string());
-    for ip in ask.iter().cloned().chain([std::net::Ipv4Addr::new(a[0], a[1], a[2], 255).to_string()]).chain(sweep) {
+    let mask = own_mask(a);
+    let sweep = subnet_hosts(a, mask, SUBNET_LIMIT).into_iter().map(|h| h.to_string());
+    // The Wi-Fi's own broadcast address (its mask's, not always x.x.x.255).
+    let broadcast = std::net::Ipv4Addr::from(u32::from_be_bytes(a) | !u32::from_be_bytes(mask)).to_string();
+    for ip in ask.iter().cloned().chain([broadcast]).chain(sweep) {
         if !ip.is_empty() && !dests.contains(&ip) {
             dests.push(ip);
         }
     }
-    browse_at(&dests, PORT, wait)
+    browse_at(&dests, PORT, wait, Some((a, mask)))
 }
 
 /// In rootshell, which may multicast: the same question to the mDNS group
@@ -658,8 +661,9 @@ pub fn browse(wait: Duration, ask: &[String]) -> Vec<Service> {
             dests.push(ip.clone());
         }
     }
+    let wifi = own_addresses().0.first().map(|a| (*a, own_mask(*a)));
     let mut out = match UdpSocket::bind(0) {
-        Ok(socket) => browse_through(&dests, wait,
+        Ok(socket) => browse_through(&dests, wait, wifi,
             &|q: &[u8], d: &str| socket.send_to(q, d, PORT),
             &mut |buf: &mut [u8], left: Duration| match socket.recv_from(buf, left) {
                 Ok(Some((n, from))) => Some((n, from.map(|f| std::net::Ipv4Addr::from(f).to_string()).unwrap_or_default())),
@@ -681,15 +685,16 @@ pub fn browse(wait: Duration, ask: &[String]) -> Vec<Service> {
     out
 }
 
-/// `browse`'s question to `dests` on `port` (tests: a stand-in responder's).
+/// `browse`'s question to `dests` on `port` (tests: a stand-in responder's);
+/// `wifi`: this iPhone's Wi-Fi address and mask (`pick_address`).
 #[cfg_attr(not(feature = "ish"), allow(dead_code))]
-pub fn browse_at(dests: &[String], port: u16, wait: Duration) -> Vec<Service> {
+pub fn browse_at(dests: &[String], port: u16, wait: Duration, wifi: Option<([u8; 4], [u8; 4])>) -> Vec<Service> {
     if dests.is_empty() {
         return Vec::new();
     }
     let Ok(socket) = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)) else { return Vec::new() };
     let _ = socket.set_broadcast(true);
-    browse_through(dests, wait,
+    browse_through(dests, wait, wifi,
         &|q: &[u8], d: &str| socket.send_to(q, (d, port)).map(|_| ()),
         &mut |buf: &mut [u8], left: Duration| {
             let left = left.max(Duration::from_millis(1));
@@ -705,7 +710,8 @@ pub fn browse_at(dests: &[String], port: u16, wait: Duration) -> Vec<Service> {
 /// The question and its answers, through `send` (a question to an address)
 /// and `recv` (an answer and where it came from, or None when none came in
 /// the time given).
-fn browse_through(dests: &[String], wait: Duration, send: &dyn Fn(&[u8], &str) -> std::io::Result<()>,
+fn browse_through(dests: &[String], wait: Duration, wifi: Option<([u8; 4], [u8; 4])>,
+                  send: &dyn Fn(&[u8], &str) -> std::io::Result<()>,
                   recv: &mut dyn FnMut(&mut [u8], Duration) -> Option<(usize, String)>) -> Vec<Service> {
     const SERVICE: &str = "_remotepairing._tcp.local";
     if dests.is_empty() {
@@ -773,8 +779,10 @@ fn browse_through(dests: &[String], wait: Duration, send: &dyn Fn(&[u8], &str) -
                 let i = entry(&mut found, &owner);
                 found[i].4 = Some(txt_entries(rdata));
             } else if kind == A && rdata.len() == 4 {
-                hosts.retain(|(h, _)| *h != owner);
-                hosts.push((owner.clone(), std::net::Ipv4Addr::new(rdata[0], rdata[1], rdata[2], rdata[3]).to_string()));
+                // An iPhone may give one for each of its networks: all kept.
+                let a = std::net::Ipv4Addr::new(rdata[0], rdata[1], rdata[2], rdata[3]).to_string();
+                hosts.retain(|(h, ip)| !(*h == owner && *ip == a));
+                hosts.push((owner.clone(), a));
             }
         }
     }
@@ -785,7 +793,8 @@ fn browse_through(dests: &[String], wait: Duration, send: &dyn Fn(&[u8], &str) -
         let txt = txt.unwrap_or_default();
         let field = |key: &str| txt.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone()).unwrap_or_default();
         let (identifier, auth_tag) = (field("identifier"), field("authtag"));
-        let ip = hosts.iter().find(|(h, _)| *h == host).map_or(from, |(_, ip)| ip.clone());
+        let addrs: Vec<String> = hosts.iter().filter(|(h, _)| *h == host).map(|(_, ip)| ip.clone()).collect();
+        let ip = pick_address(&addrs, wifi, from);
         let key = if identifier.is_empty() { ip.clone() } else { identifier.clone() };
         if port == 0 || seen.contains(&key) {
             continue;
@@ -794,6 +803,16 @@ fn browse_through(dests: &[String], wait: Duration, send: &dyn Fn(&[u8], &str) -
         out.push(Service { identifier, auth_tag, ip, port, instance });
     }
     out
+}
+
+/// Of an iPhone's A records, the one on this Wi-Fi's subnet (a Personal
+/// Hotspot's or a cable's address doesn't reach it from here), else where
+/// its answer came from; without the Wi-Fi known, its last A record.
+pub fn pick_address(addrs: &[String], wifi: Option<([u8; 4], [u8; 4])>, from: String) -> String {
+    let Some((own, mask)) = wifi else { return addrs.last().cloned().unwrap_or(from) };
+    let (own, mask) = (u32::from_be_bytes(own), u32::from_be_bytes(mask));
+    addrs.iter().find(|a| a.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| u32::from(ip) & mask == own & mask))
+        .cloned().unwrap_or(from)
 }
 
 /// A question only this run asks, sent to the mDNS group from a socket on
@@ -892,17 +911,17 @@ mod tests {
     #[test]
     fn browse_finds_services_with_their_identifier() {
         let (port, _) = responder("5F2C1A4E-BEEF", [192, 168, 1, 50], 49152, false);
-        let found = browse_at(&["127.0.0.1".into()], port, Duration::from_millis(500));
+        let found = browse_at(&["127.0.0.1".into()], port, Duration::from_millis(500), None);
         assert_eq!(found, vec![Service { identifier: "5F2C1A4E-BEEF".into(), auth_tag: "AAAA".into(), ip: "192.168.1.50".into(), port: 49152,
                                          instance: "a1b2c3d4e5f6._remotepairing._tcp.local".into() }]);
         // Only the PTR at first: SRV and TXT asked of the one that answered, its address where it answered from.
         let (port, asked) = responder("ID-2", [192, 168, 1, 60], 50111, true);
-        let found = browse_at(&["127.0.0.1".into()], port, Duration::from_millis(400));
+        let found = browse_at(&["127.0.0.1".into()], port, Duration::from_millis(400), None);
         assert_eq!(found.iter().map(|s| (s.identifier.as_str(), s.ip.as_str(), s.port)).collect::<Vec<_>>(),
                    [("ID-2", "127.0.0.1", 50111)]);
         let instance = "a1b2c3d4e5f6._remotepairing._tcp.local".to_string();
         assert_eq!(asked.lock().unwrap()[1], vec![(instance.clone(), SRV), (instance, TXT)]);
-        assert!(browse_at(&[], port, Duration::from_millis(100)).is_empty());
+        assert!(browse_at(&[], port, Duration::from_millis(100), None).is_empty());
         assert_eq!(txt_entries(b"\x0eidentifier=ABC\x03x=1\x0fIDENTIFIER=late\x04flag"),
                    vec![("identifier".to_string(), "ABC".to_string()), ("x".into(), "1".into()), ("flag".into(), "".into())]);
     }

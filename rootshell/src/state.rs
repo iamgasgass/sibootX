@@ -40,13 +40,22 @@ pub fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         crate::rootshell::files::make_dirs(dir)?;
     }
-    let tmp = path.with_extension("tmp");
+    // Its own file beside it for each write: two threads writing the same
+    // file (the device search noting an iPhone while a task does) each
+    // replace it whole, and two files of one name with other extensions
+    // (pairing.plist, pairing.json) never share one.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
+    let mut name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    name.push(format!(".{nanos:x}-{n}.tmp"));
+    let tmp = path.with_file_name(name);
     {
         let mut file = std::fs::File::create(&tmp)?;
         file.write_all(data)?;
         file.sync_all()?;
     }
-    crate::rootshell::files::replace(&tmp, path)
+    crate::rootshell::files::replace(&tmp, path).inspect_err(|_| { let _ = std::fs::remove_file(&tmp); })
 }
 
 /// Options (BariStore's settings): the theme, the black background, the
@@ -55,7 +64,9 @@ pub fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
 /// builds, so a switch file carries them.
 pub fn defaults() -> serde_json::Value {
     serde_json::json!({"theme": "system", "oled": false, "increased_memory": true, "remove_extensions": false, "main_profile": true,
-                       "anisette": "", "anisette_servers": [], "jit_scripts": {}})
+                       "anisette": "", "anisette_servers": [], "jit_scripts": {},
+                       // A refresh renews profiles only where it can (AltStore's, SideStore's, BariStore 1.5.3's).
+                       "quick_refresh": true})
 }
 
 static SETTINGS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

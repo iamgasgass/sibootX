@@ -40,7 +40,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import app as app_mod
-from . import ashell, catalog, state, switch
+from . import ashell, catalog, fullscreen, state, switch
 from .apple import anisette
 from .device import wireguard
 from .log import line as log
@@ -399,6 +399,7 @@ class Web:
 
     def __init__(self, app, port, key, on_quit):
         self.app, self.port, self.key, self.quit = app, port, key, on_quit
+        self.window = ""        # the a-Shell window siboot X runs in (fullscreen.context), for Full screen
         self.server = None
         self.stopped = threading.Event()
         Share.port = port
@@ -409,6 +410,19 @@ class Web:
         self.server.web = self
         threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.5}, daemon=True,
                          name="web").start()
+
+    def page_url(self):
+        return "http://127.0.0.1:%d/%s/" % (self.port, self.key)
+
+    def full_screen(self, on, theme):
+        """Full screen turned on or off while siboot X runs: the page in siboot X's own view (fullscreen.py), or
+        back in a-Shell's browser. Whether the own view shows it now."""
+        v = fullscreen.view()
+        if on:
+            return v.present(self.page_url() + "?view=own", self.window, theme)
+        if v.close():
+            ashell.show_page(self.page_url())
+        return False
 
     def stop(self):
         self.stopped.set()
@@ -504,8 +518,15 @@ def action(app, r, web):
     task = lambda tool, title, job: reply(app.spawn_task(tool, title, job, quiet=r.get("auto") is True))
     try:
         if a == "settings":
-            # Options: the theme, the black background and the install defaults (BariStore's).
+            # Options: the theme, the black background, Full screen, Quick refresh and the install defaults
+            # (BariStore's).
+            before = state.settings()
             state.save_settings(r.get("settings") if isinstance(r.get("settings"), dict) else {})
+            after = state.settings()
+            if after["full_screen"] != before["full_screen"]:
+                return {"ok": True, "own": web.full_screen(after["full_screen"], after["theme"])}
+            if after["theme"] != before["theme"]:
+                fullscreen.view().look(after["theme"])
             return ok
         if a == "choose":
             app.choose_build(catalog.from_key(_s(r, "build")) or catalog.ILOADERX,

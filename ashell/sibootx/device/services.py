@@ -298,6 +298,33 @@ def install_profile(session, profile):
         raise ServiceError("the iPhone refused the profile (status %r)" % (status,))
 
 
+def install_profiles(session, blobs):
+    """Installs several provisioning profiles through one misagent connection (the quick refresh's), each
+    request on it after the other; a connection that ends is opened again once, for the rest. Per profile, in
+    order: "" when the iPhone took it, else why not."""
+    out, s = [], None
+    try:
+        for profile in blobs:
+            for attempt in (0, 1):
+                try:
+                    if s is None:
+                        s = ServiceConn.open(session, MISAGENT)
+                    reply = s.request({"MessageType": "Install", "Profile": profile, "ProfileType": "Provisioning"})
+                    status = reply.get("Status")
+                    out.append("" if status == 0 else "the iPhone refused the profile (status %r)" % (status,))
+                    break
+                except Exception as e:      # the tunnel's own errors too (TcpError, a timeout)
+                    if s is not None:
+                        s.close()
+                        s = None
+                    if attempt:
+                        out.append(str(e) or type(e).__name__)
+    finally:
+        if s is not None:
+            s.close()
+    return out
+
+
 def profiles(session):
     """Every provisioning profile on the iPhone (misagent CopyAll), as the
     signed blobs installd keeps."""

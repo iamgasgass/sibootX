@@ -176,6 +176,38 @@ anyway: Settings › Wi-Fi › ⓘ › Configure DNS › **Automatic**.
 
 ## What's new in 1.9.0
 
+- **Quick refresh** (Settings › Refresh, on by default), as AltStore, SideStore and BariStore 1.5.3
+  renew: an app signed with the current certificate whose App IDs all still exist gets new
+  provisioning profiles only, fetched side by side (8 at a time, on iSH's one thread without waiting on each other) and installed through misagent on one
+  connection, in seconds and without sending the app again. A new profile must grant everything the
+  app was signed with: each app group and each `com.apple.developer.*` entitlement (a missing app group
+  or Increased Memory Limit is given back to the App ID and the profile fetched again). Anything else
+  (another certificate, an App ID gone, a profile that still lacks something, Quick refresh off, an
+  enterprise certificate) signs the app again, as before, and the answer says why in a few words:
+  "Refreshed SideStore, LiveContainer. LiveContainer was signed again: it was signed with another
+  certificate. They last until 2027-01-02."
+- **Full screen** (Settings › Appearance › Full screen › How): the page lives in Safari, so full screen
+  is the page added to the Home Screen as a web app (Share › Add to Home Screen, Open as Web App on), then
+  opened from its icon, without Safari's bars. The page's address stays the same between starts, so the
+  icon keeps working.
+- **Tools › Devices, steadier** (reports of it losing the other iPhone). What was wrong, line by line:
+  - a search for the pairing service still running when another iPhone was selected kept the port it
+    found for the iPhone selected *then*, so the next connection to that one knocked on a wrong port.
+    Each search now keeps its port for the iPhone it looks for;
+  - the device list was read, changed and written by the search's thread and a task at once, and both
+    wrote through the same temporary file: one could lose the other's change, or fail. Writes are now
+    one at a time, each through a temporary file of its own;
+  - an address the Wi-Fi gave to another device: what answered there wasn't the iPhone, and opening
+    the tunnel failed (or said to pair again). Now the iPhone is looked for once by its authTag and
+    opened where it is;
+  - an iPhone that publishes an A record for each network (Personal Hotspot, a cable) could be taken
+    at an address that isn't on this Wi-Fi: the one on the Wi-Fi's subnet is used.
+  - In iSH the question to the Wi-Fi went to x.x.x.255 whatever its mask: now to its own broadcast
+    address.
+
+Tests: `cargo test --features ish` and `cargo test` pass, the new ones included; clippy has no new
+warnings. Quick refresh, Full screen and the Devices fixes have not yet run on an iPhone.
+
 As siboot X 2.10.0 for a-Shell ([details](../ashell/README.md#whats-new-in-2100)):
 
 - **Tools › Devices**: other iPhones on the same Wi-Fi, from the same siboot X. **This iPhone** and
@@ -613,7 +645,7 @@ command in `/usr/local/bin`.
 | Command | |
 |---|---|
 | `sibootx` | Opens siboot X. |
-| `sibootx refresh` | Refreshes every app siboot X installed (`sibootx refresh <bundle ID>`: one of them) and answers in one line. With siboot X running, that one refreshes; otherwise it refreshes without the page. For a Shortcut: [below](#refreshing-from-shortcuts). |
+| `sibootx refresh` | Refreshes every app siboot X installed (`sibootx refresh <bundle ID>`: one of them) and answers in one line. Quick refresh (Settings › Refresh) renews profiles only where it can. With siboot X running, that one refreshes; otherwise it refreshes without the page. For a Shortcut: [below](#refreshing-from-shortcuts). |
 | `sibootx openjit APP` | Opens APP (its bundle ID) with JIT; a script name after it picks the script. |
 | `sibootx openjit lc APP` | Opens an app inside LiveContainer with JIT at once (APP: its identifier, as Tools › JIT › In LiveContainer shows it); a script name after it picks the script. |
 | `sibootx install IPA` | Signs and installs an IPA, by its https link or a file, as the Install tab's Custom with the install options kept; through the running siboot X when there is one, else without the page ([more](#whats-new-in-190)). |

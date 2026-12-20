@@ -1337,6 +1337,7 @@ class Tools(unittest.TestCase):
             for b in self.on_device] + [{"CFBundleIdentifier": "com.apple.store", "ProfileValidated": False}])
         self.profiles = []
         patch(services, "install_profile", lambda s, profile: self.profiles.append(profile))
+        patch(services, "install_profiles", lambda s, blobs: [self.profiles.append(b) or "" for b in blobs])
         patch(services, "profiles", lambda s: [self.fake.profile("TEAM123456", portal.AppId(
             "A1", "com.example.quick.TEAM123456", "Q", {}, 0))])
         self.signed = []
@@ -1378,7 +1379,7 @@ class Tools(unittest.TestCase):
     def test_refresh_all(self):
         siboot = app_mod.App()
         t = self.task(siboot, "apps", lambda a: a.refresh())
-        self.assertEqual((t["error"], t["result"]), ("", "Refreshed Quick, Slow."))
+        self.assertEqual((t["error"], t["result"]), ("", "Refreshed Quick, Slow. Slow was signed again: it was signed with another certificate. They last until 2030-01-02."))
         self.assertEqual(len(self.profiles), 1, "the quick refresh: a new profile, nothing signed")
         self.assertEqual(len(self.signed), 1, "the other one signed again from its IPA")
         kept = {e.bundle_id: e for e in install.installed()}
@@ -1389,6 +1390,111 @@ class Tools(unittest.TestCase):
         self.assertEqual(sorted(apps), ["com.example.quick.TEAM123456", "com.example.slow.TEAM123456"])
         self.assertEqual(apps["com.example.quick.TEAM123456"]["expires"], 1893553445)
         self.assertTrue(apps["com.example.quick.TEAM123456"]["by_siboot"])
+
+    def test_quick_refresh_off_signs_every_app_again(self):
+        state.save_settings({"quick_refresh": False})
+        try:
+            siboot = app_mod.App()
+            t = self.task(siboot, "apps", lambda a: a.refresh("com.example.slow.TEAM123456"))
+            self.assertEqual(t["error"], "")
+            self.assertEqual(self.profiles, [], "no profile alone")
+            self.assertEqual(len(self.signed), 1)
+            t = self.task(siboot, "apps", lambda a: a.refresh("com.example.quick.TEAM123456"))
+            self.assertEqual(self.profiles, [], "with Quick refresh off, an app signed with the certificate too")
+            self.assertIn("its IPA is gone", t["error"], "signed again from its IPA, which this one has not")
+        finally:
+            state.save_settings({"quick_refresh": True})
+
+    def test_quick_refresh_gives_back_an_app_group_and_increased_memory(self):
+        # The app was signed with a group and Increased Memory Limit; Apple's new profile came without them.
+        quick = "com.example.quick.TEAM123456"
+        groups = {}
+        fake, original = self.fake, self.fake.profile
+
+        def profile(team, app):
+            p = plistlib.loads(original(team, app)[len(b"cms-head"):-len(b"cms-tail")])
+            if groups.get(app.identifier):
+                p["Entitlements"][install.APP_GROUPS] = sorted(groups[app.identifier])
+            return b"cms-head" + plistlib.dumps(p) + b"cms-tail"
+
+        def assign(team, app, gid):
+            fake.calls.append(("assign_group", app.identifier, gid))
+            groups.setdefault(app.identifier, set()).add(gid[len("GRP-"):])
+            return True
+
+        fake.profile, fake.assign_group = profile, assign
+        listed = services.installed_apps
+
+        def apps(s):
+            out = listed(s)
+            for a in out:
+                if a["CFBundleIdentifier"] == quick:
+                    a["Entitlements"].update({install.APP_GROUPS: ["group." + quick],
+                                              install.INCREASED_MEMORY_ENTITLEMENT: True})
+            return out
+
+        self.patch(services, "installed_apps", apps)
+        siboot = app_mod.App()
+        t = self.task(siboot, "apps", lambda a: a.refresh(quick))
+        self.assertEqual((t["error"], t["result"]), ("", "Refreshed Quick. It lasts until 2030-01-02."))
+        self.assertIn(("assign_group", quick, "GRP-group." + quick), fake.calls)
+        self.assertIn(("add_capability", quick, install.INCREASED_MEMORY), fake.calls)
+        self.assertEqual(len(self.profiles), 1, "the profile asked for again, with both, installed")
+        self.assertEqual(self.signed, [], "nothing signed")
+
+    def test_quick_refresh_signs_again_when_the_profile_stays_without_the_group(self):
+        quick = "com.example.quick.TEAM123456"
+        self.fake.assign_group = lambda team, app, gid: False      # the team refuses groups now
+        listed = services.installed_apps
+        self.patch(services, "installed_apps", lambda s: [
+            dict(a, Entitlements=dict(a.get("Entitlements") or {}, **({install.APP_GROUPS: ["group.x"]}
+                                                                    if a["CFBundleIdentifier"] == quick else {})))
+            for a in listed(s)])
+        kept = install.installed()
+        ipa = next(e.ipa for e in kept if e.ipa)
+        for e in kept:
+            if e.bundle_id == quick:
+                e.ipa = ipa
+        install.save(kept)
+        siboot = app_mod.App()
+        t = self.task(siboot, "apps", lambda a: a.refresh(quick))
+        self.assertEqual(t["error"], "")
+        self.assertTrue(t["result"].startswith("Refreshed Quick. Quick was signed again: its new profile could not "
+                                               "be installed."), t["result"])
+        self.assertEqual(self.profiles, [], "a profile without the app's group is never installed")
+        self.assertEqual(len(self.signed), 1)
+
+    def test_one_profile_for_an_app_id_two_apps_share(self):
+        sh = install.Shared(self.cert, [portal.AppId("A1", "com.example.quick.TEAM123456", "Q", {}, 0)])
+        e = install.Installed(bundle_id="com.example.quick.TEAM123456", cert_serial="SERIAL", name="Q")
+        twin = install.Installed(bundle_id="com.example.quick.TEAM123456", cert_serial="SERIAL", name="Q2")
+        plans = install.quick_plans(sh, [e, twin], {})
+        ctx = install.Context(self.fake, portal.Team("TEAM123456", "Test", "", True), "U", "iPhone", None,
+                              lambda t: None, lambda t, p: None)
+        fetched = install.fetch_quick(ctx, sh, plans)
+        self.assertEqual(list(fetched), ["A1"])
+        out = install.install_quick(Session(), plans, fetched, lambda t: None)
+        self.assertEqual(out, [("ok", 1893553445), ("ok", 1893553445)])
+        self.assertEqual(len(self.profiles), 1, "installed once")
+
+    def test_install_profiles_opens_misagent_again_once(self):
+        opened, answers = [], [ConnectionError("gone"), {"Status": 0}, {"Status": 0}, {"Status": 7}]
+
+        class Conn:
+            def request(self, value):
+                a = answers.pop(0)
+                if isinstance(a, Exception):
+                    raise a
+                return a
+
+            def close(self):
+                pass
+
+        self.patch(services.ServiceConn, "open", classmethod(lambda cls, session, names: opened.append(1) or Conn()))
+        real = self.saved[(services, "install_profiles")]       # the setUp stands in for it
+        out = real(Session(), [b"a", b"b", b"c"])
+        self.assertEqual(out, ["", "", "the iPhone refused the profile (status 7)"])
+        self.assertEqual(len(opened), 2, "opened again after the connection ended, then kept")
 
     def catalog_with(self, versions):
         return [{"key": "com.example.slow", "bundle_id": "com.example.slow", "name": "Slow", "icon": "",
@@ -1484,8 +1590,8 @@ class Tools(unittest.TestCase):
             os.remove(state.path("running"))
         except OSError:
             pass
-        self.assertEqual(self.command("refresh"), (0, "Refreshed Quick, Slow.\n"))
-        self.assertEqual(self.command("refresh", "com.example.quick.TEAM123456"), (0, "Refreshed Quick.\n"))
+        self.assertEqual(self.command("refresh"), (0, "Refreshed Quick, Slow. Slow was signed again: it was signed with another certificate. They last until 2030-01-02.\n"))
+        self.assertEqual(self.command("refresh", "com.example.quick.TEAM123456"), (0, "Refreshed Quick. It lasts until 2030-01-02.\n"))
         self.assertEqual(self.command("refresh", "com.not.mine")[0], 1)
         self.assertEqual(self.command("refresh", "a", "b")[0], 2)
 
@@ -1516,8 +1622,8 @@ class Tools(unittest.TestCase):
         server.start()
         try:
             main.Running(port, key).save()
-            self.assertEqual(self.command("refresh", "com.example.quick.TEAM123456"), (0, "Refreshed Quick.\n"))
-            self.assertEqual(siboot.snapshot()["task"]["result"], "Refreshed Quick.")
+            self.assertEqual(self.command("refresh", "com.example.quick.TEAM123456"), (0, "Refreshed Quick. It lasts until 2030-01-02.\n"))
+            self.assertEqual(siboot.snapshot()["task"]["result"], "Refreshed Quick. It lasts until 2030-01-02.")
             # Typed in siboot's own window: the same refresh, answered there too.
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
@@ -1526,7 +1632,7 @@ class Tools(unittest.TestCase):
                     if out.getvalue():
                         break
                     time.sleep(0.05)
-            self.assertIn(out.getvalue(), ("Refreshed Quick, Slow.\n", "Refreshed Slow, Quick.\n"))
+            self.assertEqual(out.getvalue(), "Refreshed Quick, Slow. Slow was signed again: it was signed with another certificate. They last until 2030-01-02.\n")
         finally:
             server.stop()
             os.remove(state.path("running"))
@@ -2299,7 +2405,8 @@ class EnterpriseTools(unittest.TestCase):
         t = self.task(siboot, "apps", lambda a: a.refresh())
         # Signed by the Apple ID's team: iOS can't take it over itself with another application-identifier, so
         # it's installed anew beside that copy (BariStore 1.3.3), and its record follows the new one.
-        self.assertEqual((t["error"], t["result"]), ("", "Refreshed Slow. Delete the old copy of Slow."))
+        self.assertEqual(t["error"], "")
+        self.assertRegex(t["result"], r"^Refreshed Slow\. Delete the old copy of Slow\. It lasts until \d{4}-\d\d-\d\d\.$")
         self.assertEqual(signed, [""], "a new identifier")
         kept = {e.bundle_id: e for e in install.installed()}
         self.assertNotIn("com.example.slow.TEAM123456", kept)

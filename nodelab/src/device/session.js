@@ -246,15 +246,20 @@ async function knock(host, port, answerSec) {
   }
 }
 
-/** The selected iPhone's pairing service's port when it wasn't 49152. */
-function savedPort() {
+/** An iPhone's pairing service's port when it wasn't 49152: the selected
+ *  one's, or `udid`'s ('' is this iPhone). The search names its own, so one
+ *  still running when another iPhone was selected keeps to the one it looks
+ *  for. */
+function savedPort(udid = null) {
   let text = '';
-  try { text = fs.readFileSync(devices.path('device-port'), 'utf8'); } catch (e) { return null; }
+  try { text = fs.readFileSync(devices.path('device-port', udid), 'utf8'); } catch (e) { return null; }
   const p = /^\s*\d+\s*$/.test(text) ? parseInt(text, 10) : NaN;
   return p !== PAIRING_PORT && p > 0 && p < 65536 ? p : null;
 }
-function savePort(port) { try { state.writePrivate(devices.path('device-port'), String(port)); } catch (e) { /* next time */ } }
-function forgetPort() { try { fs.unlinkSync(devices.path('device-port')); } catch (e) { /* none */ } }
+function savePort(port, udid = null) {
+  try { state.writePrivate(devices.path('device-port', udid), String(port)); } catch (e) { /* next time */ }
+}
+function forgetPort(udid = null) { try { fs.unlinkSync(devices.path('device-port', udid)); } catch (e) { /* none */ } }
 
 const SERVICE = '_remotepairing._tcp.local';
 
@@ -399,7 +404,12 @@ async function browse(waitSec = 1.5, ask = []) {
           f.port = rdata.readUInt16BE(4);
           f.host = (target || '').toLowerCase();
         } else if (kind === mdns.TXT && owner.endsWith('.' + SERVICE)) entry(owner, from).txt = txt(rdata);
-        else if (kind === mdns.A && rdata.length === 4) hosts.set(owner, [...rdata].join('.'));
+        else if (kind === mdns.A && rdata.length === 4) {
+          // An iPhone may give one for each of its networks.
+          const a = [...rdata].join('.');
+          if (!hosts.has(owner)) hosts.set(owner, []);
+          if (!hosts.get(owner).includes(a)) hosts.get(owner).push(a);
+        }
       }
     }
   } catch (e) {
@@ -411,7 +421,7 @@ async function browse(waitSec = 1.5, ask = []) {
   for (const instance of [...found.keys()].sort()) {
     const f = found.get(instance);
     const identifier = (f.txt || {}).identifier || '';
-    const ip = hosts.get(f.host) || f.from;
+    const ip = onWifi(hosts.get(f.host) || [], wifi, f.from);
     const key = identifier || ip;
     if (!f.port || seen.has(key)) continue;
     seen.add(key);
@@ -420,9 +430,48 @@ async function browse(waitSec = 1.5, ask = []) {
   return out;
 }
 
+/** Of an iPhone's A records, the one on this Wi-Fi's subnet (a Personal
+ *  Hotspot's or a cable's address doesn't reach it from here), else where
+ *  its answer came from. */
+function onWifi(addrs, wifi, sender) {
+  const num = a => a.split('.').reduce((n, x) => n * 256 + Number(x), 0);
+  const ok = a => typeof a === 'string' && /^\d{1,3}(\.\d{1,3}){3}$/.test(a) && a.split('.').every(x => Number(x) < 256);
+  const mask = wifi && ok(wifi.mask) && ok(wifi.addr) ? num(wifi.mask) : null;
+  for (const a of addrs) {
+    if (!devices.validIpv4(a)) continue;
+    if (mask === null) return a;
+    // Unsigned 32-bit arithmetic: & in JavaScript is signed.
+    if (((num(a) & mask) >>> 0) === ((num(wifi.addr) & mask) >>> 0)) return a;
+  }
+  return sender;
+}
+
 /** This iPhone's own IPv4 addresses (an answer from one is its own). */
 async function ownAddresses() {
   try { return new Set((await netinfo.discover()).inets.map(([, a]) => a)); } catch (e) { return new Set(); }
+}
+
+/** Where another iPhone's RemotePairing service is on this Wi-Fi now, by its
+ *  authTag (devices.isAdvertOf), leaving out the [ip, port] in `tried`
+ *  (each knocked here is added): the address and port found are kept. null
+ *  when it doesn't answer, or nothing says which service is its own (no
+ *  altIRK nor identifier). */
+async function onNetwork(other, tried = []) {
+  if (!(devices.altIrk(other).length || other.identifier)) return null;
+  const udid = other.udid, ip = other.ip || '';
+  const was = (h, p) => tried.some(([a, b]) => a === h && b === p);
+  for (const svc of await module.exports.browse(1.5, ip ? [ip] : [])) {
+    if (!devices.isAdvertOf(other, svc) || was(svc.ip, svc.port)) continue;
+    if (await module.exports.knock(svc.ip, svc.port, 5) === ANSWERED) {
+      log('device: ' + udid + ' answers at ' + svc.ip + ':' + svc.port + ' (mDNS)');
+      if (svc.ip !== ip && devices.validIpv4(svc.ip)) devices.noteIp(udid, svc.ip, 'network');
+      if (svc.port !== PAIRING_PORT) savePort(svc.port, udid); else forgetPort(udid);
+      try { devices.remember(udid, { seen: Math.floor(Date.now() / 1000) }); } catch (e) { /* kept next time */ }
+      return [svc.ip, svc.port];
+    }
+    tried.push([svc.ip, svc.port]);
+  }
+  return null;
 }
 
 /** Where the RemotePairing service answers, looked for once for everyone who
@@ -430,6 +479,7 @@ async function ownAddresses() {
 class Search {
   constructor(other = null) {
     this.other = other;
+    this.udid = other ? other.udid : '';
     this.pct = null;
     this.result = this.error = null;
     this.promise = this.run();
@@ -442,11 +492,11 @@ class Search {
   }
   async find() {
     if (this.other) return this.findRemote(this.other);
-    const tried = [], saved = savedPort();
+    const tried = [], saved = savedPort('');
     for (const port of [saved, PAIRING_PORT].filter(Boolean)) {
       const k = await knock(LOOPBACK, port, 5);
       if (k === ANSWERED) {
-        if (port === PAIRING_PORT && saved) forgetPort();
+        if (port === PAIRING_PORT && saved) forgetPort('');
         return [LOOPBACK, port];
       }
       if (k === SILENT) throw new NoRoute(NO_ROUTE);
@@ -464,7 +514,7 @@ class Search {
     for (const port of await advertisedPorts()) {
       if (!tried.includes(port) && await knock(LOOPBACK, port, 5) === ANSWERED) {
         log('device: the pairing service answers on ' + port + ' (mDNS)');
-        savePort(port);
+        savePort(port, '');
         return [LOOPBACK, port];
       }
       tried.push(port);
@@ -478,7 +528,7 @@ class Search {
     log('device: searched ' + ports.length + ' ports in ' + Math.round((Date.now() - started) / 1000) + ' s');
     if (found === null) throw new OpenError(NOT_FOUND);
     log('device: the pairing service answers on ' + found);
-    savePort(found);
+    savePort(found, '');
     return [LOOPBACK, found];
   }
 
@@ -496,10 +546,11 @@ class Search {
     const was = (h, p) => tried.some(([a, b]) => a === h && b === p);
     const seen = () => { try { devices.remember(udid, { seen: Math.floor(Date.now() / 1000) }); } catch (e) { /* kept next time */ } };
     if (ip) {
-      for (const port of [savedPort(), PAIRING_PORT].filter(Boolean)) {
+      const saved = savedPort(udid);
+      for (const port of [saved, PAIRING_PORT].filter(Boolean)) {
         const k = await module.exports.knock(ip, port, 5);
         if (k === ANSWERED) {
-          if (port === PAIRING_PORT && port !== savedPort()) forgetPort();
+          if (port === PAIRING_PORT && saved) forgetPort(udid);
           seen();
           return [ip, port];
         }
@@ -508,19 +559,8 @@ class Search {
       }
       log('device: ' + udid + " doesn't answer at " + ip + '; looking for it on the network');
     }
-    if (devices.altIrk(other).length || other.identifier) {
-      for (const svc of await module.exports.browse(1.5, ip ? [ip] : [])) {
-        if (!devices.isAdvertOf(other, svc) || was(svc.ip, svc.port)) continue;
-        if (await module.exports.knock(svc.ip, svc.port, 5) === ANSWERED) {
-          log('device: ' + udid + ' answers at ' + svc.ip + ':' + svc.port + ' (mDNS)');
-          if (svc.ip !== ip && devices.validIpv4(svc.ip)) devices.noteIp(udid, svc.ip, 'network');
-          if (svc.port !== PAIRING_PORT) savePort(svc.port); else forgetPort();
-          seen();
-          return [svc.ip, svc.port];
-        }
-        tried.push([svc.ip, svc.port]);
-      }
-    }
+    const at = await module.exports.onNetwork(other, tried);
+    if (at !== null) return at;
     if (!ip || !reachable) throw new NoRoute(REMOTE_NOT_FOUND.replace('%s', name));
     log('device: ' + udid + ' answers at ' + ip + ', but not on its pairing port; searching the other dynamic ports');
     const started = Date.now();
@@ -530,7 +570,7 @@ class Search {
     const found = await sweep(ports, pct => { this.pct = pct; }, 64, 250, 2.0, ip);
     log('device: searched ' + ports.length + ' ports at ' + ip + ' in ' + Math.round((Date.now() - started) / 1000) + ' s');
     if (found === null) throw new OpenError(NOT_FOUND);
-    savePort(found);
+    savePort(found, udid);
     seen();
     return [ip, found];
   }
@@ -864,4 +904,4 @@ module.exports = { LOOPBACK, PAIRING_PORT, WIREGUARD, LOCALDEVVPN, NO_VPN, NO_RO
   REMOTE_NOT_FOUND, LOCKDOWN_CLOSED, LOCKDOWN_REFUSED, LockdownClosed, LockdownAt, lockdownEndpoint, remote, remoteName, browse, ownAddresses, txt, Search, OpenError, NoRoute,
   RefusedOnMobileData, Searching, NotPaired, hostUuid, overrideEndpoint, tcpEcho, vpnUp, loopbackKind, notUpWhy, route,
   knock, ANSWERED, CLOSED, SILENT, advertisedPorts, endpoint, searching, sweep, Tunnel, Session, savedPort, savePort,
-  forgetPort };
+  forgetPort, onNetwork, onWifi };

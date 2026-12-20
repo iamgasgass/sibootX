@@ -834,7 +834,7 @@ class MobileData(unittest.TestCase):
     def test_a_refused_dial_on_mobile_data_searches_no_other_port(self):
         knocked, swept = [], []
         self.patch(session, "knock", lambda host, port, answer: knocked.append(port) or session.CLOSED)
-        self.patch(session, "_saved_port", lambda: None)
+        self.patch(session, "_saved_port", lambda *a: None)
         self.patch(session, "advertised_ports", lambda wait=1.0: [])
         self.patch(session, "_sweep", lambda ports, progress, **kw: swept.append(len(ports)) or (
             49160 if 49160 in ports else None))

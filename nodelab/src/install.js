@@ -478,32 +478,146 @@ function remember(entry) { save(installed().filter(e => e.bundle_id !== entry.bu
 
 const now = () => Math.floor(Date.now() / 1000);
 
-/** The quick refresh AltStore and SideStore do: new profiles for its App IDs,
- * installed by misagent; nothing is signed or sent. The soonest expiry. */
-async function refreshProfile(ctx, session, sh, entry) {
-  if (entry.cert_serial !== sh.cert.serial) throw new InstallError("it's signed with another certificate");
-  let expires = 0;
-  for (const identifier of [entry.bundle_id].concat(entry.ext_ids)) {
-    const appId = sh.appIds.find(a => a.identifier === identifier);
-    if (!appId) throw new InstallError(identifier !== entry.bundle_id ? `its App ID ${identifier} expired` : 'its App ID expired');
-    let profile;
-    try { profile = await ctx.portal.profile(ctx.team.id, appId); } catch (e) {
-      if (e instanceof portalMod.PortalError) throw new InstallError(e.message);
-      throw e;
+const APP_GROUPS = 'com.apple.security.application-groups';
+const QUICK_AT_ONCE = 8;      // profiles asked of Apple at the same time (BariStore 1.5.3)
+// Why a refresh signs an app again, in short for its answer (BariStore's issue 56).
+const ANOTHER_CERTIFICATE = 'it was signed with another certificate';
+const APP_ID_EXPIRED = 'its App ID had expired';
+const NO_NEW_PROFILE = 'its new profile could not be installed';
+
+/** One app's quick refresh: the App IDs whose new profiles it needs (`appIds`: [appId, groups, caps], what each
+ *  profile must grant), or why it can't have one (`why`, for the log; `short`, for the answer). */
+class Quick {
+  constructor(entry, appIds = [], why = '', short = '') { Object.assign(this, { entry, appIds, why, short }); }
+}
+
+/** What an app's new profile has to grant, from the entitlements the app was signed with (as the iPhone lists
+ *  them): its app groups, and every capability (com.apple.developer.*) turned on, Increased Memory Limit among
+ *  them. A profile without one of them leaves an app iOS won't open. */
+function wantedBy(entitlements) {
+  const e = entitlements && typeof entitlements === 'object' && !Array.isArray(entitlements) ? entitlements : {};
+  const groups = (Array.isArray(e[APP_GROUPS]) ? e[APP_GROUPS] : []).filter(g => typeof g === 'string');
+  const caps = Object.keys(e).filter(k => k.startsWith('com.apple.developer.') && k !== 'com.apple.developer.team-identifier'
+    && !lacks(e[k])).sort();
+  return [groups, caps];
+}
+const lacks = v => v === undefined || v === null || v === false || v === '' || (Array.isArray(v) && !v.length);
+
+/** The apps a quick refresh can renew, as AltStore, SideStore and BariStore do: one signed with the certificate
+ *  siboot X still signs with, whose App IDs are all still there, only needs new profiles. `entitlements`: each
+ *  app's own, by bundle ID, as the iPhone lists them ({} when it didn't). */
+function quickPlans(sh, entries, entitlements) {
+  return entries.map(e => {
+    if (e.cert_serial !== sh.cert.serial) return new Quick(e, [], "it's signed with another certificate", ANOTHER_CERTIFICATE);
+    const [groups, caps] = wantedBy(entitlements[e.bundle_id]);
+    const ids = [];
+    for (const identifier of [e.bundle_id].concat(e.ext_ids)) {
+      const a = sh.appIds.find(x => x.identifier === identifier);
+      if (!a) return new Quick(e, [], `its App ID ${identifier} expired`, APP_ID_EXPIRED);
+      // The app's capabilities are its own profile's; its extensions keep theirs as Apple issues them.
+      ids.push(identifier === e.bundle_id ? [a, groups, caps] : [a, [], []]);
     }
-    const p = bundle.profilePlist(profile);
-    const listed = Array.isArray(p.DeveloperCertificates) ? p.DeveloperCertificates : [];
-    if (!listed.some(c => Buffer.isBuffer(c) && c.equals(sh.cert.der))) throw new InstallError("the new profile doesn't list its certificate");
-    try { await services.installProfile(session, profile); } catch (e) {
-      if (e instanceof services.ServiceError) throw new InstallError(e.message);
-      throw e;
+    return new Quick(e, ids);
+  });
+}
+
+/** Apple's part of the quick refresh: every profile the plans need, QUICK_AT_ONCE at a time, each checked against
+ *  what its app was signed with. A profile without an app group the app has gets the group back on its App ID, one
+ *  without Increased Memory Limit gets it turned on again, then is asked for again.
+ *  Map of App ID id -> {got: [profile, expires]} or {why}. */
+async function fetchQuick(ctx, sh, plans) {
+  const team = ctx.team.id;
+  const wanted = new Map();
+  for (const plan of plans) {
+    for (const [a, groups, caps] of plan.appIds) {
+      if (!wanted.has(a.id)) wanted.set(a.id, [a, new Set(), new Set()]);
+      groups.forEach(g => wanted.get(a.id)[1].add(g));
+      caps.forEach(c => wanted.get(a.id)[2].add(c));
     }
-    expires = soonest(expires, unix(p.ExpirationDate));
   }
-  return expires;
+  const out = new Map();
+  if (!wanted.size) return out;
+  ctx.status(`Getting ${wanted.size} new profile${wanted.size === 1 ? '' : 's'}`);
+  const check = (a, p, groups, caps) => {
+    const e = p.Entitlements && typeof p.Entitlements === 'object' ? p.Entitlements : {};
+    if (e['application-identifier'] !== `${team}.${a.identifier}`) return 'the new profile is for another App ID';
+    if (unix(p.ExpirationDate) <= now()) return 'the new profile has expired already';
+    const listed = Array.isArray(p.DeveloperCertificates) ? p.DeveloperCertificates : [];
+    if (!listed.some(c => Buffer.isBuffer(c) && c.equals(sh.cert.der))) return "the new profile doesn't list its certificate";
+    const have = new Set((Array.isArray(e[APP_GROUPS]) ? e[APP_GROUPS] : []).filter(g => typeof g === 'string'));
+    const lost = groups.filter(g => !have.has(g)).sort();
+    if (lost.length) return 'the new profile has no app group ' + lost[0];
+    const gone = caps.filter(c => lacks(e[c])).sort();
+    if (gone.length) return 'the new profile has no ' + gone[0];
+    return '';
+  };
+  const fetch = async ([a, groups, caps]) => {
+    try {
+      let profile = await ctx.portal.profile(team, a);
+      let p = bundle.profilePlist(profile);
+      let why = check(a, p, groups, caps);
+      if (why.startsWith('the new profile has no ')) {
+        const e = p.Entitlements && typeof p.Entitlements === 'object' ? p.Entitlements : {};
+        const have = new Set(Array.isArray(e[APP_GROUPS]) ? e[APP_GROUPS] : []);
+        for (const g of groups.filter(x => !have.has(x)).sort()) {
+          const gid = await ctx.portal.groupId(team, g);
+          if (!gid || !(await ctx.portal.assignGroup(team, a, gid))) return { why: `Apple wouldn't give its App ID the app group ${g} back` };
+          log(`refresh: app group ${g} given back to ${a.identifier}`);
+        }
+        if (caps.includes(INCREASED_MEMORY_ENTITLEMENT) && e[INCREASED_MEMORY_ENTITLEMENT] !== true) {
+          await ctx.portal.addCapability(team, a, INCREASED_MEMORY);
+          log(`refresh: Increased Memory Limit turned on again for ${a.identifier}`);
+        }
+        profile = await ctx.portal.profile(team, a);
+        p = bundle.profilePlist(profile);
+        why = check(a, p, groups, caps);
+      }
+      return why ? { why } : { got: [profile, unix(p.ExpirationDate)] };
+    } catch (e) {
+      // A profile that can't come is that app's full refresh, never the others'.
+      return { why: (e && e.message) || String(e) };
+    }
+  };
+  const items = [...wanted.entries()].map(([id, v]) => [id, [v[0], [...v[1]].sort(), [...v[2]].sort()]]);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const [id, item] = items[next++];
+      out.set(id, await fetch(item));
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(items.length, QUICK_AT_ONCE) }, worker));
+  return out;
+}
+
+/** The iPhone's part of the quick refresh: each new profile installed once (an App ID two apps share, once),
+ *  through one misagent connection. Per plan, in order: ['ok', expires] or ['full', why, short]. */
+async function installQuick(session, plans, fetched, status) {
+  const todo = [];
+  for (const plan of plans) {
+    for (const [a] of plan.appIds) if (fetched.has(a.id) && fetched.get(a.id).got && !todo.includes(a.id)) todo.push(a.id);
+  }
+  const done = new Map();
+  if (todo.length) {
+    status(`Installing ${todo.length} new profile${todo.length === 1 ? '' : 's'}`);
+    const errors = await services.installProfiles(session, todo.map(i => fetched.get(i).got[0]));
+    todo.forEach((i, n) => done.set(i, errors[n]));
+  }
+  return plans.map(plan => {
+    if (plan.why) return ['full', plan.why, plan.short];
+    let until = 0, failed = '';
+    for (const [a] of plan.appIds) {
+      const f = fetched.get(a.id) || { why: 'no profile was asked for' };
+      if (!f.got) { failed = failed || f.why; continue; }
+      if (done.get(a.id)) { failed = failed || done.get(a.id); continue; }
+      until = soonest(until, f.got[1]);
+    }
+    return failed ? ['full', failed, NO_NEW_PROFILE] : ['ok', until];
+  });
 }
 
 module.exports = { INCREASED_MEMORY, INCREASED_MEMORY_ENTITLEMENT, OFF, REQUIRED, PREFERRED, SIDESTORE, SIDESTORE_LC, LIVECONTAINER,
   ALTSTORE, STIKSTORE, STORES, KEEP_IT, LIVECONTAINER_COPIES, InstallError, Options, applyInfo, customIdentifier, specialOf, Shared, Context,
   date, leftOut, certificate, shared, Prepared, newIdentifier, extensionIdentifier, appIdName, fewer, INTERMEDIATES, ROOTS, chain, sealPairing,
-  appIdCost, sign, signedPath, install, FIELDS, Installed, installed, remember, save, now, refreshProfile };
+  appIdCost, sign, signedPath, install, FIELDS, Installed, installed, remember, save, now, APP_GROUPS, QUICK_AT_ONCE,
+  ANOTHER_CERTIFICATE, APP_ID_EXPIRED, NO_NEW_PROFILE, Quick, wantedBy, quickPlans, fetchQuick, installQuick };

@@ -322,13 +322,28 @@ impl App {
     /// shows how far (`progress`).
     pub(super) async fn dial(&self, record: &PairingRecord, kept: bool, progress: &dyn Fn(u32))
                              -> Result<Session, OpenError> {
-        if session::remote().is_some() {
+        if let Some(other) = session::remote() {
             // Another iPhone, over Wi-Fi: no loopback, and Mobile Data Mode is this iPhone's.
             self.check_route().await.map_err(|e| OpenError::NoVpn(e.into()))?;
             let (host, port) = session::endpoint_dial(progress, false, false).await?;
-            return match rt::time::timeout(Duration::from_secs(45), Session::open_at(record, &host, port)).await {
-                Ok(opened) => opened,
-                Err(_) => Err(OpenError::NoVpn(session::NO_ROUTE.into())),
+            let open = |host: String, port: u16| async move {
+                rt::time::timeout(Duration::from_secs(45), Session::open_at(record, &host, port)).await
+                    .unwrap_or_else(|_| Err(OpenError::NoVpn(session::NO_ROUTE.into())))
+            };
+            return match open(host.clone(), port).await {
+                // What answered at the address kept for it may be another device
+                // now (the Wi-Fi gave the address to it): the iPhone is looked for
+                // by its authTag once, and opened where it is.
+                Err(e @ (OpenError::Failed(_) | OpenError::NotPaired)) if session::override_endpoint().is_none() => {
+                    match session::on_network(&other, &mut vec![(host.clone(), port)]).await {
+                        Some((at, p)) => {
+                            logf!("device: {} didn't open at {host}:{port} ({e}); it's at {at}:{p} now", other.udid);
+                            open(at, p).await
+                        }
+                        None => Err(e),
+                    }
+                }
+                opened => opened,
             };
         }
         let mut unknown = false;

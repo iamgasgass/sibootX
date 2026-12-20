@@ -564,11 +564,18 @@ function applyTheme() {
   if (meta) meta.setAttribute('content', getComputedStyle(r).getPropertyValue('--page').trim() || '#14060a');
 }
 /** A setting changed on the page: shown at once, kept by siboot X. */
-function saveSetting(patch) {
+/** Whether this page is the one in siboot X's own view (Full screen), not a-Shell's browser. */
+const OWN_VIEW = new URLSearchParams(location.search).get('view') === 'own';
+
+async function saveSetting(patch) {
   if (S && S.settings) Object.assign(S.settings, patch);
   applyTheme();
   render();
-  act('settings', {settings: patch});
+  const j = await act('settings', {settings: patch});
+  // Full screen turned on here, in a-Shell's browser: the page goes on in siboot X's own view, over this one, so this
+  // copy stops asking (BariStore 1.5.1 blanks it the same way).
+  if (j && j.own && !OWN_VIEW && 'full_screen' in patch) location.replace('about:blank');
+  else if (j && j.own === false && patch.full_screen === true) toast('Full screen didn’t open: the page stays here.');
 }
 const kv = (k, v) => v == null || v === '' ? null : h('div', {class: 'row', 'data-k': k}, h('span', {class: 'k'}, k), h('span', {class: 'v'}, v));
 
@@ -2526,6 +2533,12 @@ function settingsBody() {
           h('div', {class: 'meta'}, [cap(f.channel), fmtSize(f.size)].filter(Boolean).join(' · '))),
         secondary('Delete', () => act('delete_download', {file: f.file}), {small: true, danger: true, disabled: busy()}))))
       : meta('No downloads yet.')),
+    card(sectionTitle('refresh', 'Refresh'),
+      h('div', {class: 'rows'},
+        toggleRow('quick_refresh', 'Quick refresh', 'Only new profiles are installed, as AltStore, SideStore and ' +
+          'BariStore do: nothing is signed or sent again, so every app is done in seconds. An app signed with another ' +
+          'certificate, or whose App ID expired, is signed again. Off: every refresh signs each app again from its IPA.',
+          (S.settings || {}).quick_refresh !== false, v => { saveSetting({quick_refresh: v}); }))),
     card(sectionTitle('sliders', 'Install options'),
       meta('The defaults for new installs; the Install tab changes them for one.'),
       h('div', {class: 'rows'},
@@ -2540,7 +2553,10 @@ function settingsBody() {
       segmented([['system', 'System'], ['light', 'Light'], ['dark', 'Dark']], (S.settings || {}).theme || 'system',
         t => saveSetting({theme: t})),
       h('div', {class: 'rows'}, toggleRow('oled', 'Black background', 'Dark mode on pure black, for OLED screens.',
-        (S.settings || {}).oled, v => saveSetting({oled: v})))),
+        (S.settings || {}).oled, v => saveSetting({oled: v})),
+        toggleRow('full_screen', 'Full screen', 'The page in a view of its own over ' + APP() + ', as BariStore’s: ' +
+          'without ' + APP() + '’s bar, above the keyboard, turning with the iPhone. Quit siboot X (below) brings the ' +
+          'terminal back.', (S.settings || {}).full_screen === true, v => saveSetting({full_screen: v})))),
     card(sectionTitle('file', 'Storage'),
       meta('The IPAs installed apps are signed from are stored: a refresh that signs an app again needs its IPA. ' +
            'The rest is cache.'),

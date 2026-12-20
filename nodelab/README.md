@@ -129,6 +129,34 @@ As in a-Shell: siboot X's page is served on the iPhone's loopback (127.0.0.1) un
 only with the way to the page, and only for 10 minutes after siboot X starts (or `app.js` is run
 again) and until the page is opened. Port 80 answers only with the way to siboot X's port.
 
+## Quick refresh and steadier Devices (2.10.0-nodelab.1)
+
+- **Quick refresh** (Settings › Refresh, on by default), as AltStore, SideStore and BariStore 1.5.3
+  renew: an app signed with the current certificate whose App IDs all still exist gets new
+  provisioning profiles only, fetched side by side (8 at a time) and installed through misagent on one
+  connection, in seconds and without sending the app again. A new profile must grant everything the
+  app was signed with: each app group and each `com.apple.developer.*` entitlement (a missing app group
+  or Increased Memory Limit is given back to the App ID and the profile fetched again). Anything else
+  (another certificate, an App ID gone, a profile that still lacks something, Quick refresh off, an
+  enterprise certificate) signs the app again, as before, and the answer says why in a few words:
+  "Refreshed SideStore, LiveContainer. LiveContainer was signed again: it was signed with another
+  certificate. They last until 2027-01-02."
+- **Tools › Devices, steadier** (reports of it losing the other iPhone). What was wrong, line by line:
+  - a search for the pairing service still running when another iPhone was selected kept the port it
+    found for the iPhone selected *then*, so the next connection to that one knocked on a wrong port.
+    Each search now keeps its port for the iPhone it looks for;
+  - an address the Wi-Fi gave to another device: what answered there wasn't the iPhone, and opening
+    the tunnel failed (or said to pair again). Now the iPhone is looked for once by its authTag and
+    opened where it is;
+  - an iPhone that publishes an A record for each network (Personal Hotspot, a cable) could be taken
+    at an address that isn't on this Wi-Fi: the one on the Wi-Fi's subnet is used.
+
+**Full screen** isn't offered here: Node.js Lab shows the page in its own browser, which siboot X can't
+replace.
+
+Tests: `node --test test/*.test.js` passes, the new ones included. Quick refresh and the Devices fixes
+have not yet run on an iPhone.
+
 ## Quicker answers (2.10.0-nodelab.1)
 
 These follow siboot X for iSH 1.9.0 ([details](../ish/README.md#whats-new-in-190)). Node's event loop

@@ -286,6 +286,32 @@ async function installProfile(session, profile) {
   if (reply.Status !== 0) throw new ServiceError('the iPhone refused the profile (status ' + repr(reply.Status) + ')');
 }
 
+/** Installs several provisioning profiles through one misagent connection (the quick refresh's), each request
+ *  on it after the other; a connection that ends is opened again once, for the rest. Per profile, in order: ''
+ *  when the iPhone took it, else why not. */
+async function installProfiles(session, blobs) {
+  const out = [];
+  let s = null;
+  try {
+    for (const profile of blobs) {
+      for (const attempt of [0, 1]) {
+        try {
+          if (s === null) s = await ServiceConn.open(session, MISAGENT);
+          const reply = await s.request({ MessageType: 'Install', Profile: profile, ProfileType: 'Provisioning' });
+          out.push(reply.Status === 0 ? '' : 'the iPhone refused the profile (status ' + repr(reply.Status) + ')');
+          break;
+        } catch (e) {
+          if (s !== null) { s.close(); s = null; }
+          if (attempt) out.push((e && e.message) || String(e));
+        }
+      }
+    }
+  } finally {
+    if (s !== null) s.close();
+  }
+  return out;
+}
+
 /** Every provisioning profile on the iPhone (misagent CopyAll). */
 async function profiles(session) {
   const reply = await using(session, MISAGENT, s => s.request({ MessageType: 'CopyAll', ProfileType: 'Provisioning' }));
@@ -345,5 +371,5 @@ async function appContainer(session, bundleId, documentsOnly) {
 }
 
 module.exports = { LOCKDOWN, AFC, INSTALL, HOUSE_ARREST, MISAGENT, HEARTBEAT, AMFI, ServiceError, ServiceConn, using,
-  heartbeat, developerMode, deviceValues, Afc, install, uninstall, installProfile, profiles, removeProfile, installedApps,
+  heartbeat, developerMode, deviceValues, Afc, install, uninstall, installProfile, installProfiles, profiles, removeProfile, installedApps,
   SHOW_DEVELOPER_MODE, TURN_ON_DEVELOPER_MODE, developerModeRequest, appContainer };

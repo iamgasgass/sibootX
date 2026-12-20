@@ -56,7 +56,10 @@ def write_private(target, data):
     """Writes `data` whole or not at all (pairing records, sessions, keys):
     to a file beside it, then in its place, readable by this user only."""
     os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
-    tmp = target + ".tmp"
+    # Its own file beside it for each writer: two threads writing the same
+    # file (the device search noting an iPhone while a task does) each
+    # replace it whole instead of one renaming the other's half-written one.
+    tmp = "%s.%d-%d.tmp" % (target, os.getpid(), threading.get_ident())
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
         with os.fdopen(fd, "wb") as f:
@@ -86,8 +89,11 @@ def read_text(name, default=""):
 # siboot X always did), the anisette server chosen ("" = Auto) and
 # the ones the user added, and the JIT script chosen for each app.
 # main_profile: Use main profile, one App ID for an app and its extensions (BariStore 1.3.4, issues 26-28).
+# quick_refresh: a refresh renews profiles only where it can (AltStore's, SideStore's, BariStore 1.5.3's);
+# full_screen: the page in a view of its own over a-Shell, without a-Shell's bar (BariStore 1.5's own view).
 DEFAULTS = {"theme": "system", "oled": False, "increased_memory": True, "remove_extensions": False,
-            "main_profile": True, "anisette": "", "anisette_servers": [], "jit_scripts": {}}
+            "main_profile": True, "anisette": "", "anisette_servers": [], "jit_scripts": {},
+            "quick_refresh": True, "full_screen": False}
 
 _settings_lock = threading.Lock()
 

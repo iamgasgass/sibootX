@@ -281,26 +281,29 @@ def knock(host, port, answer):
         s.close()
 
 
-def _saved_port():
-    """The selected iPhone's pairing service's port when it wasn't 49152."""
+def _saved_port(udid=None):
+    """An iPhone's pairing service's port when it wasn't 49152: the selected
+    one's, or `udid`'s ("" is this iPhone). The search names its own, so one
+    still running when another iPhone was selected keeps to the one it
+    looks for."""
     try:
-        with open(devices.path("device-port"), encoding="utf-8") as f:
+        with open(devices.path("device-port", udid), encoding="utf-8") as f:
             p = int(f.read().strip())
         return p if p != PAIRING_PORT and 0 < p < 65536 else None
     except (OSError, ValueError, UnicodeDecodeError):
         return None
 
 
-def _save_port(port):
+def _save_port(port, udid=None):
     try:
-        state.write_private(devices.path("device-port"), str(port))
+        state.write_private(devices.path("device-port", udid), str(port))
     except OSError:
         pass
 
 
-def _forget_port():
+def _forget_port(udid=None):
     try:
-        os.remove(devices.path("device-port"))
+        os.remove(devices.path("device-port", udid))
     except OSError:
         pass
 
@@ -398,7 +401,7 @@ def browse(wait=1.5, ask=()):
         if ip and (ip, mdns.PORT) not in dests:
             dests.append((ip, mdns.PORT))
     found = {}         # instance: {"from", "port", "host", "txt"}
-    hosts = {}         # host name: IPv4
+    hosts = {}         # host name: [IPv4, …] (an iPhone may give one for each of its networks)
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
@@ -456,7 +459,9 @@ def browse(wait=1.5, ask=()):
                     f = found.setdefault(owner, {"from": sender[0], "port": 0, "host": "", "txt": None})
                     f["txt"] = _txt(rdata)
                 elif kind == mdns.A and len(rdata) == 4:
-                    hosts[owner] = socket.inet_ntoa(rdata)
+                    a = socket.inet_ntoa(rdata)
+                    if a not in hosts.setdefault(owner, []):
+                        hosts[owner].append(a)
     except OSError as e:
         log("device: mDNS browse: %s" % e)
     finally:
@@ -465,7 +470,7 @@ def browse(wait=1.5, ask=()):
     for instance in sorted(found):
         f = found[instance]
         identifier = (f["txt"] or {}).get("identifier", "")
-        ip = hosts.get(f["host"]) or f["from"]
+        ip = _on_wifi(hosts.get(f["host"]) or [], wifi, f["from"])
         key = identifier or ip
         if not f["port"] or key in seen:
             continue
@@ -473,6 +478,25 @@ def browse(wait=1.5, ask=()):
         out.append({"identifier": identifier, "auth_tag": (f["txt"] or {}).get("authtag", ""), "ip": ip,
                      "port": f["port"], "instance": instance})
     return out
+
+
+def _on_wifi(addrs, wifi, sender):
+    """Of an iPhone's A records, the one on this Wi-Fi's subnet (a Personal
+    Hotspot's or a cable's address doesn't reach it from here), else where
+    its answer came from."""
+    try:
+        m = int.from_bytes(socket.inet_aton(wifi["mask"]), "big")
+        net = int.from_bytes(socket.inet_aton(wifi["addr"]), "big") & m
+    except (KeyError, OSError, TypeError, ValueError):
+        m = None
+    for a in addrs:
+        if not devices.valid_ipv4(a):
+            continue
+        if m is None:
+            return a
+        if int.from_bytes(socket.inet_aton(a), "big") & m == net:
+            return a
+    return sender
 
 
 def own_addresses():
@@ -483,6 +507,33 @@ def own_addresses():
         return set()
 
 
+def on_network(other, tried=None):
+    """Where another iPhone's RemotePairing service is on this Wi-Fi now, by
+    its authTag (devices.is_advert_of), leaving out the (ip, port) in
+    `tried` (each knocked here is added): the address and port found are
+    kept. None when it doesn't answer, or nothing says which service is
+    its own (no altIRK nor identifier)."""
+    tried = [] if tried is None else tried
+    if not (devices.alt_irk(other) or other.get("identifier")):
+        return None
+    udid, ip = other["udid"], other.get("ip") or ""
+    for svc in browse(ask=[ip] if ip else ()):
+        if not devices.is_advert_of(other, svc) or (svc["ip"], svc["port"]) in tried:
+            continue
+        if knock(svc["ip"], svc["port"], 5) == ANSWERED:
+            log("device: %s answers at %s:%d (mDNS)" % (udid, svc["ip"], svc["port"]))
+            if svc["ip"] != ip and devices.valid_ipv4(svc["ip"]):
+                devices.note_ip(udid, svc["ip"], "network")
+            if svc["port"] != PAIRING_PORT:
+                _save_port(svc["port"], udid)
+            else:
+                _forget_port(udid)
+            devices.remember(udid, seen=int(time.time()))
+            return svc["ip"], svc["port"]
+        tried.append((svc["ip"], svc["port"]))
+    return None
+
+
 class _Search:
     """Where the RemotePairing service answers, looked for once for everyone
     who asks meanwhile (the page's checks and a task used to search side by
@@ -491,6 +542,7 @@ class _Search:
 
     def __init__(self, other=None):
         self.other = other
+        self.udid = other["udid"] if other else ""
         self.done = threading.Event()
         self.pct = None             # how far the search of the dynamic ports is
         self.result = self.error = None
@@ -508,12 +560,12 @@ class _Search:
     def _find(self):
         if self.other is not None:
             return self._find_remote(self.other)
-        tried, saved = [], _saved_port()
+        tried, saved = [], _saved_port("")
         for port in [p for p in (saved, PAIRING_PORT) if p]:
             k = knock(LOOPBACK, port, 5)
             if k == ANSWERED:
                 if port == PAIRING_PORT and saved:
-                    _forget_port()
+                    _forget_port("")
                 return LOOPBACK, port
             if k == SILENT:
                 raise NoRoute(NO_ROUTE)
@@ -529,7 +581,7 @@ class _Search:
         for port in advertised_ports():
             if port not in tried and knock(LOOPBACK, port, 5) == ANSWERED:
                 log("device: the pairing service answers on %d (mDNS)" % port)
-                _save_port(port)
+                _save_port(port, "")
                 return LOOPBACK, port
             tried.append(port)
         log("device: %d is not the pairing service; searching the other dynamic ports" % PAIRING_PORT)
@@ -541,7 +593,7 @@ class _Search:
         if found is None:
             raise OpenError(NOT_FOUND)
         log("device: the pairing service answers on %d" % found)
-        _save_port(found)
+        _save_port(found, "")
         return LOOPBACK, found
 
     def _find_remote(self, other):
@@ -554,31 +606,20 @@ class _Search:
         name, udid = remote_name(other), other["udid"]
         ip, reachable, tried = other.get("ip") or "", False, []
         if ip:
-            for port in [p for p in (_saved_port(), PAIRING_PORT) if p]:
+            saved = _saved_port(udid)
+            for port in [p for p in (saved, PAIRING_PORT) if p]:
                 k = knock(ip, port, 5)
                 if k == ANSWERED:
-                    if port == PAIRING_PORT and port != _saved_port():
-                        _forget_port()
+                    if port == PAIRING_PORT and saved:
+                        _forget_port(udid)
                     devices.remember(udid, seen=int(time.time()))
                     return ip, port
                 reachable = reachable or k == CLOSED
                 tried.append((ip, port))
             log("device: %s doesn't answer at %s; looking for it on the network" % (udid, ip))
-        if devices.alt_irk(other) or other.get("identifier"):
-            for svc in browse(ask=[ip] if ip else ()):
-                if not devices.is_advert_of(other, svc) or (svc["ip"], svc["port"]) in tried:
-                    continue
-                if knock(svc["ip"], svc["port"], 5) == ANSWERED:
-                    log("device: %s answers at %s:%d (mDNS)" % (udid, svc["ip"], svc["port"]))
-                    if svc["ip"] != ip and devices.valid_ipv4(svc["ip"]):
-                        devices.note_ip(udid, svc["ip"], "network")
-                    if svc["port"] != PAIRING_PORT:
-                        _save_port(svc["port"])
-                    else:
-                        _forget_port()
-                    devices.remember(udid, seen=int(time.time()))
-                    return svc["ip"], svc["port"]
-                tried.append((svc["ip"], svc["port"]))
+        at = on_network(other, tried)
+        if at is not None:
+            return at
         if not ip or not reachable:
             raise NoRoute(REMOTE_NOT_FOUND % name)
         log("device: %s answers at %s, but not on its pairing port; searching the other dynamic ports" % (udid, ip))
@@ -589,7 +630,7 @@ class _Search:
         log("device: searched %d ports at %s in %.0f s" % (len(ports), ip, time.monotonic() - started))
         if found is None:
             raise OpenError(NOT_FOUND)
-        _save_port(found)
+        _save_port(found, udid)
         devices.remember(udid, seen=int(time.time()))
         return ip, found
 

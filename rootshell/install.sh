@@ -9,7 +9,7 @@
 # loops and no &&. sibootx.wasm checks the download against SHA256 (rootshell
 # has no sha256sum); where raw.githubusercontent.com is blocked, the same
 # file comes from jsDelivr.
-SHA256=ca52e4cc836381de9c0f4eb76150e232fa5c7d9394d314a21fca1dede9c590b3
+SHA256=c14f34c63a181bb35fc9a05a303b9e1398fd434eb50fec1ca7072ef55c7d149a
 FILE=rootshell/bin/sibootx.wasm
 BRANCH=main
 cd ~ || exit 1

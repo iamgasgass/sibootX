@@ -1822,7 +1822,16 @@ impl App {
     /// Refreshes apps siboot X installed: a new profile when it's signed with
     /// the certificate siboot X signs with, else signed and installed again
     /// from the IPA it was installed from.
+    /// Refreshes apps siboot X installed. With Quick refresh (Settings ›
+    /// Refresh; on unless turned off), as AltStore, SideStore and BariStore
+    /// do: every app signed with the certificate siboot X signs with gets
+    /// new profiles, all asked of Apple at the same time and installed in
+    /// one pass, and nothing is signed or sent (BariStore 1.5.3's). The
+    /// others, and every app with Quick refresh off, are signed and installed
+    /// again from their IPAs, one after another, and the answer says why.
+    /// One line for all, with the day the apps last until.
     pub async fn refresh(&self, only: Option<String>) -> Result<String, String> {
+        let started = std::time::Instant::now();
         let list: Vec<Installed> = install::installed().into_iter()
             .filter(|e| only.as_ref().is_none_or(|b| *b == e.bundle_id)).collect();
         if list.is_empty() && only.is_none() {
@@ -1836,10 +1845,22 @@ impl App {
             self.require_internet(Need::Refresh).await?;
         }
         let mut signer = self.signer().await?;
-        let on_device: Vec<String> = services::installed_apps(&session).await.unwrap_or_default().iter()
-            .map(|a| text(a, "CFBundleIdentifier")).collect();
-        let (mut done, mut failed, mut moved) = (Vec::new(), Vec::new(), Vec::new());
-        for mut entry in list {
+        let listed = match services::installed_apps(&session).await {
+            Ok(l) => l,
+            Err(e) => {
+                logf!("refresh: the iPhone's apps weren't listed ({e})");
+                Vec::new()
+            }
+        };
+        let on_device: Vec<String> = listed.iter().map(|a| text(a, "CFBundleIdentifier")).collect();
+        let entitlements: HashMap<String, Dictionary> = listed.iter().filter_map(|a| {
+            a.get("Entitlements").and_then(Value::as_dictionary).map(|e| (text(a, "CFBundleIdentifier"), e.clone()))
+        }).collect();
+        let mut done: Vec<(String, u64)> = Vec::new();
+        let (mut failed, mut moved): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+        let mut again: Vec<(String, &str)> = Vec::new();
+        let mut todo = Vec::new();
+        for entry in list {
             if !on_device.is_empty() && !on_device.contains(&entry.bundle_id) {
                 logf!("refresh: {} is gone from the iPhone; forgetting it", entry.bundle_id);
                 let mut kept = install::installed();
@@ -1852,57 +1873,92 @@ impl App {
                     continue;       // signed with it already: nothing to renew before the profile ends
                 }
             }
-            self.status(format!("Refreshing {}", entry.name));
-            let quick = match &signer {
-                Signer::Apple { .. } => self.refresh_quick(&signer, &session, &entry).await,
-                Signer::Enterprise(_) => Err("signed before the enterprise certificate".into()),
-            };
-            let result = match quick {
-                Ok(expires) => {
-                    entry.expires = expires;
-                    let name = entry.name.clone();
-                    install::remember(entry);
-                    Ok(name)
-                }
-                Err(why) => {
-                    logf!("refresh: {} needs signing again: {why}", entry.name);
-                    let path = std::path::PathBuf::from(&entry.ipa);
-                    if !path.is_file() {
-                        Err(format!("{}: its IPA is gone; install it again from the Install tab", entry.name))
-                    } else {
-                        let mut opts = entry.options.clone();
-                        if let Signer::Enterprise(ent) = &signer {
-                            if entry.team == ent.team {
-                                opts.app_id = entry.bundle_id.clone();
-                            } else {
-                                // Signed by another team (an Apple ID's): iOS refuses it under the same
-                                // identifier with another application-identifier, so it's installed anew beside
-                                // that copy (BariStore 1.3.3).
-                                moved.push(entry.name.clone());
+            todo.push(entry);
+        }
+        let quick = crate::state::settings().get("quick_refresh").and_then(serde_json::Value::as_bool) != Some(false);
+        let mut slow: Vec<(Installed, &str)> = Vec::new();
+        match &signer {
+            // An enterprise certificate has no profile to renew.
+            Signer::Enterprise(_) => slow = todo.into_iter().map(|e| (e, "")).collect(),
+            Signer::Apple { .. } if !quick => {
+                logf!("refresh: Quick refresh is off: every app is signed again");
+                slow = todo.into_iter().map(|e| (e, "")).collect();
+            }
+            Signer::Apple { apple, team, udid, device_name, ask, shared } => {
+                let (app1, app2, app3) = (self.clone(), self.clone(), self.clone());
+                let status = move |t: String| app1.status(t);
+                let progress = move |t: String, p: u32| app2.progress(t, p);
+                let ctx = install::Context { portal: portal::Portal { gs: &apple.0, account: &apple.1 }, team, udid,
+                                             device_name, ask: ask.as_ref(), status: &status, progress: &progress };
+                let plans = install::quick_plans(shared, todo, &entitlements);
+                self.status("Getting new profiles");
+                let fetched = install::fetch_quick(&ctx, shared, &plans).await;
+                let results = install::install_quick(&session, &plans, &fetched, &move |t: String| app3.status(t)).await;
+                for (plan, result) in plans.into_iter().zip(results) {
+                    let mut e = plan.entry;
+                    match result {
+                        Ok(until) => {
+                            logf!("refresh: {}: new profiles installed, nothing signed again", e.name);
+                            if until > 0 {
+                                e.expires = until;
                             }
+                            done.push((e.name.clone(), e.expires));
+                            install::remember(e);
                         }
-                        let build = Build::from_key(&entry.build);
-                        match self.sign_with(&mut signer, &path, build, &opts).await {
-                            Ok(prepared) => {
-                                let app = self.clone();
-                                self.install_or_ask(&mut signer, &path, build, prepared, opts, &move |stage, pct| {
-                                    app.progress(format!("{stage} {pct}%"), pct);
-                                }).await.map(|(prepared, opts, now)| {
-                                    session = now;
-                                    let name = entry.name.clone();
-                                    let mut entry = entry;
-                                    keep_choice(&mut entry.options, &opts);
-                                    resigned(entry, &prepared, signer.team());
-                                    name
-                                })
-                            }
-                            Err(e) => Err(format!("{}: {}", entry.name, sign_failure(&e).0)),
+                        Err((why, short)) => {
+                            logf!("refresh: {}: no quick refresh ({why}): signed again", e.name);
+                            slow.push((e, short));
                         }
                     }
                 }
+                if !done.is_empty() {
+                    logf!("refresh: {} app(s) by new profiles in {:.1} s", done.len(), started.elapsed().as_secs_f64());
+                }
+            }
+        }
+        let count = slow.len();
+        for (n, (entry, why)) in slow.into_iter().enumerate() {
+            self.status(if count > 1 { format!("Signing again: {} of {count}", n + 1) }
+                        else { format!("Refreshing {}", entry.name) });
+            let path = std::path::PathBuf::from(&entry.ipa);
+            if !path.is_file() {
+                failed.push(format!("{}: its IPA is gone; install it again from the Install tab", entry.name));
+                continue;
+            }
+            let mut opts = entry.options.clone();
+            if let Signer::Enterprise(ent) = &signer {
+                if entry.team == ent.team {
+                    opts.app_id = entry.bundle_id.clone();
+                } else {
+                    // Signed by another team (an Apple ID's): iOS refuses it under the same identifier with
+                    // another application-identifier, so it's installed anew beside that copy (BariStore 1.3.3).
+                    moved.push(entry.name.clone());
+                }
+            }
+            let build = Build::from_key(&entry.build);
+            let result = match self.sign_with(&mut signer, &path, build, &opts).await {
+                Ok(prepared) => {
+                    let app = self.clone();
+                    self.install_or_ask(&mut signer, &path, build, prepared, opts, &move |stage, pct| {
+                        app.progress(format!("{stage} {pct}%"), pct);
+                    }).await.map(|(prepared, opts, now)| {
+                        session = now;
+                        let out = (entry.name.clone(), prepared.expires);
+                        let mut entry = entry;
+                        keep_choice(&mut entry.options, &opts);
+                        resigned(entry, &prepared, signer.team());
+                        out
+                    })
+                }
+                Err(e) => Err(format!("{}: {}", entry.name, sign_failure(&e).0)),
             };
             match result {
-                Ok(name) => done.push(name),
+                Ok(got) => {
+                    if !why.is_empty() {
+                        again.push((got.0.clone(), why));
+                    }
+                    done.push(got);
+                }
                 Err(e) => failed.push(e),
             }
         }
@@ -1910,33 +1966,17 @@ impl App {
         if self.load_apps().await.is_err() {
             self.forget_apps();
         }
+        let line = refresh_line(&done, &again, &moved);
+        logf!("refresh: {} ({:.1} s)", if line.is_empty() { "nothing" } else { line.as_str() }, started.elapsed().as_secs_f64());
         if !failed.is_empty() {
-            return Err(format!("Refreshed {} of {}. {}", done.len(), done.len() + failed.len(), failed.join(" ")));
+            return Err(format!("Refreshed {} of {}. {}{}", done.len(), done.len() + failed.len(), failed.join(" "),
+                               if line.is_empty() { String::new() } else { format!(" {line}") }));
         }
-        let old = match moved.len() {
-            0 => String::new(),
-            1 => format!(" Delete the old copy of {}.", moved[0]),
-            _ => format!(" Delete the old copies of {}.", moved.join(", ")),
-        };
         if let (Signer::Enterprise(ent), true) = (&signer, done.is_empty()) {
             return Ok(if ent.until() > 0 { format!("Every app is signed with the enterprise certificate, until {}.", day(ent.until())) }
                       else { "Every app is signed with the enterprise certificate.".into() });
         }
-        Ok(format!("Refreshed {}.{old}", if done.is_empty() { "nothing".into() } else { done.join(", ") }))
-    }
-
-    /// A new profile for an app signed with the certificate the Apple ID
-    /// signs with: no IPA needed.
-    async fn refresh_quick(&self, signer: &Signer, session: &Session, entry: &Installed) -> Result<u64, String> {
-        let Signer::Apple { apple, team, udid, device_name, ask, shared } = signer else {
-            return Err("not an Apple ID's".into());
-        };
-        let (app1, app2) = (self.clone(), self.clone());
-        let status = move |t: String| app1.status(t);
-        let progress = move |t: String, p: u32| app2.progress(t, p);
-        let ctx = install::Context { portal: portal::Portal { gs: &apple.0, account: &apple.1 }, team, udid, device_name,
-                                     ask: ask.as_ref(), status: &status, progress: &progress };
-        install::refresh_profile(&ctx, session, shared, entry).await
+        Ok(if line.is_empty() { "Refreshed nothing.".into() } else { line })
     }
 
     pub async fn delete_app(&self, bundle_id: &str) -> Result<String, String> {
@@ -3036,6 +3076,35 @@ fn sign_failure(e: &str) -> (String, Option<Guide>) {
     (e.to_string(), guide)
 }
 
+/// A refresh's answer in one line: the apps refreshed, the ones signed
+/// again and why (BariStore's issue 56), the old copies to delete, and the
+/// day the apps it refreshed last until.
+pub fn refresh_line(done: &[(String, u64)], again: &[(String, &str)], moved: &[String]) -> String {
+    if done.is_empty() {
+        return String::new();
+    }
+    let mut parts = vec![format!("Refreshed {}.", done.iter().map(|d| d.0.as_str()).collect::<Vec<_>>().join(", "))];
+    let mut whys: Vec<(&str, Vec<&str>)> = Vec::new();
+    for (name, why) in again {
+        match whys.iter_mut().find(|w| w.0 == *why) {
+            Some(w) => w.1.push(name),
+            None => whys.push((why, vec![name])),
+        }
+    }
+    for (why, names) in whys {
+        parts.push(format!("{} {} signed again: {why}.", names.join(", "), if names.len() == 1 { "was" } else { "were" }));
+    }
+    match moved.len() {
+        0 => {}
+        1 => parts.push(format!("Delete the old copy of {}.", moved[0])),
+        _ => parts.push(format!("Delete the old copies of {}.", moved.join(", "))),
+    }
+    if let Some(until) = done.iter().map(|d| d.1).filter(|t| *t > 0).min() {
+        parts.push(format!("{} until {}.", if done.len() == 1 { "It lasts" } else { "They last" }, day(until)));
+    }
+    parts.join(" ")
+}
+
 pub fn day(unix: u64) -> String {
     let (y, m, d) = crate::der::civil_from_days((unix / 86400) as i64);
     format!("{y}-{m:02}-{d:02}")
@@ -3946,6 +4015,17 @@ pub fn boot_id() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refresh_answers_in_one_line() {
+        assert_eq!(refresh_line(&[], &[], &[]), "");
+        let done = vec![("Quick".to_string(), 1893553445u64), ("Slow".to_string(), 1900000000u64)];
+        assert_eq!(refresh_line(&done, &[("Slow".to_string(), crate::install::ANOTHER_CERTIFICATE)], &[]),
+                   "Refreshed Quick, Slow. Slow was signed again: it was signed with another certificate. \
+                    They last until 2030-01-02.");
+        assert_eq!(refresh_line(&done[..1], &[], &["Quick".to_string()]),
+                   "Refreshed Quick. Delete the old copy of Quick. It lasts until 2030-01-02.");
+    }
 
     /// ashell/tests/test_siboot.py, Capabilities: only capabilities as Apple
     /// names them, each once.

@@ -239,9 +239,26 @@ def free_port(saved):
 
 
 def show_page(url):
+    from . import fullscreen
+    if fullscreen.view().on:
+        return          # in siboot X's own view already (Full screen)
     if not ashell.show_page(url):
         say("Open this address in a browser:")
         say(url)
+
+
+def open_page(running, restarted, kept, window):
+    """The page as siboot X starts: kept in siboot X's own view across an update (it reloads by itself), else in
+    the own view with Full screen on (Settings › Appearance), else in a-Shell's browser."""
+    from . import fullscreen
+    v = fullscreen.view()
+    if restarted:
+        v.adopt(kept.pop("fullscreen", None))
+        return
+    settings = state.settings()
+    if settings.get("full_screen") is True and v.present(running.url() + "?view=own", window, settings["theme"]):
+        return
+    show_page(running.url())
 
 
 def leave_group_folder():
@@ -665,6 +682,8 @@ def serve(saved, restarted, kept):
     events = queue.Queue()
     app.on_updated = lambda: events.put("updated")
     server = web.Web(app, port, running.key, lambda: events.put("quit"))
+    from . import fullscreen
+    server.window = fullscreen.context()        # this command's a-Shell window: the own view goes over it
     try:
         server.start()
     except OSError as e:
@@ -674,8 +693,8 @@ def serve(saved, restarted, kept):
     running.save()
     threading.Thread(target=server.watch, daemon=True, name="watch").start()
     log("siboot X %s %s on port %d" % (VERSION, "started again" if restarted else "starting", port))
+    open_page(running, restarted, kept, server.window)
     if not restarted:
-        show_page(running.url())
         say(style(GREEN, "▶") + " " + style(BOLD, "siboot X runs in this window."))
         say(style(DIM, "Type quit to close it, log for"))
         say(style(DIM, "its log, refresh to refresh your"))
@@ -733,6 +752,10 @@ def serve(saved, restarted, kept):
     app.drop_session()
     loopback(False)
     held.stop()
+    if event == "updated":
+        kept["fullscreen"] = fullscreen.view().hand_over()      # the next build keeps showing the page in it
+    else:
+        fullscreen.view().close()                               # the terminal comes back in front
     if event == "updated":
         say(style(GREEN, "✓") + " siboot X updated; starting it.")
         return UPDATED
