@@ -1086,7 +1086,7 @@ class App:
             self.drop_session()
         others = [x for x in listed if not x["this"]]
         if not others:
-            return "No other iPhone answered on this Wi-Fi. A locked iPhone may not: unlock it and look again."
+            return session_mod.why_none(session_mod.LAST, own)
         text = "%d other iPhone%s on this Wi-Fi." % (len(others), "" if len(others) == 1 else "s")
         return text + (" New address for %s." % ", ".join(moved) if moved else "")
 

@@ -262,6 +262,12 @@ function savePort(port, udid = null) {
 function forgetPort(udid = null) { try { fs.unlinkSync(devices.path('device-port', udid)); } catch (e) { /* none */ } }
 
 const SERVICE = '_remotepairing._tcp.local';
+// Every Apple device answers which services it has (DNS-SD's own list), so a
+// search says who answered at all: nobody, only this iPhone, or another
+// device without the pairing service (browse's LAST).
+const SERVICES = '_services._dns-sd._udp.local';
+// What the last browse saw: {asked, notSent, own, responders: {address: [service types]}}.
+const LAST = {};
 
 /** The ports this device's mDNSResponder gives for its RemotePairing service:
  *  a legacy unicast question to this device's own Wi-Fi address. [] when nothing answers. */
@@ -343,10 +349,15 @@ function txt(rdata) {
  *  (devices.isAdvertOf). [] without Wi-Fi. */
 async function browse(waitSec = 1.5, ask = []) {
   const wifi = (await netinfo.discover()).wifi;
+  for (const k of Object.keys(LAST)) delete LAST[k];
   if (!wifi) return [];
   const dests = [];
+  const own = wifi.addr || '';
   const sweep = wifi.mask && wifi.addr ? netinfo.subnetHosts(wifi.addr, wifi.mask) : [];
-  for (const ip of [...ask, wifi.broadcast, ...sweep]) if (ip && !dests.includes(ip)) dests.push(ip);
+  // This iPhone first: it answers too, which says the question gets out at all.
+  for (const ip of [own, ...ask, wifi.broadcast, ...sweep]) if (ip && !dests.includes(ip)) dests.push(ip);
+  const responders = {};      // address: the service types it has (what answered at all)
+  let unsent = 0;
   const found = new Map();    // instance: {from, port, host, txt}
   const hosts = new Map();    // host name: IPv4
   const entry = (owner, from) => {
@@ -357,18 +368,21 @@ async function browse(waitSec = 1.5, ask = []) {
   try {
     await new Promise((resolve, reject) => { s.once('error', reject); s.bind(0, '0.0.0.0', resolve); });
     try { s.setBroadcast(true); } catch (e) { /* unicast still goes */ }
-    const question = (owner, kinds, to) => {
-      const parts = [mdns.header(0, 0, 0, kinds.length)];
-      for (const k of kinds) {
+    const question = (owner, kinds, to, also = []) => {
+      const asked = [...kinds.map(k => [owner, k]), ...also];
+      const parts = [mdns.header(0, 0, 0, asked.length)];
+      for (const [o, k] of asked) {
         const q = Buffer.alloc(4); q.writeUInt16BE(k, 0); q.writeUInt16BE(1, 2);
-        parts.push(mdns.name(owner), q);
+        parts.push(mdns.name(o), q);
       }
       const packet = Buffer.concat(parts);
       // An address nobody has refuses once its ARP fails: said once.
       let said = false;
       for (const d of to) {
         s.send(packet, mdns.PORT, d, e => {
-          if (e && !said) { said = true; log('device: mDNS question to ' + d + ': ' + (e.code || e.message) + (to.length > 1 ? ' (and maybe others)' : '')); }
+          if (!e) return;
+          unsent++;
+          if (!said) { said = true; log('device: mDNS question to ' + d + ': ' + (e.code || e.message) + (to.length > 1 ? ' (and maybe others)' : '')); }
         });
       }
     };
@@ -376,7 +390,7 @@ async function browse(waitSec = 1.5, ask = []) {
     let wake = null;
     s.on('message', (p, rinfo) => { packets.push([p, rinfo.address]); if (wake) wake(); });
     s.on('error', () => {});
-    question(SERVICE, [mdns.PTR], dests);
+    question(SERVICE, [mdns.PTR], dests, [[SERVICES, mdns.PTR]]);
     let end = Date.now() + waitSec * 1000, asked = false;
     for (;;) {
       if (!packets.length) {
@@ -396,9 +410,13 @@ async function browse(waitSec = 1.5, ask = []) {
       const [packet, from] = packets.shift();
       let records;
       try { [, , records] = mdns.parse(packet); } catch (e) { continue; }
+      const kinds = responders[from] || (responders[from] = []);
       for (const [, ownerRaw, kind, , , rdata, target] of records) {
         const owner = ownerRaw.toLowerCase();
-        if (kind === mdns.PTR && owner === SERVICE && target) entry(target.toLowerCase(), from);
+        if (kind === mdns.PTR && owner === SERVICES && target) {
+          const t = target.toLowerCase().replace(/\.local$/, '');
+          if (!kinds.includes(t)) kinds.push(t);
+        } else if (kind === mdns.PTR && owner === SERVICE && target) entry(target.toLowerCase(), from);
         else if (kind === mdns.SRV && owner.endsWith('.' + SERVICE) && rdata.length >= 7) {
           const f = entry(owner, from);
           f.port = rdata.readUInt16BE(4);
@@ -417,6 +435,8 @@ async function browse(waitSec = 1.5, ask = []) {
   } finally {
     try { s.close(); } catch (e) { /* closed */ }
   }
+  Object.assign(LAST, { asked: dests.length, notSent: unsent, own, responders });
+  log(`device: mDNS: asked ${dests.length} address${dests.length === 1 ? '' : 'es'} (${unsent} not sent); ${whoAnswered(responders, own)}`);
   const out = [], seen = new Set();
   for (const instance of [...found.keys()].sort()) {
     const f = found.get(instance);
@@ -428,6 +448,38 @@ async function browse(waitSec = 1.5, ask = []) {
     out.push({ identifier, authTag: (f.txt || {}).authtag || '', ip, port: f.port, instance });
   }
   return out;
+}
+
+/** The log's line of who answered a browse, and with which services. */
+function whoAnswered(responders, own) {
+  const addrs = Object.keys(responders);
+  if (!addrs.length) return 'nothing answered';
+  addrs.sort((a, b) => (a !== own) - (b !== own) || (a < b ? -1 : a > b ? 1 : 0));
+  const parts = addrs.map(a => {
+    const k = responders[a];
+    return `${a}${a === own ? ' (this iPhone)' : ''}: ${k.length ? k.slice(0, 8).join(', ') + (k.length > 8 ? ' …' : '') : 'no services'}`;
+  });
+  return `answers from ${addrs.length}: ${parts.join('; ')}`;
+}
+
+/** find_devices' answer when no other iPhone's pairing service answered, from what browse saw (LAST). */
+function whyNone(last, ownAddresses, app) {
+  const responders = last.responders || {};
+  const others = Object.keys(responders).filter(a => !ownAddresses.has(a));
+  if ((last.notSent || 0) > Math.floor((last.asked || 0) / 2)) {
+    return 'Most of this Wi-Fi wasn’t asked: iOS holds back for about 20 seconds an address that didn’t answer. ' +
+      'Look again in 30 seconds, with the other iPhone unlocked.';
+  }
+  if (!Object.keys(responders).length) {
+    return 'Nothing on this Wi-Fi answered, not even this iPhone: the question didn’t get out. ' +
+      `Check Settings › Privacy & Security › Local Network › ${app}, then look again.`;
+  }
+  if (!others.length) {
+    return 'Only this iPhone answered. The other iPhone didn’t: unlock it, keep its screen on and on this Wi-Fi ' +
+      '(Settings › Wi-Fi), then look again in 30 seconds. Or type its address: Pair at an address.';
+  }
+  return `${others.length} other device${others.length === 1 ? '' : 's'} answered, but none has an iPhone’s pairing ` +
+    'service: on the other iPhone, turn on Developer Mode (Settings › Privacy & Security), unlock it, then look again.';
 }
 
 /** Of an iPhone's A records, where its answer came from when it's one of
@@ -910,4 +962,4 @@ module.exports = { LOOPBACK, PAIRING_PORT, WIREGUARD, LOCALDEVVPN, NO_VPN, NO_RO
   REMOTE_NOT_FOUND, LOCKDOWN_CLOSED, LOCKDOWN_REFUSED, LockdownClosed, LockdownAt, lockdownEndpoint, remote, remoteName, browse, ownAddresses, txt, Search, OpenError, NoRoute,
   RefusedOnMobileData, Searching, NotPaired, hostUuid, overrideEndpoint, tcpEcho, vpnUp, loopbackKind, notUpWhy, route,
   knock, ANSWERED, CLOSED, SILENT, advertisedPorts, endpoint, searching, sweep, Tunnel, Session, savedPort, savePort,
-  forgetPort, onNetwork, onWifi };
+  forgetPort, onNetwork, onWifi, SERVICES, LAST, whoAnswered, whyNone };

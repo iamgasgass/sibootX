@@ -309,6 +309,13 @@ def _forget_port(udid=None):
 
 
 SERVICE = "_remotepairing._tcp.local"
+# Every Apple device answers which services it has (DNS-SD's own list), so a
+# search says who answered at all: nobody, only this iPhone, or another
+# device without the pairing service (browse's LAST).
+SERVICES = "_services._dns-sd._udp.local"
+# What the last browse saw: {"asked", "not_sent", "own", "responders":
+# {address: [service types]}}, for find_devices' answer and the log.
+LAST = {}
 
 
 def advertised_ports(wait=1.0):
@@ -393,24 +400,30 @@ def browse(wait=1.5, ask=()):
     are what its TXT record publishes: the identifier is opaque, and only
     the authTag says whose it is (devices.is_advert_of). [] without Wi-Fi."""
     wifi = netinfo.discover()["wifi"]
+    LAST.clear()
     if not wifi:
         return []
     dests = []
+    own = wifi.get("addr") or ""
     sweep = netinfo.subnet_hosts(wifi["addr"], wifi["mask"]) if wifi.get("mask") and wifi.get("addr") else []
-    for ip in list(ask) + [wifi.get("broadcast")] + sweep:
+    # This iPhone first: it answers too, which says the question gets out at all.
+    for ip in [own] + list(ask) + [wifi.get("broadcast")] + sweep:
         if ip and (ip, mdns.PORT) not in dests:
             dests.append((ip, mdns.PORT))
     found = {}         # instance: {"from", "port", "host", "txt"}
     hosts = {}         # host name: [IPv4, …] (an iPhone may give one for each of its networks)
+    responders = {}    # address: the service types it has (what answered at all)
+    unsent = [0]
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
         s.bind(("0.0.0.0", 0))
 
-        def question(owner, kinds, to):
-            q = mdns.header(0, flags=0, questions=len(kinds))
-            for k in kinds:
-                q += mdns.name(owner) + struct.pack(">HH", k, 1)
+        def question(owner, kinds, to, also=()):
+            asked = [(owner, k) for k in kinds] + list(also)
+            q = mdns.header(0, flags=0, questions=len(asked))
+            for o, k in asked:
+                q += mdns.name(o) + struct.pack(">HH", k, 1)
             failed, first = 0, None
             for d in to:
                 try:
@@ -420,10 +433,11 @@ def browse(wait=1.5, ask=()):
                     failed += 1
                     first = first or "%s: %s" % (d[0], e)
             if failed:
+                unsent[0] += failed
                 log("device: mDNS question not sent to %d of %d address%s (%s)" % (
                     failed, len(to), "" if len(to) == 1 else "es", first))
 
-        question(SERVICE, (mdns.PTR,), dests)
+        question(SERVICE, (mdns.PTR,), dests, also=[(SERVICES, mdns.PTR)])
         end, asked = time.monotonic() + wait, False
         while True:
             left = end - time.monotonic()
@@ -447,9 +461,15 @@ def browse(wait=1.5, ask=()):
                 _, _, records = mdns.parse(packet)
             except (struct.error, IndexError, UnicodeDecodeError, ValueError):
                 continue
+            kinds = responders.setdefault(sender[0], [])
             for _, owner, kind, _, _, rdata, target in records:
                 owner = owner.lower()
-                if kind == mdns.PTR and owner == SERVICE and target:
+                if kind == mdns.PTR and owner == SERVICES and target:
+                    t = target.lower()
+                    t = t[:-len(".local")] if t.endswith(".local") else t
+                    if t not in kinds:
+                        kinds.append(t)
+                elif kind == mdns.PTR and owner == SERVICE and target:
                     found.setdefault(target.lower(), {"from": sender[0], "port": 0, "host": "", "txt": None})
                 elif kind == mdns.SRV and owner.endswith("." + SERVICE) and len(rdata) >= 7:
                     f = found.setdefault(owner, {"from": sender[0], "port": 0, "host": "", "txt": None})
@@ -466,6 +486,9 @@ def browse(wait=1.5, ask=()):
         log("device: mDNS browse: %s" % e)
     finally:
         s.close()
+    LAST.update(asked=len(dests), not_sent=unsent[0], own=own, responders=responders)
+    log("device: mDNS: asked %d address%s (%d not sent); %s" % (
+        len(dests), "" if len(dests) == 1 else "es", unsent[0], who_answered(responders, own)))
     out, seen = [], set()
     for instance in sorted(found):
         f = found[instance]
@@ -478,6 +501,46 @@ def browse(wait=1.5, ask=()):
         out.append({"identifier": identifier, "auth_tag": (f["txt"] or {}).get("authtag", ""), "ip": ip,
                      "port": f["port"], "instance": instance})
     return out
+
+
+def who_answered(responders, own):
+    """The log's line of who answered a browse, and with which services."""
+    if not responders:
+        return "nothing answered"
+    parts = []
+    for addr in sorted(responders, key=lambda a: (a != own, a)):
+        kinds = responders[addr]
+        parts.append("%s%s: %s" % (addr, " (this iPhone)" if addr == own else "",
+                                   ", ".join(kinds[:8]) + (" …" if len(kinds) > 8 else "") if kinds else "no services"))
+    return "answers from %d: %s" % (len(responders), "; ".join(parts))
+
+
+def why_none(last, own_addresses):
+    """find_devices' answer when no other iPhone's pairing service answered,
+    from what browse saw (LAST)."""
+    responders = last.get("responders") or {}
+    others = [a for a in responders if a not in own_addresses]
+    held = last.get("not_sent", 0) > last.get("asked", 0) // 2
+    if held:
+        return ("Most of this Wi-Fi wasn't asked: iOS holds back for about 20 seconds an address that didn't answer. "
+                "Look again in 30 seconds, with the other iPhone unlocked.")
+    if not responders:
+        return ("Nothing on this Wi-Fi answered, not even this iPhone: the question didn't get out. "
+                "Check Settings › Privacy & Security › Local Network › " + _app_name() + ", then look again.")
+    if not others:
+        return ("Only this iPhone answered. The other iPhone didn't: unlock it, keep its screen on and on this Wi-Fi "
+                "(Settings › Wi-Fi), then look again in 30 seconds. Or type its address: Pair at an address.")
+    return ("%d other device%s answered, but none has an iPhone's pairing service: on the other iPhone, turn on "
+            "Developer Mode (Settings › Privacy & Security), unlock it, then look again." % (
+                len(others), "" if len(others) == 1 else "s"))
+
+
+def _app_name():
+    try:
+        from .. import ashell
+        return ashell.app_name()
+    except Exception:
+        return "a-Shell"
 
 
 def _on_wifi(addrs, wifi, sender):

@@ -1005,7 +1005,7 @@ class App {
     this.i.discovered = listed;
     if (moved.length) await this.dropSession();
     const others = listed.filter(x => !x.this);
-    if (!others.length) return 'No other iPhone answered on this Wi-Fi. A locked iPhone may not: unlock it and look again.';
+    if (!others.length) return sessionMod.whyNone(sessionMod.LAST, own, host.appName());
     const text = `${others.length} other iPhone${others.length === 1 ? '' : 's'} on this Wi-Fi.`;
     return text + (moved.length ? ` New address for ${moved.join(', ')}.` : '');
   }

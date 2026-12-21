@@ -172,6 +172,10 @@ test('browse: services with their identifier, SRV and TXT asked for, nothing wit
   assert.deepStrictEqual(found.map(f => [f.identifier, f.ip, f.port]), [['ID-2', '127.0.0.1', 50111]]);
   assert.deepStrictEqual(r.asked[1], [['a1b2c3d4e5f6._remotepairing._tcp.local', mdns.SRV],
     ['a1b2c3d4e5f6._remotepairing._tcp.local', mdns.TXT]]);
+  // This iPhone is asked first, both questions in one packet, and who answered is kept.
+  assert.deepStrictEqual(r.asked[0], [[session.SERVICE || '_remotepairing._tcp.local', mdns.PTR], [session.SERVICES, mdns.PTR]]);
+  assert.strictEqual(session.LAST.own, '127.0.0.1');
+  assert.ok('127.0.0.1' in session.LAST.responders);
   r.close();
   netinfo.discover = async () => ({ wifi: null, inets: [] });
   assert.deepStrictEqual(await session.browse(0.2, ['127.0.0.1']), []);
@@ -474,4 +478,17 @@ test('stability: an address the Wi-Fi gave to another device is left for where t
   devices.noteIp(udid, '192.168.1.50', 'typed');
   await assert.rejects(app.openSession(flow.loadRecord()), session.NotPaired);
   assert.deepStrictEqual(opened, ['192.168.1.50:49152']);
+});
+
+test('why no other iPhone answered', () => {
+  const own = new Set(['192.168.1.161']);
+  assert.match(session.whyNone({ asked: 254, notSent: 1, responders: {} }, own, 'Node.js Lab'), /not even this iPhone.*Node\.js Lab/);
+  assert.match(session.whyNone({ asked: 254, notSent: 0, responders: { '192.168.1.161': ['_remotepairing._tcp'] } }, own, 'x'),
+    /^Only this iPhone answered/);
+  assert.match(session.whyNone({ asked: 254, notSent: 0, responders: { '192.168.1.161': [], '192.168.1.20': ['_airplay._tcp'] } }, own, 'x'),
+    /^1 other device answered/);
+  assert.match(session.whyNone({ asked: 254, notSent: 249, responders: {} }, own, 'x'), /about 20 seconds/);
+  assert.strictEqual(session.whoAnswered({}, ''), 'nothing answered');
+  assert.strictEqual(session.whoAnswered({ '192.168.1.20': ['_airplay._tcp'], '192.168.1.161': [] }, '192.168.1.161'),
+    'answers from 2: 192.168.1.161 (this iPhone): no services; 192.168.1.20: _airplay._tcp');
 });

@@ -640,7 +640,9 @@ pub fn browse(wait: Duration, ask: &[String]) -> Vec<Service> {
     let sweep = subnet_hosts(a, mask, SUBNET_LIMIT).into_iter().map(|h| h.to_string());
     // The Wi-Fi's own broadcast address (its mask's, not always x.x.x.255).
     let broadcast = std::net::Ipv4Addr::from(u32::from_be_bytes(a) | !u32::from_be_bytes(mask)).to_string();
-    for ip in ask.iter().cloned().chain([broadcast]).chain(sweep) {
+    // This iPhone first: it answers too, which says the question gets out at all.
+    let own_ip = std::net::Ipv4Addr::from(a).to_string();
+    for ip in [own_ip].into_iter().chain(ask.iter().cloned()).chain([broadcast]).chain(sweep) {
         if !ip.is_empty() && !dests.contains(&ip) {
             dests.push(ip);
         }
@@ -707,6 +709,59 @@ pub fn browse_at(dests: &[String], port: u16, wait: Duration, wifi: Option<([u8;
         })
 }
 
+/// Every Apple device answers which services it has (DNS-SD's own list), so
+/// a search says who answered at all: nobody, only this iPhone, or another
+/// device without the pairing service (`LAST`).
+pub const SERVICES: &str = "_services._dns-sd._udp.local";
+
+/// What the last browse saw, for find_devices' answer and the log.
+#[derive(Clone, Debug, Default)]
+pub struct Last {
+    pub asked: usize,
+    pub not_sent: usize,
+    pub own: String,
+    /// Each address that answered, with the service types it has.
+    pub responders: Vec<(String, Vec<String>)>,
+}
+
+pub static LAST: std::sync::Mutex<Option<Last>> = std::sync::Mutex::new(None);
+
+/// The log's line of who answered a browse, and with which services.
+pub fn who_answered(responders: &[(String, Vec<String>)], own: &str) -> String {
+    if responders.is_empty() {
+        return "nothing answered".into();
+    }
+    let mut sorted: Vec<&(String, Vec<String>)> = responders.iter().collect();
+    sorted.sort_by(|a, b| (a.0 != own, &a.0).cmp(&(b.0 != own, &b.0)));
+    let parts: Vec<String> = sorted.iter().map(|(addr, kinds)| {
+        let list = if kinds.is_empty() { "no services".to_string() } else {
+            kinds.iter().take(8).cloned().collect::<Vec<_>>().join(", ") + if kinds.len() > 8 { " …" } else { "" }
+        };
+        format!("{addr}{}: {list}", if addr == own { " (this iPhone)" } else { "" })
+    }).collect();
+    format!("answers from {}: {}", responders.len(), parts.join("; "))
+}
+
+/// find_devices' answer when no other iPhone's pairing service answered,
+/// from what browse saw (`LAST`); `app`: iSH or rootshell.
+pub fn why_none(last: &Last, own_addresses: &[String], app: &str) -> String {
+    let others = last.responders.iter().filter(|(a, _)| !own_addresses.contains(a)).count();
+    if last.not_sent > last.asked / 2 {
+        return "Most of this Wi-Fi wasn't asked: iOS holds back for about 20 seconds an address that didn't answer. \
+                Look again in 30 seconds, with the other iPhone unlocked.".into();
+    }
+    if last.responders.is_empty() {
+        return format!("Nothing on this Wi-Fi answered, not even this iPhone: the question didn't get out. \
+                        Check Settings › Privacy & Security › Local Network › {app}, then look again.");
+    }
+    if others == 0 {
+        return "Only this iPhone answered. The other iPhone didn't: unlock it, keep its screen on and on this Wi-Fi \
+                (Settings › Wi-Fi), then look again in 30 seconds. Or type its address: Pair at an address.".into();
+    }
+    format!("{others} other device{} answered, but none has an iPhone's pairing service: on the other iPhone, turn on \
+             Developer Mode (Settings › Privacy & Security), unlock it, then look again.", if others == 1 { "" } else { "s" })
+}
+
 /// The question and its answers, through `send` (a question to an address)
 /// and `recv` (an answer and where it came from, or None when none came in
 /// the time given).
@@ -717,10 +772,12 @@ fn browse_through(dests: &[String], wait: Duration, wifi: Option<([u8; 4], [u8; 
     if dests.is_empty() {
         return Vec::new();
     }
-    let question = |owner: &str, kinds: &[u16], to: &[String]| {
-        let mut q = vec![0, 0, 0, 0, 0, kinds.len() as u8, 0, 0, 0, 0, 0, 0];
-        for k in kinds {
-            q.extend(name(owner));
+    let unsent = std::cell::Cell::new(0usize);
+    let question = |owner: &str, kinds: &[u16], to: &[String], also: &[(&str, u16)]| {
+        let asked: Vec<(&str, u16)> = kinds.iter().map(|k| (owner, *k)).chain(also.iter().copied()).collect();
+        let mut q = vec![0, 0, 0, 0, 0, asked.len() as u8, 0, 0, 0, 0, 0, 0];
+        for (o, k) in &asked {
+            q.extend(name(o));
             q.extend_from_slice(&k.to_be_bytes());
             q.extend_from_slice(&1u16.to_be_bytes());
         }
@@ -729,6 +786,7 @@ fn browse_through(dests: &[String], wait: Duration, wifi: Option<([u8; 4], [u8; 
         let mut more = 0;
         for d in to {
             if let Err(e) = send(&q, d) {
+                unsent.set(unsent.get() + 1);
                 if failed.is_none() { failed = Some((d.clone(), e)) } else { more += 1 }
             }
         }
@@ -736,7 +794,9 @@ fn browse_through(dests: &[String], wait: Duration, wifi: Option<([u8; 4], [u8; 
             logf!("device: mDNS question to {d}: {e}{}", if more > 0 { format!(" (and {more} others)") } else { String::new() });
         }
     };
-    question(SERVICE, &[PTR], dests);
+    question(SERVICE, &[PTR], dests, &[(SERVICES, PTR)]);
+    let own = wifi.map(|(a, _)| std::net::Ipv4Addr::from(a).to_string()).unwrap_or_default();
+    let mut responders: Vec<(String, Vec<String>)> = Vec::new();
     // instance: (from, port, host, txt)
     let mut found: Vec<(String, String, u16, String, Option<Vec<(String, String)>>)> = Vec::new();
     let mut hosts: Vec<(String, String)> = Vec::new();
@@ -752,7 +812,7 @@ fn browse_through(dests: &[String], wait: Duration, wifi: Option<([u8; 4], [u8; 
             }
             // A PTR answer without its SRV and TXT: asked of the iPhone that answered.
             for (instance, from) in missing {
-                question(&instance, &[SRV, TXT], &[from]);
+                question(&instance, &[SRV, TXT], &[from], &[]);
             }
             (end, asked) = (std::time::Instant::now() + wait, true);
             continue;
@@ -766,8 +826,20 @@ fn browse_through(dests: &[String], wait: Duration, wifi: Option<([u8; 4], [u8; 
             found.push((owner.to_string(), from.clone(), 0, String::new(), None));
             found.len() - 1
         };
+        let r = match responders.iter().position(|(a, _)| *a == from) {
+            Some(i) => i,
+            None => { responders.push((from.clone(), Vec::new())); responders.len() - 1 }
+        };
         for (owner, kind, at, rdata) in records(msg) {
-            if kind == PTR && owner == SERVICE {
+            if kind == PTR && owner == SERVICES {
+                if let Some((target, _)) = read_name(msg, at) {
+                    let t = target.to_lowercase();
+                    let t = t.strip_suffix(".local").unwrap_or(&t).to_string();
+                    if !responders[r].1.contains(&t) {
+                        responders[r].1.push(t);
+                    }
+                }
+            } else if kind == PTR && owner == SERVICE {
                 if let Some((target, _)) = read_name(msg, at) {
                     entry(&mut found, &target.to_lowercase());
                 }
@@ -785,6 +857,11 @@ fn browse_through(dests: &[String], wait: Duration, wifi: Option<([u8; 4], [u8; 
                 hosts.push((owner.clone(), a));
             }
         }
+    }
+    logf!("device: mDNS: asked {} address{} ({} not sent); {}", dests.len(), if dests.len() == 1 { "" } else { "es" },
+          unsent.get(), who_answered(&responders, &own));
+    if let Ok(mut last) = LAST.lock() {
+        *last = Some(Last { asked: dests.len(), not_sent: unsent.get(), own, responders });
     }
     found.sort_by(|a, b| a.0.cmp(&b.0));
     let mut out: Vec<Service> = Vec::new();
@@ -865,6 +942,26 @@ mod tests {
 
     /// Where it answered from when it's one of its A records, else the one on
     /// this Wi-Fi; never this iPhone's own address (a-Shell's `_on_wifi`).
+    /// Who answered a browse, and why no other iPhone did (a-Shell's why_none).
+    #[test]
+    fn why_no_other_iphone_answered() {
+        let own = vec!["192.168.1.161".to_string()];
+        let last = |not_sent, responders: &[(&str, &[&str])]| Last {
+            asked: 254, not_sent, own: own[0].clone(),
+            responders: responders.iter().map(|(a, k)| (a.to_string(), k.iter().map(|s| s.to_string()).collect())).collect(),
+        };
+        assert!(why_none(&last(1, &[]), &own, "iSH").contains("not even this iPhone"));
+        assert!(why_none(&last(1, &[]), &own, "iSH").contains("Local Network › iSH"));
+        assert!(why_none(&last(0, &[("192.168.1.161", &["_remotepairing._tcp"])]), &own, "iSH").starts_with("Only this iPhone answered"));
+        assert!(why_none(&last(0, &[("192.168.1.161", &[]), ("192.168.1.20", &["_airplay._tcp"])]), &own, "iSH")
+            .starts_with("1 other device answered"));
+        assert!(why_none(&last(249, &[]), &own, "iSH").contains("about 20 seconds"));
+        assert_eq!(who_answered(&[], ""), "nothing answered");
+        let r = vec![("192.168.1.20".to_string(), vec!["_airplay._tcp".to_string()]), ("192.168.1.161".to_string(), vec![])];
+        assert_eq!(who_answered(&r, "192.168.1.161"),
+                   "answers from 2: 192.168.1.161 (this iPhone): no services; 192.168.1.20: _airplay._tcp");
+    }
+
     #[test]
     fn the_address_picked_is_never_this_iphones() {
         let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();

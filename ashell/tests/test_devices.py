@@ -199,6 +199,29 @@ class Browse(unittest.TestCase):
         self.assertEqual(r.asked[1], [("a1b2c3d4e5f6._remotepairing._tcp.local", mdns.SRV),
                                       ("a1b2c3d4e5f6._remotepairing._tcp.local", mdns.TXT)])
 
+    def test_who_answered_is_kept_for_the_answer(self):
+        r = self.responder("ID-3", "192.168.1.70", 49152)
+        session.browse(0.3, [])
+        # This iPhone is asked first, and both questions go in one packet.
+        self.assertEqual(r.asked[0], [(session.SERVICE, mdns.PTR), (session.SERVICES, mdns.PTR)])
+        self.assertEqual(session.LAST["own"], "127.0.0.1")
+        self.assertIn("127.0.0.1", session.LAST["responders"])
+
+    def test_why_no_other_iphone_answered(self):
+        own = {"192.168.1.161"}
+        none = session.why_none({"asked": 254, "not_sent": 1, "responders": {}}, own)
+        self.assertIn("not even this iPhone", none)
+        alone = session.why_none({"asked": 254, "not_sent": 0, "responders": {"192.168.1.161": ["_remotepairing._tcp"]}}, own)
+        self.assertIn("Only this iPhone answered", alone)
+        other = session.why_none({"asked": 254, "not_sent": 0, "responders": {
+            "192.168.1.161": [], "192.168.1.20": ["_airplay._tcp"]}}, own)
+        self.assertIn("1 other device answered", other)
+        held = session.why_none({"asked": 254, "not_sent": 249, "responders": {}}, own)
+        self.assertIn("about 20 seconds", held)
+        self.assertEqual(session.who_answered({}, ""), "nothing answered")
+        self.assertEqual(session.who_answered({"192.168.1.20": ["_airplay._tcp"], "192.168.1.161": []}, "192.168.1.161"),
+                         "answers from 2: 192.168.1.161 (this iPhone): no services; 192.168.1.20: _airplay._tcp")
+
     def test_without_wifi_nothing_is_asked(self):
         with mock.patch.object(netinfo, "discover", lambda: {"wifi": None, "inets": []}):
             self.assertEqual(session.browse(0.2, ["127.0.0.1"]), [])

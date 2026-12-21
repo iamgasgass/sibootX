@@ -1027,7 +1027,8 @@ impl App {
             *self.session.lock().await = None;
         }
         if others == 0 {
-            return Ok("No other iPhone answered on this Wi-Fi. A locked iPhone may not: unlock it and look again.".into());
+            let last = crate::mdns::LAST.lock().ok().and_then(|l| l.clone()).unwrap_or_default();
+            return Ok(crate::mdns::why_none(&last, &own, if cfg!(feature = "ish") { "iSH" } else { "rootshell" }));
         }
         let text = format!("{others} other iPhone{} on this Wi-Fi.", if others == 1 { "" } else { "s" });
         Ok(if moved.is_empty() { text } else { format!("{text} New address for {}.", moved.join(", ")) })

@@ -135,6 +135,12 @@ again) and until the page is opened. Port 80 answers only with the way to siboot
   from when it's one of its own, else the one on this Wi-Fi, and never this iPhone's: this iPhone
   answers the question too, and an address of its own given to the other iPhone left it out as this
   one. The same in iLoader X.
+- **Look on this Wi-Fi says who answered.** Each search asks this iPhone first, and asks every address
+  also for its list of services, which any Apple device answers. The log has one line, `device: mDNS:`,
+  with how many addresses were asked, how many questions didn't go out, and who answered with which
+  services. When no other iPhone is found, the answer says why: nothing answered at all, only this
+  iPhone, another device without the pairing service, or most of the Wi-Fi held back (iOS holds back
+  for about 20 seconds an address that didn't answer, so look again after 30 seconds, not at once).
 - **An address on an Italian (or French, German…) keypad.** The address and Minimum iOS fields use the
   number keypad, which shows the phone's own decimal separator: a comma, with no dot. A comma typed is
   now a dot as it's typed (192,168,1,42 becomes 192.168.1.42), and siboot X takes one as a dot too.
