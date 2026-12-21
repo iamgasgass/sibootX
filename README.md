@@ -204,7 +204,7 @@ refresh** (Settings › Refresh, on by default): a refresh renews only the provi
 it can, in seconds, without signing and sending each app again, and says why it signed any other again.
 a-Shell and iSH add **Full screen** (Settings › Appearance: a-Shell shows the page in a view of its own,
 iSH as a Home Screen web app; Node.js Lab's page lives in its own browser, so it has none), and all three
-a steadier **Tools › Devices** ([how](ashell/README.md#whats-new-in-2101)). Not yet run on an iPhone.
+a steadier **Tools › Devices** ([how](ashell/README.md#whats-new-in-2101)).
 
 #### Loopback
 

@@ -239,7 +239,7 @@ anyway: Settings › Wi-Fi › ⓘ › Configure DNS › **Automatic**.
     on; a locked one may not.
 
 Tests: `cargo test --features ish` and `cargo test` pass, the new ones included; clippy has no new
-warnings. Quick refresh, Full screen and the Devices fixes have not yet run on an iPhone.
+warnings.
 
 ## What's new in 1.9.0
 

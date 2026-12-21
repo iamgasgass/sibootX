@@ -329,7 +329,7 @@ uses, and LiveContainer2/3 copies from it).
 
 Tests: every a-Shell test file passes, the new ones included (quick refresh, the full-screen view on a
 stand-in runtime, the devices list written by threads at once, ports kept per iPhone, the address given
-to another device). Quick refresh, Full screen and the Devices fixes have not yet run on an iPhone.
+to another device).
 
 ## What's new in 2.10.0
 

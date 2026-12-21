@@ -182,8 +182,7 @@ again) and until the page is opened. Port 80 answers only with the way to siboot
 **Full screen** isn't offered here: Node.js Lab shows the page in its own browser, which siboot X can't
 replace.
 
-Tests: `node --test test/*.test.js` passes, the new ones included. Quick refresh and the Devices fixes
-have not yet run on an iPhone.
+Tests: `node --test test/*.test.js` passes, the new ones included.
 
 ## Quicker answers (2.10.0-nodelab.1)
 
