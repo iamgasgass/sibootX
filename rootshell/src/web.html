@@ -587,6 +587,17 @@ function brand(art, title, accessory, subtitle) {
     h('div', {class: 'titles'}, h('h1', null, title), subtitle && h('p', {class: 'sub'}, subtitle), accessory));
 }
 
+// The decimal keypad shows the phone's own decimal separator: a comma in Italian, French, German… and no dot,
+// so an address (192,168,1,42) or a version (17,0) typed on it is turned to dots as it's typed. Before the
+// field's own handler, which then reads the dots.
+document.addEventListener('input', e => {
+  const t = e.target;
+  if (!t || t.tagName !== 'INPUT' || t.inputMode !== 'decimal' || !t.value.includes(',')) return;
+  const at = t.selectionStart;
+  t.value = t.value.replace(/,/g, '.');
+  try { if (at != null) t.setSelectionRange(at, at); } catch (err) { /* not a text field */ }
+}, true);
+
 function textInput(key, props) {
   return h('input', Object.assign({class: 'field input', 'data-key': key, autocapitalize: 'off', autocorrect: 'off',
                                    spellcheck: 'false'}, props));
@@ -1968,7 +1979,7 @@ function typeAddress(o) {
     input: {type: 'text', placeholder: '192.168.1.42', value: o ? o.ip || '' : '', inputmode: 'decimal'},
     ok: o ? 'Keep' : 'Start pairing',
     onok: v => {
-      const ip = (v || '').trim();
+      const ip = (v || '').trim().replace(/,/g, '.');
       if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) return toast('Type an address like 192.168.1.42.', true);
       return o ? act('device_ip', {udid: o.udid, ip}) : act('pair_other', {ip});
     }});
@@ -2547,11 +2558,24 @@ const mbText = bytes => bytes == null ? '' : ' (' + Math.round(bytes / 1e6) + ' 
 const cmdRow = (cmd, note) => h('div', {class: 'row', 'data-k': cmd},
   h('div', {class: 'grow text'}, h('code', {class: 'cmd'}, cmd), h('div', {class: 'meta'}, note)),
   secondary('Copy', () => copyText(cmd), {small: true}));
-/** Copies through iSH's /dev/clipboard, else the page's own clipboard. */
+/** Copies with Safari's clipboard, in the tap itself: the page is in Safari and iSH (or rootshell) behind it,
+ *  and iOS keeps the clipboard from an app in the background, so iSH's /dev/clipboard kept what was copied
+ *  before (the page's address) while siboot X said Copied. A selected field first, which Safari copies only
+ *  while the tap lasts, then the clipboard API; /dev/clipboard last, for when the terminal is in front. */
 async function copyText(text) {
+  const field = h('textarea', {readonly: true, style: 'position:fixed;top:0;left:0;opacity:0;font-size:16px;'});
+  field.value = text;
+  document.body.append(field);
+  field.focus();
+  field.select();
+  field.setSelectionRange(0, text.length);
+  let ok = false;
+  try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+  field.remove();
+  if (ok) return toast('Copied.');
+  try { await navigator.clipboard.writeText(text); return toast('Copied.'); } catch (e) { /* the terminal's own */ }
   const j = await act('copy', {text}, true);
-  if (j.ok) return toast('Copied.');
-  try { await navigator.clipboard.writeText(text); toast('Copied.'); } catch (e) { toast('Couldn’t copy.', true); }
+  toast(j.ok ? 'Copied.' : 'Couldn’t copy: select the text and copy it.', !j.ok);
 }
 
 // ------------------------------------------------------------------ popups

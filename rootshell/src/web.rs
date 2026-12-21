@@ -416,10 +416,13 @@ fn certificate_link(query: &str) -> Option<(Vec<u8>, String)> {
 }
 
 /// Copies `text` through iSH's /dev/clipboard (the iPhone's pasteboard);
-/// false where there's none, and the page copies itself.
+/// false where there's none. The page copies with Safari's clipboard first:
+/// iOS keeps the pasteboard from iSH while it's behind Safari. Truncated, as
+/// `echo > /dev/clipboard` opens it: without it iSH starts from what's on the
+/// pasteboard, and a shorter text would keep the end of it.
 fn copy(text: &str) -> bool {
     use std::io::Write;
-    cfg!(feature = "ish") && std::fs::OpenOptions::new().write(true).open("/dev/clipboard")
+    cfg!(feature = "ish") && std::fs::OpenOptions::new().write(true).truncate(true).open("/dev/clipboard")
         .and_then(|mut f| f.write_all(text.as_bytes())).is_ok()
 }
 

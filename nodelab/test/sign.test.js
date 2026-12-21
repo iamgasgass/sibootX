@@ -178,6 +178,7 @@ test('the Info.plist options are checked as the page types them', () => {
   for (const bad of ['x'.repeat(65), 'a\nb', 'a\tb']) assert.throws(() => bundle.validName(bad), bundle.BundleError);
   for (const good of ['', '15', '15.0', '16.4.1', ' 17.0 ']) bundle.validMinIos(good);
   for (const bad of ['15.', 'v15', '15.0.0.1', '1.2.3a', '150']) assert.throws(() => bundle.validMinIos(bad), bundle.BundleError);
+  assert.strictEqual(bundle.validMinIos('17,0'), '17.0');      // the decimal keypad's comma
   assert.strictEqual(bundle.renamedStrings(Buffer.from('"CFBundleName" = "x";'), 'N'), null);
   assert.strictEqual(String(bundle.renamedStrings(Buffer.from('CFBundleDisplayName = Foo;'), 'N')), '"CFBundleDisplayName" = "N";');
   const install = require('../src/install');

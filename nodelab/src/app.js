@@ -970,7 +970,7 @@ class App {
 
   /** Tools › Devices › Pair another iPhone; at `ip` too when typed. */
   async pairOther(ip = '') {
-    ip = (ip || '').trim();
+    ip = (ip || '').trim().replace(/,/g, '.');      // the decimal keypad's comma
     if (ip && !devices.validIpv4(ip)) {
       throw new Failure("Type the other iPhone's Wi-Fi address, like 192.168.1.42 (Settings › Wi-Fi › ⓘ).");
     }
@@ -1013,7 +1013,7 @@ class App {
   /** Tools › Devices › an iPhone's address, typed (Settings › Wi-Fi › ⓘ on
    *  it): kept, then knocked on to say whether it answers there. */
   async setDeviceIp(udid, ip) {
-    ip = (ip || '').trim();
+    ip = (ip || '').trim().replace(/,/g, '.');      // the decimal keypad's comma
     const d = devices.find(udid);
     if (!d) throw new Failure('That iPhone is no longer in the list.');
     if (!devices.validIpv4(ip)) throw new Failure('Type a Wi-Fi address like 192.168.1.42 (Settings › Wi-Fi › ⓘ on the other iPhone).');

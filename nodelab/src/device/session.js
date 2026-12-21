@@ -430,15 +430,21 @@ async function browse(waitSec = 1.5, ask = []) {
   return out;
 }
 
-/** Of an iPhone's A records, the one on this Wi-Fi's subnet (a Personal
- *  Hotspot's or a cable's address doesn't reach it from here), else where
- *  its answer came from. */
+/** Of an iPhone's A records, where its answer came from when it's one of
+ *  them (it gets through from there), else the one on this Wi-Fi's subnet
+ *  (a Personal Hotspot's or a cable's address doesn't reach it from here),
+ *  else where its answer came from. Never this iPhone's own address: it
+ *  answers the question too, and when its A records were taken for the
+ *  other iPhone's, the other iPhone was given this one's address and left
+ *  out as this iPhone. */
 function onWifi(addrs, wifi, sender) {
   const num = a => a.split('.').reduce((n, x) => n * 256 + Number(x), 0);
   const ok = a => typeof a === 'string' && /^\d{1,3}(\.\d{1,3}){3}$/.test(a) && a.split('.').every(x => Number(x) < 256);
+  const own = (wifi && wifi.addr) || '';
+  if (addrs.includes(sender) && sender !== own) return sender;
   const mask = wifi && ok(wifi.mask) && ok(wifi.addr) ? num(wifi.mask) : null;
   for (const a of addrs) {
-    if (!devices.validIpv4(a)) continue;
+    if (!devices.validIpv4(a) || a === own) continue;
     if (mask === null) return a;
     // Unsigned 32-bit arithmetic: & in JavaScript is signed.
     if (((num(a) & mask) >>> 0) === ((num(wifi.addr) & mask) >>> 0)) return a;

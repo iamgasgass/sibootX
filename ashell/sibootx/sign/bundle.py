@@ -637,8 +637,9 @@ def valid_name(name):
 
 def valid_min_ios(version):
     """The MinimumOSVersion typed, trimmed: "" keeps the app's own. Raises
-    ValueError when it isn't a version such as 15.0 or 16.4.1."""
-    v = version.strip(_BLANK) if isinstance(version, str) else ""
+    ValueError when it isn't a version such as 15.0 or 16.4.1. A comma
+    (the decimal keypad's in many languages) is taken as a dot."""
+    v = version.strip(_BLANK).replace(",", ".") if isinstance(version, str) else ""
     if v and not _MIN_IOS.match(v):
         raise ValueError("A minimum iOS version looks like 15.0 or 16.4.1.")
     return v

@@ -435,6 +435,11 @@ test('stability: a search keeps the port to the iPhone it looks for; the A recor
   assert.strictEqual(session.onWifi(['172.20.10.1'], wifi, '192.168.1.9'), '192.168.1.9');
   assert.strictEqual(session.onWifi([], wifi, '192.168.1.9'), '192.168.1.9');
   assert.strictEqual(session.onWifi(['10.0.0.5'], { addr: '10.0.0.2' }, '10.0.0.9'), '10.0.0.5');
+  // Where it answered from, when it's one of its addresses; never this iPhone's own address.
+  assert.strictEqual(session.onWifi(['192.168.1.50', '192.168.1.60'], wifi, '192.168.1.60'), '192.168.1.60');
+  assert.strictEqual(session.onWifi(['192.168.1.127', '192.168.1.60'], wifi, '192.168.1.60'), '192.168.1.60');
+  assert.strictEqual(session.onWifi(['192.168.1.127'], wifi, '192.168.1.60'), '192.168.1.60');
+  assert.strictEqual(session.onWifi(['192.168.1.127', '192.168.1.61'], wifi, '192.168.1.9'), '192.168.1.61');
   // A mask whose top bit is set: unsigned, not negative.
   assert.strictEqual(session.onWifi(['200.1.2.3', '200.1.9.9'], { addr: '200.1.9.1', mask: '255.255.255.0' }, 'x'), '200.1.9.9');
 });

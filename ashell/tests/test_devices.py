@@ -313,6 +313,11 @@ class Stability(unittest.TestCase):
         self.assertEqual(session._on_wifi(["172.20.10.1"], wifi, "192.168.1.9"), "192.168.1.9")
         self.assertEqual(session._on_wifi([], wifi, "192.168.1.9"), "192.168.1.9")
         self.assertEqual(session._on_wifi(["10.0.0.5"], {"addr": "10.0.0.2"}, "10.0.0.9"), "10.0.0.5")
+        # Where it answered from, when it's one of its addresses; never this iPhone's own address.
+        self.assertEqual(session._on_wifi(["192.168.1.50", "192.168.1.60"], wifi, "192.168.1.60"), "192.168.1.60")
+        self.assertEqual(session._on_wifi(["192.168.1.127", "192.168.1.60"], wifi, "192.168.1.60"), "192.168.1.60")
+        self.assertEqual(session._on_wifi(["192.168.1.127"], wifi, "192.168.1.60"), "192.168.1.60")
+        self.assertEqual(session._on_wifi(["192.168.1.127", "192.168.1.61"], wifi, "192.168.1.9"), "192.168.1.61")
 
     def test_an_address_given_to_another_device_is_left_for_where_the_iphone_is(self):
         udid = "00008110-000A1B2C3D4E5F71"

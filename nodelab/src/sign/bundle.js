@@ -546,7 +546,8 @@ function validName(name) {
 /** The MinimumOSVersion typed, trimmed: '' keeps the app's own. Throws when
  *  it isn't a version such as 15.0 or 16.4.1. */
 function validMinIos(version) {
-  const v = typeof version === 'string' ? trimmed(version) : '';
+  // A comma (the decimal keypad's in many languages) is taken as a dot.
+  const v = typeof version === 'string' ? trimmed(version).replace(/,/g, '.') : '';
   if (v && !MIN_IOS.test(v)) throw new BundleError('A minimum iOS version looks like 15.0 or 16.4.1.');
   return v;
 }

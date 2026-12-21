@@ -481,16 +481,23 @@ def browse(wait=1.5, ask=()):
 
 
 def _on_wifi(addrs, wifi, sender):
-    """Of an iPhone's A records, the one on this Wi-Fi's subnet (a Personal
-    Hotspot's or a cable's address doesn't reach it from here), else where
-    its answer came from."""
+    """Of an iPhone's A records, where its answer came from when it's one of
+    them (it gets through from there), else the one on this Wi-Fi's subnet
+    (a Personal Hotspot's or a cable's address doesn't reach it from here),
+    else where its answer came from. Never this iPhone's own address: it
+    answers the question too, and when its A records were taken for the
+    other iPhone's, the other iPhone was given this one's address and left
+    out as this iPhone."""
+    own = (wifi or {}).get("addr") or ""
+    if sender in addrs and sender != own:
+        return sender
     try:
         m = int.from_bytes(socket.inet_aton(wifi["mask"]), "big")
         net = int.from_bytes(socket.inet_aton(wifi["addr"]), "big") & m
     except (KeyError, OSError, TypeError, ValueError):
         m = None
     for a in addrs:
-        if not devices.valid_ipv4(a):
+        if not devices.valid_ipv4(a) or a == own:
             continue
         if m is None:
             return a

@@ -1049,7 +1049,7 @@ class App:
 
     def pair_other(self, ip=""):
         """Tools › Devices › Pair another iPhone; at `ip` too when typed."""
-        ip = (ip or "").strip()
+        ip = (ip or "").strip().replace(",", ".")      # the decimal keypad's comma
         if ip and not devices.valid_ipv4(ip):
             raise Failure("Type the other iPhone's Wi-Fi address, like 192.168.1.42 (Settings › Wi-Fi › ⓘ).")
         record = self.pair_now(other=True, ip=ip)
@@ -1093,7 +1093,7 @@ class App:
     def set_device_ip(self, udid, ip):
         """Tools › Devices › an iPhone's address, typed (Settings › Wi-Fi ›
         ⓘ on it): kept, then knocked on to say whether it answers there."""
-        ip = (ip or "").strip()
+        ip = (ip or "").strip().replace(",", ".")      # the decimal keypad's comma
         d = devices.find(udid)
         if d is None:
             raise Failure("That iPhone is no longer in the list.")

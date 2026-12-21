@@ -805,13 +805,23 @@ fn browse_through(dests: &[String], wait: Duration, wifi: Option<([u8; 4], [u8; 
     out
 }
 
-/// Of an iPhone's A records, the one on this Wi-Fi's subnet (a Personal
-/// Hotspot's or a cable's address doesn't reach it from here), else where
-/// its answer came from; without the Wi-Fi known, its last A record.
+/// Of an iPhone's A records, where its answer came from when it's one of
+/// them (it gets through from there), else the one on this Wi-Fi's subnet
+/// (a Personal Hotspot's or a cable's address doesn't reach it from here),
+/// else where its answer came from; without the Wi-Fi known, its last A
+/// record. Never this iPhone's own address: it answers the question too,
+/// and when its A records were taken for the other iPhone's, the other
+/// iPhone was given this one's address and left out as this iPhone.
 pub fn pick_address(addrs: &[String], wifi: Option<([u8; 4], [u8; 4])>, from: String) -> String {
-    let Some((own, mask)) = wifi else { return addrs.last().cloned().unwrap_or(from) };
+    let own_ip = wifi.map(|(a, _)| std::net::Ipv4Addr::from(a).to_string()).unwrap_or_default();
+    if addrs.contains(&from) && from != own_ip {
+        return from;
+    }
+    let mine = |a: &String| *a == own_ip;
+    let Some((own, mask)) = wifi else { return addrs.iter().rev().find(|a| !mine(a)).cloned().unwrap_or(from) };
     let (own, mask) = (u32::from_be_bytes(own), u32::from_be_bytes(mask));
-    addrs.iter().find(|a| a.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| u32::from(ip) & mask == own & mask))
+    addrs.iter().filter(|a| !mine(a))
+        .find(|a| a.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| u32::from(ip) & mask == own & mask))
         .cloned().unwrap_or(from)
 }
 
@@ -852,6 +862,21 @@ fn bonjour_addresses() -> Vec<[u8; 4]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Where it answered from when it's one of its A records, else the one on
+    /// this Wi-Fi; never this iPhone's own address (a-Shell's `_on_wifi`).
+    #[test]
+    fn the_address_picked_is_never_this_iphones() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let wifi = Some(([192, 168, 1, 127], [255, 255, 255, 0]));
+        assert_eq!(pick_address(&v(&["172.20.10.1", "192.168.1.50"]), wifi, "192.168.1.9".into()), "192.168.1.50");
+        assert_eq!(pick_address(&v(&["172.20.10.1"]), wifi, "192.168.1.9".into()), "192.168.1.9");
+        assert_eq!(pick_address(&v(&["192.168.1.50", "192.168.1.60"]), wifi, "192.168.1.60".into()), "192.168.1.60");
+        assert_eq!(pick_address(&v(&["192.168.1.127", "192.168.1.60"]), wifi, "192.168.1.60".into()), "192.168.1.60");
+        assert_eq!(pick_address(&v(&["192.168.1.127"]), wifi, "192.168.1.60".into()), "192.168.1.60");
+        assert_eq!(pick_address(&v(&["192.168.1.127", "192.168.1.61"]), wifi, "192.168.1.9".into()), "192.168.1.61");
+        assert_eq!(pick_address(&v(&["10.0.0.5", "10.0.0.6"]), None, "10.0.0.9".into()), "10.0.0.6");
+    }
 
     /// A stand-in mDNSResponder (the a-Shell build's tests/test_devices.py):
     /// answers a PTR question for _remotepairing._tcp with PTR, SRV, TXT and

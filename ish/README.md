@@ -177,6 +177,17 @@ anyway: Settings › Wi-Fi › ⓘ › Configure DNS › **Automatic**.
 
 ## What's new in 1.9.1
 
+- **Look on this Wi-Fi finds the iPhone next to you again.** An iPhone's address is the one it answered
+  from when it's one of its own, else the one on this Wi-Fi, and never this iPhone's: this iPhone
+  answers the question too, and an address of its own given to the other iPhone left it out as this
+  one. The same in iLoader X.
+- **An address on an Italian (or French, German…) keypad.** The address and Minimum iOS fields use the
+  number keypad, which shows the phone's own decimal separator: a comma, with no dot. A comma typed is
+  now a dot as it's typed (192,168,1,42 becomes 192.168.1.42), and siboot X takes one as a dot too.
+- **Copy copies the log.** The page is in Safari and iSH behind it, where iOS keeps the clipboard from
+  iSH: iSH's `/dev/clipboard` kept what was copied before (the page's address) while the page said
+  Copied. The page now copies with Safari's own clipboard, in the tap; `/dev/clipboard` is the last
+  resort, written from empty (a shorter text left the end of the old one).
 - **Anisette servers: iLoader X's list.** Settings › Anisette server lists the servers iLoader X lists,
   with its names and in its order (SideStore's community list as iLoader X carries it, then lillq,
   StikStore, StikStore 2, iLoader and iLoader 2), each with its address and its ADI library. Auto tries

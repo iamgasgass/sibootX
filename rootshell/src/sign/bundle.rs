@@ -1011,9 +1011,11 @@ pub fn valid_name(name: &str) -> Result<String, String> {
 }
 
 /// The MinimumOSVersion typed, trimmed: "" keeps the app's own. An error
-/// when it isn't a version such as 15.0 or 16.4.1.
+/// when it isn't a version such as 15.0 or 16.4.1. A comma (the decimal
+/// keypad's in many languages) is taken as a dot.
 pub fn valid_min_ios(version: &str) -> Result<String, String> {
-    let v = trimmed(version);
+    let v = trimmed(version).replace(',', ".");
+    let v = v.as_str();
     let parts: Vec<&str> = v.split('.').collect();
     let ok = v.is_empty() || (parts.len() <= 3 && parts.iter().all(|p| (1..=2).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit())));
     if !ok {
@@ -1340,6 +1342,7 @@ pub mod tests {
         for bad in ["15.", "v15", "15.0.0.1", "1.2.3a", "150"] {
             assert!(valid_min_ios(bad).is_err(), "{bad}");
         }
+        assert_eq!(valid_min_ios("17,0").unwrap(), "17.0");      // the decimal keypad's comma
         assert!(version_key("16.4") < version_key("16.10"));
         assert!(version_key("x").is_empty() && version_key("1234567890").is_empty());
         assert_eq!(renamed_strings(b"\"CFBundleName\" = \"x\";", "N"), None);

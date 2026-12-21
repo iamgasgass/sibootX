@@ -246,6 +246,7 @@ class Bundles(unittest.TestCase):
             bundle.valid_min_ios(good)
         for bad in ("15.", "v15", "15.0.0.1", "1.2.3a", "150"):
             self.assertRaises(ValueError, bundle.valid_min_ios, bad)
+        self.assertEqual(bundle.valid_min_ios("17,0"), "17.0")      # the decimal keypad's comma
         self.assertLess(bundle.version_key("16.4"), bundle.version_key("16.10"))
         self.assertIsNone(bundle.renamed_strings(b'"CFBundleName" = "x";', "N"))
         self.assertEqual(bundle.renamed_strings(b"CFBundleDisplayName = Foo;", "N"), b'"CFBundleDisplayName" = "N";')

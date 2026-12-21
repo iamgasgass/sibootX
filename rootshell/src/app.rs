@@ -993,7 +993,8 @@ impl App {
 
     /// Tools › Devices › Pair another iPhone; at `ip` too when typed.
     pub async fn pair_other(&self, ip: &str) -> Result<String, String> {
-        let ip = ip.trim();
+        let ip = ip.trim().replace(',', ".");      // the decimal keypad's comma
+        let ip = ip.as_str();
         if !ip.is_empty() && !devices::valid_ipv4(ip) {
             return Err("Type the other iPhone's Wi-Fi address, like 192.168.1.42 (Settings › Wi-Fi › ⓘ).".into());
         }
@@ -1035,7 +1036,8 @@ impl App {
     /// Tools › Devices › an iPhone's address, typed (Settings › Wi-Fi › ⓘ on
     /// it): kept, then knocked on to say whether it answers there.
     pub async fn set_device_ip(&self, udid: &str, ip: &str) -> Result<String, String> {
-        let ip = ip.trim();
+        let ip = ip.trim().replace(',', ".");      // the decimal keypad's comma
+        let ip = ip.as_str();
         let d = devices::find(udid).ok_or("That iPhone is no longer in the list.")?;
         if !devices::valid_ipv4(ip) {
             return Err("Type a Wi-Fi address like 192.168.1.42 (Settings › Wi-Fi › ⓘ on the other iPhone).".into());
