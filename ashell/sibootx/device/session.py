@@ -528,11 +528,37 @@ def why_none(last, own_addresses):
         return ("Nothing on this Wi-Fi answered, not even this iPhone: the question didn't get out. "
                 "Check Settings › Privacy & Security › Local Network › " + _app_name() + ", then look again.")
     if not others:
-        return ("Only this iPhone answered. The other iPhone didn't: unlock it, keep its screen on and on this Wi-Fi "
-                "(Settings › Wi-Fi), then look again in 30 seconds. Or type its address: Pair at an address.")
-    return ("%d other device%s answered, but none has an iPhone's pairing service: on the other iPhone, turn on "
-            "Developer Mode (Settings › Privacy & Security), unlock it, then look again." % (
-                len(others), "" if len(others) == 1 else "s"))
+        return ("Only this iPhone answered. The other iPhone didn't: keep its screen on and unlocked while you "
+                "look, on this Wi-Fi (Settings › Wi-Fi), then look again in 30 seconds. " + PAIR_ANYWAY)
+    apple = [a for a in others if looks_apple(responders[a])]
+    if not apple:
+        return ("The other iPhone didn't answer: only %s did, and %s an iPhone. Keep the other iPhone's screen on "
+                "and unlocked while you look (a locked iPhone goes quiet on Wi-Fi), then look again in 30 seconds. "
+                % (_listed(others), "it isn't" if len(others) == 1 else "none is") + PAIR_ANYWAY)
+    return ("%s answered without an iPhone's pairing service: on the other iPhone, turn on Developer Mode "
+            "(Settings › Privacy & Security), unlock it, then look again. " % _listed(apple) + PAIR_ANYWAY)
+
+
+# What any iPhone, iPad or Mac lists among its services (a Chromecast, a
+# printer or a Matter device lists none of these); a device that lists none
+# at all may be an iPhone too.
+APPLE_SERVICES = ("_remotepairing", "_companion-link._tcp", "_rdlink._tcp", "_airplay._tcp", "_raop._tcp",
+                  "_device-info._tcp", "_sleep-proxy._udp", "_airdrop._tcp", "_homekit._tcp", "_touch-able._tcp",
+                  "_mediaremotetv._tcp", "_apple-")
+PAIR_ANYWAY = "Or use Pair another iPhone: the other iPhone finds this one even when it doesn't answer here."
+
+
+def looks_apple(kinds):
+    """Whether a device that answered, with these service types, may be an
+    iPhone: one of Apple's, or none listed."""
+    return not kinds or any(k.startswith(APPLE_SERVICES) for k in kinds)
+
+
+def _listed(addrs):
+    """Up to three addresses, for an answer."""
+    addrs = sorted(addrs)
+    shown = ", ".join(addrs[:3]) + (" and %d more" % (len(addrs) - 3) if len(addrs) > 3 else "")
+    return shown
 
 
 def _app_name():

@@ -7789,11 +7789,36 @@ function whyNone(last, ownAddresses, app) {
       `Check Settings › Privacy & Security › Local Network › ${app}, then look again.`;
   }
   if (!others.length) {
-    return 'Only this iPhone answered. The other iPhone didn’t: unlock it, keep its screen on and on this Wi-Fi ' +
-      '(Settings › Wi-Fi), then look again in 30 seconds. Or type its address: Pair at an address.';
+    return 'Only this iPhone answered. The other iPhone didn’t: keep its screen on and unlocked while you look, ' +
+      'on this Wi-Fi (Settings › Wi-Fi), then look again in 30 seconds. ' + PAIR_ANYWAY;
   }
-  return `${others.length} other device${others.length === 1 ? '' : 's'} answered, but none has an iPhone’s pairing ` +
-    'service: on the other iPhone, turn on Developer Mode (Settings › Privacy & Security), unlock it, then look again.';
+  const apple = others.filter(a => looksApple(responders[a]));
+  if (!apple.length) {
+    return `The other iPhone didn’t answer: only ${listed(others)} did, and ${others.length === 1 ? 'it isn’t' : 'none is'} ` +
+      'an iPhone. Keep the other iPhone’s screen on and unlocked while you look (a locked iPhone goes quiet on ' +
+      'Wi-Fi), then look again in 30 seconds. ' + PAIR_ANYWAY;
+  }
+  return `${listed(apple)} answered without an iPhone’s pairing service: on the other iPhone, turn on Developer Mode ` +
+    '(Settings › Privacy & Security), unlock it, then look again. ' + PAIR_ANYWAY;
+}
+
+/** What any iPhone, iPad or Mac lists among its services (a Chromecast, a
+ *  printer or a Matter device lists none of these); a device that lists none
+ *  at all may be an iPhone too. */
+const APPLE_SERVICES = ['_remotepairing', '_companion-link._tcp', '_rdlink._tcp', '_airplay._tcp', '_raop._tcp',
+  '_device-info._tcp', '_sleep-proxy._udp', '_airdrop._tcp', '_homekit._tcp', '_touch-able._tcp',
+  '_mediaremotetv._tcp', '_apple-'];
+const PAIR_ANYWAY = 'Or use Pair another iPhone: the other iPhone finds this one even when it doesn’t answer here.';
+
+/** Whether a device that answered, with these service types, may be an iPhone: one of Apple's, or none listed. */
+function looksApple(kinds) {
+  return !kinds || !kinds.length || kinds.some(k => APPLE_SERVICES.some(a => k.startsWith(a)));
+}
+
+/** Up to three addresses, for an answer. */
+function listed(addrs) {
+  const a = [...addrs].sort();
+  return a.slice(0, 3).join(', ') + (a.length > 3 ? ` and ${a.length - 3} more` : '');
 }
 
 /** Of an iPhone's A records, where its answer came from when it's one of
@@ -8276,7 +8301,7 @@ module.exports = { LOOPBACK, PAIRING_PORT, WIREGUARD, LOCALDEVVPN, NO_VPN, NO_RO
   REMOTE_NOT_FOUND, LOCKDOWN_CLOSED, LOCKDOWN_REFUSED, LockdownClosed, LockdownAt, lockdownEndpoint, remote, remoteName, browse, ownAddresses, txt, Search, OpenError, NoRoute,
   RefusedOnMobileData, Searching, NotPaired, hostUuid, overrideEndpoint, tcpEcho, vpnUp, loopbackKind, notUpWhy, route,
   knock, ANSWERED, CLOSED, SILENT, advertisedPorts, endpoint, searching, sweep, Tunnel, Session, savedPort, savePort,
-  forgetPort, onNetwork, onWifi, SERVICES, LAST, whoAnswered, whyNone };
+  forgetPort, onNetwork, onWifi, SERVICES, LAST, whoAnswered, whyNone, looksApple };
 
 };
 MODULES["src/device/tcp.js"] = function (module, exports, require, __filename, __dirname) {

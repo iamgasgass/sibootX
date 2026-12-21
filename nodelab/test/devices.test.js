@@ -486,7 +486,17 @@ test('why no other iPhone answered', () => {
   assert.match(session.whyNone({ asked: 254, notSent: 0, responders: { '192.168.1.161': ['_remotepairing._tcp'] } }, own, 'x'),
     /^Only this iPhone answered/);
   assert.match(session.whyNone({ asked: 254, notSent: 0, responders: { '192.168.1.161': [], '192.168.1.20': ['_airplay._tcp'] } }, own, 'x'),
-    /^1 other device answered/);
+    /^192\.168\.1\.20 answered without an iPhone’s pairing service/);
+  // As in a log from a real Wi-Fi: a Chromecast and a Matter device answered, the other iPhone didn't.
+  const silent = session.whyNone({ asked: 255, notSent: 0, responders: { '192.168.1.161': ['_remotepairing._tcp'],
+    '192.168.1.224': ['_googlecast._tcp'], '192.168.1.95': ['_matterd._udp', '_t35._sub._matterd._udp'] } }, own, 'x');
+  assert.match(silent, /^The other iPhone didn’t answer: only 192\.168\.1\.224, 192\.168\.1\.95 did, and none is an iPhone\./);
+  assert.doesNotMatch(silent, /Developer Mode/);
+  assert.match(silent, /Pair another iPhone/);
+  assert.match(session.whyNone({ asked: 9, notSent: 0, responders: { '192.168.1.161': [], '192.168.1.7': [] } }, own, 'x'),
+    /^192\.168\.1\.7 answered without/);
+  assert.ok(session.looksApple(['_companion-link._tcp']));
+  assert.ok(!session.looksApple(['_googlecast._tcp']));
   assert.match(session.whyNone({ asked: 254, notSent: 249, responders: {} }, own, 'x'), /about 20 seconds/);
   assert.strictEqual(session.whoAnswered({}, ''), 'nothing answered');
   assert.strictEqual(session.whoAnswered({ '192.168.1.20': ['_airplay._tcp'], '192.168.1.161': [] }, '192.168.1.161'),

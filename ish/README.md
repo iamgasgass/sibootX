@@ -185,8 +185,11 @@ anyway: Settings › Wi-Fi › ⓘ › Configure DNS › **Automatic**.
   also for its list of services, which any Apple device answers. The log has one line, `device: mDNS:`,
   with how many addresses were asked, how many questions didn't go out, and who answered with which
   services. When no other iPhone is found, the answer says why: nothing answered at all, only this
-  iPhone, another device without the pairing service, or most of the Wi-Fi held back (iOS holds back
-  for about 20 seconds an address that didn't answer, so look again after 30 seconds, not at once).
+  iPhone, only devices that aren't iPhones (a Chromecast, a Matter plug: then the other iPhone was
+  silent, usually because it was locked, and turning on Developer Mode wouldn't help), an Apple device
+  without the pairing service, or most of the Wi-Fi held back (iOS holds back for about 20 seconds an
+  address that didn't answer, so look again after 30 seconds, not at once). It names the addresses
+  that answered, and points to Pair another iPhone, which works even when the other iPhone is silent.
 - **An address on an Italian (or French, German…) keypad.** The address and Minimum iOS fields use the
   number keypad, which shows the phone's own decimal separator: a comma, with no dot. A comma typed is
   now a dot as it's typed (192,168,1,42 becomes 192.168.1.42), and siboot X takes one as a dot too.

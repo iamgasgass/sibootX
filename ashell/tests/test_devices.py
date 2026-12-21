@@ -215,7 +215,20 @@ class Browse(unittest.TestCase):
         self.assertIn("Only this iPhone answered", alone)
         other = session.why_none({"asked": 254, "not_sent": 0, "responders": {
             "192.168.1.161": [], "192.168.1.20": ["_airplay._tcp"]}}, own)
-        self.assertIn("1 other device answered", other)
+        self.assertTrue(other.startswith("192.168.1.20 answered without an iPhone's pairing service"), other)
+        # As in a log from a real Wi-Fi: a Chromecast and a Matter device answered, the other iPhone didn't.
+        silent = session.why_none({"asked": 255, "not_sent": 0, "responders": {
+            "192.168.1.161": ["_remotepairing._tcp"], "192.168.1.224": ["_googlecast._tcp"],
+            "192.168.1.95": ["_matterd._udp", "_t35._sub._matterd._udp"]}}, own)
+        self.assertTrue(silent.startswith("The other iPhone didn't answer: only 192.168.1.224, 192.168.1.95 did, "
+                                          "and none is an iPhone."), silent)
+        self.assertNotIn("Developer Mode", silent)
+        self.assertIn("Pair another iPhone", silent)
+        quiet = session.why_none({"asked": 255, "not_sent": 0, "responders": {
+            "192.168.1.161": [], "192.168.1.7": []}}, own)
+        self.assertIn("192.168.1.7 answered without", quiet)
+        self.assertTrue(session.looks_apple(["_companion-link._tcp"]))
+        self.assertFalse(session.looks_apple(["_googlecast._tcp"]))
         held = session.why_none({"asked": 254, "not_sent": 249, "responders": {}}, own)
         self.assertIn("about 20 seconds", held)
         self.assertEqual(session.who_answered({}, ""), "nothing answered")

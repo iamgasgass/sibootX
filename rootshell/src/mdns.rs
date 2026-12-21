@@ -745,7 +745,8 @@ pub fn who_answered(responders: &[(String, Vec<String>)], own: &str) -> String {
 /// find_devices' answer when no other iPhone's pairing service answered,
 /// from what browse saw (`LAST`); `app`: iSH or rootshell.
 pub fn why_none(last: &Last, own_addresses: &[String], app: &str) -> String {
-    let others = last.responders.iter().filter(|(a, _)| !own_addresses.contains(a)).count();
+    let others: Vec<String> = last.responders.iter().filter(|(a, _)| !own_addresses.contains(a))
+        .map(|(a, _)| a.clone()).collect();
     if last.not_sent > last.asked / 2 {
         return "Most of this Wi-Fi wasn't asked: iOS holds back for about 20 seconds an address that didn't answer. \
                 Look again in 30 seconds, with the other iPhone unlocked.".into();
@@ -754,12 +755,42 @@ pub fn why_none(last: &Last, own_addresses: &[String], app: &str) -> String {
         return format!("Nothing on this Wi-Fi answered, not even this iPhone: the question didn't get out. \
                         Check Settings › Privacy & Security › Local Network › {app}, then look again.");
     }
-    if others == 0 {
-        return "Only this iPhone answered. The other iPhone didn't: unlock it, keep its screen on and on this Wi-Fi \
-                (Settings › Wi-Fi), then look again in 30 seconds. Or type its address: Pair at an address.".into();
+    if others.is_empty() {
+        return format!("Only this iPhone answered. The other iPhone didn't: keep its screen on and unlocked while you \
+                        look, on this Wi-Fi (Settings › Wi-Fi), then look again in 30 seconds. {PAIR_ANYWAY}");
     }
-    format!("{others} other device{} answered, but none has an iPhone's pairing service: on the other iPhone, turn on \
-             Developer Mode (Settings › Privacy & Security), unlock it, then look again.", if others == 1 { "" } else { "s" })
+    let apple: Vec<String> = last.responders.iter()
+        .filter(|(a, k)| !own_addresses.contains(a) && looks_apple(k)).map(|(a, _)| a.clone()).collect();
+    if apple.is_empty() {
+        return format!("The other iPhone didn't answer: only {} did, and {} an iPhone. Keep the other iPhone's screen \
+                        on and unlocked while you look (a locked iPhone goes quiet on Wi-Fi), then look again in 30 \
+                        seconds. {PAIR_ANYWAY}", listed(&others), if others.len() == 1 { "it isn't" } else { "none is" });
+    }
+    format!("{} answered without an iPhone's pairing service: on the other iPhone, turn on Developer Mode \
+             (Settings › Privacy & Security), unlock it, then look again. {PAIR_ANYWAY}", listed(&apple))
+}
+
+/// What any iPhone, iPad or Mac lists among its services (a Chromecast, a
+/// printer or a Matter device lists none of these); a device that lists none
+/// at all may be an iPhone too.
+const APPLE_SERVICES: [&str; 12] = ["_remotepairing", "_companion-link._tcp", "_rdlink._tcp", "_airplay._tcp",
+    "_raop._tcp", "_device-info._tcp", "_sleep-proxy._udp", "_airdrop._tcp", "_homekit._tcp", "_touch-able._tcp",
+    "_mediaremotetv._tcp", "_apple-"];
+const PAIR_ANYWAY: &str = "Or use Pair another iPhone: the other iPhone finds this one even when it doesn't answer here.";
+
+/// Whether a device that answered, with these service types, may be an
+/// iPhone: one of Apple's, or none listed.
+pub fn looks_apple(kinds: &[String]) -> bool {
+    kinds.is_empty() || kinds.iter().any(|k| APPLE_SERVICES.iter().any(|a| k.starts_with(a)))
+}
+
+/// Up to three addresses, for an answer.
+fn listed(addrs: &[String]) -> String {
+    let mut a = addrs.to_vec();
+    a.sort();
+    let more = if a.len() > 3 { format!(" and {} more", a.len() - 3) } else { String::new() };
+    a.truncate(3);
+    a.join(", ") + &more
 }
 
 /// The question and its answers, through `send` (a question to an address)
@@ -954,7 +985,15 @@ mod tests {
         assert!(why_none(&last(1, &[]), &own, "iSH").contains("Local Network › iSH"));
         assert!(why_none(&last(0, &[("192.168.1.161", &["_remotepairing._tcp"])]), &own, "iSH").starts_with("Only this iPhone answered"));
         assert!(why_none(&last(0, &[("192.168.1.161", &[]), ("192.168.1.20", &["_airplay._tcp"])]), &own, "iSH")
-            .starts_with("1 other device answered"));
+            .starts_with("192.168.1.20 answered without an iPhone's pairing service"));
+        // As in a log from a real Wi-Fi: a Chromecast and a Matter device answered, the other iPhone didn't.
+        let silent = why_none(&last(0, &[("192.168.1.161", &["_remotepairing._tcp"]), ("192.168.1.224", &["_googlecast._tcp"]),
+                                         ("192.168.1.95", &["_matterd._udp", "_t35._sub._matterd._udp"])]), &own, "iSH");
+        assert!(silent.starts_with("The other iPhone didn't answer: only 192.168.1.224, 192.168.1.95 did, and none is an iPhone."),
+                "{silent}");
+        assert!(!silent.contains("Developer Mode") && silent.contains("Pair another iPhone"));
+        assert!(why_none(&last(0, &[("192.168.1.161", &[]), ("192.168.1.7", &[])]), &own, "iSH").starts_with("192.168.1.7 answered without"));
+        assert!(looks_apple(&["_companion-link._tcp".to_string()]) && !looks_apple(&["_googlecast._tcp".to_string()]));
         assert!(why_none(&last(249, &[]), &own, "iSH").contains("about 20 seconds"));
         assert_eq!(who_answered(&[], ""), "nothing answered");
         let r = vec![("192.168.1.20".to_string(), vec!["_airplay._tcp".to_string()]), ("192.168.1.161".to_string(), vec![])];
