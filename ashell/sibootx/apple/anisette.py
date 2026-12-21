@@ -22,18 +22,107 @@ import uuid
 from .. import http, state
 from ..log import line as log
 
-# macOS-library servers in siboot X's (iLoader X Auto's) order, then the
-# Windows-library ones.
-SERVERS = [
-    "https://new.ani.sidestore.io",
-    "https://mac-ani.jkcoxson.com",
-    "https://ani.iloader.app",
-    "https://ani3.stikstore.app",
-    "https://ani2.iloader.app",
-    "https://ani.jkcoxson.com",
-    "https://ani2.stikstore.app",
-    "https://win.ani.sidestore.io",
+# The servers Settings › Anisette server lists: iLoader X's own list
+# (AnisetteServers.swift, `bundledDefaults` + `extras`), names and order as it
+# has them: SideStore's community list as iLoader X bundles it, then the
+# macOS-library servers that aren't on it, lillq's pool first.
+LIST = [
+    ("SideStore", "https://ani.sidestore.io"),
+    ("SideStore (.app)", "https://ani.sidestore.app"),
+    ("SideStore (.zip)", "https://ani.sidestore.zip"),
+    ("SideStore (.xyz)", "https://ani.846969.xyz"),
+    ("SideStore (New)", "https://new.ani.sidestore.io"),
+    ("SideStore (Windows ADI)", "https://win.ani.sidestore.io"),
+    ("jkcoxson", "https://mac-ani.jkcoxson.com"),
+    ("jkcoxson (Mac ADI)", "https://ani.jkcoxson.com"),
+    ("nythepegasus", "https://ani.npeg.us"),
+    ("Macley", "http://5.249.163.88:6969"),
+    ("WE. Studio", "https://anisette.wedotstud.io"),
+    ("SteX", "https://ani.xu30.top"),
+    ("owoellen", "https://ani.owoellen.rocks"),
+    ("iDH Server", "https://ani.idevicehacked.com"),
+    ("neoarz", "https://ani.neoarz.com"),
+    ("pythonplayer123", "https://ani3server.fly.dev"),
+    ("Jayden's Server", "https://ani.jaydenha.uk"),
+    ("crystall1nedev's server", "https://anisette.crystall1ne.dev"),
+    ("ethxn's omnisette server :3", "https://omni.ethxn.xyz"),
+    ("lillq", "https://anisette.lillq.me"),
+    ("StikStore (Mac ADI)", "https://ani3.stikstore.app"),
+    ("StikStore 2 (Mac ADI)", "https://ani2.stikstore.app"),
+    ("iLoader (Mac ADI)", "https://ani.iloader.app"),
+    ("iLoader 2 (Mac ADI)", "https://ani2.iloader.app"),
 ]
+NAMES = dict((url, name) for name, url in LIST)
+
+# Apple's ADI library each server makes its anisette with, as iLoader X tells
+# them (`ADILibrary`): an identity works on every server of its library and
+# nowhere else. lillq's pool has identities of its own. The macOS-library
+# hosts are in the order Auto tries them (iLoader X's `macADIOrder`).
+POOL, MAC, WINDOWS, ANDROID = "pool", "mac", "windows", "android"
+POOL_HOSTS = ("anisette.lillq.me",)
+MAC_ORDER = ("new.ani.sidestore.io", "mac-ani.jkcoxson.com", "ani.iloader.app", "ani3.stikstore.app",
+             "ani2.iloader.app", "ani.jkcoxson.com", "ani2.stikstore.app")
+WINDOWS_HOSTS = ("win.ani.sidestore.io",)
+
+
+def host_of(url):
+    return url.split("://", 1)[-1].split("/", 1)[0].split(":", 1)[0].lower()
+
+
+def library(url):
+    """The library `url` runs: a known host's, else what iLoader X's list calls
+    it ("… (Mac ADI)", "… (Windows ADI)"), else Android's."""
+    h = host_of(url)
+    if h in POOL_HOSTS:
+        return POOL
+    if h in MAC_ORDER:
+        return MAC
+    if h in WINDOWS_HOSTS:
+        return WINDOWS
+    name = NAMES.get(url.rstrip("/"), "").lower()
+    return MAC if "mac adi" in name else WINDOWS if "windows" in name else ANDROID
+
+
+def _by_library(kind):
+    found = [u for _, u in LIST if library(u) == kind]
+    if kind == MAC:
+        found.sort(key=lambda u: MAC_ORDER.index(host_of(u)) if host_of(u) in MAC_ORDER else len(MAC_ORDER))
+    return found
+
+
+# The servers Auto tries, in iLoader X Auto's order (`candidates`): lillq's
+# pool, then the macOS-library servers, then the Windows-library one. The
+# Android-library servers are listed but never tried: since 2026-10-21 Apple
+# refuses the sign-in token made through them (-80046).
+SERVERS = _by_library(POOL) + _by_library(MAC) + _by_library(WINDOWS)
+
+
+def candidates(first=None):
+    """Auto's order, as iLoader X's: `first` (the server that signed in last)
+    with the rest of its library, then lillq's pool, then the macOS-library
+    servers, then the Windows-library ones. Staying on the library keeps the
+    anisette identity, and with it Apple's trust and the saved token: moving
+    costs a new second factor."""
+    out = []
+
+    def add(group):
+        for u in group:
+            if u not in out:
+                out.append(u)
+    if first:
+        kind = library(first)
+        add([first] + (_by_library(kind) if kind in (MAC, WINDOWS) else []))
+    add(SERVERS)
+    return out
+
+
+def same_library(server):
+    """`server` and the servers of Auto's order that share its identity (iLoader
+    X's `sameLibrary`): what Madeira is handed, so a server it moves on to
+    takes the identity it's handed."""
+    kind = library(server)
+    return [server] + ([u for u in SERVERS if u != server and library(u) == kind] if kind in (MAC, WINDOWS) else [])
+
 
 AKD_USER_AGENT = "akd/1.0 CFNetwork/808.1.4"
 # "Mac OS X", not "macOS": since 2026-11-19 Apple answers a client info with
@@ -59,7 +148,7 @@ def _migrate():
         pass
     if old.startswith(("https://", "http://")):
         listed = [u for u in state.settings().get("anisette_servers") or [] if isinstance(u, str)]
-        if old not in SERVERS and old not in listed:
+        if old not in NAMES and old not in listed:
             listed.append(old)
         state.save_settings({"anisette": old, "anisette_servers": listed})
 
@@ -77,7 +166,7 @@ def added():
     _migrate()
     out = [u for u in state.settings().get("anisette_servers") or [] if isinstance(u, str)]
     c = chosen()
-    if c and c not in SERVERS and c not in out:
+    if c and c not in NAMES and c not in out:
         out.append(c)
     return out
 

@@ -438,7 +438,8 @@ class App:
                 "tracks": {e.bundle_id: tracks(i["catalog"], e) for e in entries},
                 "installed": [e.json() for e in entries], "downloads": downloads,
                 "settings": state.settings(), "options": self.install_options().json(),
-                "anisette": anisette.chosen() or "", "anisette_servers": anisette.SERVERS,
+                "anisette": anisette.chosen() or "",
+                "anisette_servers": [{"name": n, "url": u, "library": anisette.library(u)} for n, u in anisette.LIST],
                 "anisette_added": anisette.added(), "enterprise": i["enterprise"],
                 "self_update": i["self_update"], "mobile": dict(i["mobile"]), "loopback": loopback.info(),
                 "self_pair": flow.can_self_pair(), "lockdown_works": flow.lockdown_works(),
@@ -1202,7 +1203,8 @@ class App:
             identifier, adi_pb, server = a.keychain_id, a.adi_pb, a.server
         if not adi_pb:
             return None
-        servers = [server] + [s for s in anisette.SERVERS if s != server and "win." not in s]
+        # The servers that take this identity (iLoader X's sameLibrary).
+        servers = anisette.same_library(server)
         try:
             data = p12.pkcs12(cert.der, cert.key, cert.machine_id, "siboot X")
         except Exception as e:
@@ -3016,8 +3018,8 @@ class App:
         url = url.strip().rstrip("/")
         if not url:
             anisette.choose("")
-            return "Auto: siboot X tries its servers in turn."
-        if url not in anisette.SERVERS and url not in anisette.added():
+            return "Auto: siboot X tries the servers in turn, the ones most likely to work first."
+        if url not in anisette.NAMES and url not in anisette.added():
             raise Failure("Add the server first.")
         return self._choose_anisette(url)
 
@@ -3033,7 +3035,7 @@ class App:
         # The saved list, not added(): that one counts the chosen server already (BariStore 1.3.2 kept only
         # the choice then, and the server was gone once Auto was picked).
         listed = [u for u in state.settings()["anisette_servers"] if isinstance(u, str)]
-        if url not in anisette.SERVERS and url not in listed:
+        if url not in anisette.NAMES and url not in listed:
             state.save_settings({"anisette_servers": listed + [url]})
         return message
 
@@ -3050,7 +3052,7 @@ class App:
         anisette.choose(url)
         log("anisette: chosen %s (%s)" % (url, info["client_info"]))
         shown = info["client_info"].split(">")[0].lstrip("<")
-        return "Saved. %s answers as %s." % (url.split("://", 1)[-1], shown)
+        return "Saved. %s answers as %s." % (anisette.NAMES.get(url) or url.split("://", 1)[-1], shown)
 
     def forget_team(self):
         try:

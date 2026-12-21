@@ -13,16 +13,86 @@ const state = require('../state');
 const { line: log } = require('../log');
 const { sleep } = require('../util');
 
-const SERVERS = [
-  'https://new.ani.sidestore.io',
-  'https://mac-ani.jkcoxson.com',
-  'https://ani.iloader.app',
-  'https://ani3.stikstore.app',
-  'https://ani2.iloader.app',
-  'https://ani.jkcoxson.com',
-  'https://ani2.stikstore.app',
-  'https://win.ani.sidestore.io',
+// The servers Settings › Anisette server lists: iLoader X's own list
+// (AnisetteServers.swift, `bundledDefaults` + `extras`), names and order as it
+// has them (anisette.py's LIST).
+const LIST = [
+  ['SideStore', 'https://ani.sidestore.io'],
+  ['SideStore (.app)', 'https://ani.sidestore.app'],
+  ['SideStore (.zip)', 'https://ani.sidestore.zip'],
+  ['SideStore (.xyz)', 'https://ani.846969.xyz'],
+  ['SideStore (New)', 'https://new.ani.sidestore.io'],
+  ['SideStore (Windows ADI)', 'https://win.ani.sidestore.io'],
+  ['jkcoxson', 'https://mac-ani.jkcoxson.com'],
+  ['jkcoxson (Mac ADI)', 'https://ani.jkcoxson.com'],
+  ['nythepegasus', 'https://ani.npeg.us'],
+  ['Macley', 'http://5.249.163.88:6969'],
+  ['WE. Studio', 'https://anisette.wedotstud.io'],
+  ['SteX', 'https://ani.xu30.top'],
+  ['owoellen', 'https://ani.owoellen.rocks'],
+  ['iDH Server', 'https://ani.idevicehacked.com'],
+  ['neoarz', 'https://ani.neoarz.com'],
+  ['pythonplayer123', 'https://ani3server.fly.dev'],
+  ["Jayden's Server", 'https://ani.jaydenha.uk'],
+  ["crystall1nedev's server", 'https://anisette.crystall1ne.dev'],
+  ["ethxn's omnisette server :3", 'https://omni.ethxn.xyz'],
+  ['lillq', 'https://anisette.lillq.me'],
+  ['StikStore (Mac ADI)', 'https://ani3.stikstore.app'],
+  ['StikStore 2 (Mac ADI)', 'https://ani2.stikstore.app'],
+  ['iLoader (Mac ADI)', 'https://ani.iloader.app'],
+  ['iLoader 2 (Mac ADI)', 'https://ani2.iloader.app'],
 ];
+const NAMES = new Map(LIST.map(([name, url]) => [url, name]));
+
+// Apple's ADI library each server runs, as iLoader X tells them (anisette.py).
+const POOL = 'pool', MAC = 'mac', WINDOWS = 'windows', ANDROID = 'android';
+const POOL_HOSTS = ['anisette.lillq.me'];
+const MAC_ORDER = ['new.ani.sidestore.io', 'mac-ani.jkcoxson.com', 'ani.iloader.app', 'ani3.stikstore.app',
+  'ani2.iloader.app', 'ani.jkcoxson.com', 'ani2.stikstore.app'];
+const WINDOWS_HOSTS = ['win.ani.sidestore.io'];
+
+const hostOf = url => String(url).split('://').pop().split('/')[0].split(':')[0].toLowerCase();
+
+/** The library `url` runs: a known host's, else what iLoader X's list calls it, else Android's. */
+function library(url) {
+  const h = hostOf(url);
+  if (POOL_HOSTS.includes(h)) return POOL;
+  if (MAC_ORDER.includes(h)) return MAC;
+  if (WINDOWS_HOSTS.includes(h)) return WINDOWS;
+  const name = (NAMES.get(String(url).replace(/\/+$/, '')) || '').toLowerCase();
+  return name.includes('mac adi') ? MAC : name.includes('windows') ? WINDOWS : ANDROID;
+}
+
+function byLibrary(kind) {
+  const found = LIST.map(([, u]) => u).filter(u => library(u) === kind);
+  if (kind === MAC) {
+    const at = u => { const i = MAC_ORDER.indexOf(hostOf(u)); return i < 0 ? MAC_ORDER.length : i; };
+    found.sort((a, b) => at(a) - at(b));
+  }
+  return found;
+}
+
+// The servers Auto tries, in iLoader X Auto's order: lillq's pool, the macOS-library servers, the
+// Windows-library one. The Android-library ones are listed, never tried (Apple refuses their token: -80046).
+const SERVERS = byLibrary(POOL).concat(byLibrary(MAC), byLibrary(WINDOWS));
+
+/** Auto's order (anisette.py's candidates): `first` with the rest of its library, then the others. */
+function candidates(first) {
+  const out = [];
+  const add = group => { for (const u of group) if (!out.includes(u)) out.push(u); };
+  if (first) {
+    const kind = library(first);
+    add([first].concat(kind === MAC || kind === WINDOWS ? byLibrary(kind) : []));
+  }
+  add(SERVERS);
+  return out;
+}
+
+/** `server` and the servers of Auto's order that share its identity (iLoader X's sameLibrary). */
+function sameLibrary(server) {
+  const kind = library(server);
+  return [server].concat(kind === MAC || kind === WINDOWS ? SERVERS.filter(u => u !== server && library(u) === kind) : []);
+}
 
 const AKD_USER_AGENT = 'akd/1.0 CFNetwork/808.1.4';
 const CURRENT_MAC_CLIENT_INFO = '<MacBookPro18,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>';
@@ -39,7 +109,7 @@ function migrate() {
   try { fs.unlinkSync(state.path('anisette-choice')); } catch (e) { /* gone */ }
   if (isUrl(old)) {
     const listed = (state.settings().anisette_servers || []).filter(u => typeof u === 'string');
-    if (!SERVERS.includes(old) && !listed.includes(old)) listed.push(old);
+    if (!NAMES.has(old) && !listed.includes(old)) listed.push(old);
     state.saveSettings({ anisette: old, anisette_servers: listed });
   }
 }
@@ -56,7 +126,7 @@ function added() {
   migrate();
   const out = (state.settings().anisette_servers || []).filter(u => typeof u === 'string');
   const c = chosen();
-  if (c && !SERVERS.includes(c) && !out.includes(c)) out.push(c);
+  if (c && !NAMES.has(c) && !out.includes(c)) out.push(c);
   return out;
 }
 
@@ -255,5 +325,5 @@ class Anisette {
   }
 }
 
-module.exports = { SERVERS, AKD_USER_AGENT, CURRENT_MAC_CLIENT_INFO, CURRENT_MAC_USER_AGENT, STOCK_CLIENTS, chosen, added, choose,
+module.exports = { LIST, NAMES, SERVERS, POOL, MAC, WINDOWS, ANDROID, library, candidates, sameLibrary, AKD_USER_AGENT, CURRENT_MAC_CLIENT_INFO, CURRENT_MAC_USER_AGENT, STOCK_CLIENTS, chosen, added, choose,
   androidAdi, macVersion, CURRENT_MAC, ADVERTISED, CLAIMS, claimInfo, advertised, Headers, Anisette };

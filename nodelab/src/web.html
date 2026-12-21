@@ -2509,13 +2509,21 @@ function settingsBody() {
     else an.error = j.message || 'That server didn’t answer.';
     redraw();
   };
-  const serverRow = (u, own) => h('div', {class: 'row choice' + ((S.anisette || '') === u ? ' on' : ''), 'data-k': u,
-      role: 'button', onclick: () => pickAnisette(u)},
-    h('div', {class: 'grow text'}, h('div', {class: 'strong ellipsis'}, hostOf(u)),
-      h('div', {class: 'meta'}, an.busy === u ? 'Checking the server…' : own ? (u.startsWith('http://')
-        ? 'Added by you · not secure (HTTP)' : 'Added by you') : 'siboot X’s')),
-    own ? secondary('Remove', () => { act('anisette_remove', {url: u}); }, {small: true, danger: true})
-        : (S.anisette || '') === u && icon('check', 'accent'));
+  // iLoader X's list (its names); one on Apple's Android library is listed as there, though Apple refuses
+  // sign-ins through it.
+  const LIB = {pool: 'lillq’s pool', mac: 'macOS library', windows: 'Windows library',
+               android: 'Android library · Apple refuses sign-ins through it'};
+  const serverRow = (s, own) => {
+    const u = own ? s : s.url;
+    return h('div', {class: 'row choice' + ((S.anisette || '') === u ? ' on' : ''), 'data-k': u,
+        role: 'button', onclick: () => pickAnisette(u)},
+      h('div', {class: 'grow text'}, h('div', {class: 'strong ellipsis'}, own ? hostOf(u) : s.name),
+        h('div', {class: 'meta'}, an.busy === u ? 'Checking the server…' : own ? (u.startsWith('http://')
+          ? 'Added by you · not secure (HTTP)' : 'Added by you')
+          : hostOf(u) + (u.startsWith('http://') ? ' · not secure (HTTP)' : '') + ' · ' + (LIB[s.library] || ''))),
+      own ? secondary('Remove', () => { act('anisette_remove', {url: u}); }, {small: true, danger: true})
+          : (S.anisette || '') === u && icon('check', 'accent'));
+  };
   return [
     card(sectionTitle('person', 'Apple ID'),
       a.email ? h('div', {class: 'rows'}, kv('Apple ID', a.email), kv('Team', a.team ? a.team_name + ' (' + a.team + ')' : ''),
@@ -2528,7 +2536,8 @@ function settingsBody() {
     enterpriseCard(),
     switchCard(),
     card(sectionTitle('lock', 'Anisette server'),
-      meta('Apple asks for device-identity data (anisette) at sign-in. A server makes it from a random identifier: it never sees your Apple ID or password.'),
+      meta('Apple asks for device-identity data (anisette) at sign-in. A server makes it from a random identifier: it never sees your Apple ID or password. ' +
+           'Auto starts with the server that signed in last, then tries the others, the ones most likely to work first.'),
       h('div', {class: 'rows'}, radio('Auto', !S.anisette, () => pickAnisette('')),
         S.anisette_servers.map(u => serverRow(u, false)),
         (S.anisette_added || []).map(u => serverRow(u, true))),
@@ -2613,9 +2622,20 @@ function settingsBody() {
            'while it works. Its page is at this address in ' + APP() + '’s browser.'),
       h('div', {class: 'rows'},
         cmdRow(location.origin + location.pathname, 'This page: open it again in ' + APP() + '’s browser.'),
-        cmdRow('node sibootx.js refresh', 'Refreshes every app, from ' + APP() + '’s terminal.'),
-        cmdRow('node sibootx.js openjit APP', 'Opens an app with JIT (APP: its bundle id, as My Apps shows it).'),
-        cmdRow('node sibootx.js openjit lc APP', 'Opens an app inside LiveContainer with JIT (APP: its identifier, as Tools › JIT › In LiveContainer shows it).'))),
+        cmdRow('node sibootx.js refresh', 'Refreshes every app, from ' + APP() + '’s terminal, in the running siboot X if there is one. ' +
+               'Quick refresh (Settings › Refresh) renews profiles only where it can.'),
+        cmdRow('node sibootx.js refresh BUNDLE-ID', 'Refreshes one app (its bundle id, as My Apps shows it).'),
+        cmdRow('node sibootx.js openjit APP', 'Opens an app with JIT (APP: its bundle id, as My Apps shows it); a script ' +
+               'name after it (detach, universal, legacy, geode or macios) picks the script.'),
+        cmdRow('node sibootx.js openjit lc APP', 'Opens an app inside LiveContainer with JIT (APP: its identifier, as Tools › JIT › ' +
+               'In LiveContainer shows it); a script name after it picks the script.'),
+        cmdRow('node sibootx.js install IPA', 'Signs and installs an IPA, by its https link or a file, as the Install tab’s ' +
+               'Custom with the install options kept.'),
+        cmdRow('node sibootx.js install IPA --lc', 'Hands the IPA to LiveContainer instead (a link or a file). LiveContainer ' +
+               'opens from this page, so siboot X must be running.'),
+        cmdRow('node sibootx.js update', 'Puts the published build in place of this one.'),
+        cmdRow('node sibootx.js log', 'Prints siboot X’s log, to share when something goes wrong.'),
+        cmdRow('node sibootx.js --version', 'Its version.'))),
     card(sectionTitle('power', 'siboot X ' + S.version), taskBox('about'),
       h('div', {class: 'btns'},
         secondary('Check for updates', () => act('update'), {disabled: busy()}),

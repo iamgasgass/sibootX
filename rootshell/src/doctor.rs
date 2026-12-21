@@ -81,7 +81,7 @@ pub async fn report(checks: bool) -> String {
     if checks {
         let servers: Vec<String> = match &chosen {
             Some(server) => vec![server.clone()],
-            None => apple::anisette::SERVERS.iter().map(|s| s.to_string()).collect(),
+            None => apple::anisette::candidates(apple::gsa::Route::saved().map(|r| r.server).as_deref()),
         };
         for server in &servers {
             add!("anisette", format!("{server:<32} {}", reach(&format!("{server}/v3/client_info")).await));

@@ -112,7 +112,7 @@ the same from Node.js Lab's terminal.
 |---|---|
 | `node sibootx.js` | Opens siboot X (what `app.js` runs). With siboot X running, prints its page's address. |
 | `node sibootx.js refresh` | Refreshes every app siboot X installed (`refresh <bundle ID>`: one of them), in the running siboot X if there is one. |
-| `node sibootx.js openjit APP` | Enables JIT for an app (its name or bundle id) and opens it; a script name after it (detach, universal, legacy, geode or macios) picks the script. |
+| `node sibootx.js openjit APP` | Enables JIT for an app (its bundle id, as installed or as published) and opens it; a script name after it (detach, universal, legacy, geode or macios) picks the script. |
 | `node sibootx.js openjit lc APP` | Opens an app inside LiveContainer with JIT at once (APP: its identifier, as Tools › JIT › In LiveContainer shows it); a script name after it picks the script. |
 | `node sibootx.js install IPA` | Signs and installs an IPA, by its https link or a file, as the Install tab's Custom with the install options kept; in the running siboot X if there is one, else without the page. |
 | `node sibootx.js install IPA --lc` | Hands the IPA to LiveContainer instead (a link or a file). LiveContainer opens from siboot X's page, so siboot X must be running: open it, then type this in its console. |
@@ -131,6 +131,16 @@ again) and until the page is opened. Port 80 answers only with the way to siboot
 
 ## Quick refresh and steadier Devices (2.10.1-nodelab.1)
 
+- **Anisette servers: iLoader X's list.** Settings › Anisette server lists the servers iLoader X lists,
+  with its names and in its order (SideStore's community list as iLoader X carries it, then lillq,
+  StikStore, StikStore 2, iLoader and iLoader 2), each with its address and its ADI library. Auto tries
+  them as iLoader X does: the server that signed in last with the rest of its library (moving to another
+  library costs a new second factor), then lillq's pool, then the macOS-library servers, then the
+  Windows one; servers on Apple's Android library are listed, as in iLoader X, and never tried (Apple
+  refuses their token, -80046). Madeira is handed only the servers that take the identity it gets.
+- **Settings › Running siboot X** lists every command: `refresh` and `refresh BUNDLE-ID`, `openjit APP`
+  and `openjit lc APP` (with their scripts), `install IPA` and `install IPA --lc`, `update`, `log` and
+  `--version`.
 - **Quick refresh** (Settings › Refresh, on by default), as AltStore, SideStore and BariStore 1.5.3
   renew: an app signed with the current certificate whose App IDs all still exist gets new
   provisioning profiles only, fetched side by side (8 at a time) and installed through misagent on one

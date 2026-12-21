@@ -723,7 +723,7 @@ impl Route {
         let _ = std::fs::write(state::path("anisette-server"), format!("{}\n{}", self.server, self.claim.name()));
     }
 
-    fn saved() -> Option<Route> {
+    pub fn saved() -> Option<Route> {
         let text = std::fs::read_to_string(state::path("anisette-server")).ok()?;
         let mut lines = text.lines().map(str::trim);
         let server = lines.next().filter(|s| !s.is_empty())?.to_string();
@@ -830,19 +830,16 @@ pub async fn resume() -> Result<(GrandSlam, Account), String> {
     Ok((gs, account))
 }
 
-/// The server chosen in Options alone; else the saved server first, then
-/// ours, then macOS- and Windows-library servers from SideStore's live list
-/// (kind 2 and 1) we do not know yet.
+/// The server chosen in Options alone; else Auto's order (iLoader X's: the
+/// saved server with the rest of its library, lillq's pool, the macOS- and
+/// Windows-library servers, `anisette::candidates`), then macOS- and
+/// Windows-library servers from SideStore's live list (kind 2 and 1) we do
+/// not know yet.
 async fn candidate_servers() -> Vec<String> {
     if let Some(server) = anisette::chosen() {
         return vec![server];
     }
-    let mut list: Vec<String> = Route::saved().map(|r| r.server).into_iter().collect();
-    for s in SERVERS {
-        if !list.iter().any(|l| l == s) {
-            list.push(s.to_string());
-        }
-    }
+    let mut list = anisette::candidates(Route::saved().map(|r| r.server).as_deref());
     let live = async {
         let v: serde_json::Value = crate::http::shared().get(SERVER_LIST)
             .timeout(std::time::Duration::from_secs(10)).send().await.ok()?.json().await.ok()?;

@@ -466,13 +466,16 @@ impl App {
             "installed": installed,
             "downloads": downloads,
             "anisette": anisette::chosen().unwrap_or_default(),
-            "anisette_servers": anisette::SERVERS,
             "anisette_added": anisette::added(),
             "settings": state::settings(),
             "options": install_options(&i.options),
         });
         // Tools › Devices (beside: the macro's recursion has its limit).
         out["devices"] = devices_view();
+        // iLoader X's anisette list, with each server's library.
+        out["anisette_servers"] = anisette::LIST.iter()
+            .map(|(name, url)| json!({"name": name, "url": url, "library": anisette::library(url).key()}))
+            .collect();
         out["discovered"] = json!(i.discovered);
         // Below iOS 27 this iPhone takes a pairing file (siboot 2.4.0).
         out["self_pair"] = json!(flow::can_self_pair());
@@ -1158,8 +1161,8 @@ impl App {
             let (id, pb) = a.identity()?;
             (id, pb, a.server().to_string())
         };
-        let mut servers = vec![server.clone()];
-        servers.extend(anisette::SERVERS.iter().filter(|s| **s != server && !s.contains("win.")).map(|s| s.to_string()));
+        // The servers that take this identity (iLoader X's sameLibrary).
+        let servers = anisette::same_library(&server);
         let p12 = crate::sign::p12::pkcs12(&cert.der, &cert.key, &cert.machine_id, "siboot X").ok()?;
         Some(SignIn {
             email: apple.1.email.clone(), adsid: apple.1.adsid.clone(), team: team.id.clone(),
@@ -2751,9 +2754,9 @@ impl App {
         let url = url.trim().trim_end_matches('/');
         if url.is_empty() {
             anisette::choose("")?;
-            return Ok("Auto: siboot X tries its servers in turn.".into());
+            return Ok("Auto: siboot X tries the servers in turn, the ones most likely to work first.".into());
         }
-        if !anisette::SERVERS.contains(&url) && !anisette::added().iter().any(|s| s == url) {
+        if anisette::name_of(url).is_none() && !anisette::added().iter().any(|s| s == url) {
             return Err("Add the server first.".into());
         }
         self.choose_anisette(url).await
@@ -2772,7 +2775,7 @@ impl App {
         // already (BariStore 1.3.2 kept only the choice then, and the server
         // was gone once Auto was picked).
         let mut list = anisette::listed();
-        if !anisette::SERVERS.contains(&url) && !list.iter().any(|s| s == url) {
+        if anisette::name_of(url).is_none() && !list.iter().any(|s| s == url) {
             list.push(url.to_string());
             state::save_settings(&json!({"anisette_servers": list}));
         }
@@ -2793,7 +2796,7 @@ impl App {
         let info = anisette::Anisette::advertised(&gsa::http_client(), url).await?;
         anisette::choose(url)?;
         logf!("anisette: chosen {url} ({})", info.client_info);
-        Ok(format!("Saved. {} answers as {}.", url.split("://").nth(1).unwrap_or(url),
+        Ok(format!("Saved. {} answers as {}.", anisette::name_of(url).unwrap_or_else(|| url.split("://").nth(1).unwrap_or(url)),
                    info.client_info.split('>').next().unwrap_or("").trim_start_matches('<')))
     }
 

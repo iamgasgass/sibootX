@@ -177,6 +177,16 @@ anyway: Settings › Wi-Fi › ⓘ › Configure DNS › **Automatic**.
 
 ## What's new in 1.9.1
 
+- **Anisette servers: iLoader X's list.** Settings › Anisette server lists the servers iLoader X lists,
+  with its names and in its order (SideStore's community list as iLoader X carries it, then lillq,
+  StikStore, StikStore 2, iLoader and iLoader 2), each with its address and its ADI library. Auto tries
+  them as iLoader X does: the server that signed in last with the rest of its library (moving to another
+  library costs a new second factor), then lillq's pool, then the macOS-library servers, then the
+  Windows one; servers on Apple's Android library are listed, as in iLoader X, and never tried (Apple
+  refuses their token, -80046). Madeira is handed only the servers that take the identity it gets.
+- **Settings › Shortcuts** lists every command a "Run Command" action can run: `sibootx`, `refresh`
+  and `refresh BUNDLE-ID`, `openjit APP` and `openjit lc APP` (with their scripts), `install IPA` and
+  `install IPA --lc`, `update`, `log` and `--version`.
 - **Quick refresh** (Settings › Refresh, on by default), as AltStore, SideStore and BariStore 1.5.3
   renew: an app signed with the current certificate whose App IDs all still exist gets new
   provisioning profiles only, fetched side by side (8 at a time, on iSH's one thread without waiting on each other) and installed through misagent on one

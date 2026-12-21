@@ -501,14 +501,15 @@ function savedRoute() {
   return [lines[0], claim];
 }
 
-/** The server chosen in Options alone; else the saved server first, then
- * ours, then macOS- and Windows-library servers from SideStore's live list. */
+/** The server chosen in Options alone; else Auto's order (iLoader X's: the
+ * saved server with the rest of its library, lillq's pool, the macOS- and
+ * Windows-library servers), then macOS- and Windows-library servers from
+ * SideStore's live list. */
 async function candidateServers(client) {
   const c = anisette.chosen();
   if (c) return [c];
   const route = savedRoute();
-  const out = route ? [route[0]] : [];
-  for (const s of anisette.SERVERS) if (!out.includes(s)) out.push(s);
+  const out = anisette.candidates(route ? route[0] : null);
   let listed = [];
   try {
     const v = await (await client.get(SERVER_LIST, { timeout: 10000 })).json();

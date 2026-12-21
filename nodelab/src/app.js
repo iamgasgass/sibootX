@@ -416,7 +416,8 @@ class App {
       jit_apps: i.jit_apps, jit_txm: i.jit_txm, lc_apps: i.lc_apps, sources: i.sources, suggested: sources.suggested(i.sources),
       catalog: i.catalog, refreshing: i.refreshing, updates: sourcesUpdates(i.catalog, entries), tracks: trackOf,
       installed: entries.map(e => e.json()), downloads, settings: state.settings(), options: this.installOptions().json(),
-      anisette: anisette.chosen() || '', anisette_servers: anisette.SERVERS, anisette_added: anisette.added(),
+      anisette: anisette.chosen() || '', anisette_servers: anisette.LIST.map(([name, url]) => ({ name, url, library: anisette.library(url) })),
+      anisette_added: anisette.added(),
       enterprise: i.enterprise, self_update: i.self_update, keep_awake: require('./awake').held(),
       mobile: { ...i.mobile }, loopback: loopback.info(),
       self_pair: flow.canSelfPair(), lockdown_works: flow.lockdownWorks(), this_ios: host.iosText(),
@@ -1105,7 +1106,8 @@ class App {
     const [gs, account] = apple;
     const [identifier, adiPb, server] = await gs.lock.run(async () => [gs.anisette.keychainId, gs.anisette.adiPb, gs.anisette.server]);
     if (!adiPb) return null;
-    const servers = [server].concat(anisette.SERVERS.filter(s => s !== server && !s.includes('win.')));
+    // The servers that take this identity (iLoader X's sameLibrary).
+    const servers = anisette.sameLibrary(server);
     let data;
     try { data = p12.pkcs12(cert.der, cert.key, cert.machineId, 'siboot X'); } catch (e) {
       log('handoff: no .p12 for the sign-in: ' + e.message);
@@ -2664,9 +2666,9 @@ class App {
     url = url.trim().replace(/\/+$/, '');
     if (!url) {
       anisette.choose('');
-      return 'Auto: siboot X tries its servers in turn.';
+      return 'Auto: siboot X tries the servers in turn, the ones most likely to work first.';
     }
-    if (!anisette.SERVERS.includes(url) && !anisette.added().includes(url)) throw new Failure('Add the server first.');
+    if (!anisette.NAMES.has(url) && !anisette.added().includes(url)) throw new Failure('Add the server first.');
     return this.chooseAnisette(url);
   }
 
@@ -2678,7 +2680,7 @@ class App {
     const message = await this.chooseAnisette(url);
     // The saved list, not added(): that one counts the chosen server already.
     const listed = (state.settings().anisette_servers || []).filter(u => typeof u === 'string');
-    if (!anisette.SERVERS.includes(url) && !listed.includes(url)) state.saveSettings({ anisette_servers: listed.concat([url]) });
+    if (!anisette.NAMES.has(url) && !listed.includes(url)) state.saveSettings({ anisette_servers: listed.concat([url]) });
     return message;
   }
 
@@ -2693,7 +2695,7 @@ class App {
     anisette.choose(url);
     log(`anisette: chosen ${url} (${info.client_info})`);
     const shown = info.client_info.split('>')[0].replace(/^</, '');
-    return `Saved. ${url.split('://').slice(1).join('://') || url} answers as ${shown}.`;
+    return `Saved. ${anisette.NAMES.get(url) || url.split('://').slice(1).join('://') || url} answers as ${shown}.`;
   }
 
   forgetTeam() {

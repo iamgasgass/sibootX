@@ -657,15 +657,16 @@ def saved_route():
 
 
 def candidate_servers(client):
-    """The server chosen in Options alone; else the saved server first, then
-    ours, then macOS- and Windows-library servers from SideStore's live list
-    (kind 2 and 1) we do not know yet."""
+    """The server chosen in Options alone; else Auto's order (iLoader X's): the
+    saved server with the rest of its library, lillq's pool, the macOS- and
+    Windows-library servers (`anisette.candidates`), then macOS- and
+    Windows-library servers from SideStore's live list (kind 2 and 1) we do
+    not know yet."""
     c = anisette.chosen()
     if c:
         return [c]
     route = saved_route()
-    out = [route[0]] if route else []
-    out += [s for s in anisette.SERVERS if s not in out]
+    out = anisette.candidates(route[0] if route else None)
     try:
         listed = client.get(SERVER_LIST, timeout=10).json().get("servers") or []
     except (http.HttpError, AttributeError):

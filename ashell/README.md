@@ -90,7 +90,7 @@ Ctrl-C.
 | `sibootx` | Opens siboot X. Typed in another a-Shell window while siboot X runs, it opens that one's page. |
 | `sibootx update` | Puts the published build in place of this one (also: About › Check for updates, which starts siboot X again into it; or the install line again). |
 | `sibootx refresh` | Refreshes every app siboot X installed (`sibootx refresh <bundle ID>`: one of them) and answers in one line. Quick refresh (Settings › Refresh) renews profiles only where it can. With siboot X running, that one refreshes; otherwise it refreshes in this window, without the page. For a Shortcut: [below](#refreshing-from-shortcuts), or Settings › Shortcuts. |
-| `sibootx openjit APP` | Enables JIT for an app (its name or bundle id) and opens it; a script name after it (detach, universal, legacy, geode or macios) picks the script. |
+| `sibootx openjit APP` | Enables JIT for an app (its bundle id, as installed or as published) and opens it; a script name after it (detach, universal, legacy, geode or macios) picks the script. |
 | `sibootx openjit lc APP` | Opens an app inside LiveContainer with JIT at once (APP: its identifier, as Tools › JIT › In LiveContainer shows it); a script name after it picks the script. |
 | `sibootx install IPA` | Signs and installs an IPA, by its https link or a file, as the Install tab's Custom with the install options kept; through the running siboot X when there is one, else in this window without the page ([more](#whats-new-in-2100)). |
 | `sibootx install IPA --lc` | Hands the IPA to LiveContainer instead: a link LiveContainer downloads itself; a file needs siboot X running (type `sibootx` first, then this in another window). |
@@ -273,6 +273,16 @@ uses, and LiveContainer2/3 copies from it).
 
 ## What's new in 2.10.1
 
+- **Anisette servers: iLoader X's list.** Settings › Anisette server lists the servers iLoader X lists,
+  with its names and in its order (SideStore's community list as iLoader X carries it, then lillq,
+  StikStore, StikStore 2, iLoader and iLoader 2), each with its address and its ADI library. Auto tries
+  them as iLoader X does: the server that signed in last with the rest of its library (moving to another
+  library costs a new second factor), then lillq's pool, then the macOS-library servers, then the
+  Windows one; servers on Apple's Android library are listed, as in iLoader X, and never tried (Apple
+  refuses their token, -80046). Madeira is handed only the servers that take the identity it gets.
+- **Settings › Shortcuts** lists every command an "Execute Command" action can run: `sibootx`,
+  `refresh` and `refresh BUNDLE-ID`, `openjit APP` and `openjit lc APP` (with their scripts),
+  `install IPA` and `install IPA --lc`, `update`, `log` and `--version`.
 - **Quick refresh** (Settings › Refresh, on by default), as AltStore, SideStore and BariStore 1.5.3
   renew: an app signed with the current certificate whose App IDs all still exist gets new
   provisioning profiles only, fetched side by side (8 at a time) and installed through misagent on one

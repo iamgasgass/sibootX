@@ -71,7 +71,8 @@ async function report(app, checks) {
   const chosen = anisette.chosen();
   add('anisette', chosen || 'Auto');
   if (checks) {
-    const servers = chosen ? [chosen] : anisette.SERVERS;
+    const route = gsa.savedRoute();
+    const servers = chosen ? [chosen] : anisette.candidates(route ? route[0] : null);
     const reached = await Promise.all(servers.map(s => reach(s + '/v3/client_info')));
     servers.forEach((s, i) => add('anisette', pad(s, 32) + ' ' + reached[i]));
     for (const claim of anisette.CLAIMS) add('sign-in', `as ${pad(claim, 12)} ${await gsa.probe(servers[0], claim)}`);

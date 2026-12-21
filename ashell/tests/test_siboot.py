@@ -644,6 +644,29 @@ class Certificates(unittest.TestCase):
         self.assertLess(servers.index("https://ani2.iloader.app"), servers.index("https://ani.jkcoxson.com"))
         self.assertIn("ani2.iloader.app", handoff.KEPT_HOSTS)
 
+    def test_the_anisette_list_is_iloader_xs_and_auto_keeps_to_a_library(self):
+        from sibootx.apple import anisette
+        self.assertEqual(len(anisette.LIST), 24)
+        self.assertEqual(anisette.LIST[0], ("SideStore", "https://ani.sidestore.io"))
+        self.assertEqual(anisette.LIST[-1], ("iLoader 2 (Mac ADI)", "https://ani2.iloader.app"))
+        self.assertEqual(anisette.SERVERS[0], "https://anisette.lillq.me")
+        self.assertEqual(anisette.SERVERS[-1], "https://win.ani.sidestore.io")
+        self.assertEqual(len(anisette.SERVERS), 9)
+        for u in ("https://ani.sidestore.io", "http://5.249.163.88:6969", "https://own.example"):
+            self.assertEqual(anisette.library(u), anisette.ANDROID)
+            self.assertNotIn(u, anisette.SERVERS)
+        c = anisette.candidates("https://ani.iloader.app")
+        self.assertEqual(c[:3], ["https://ani.iloader.app", "https://new.ani.sidestore.io", "https://mac-ani.jkcoxson.com"])
+        self.assertEqual(c.index("https://anisette.lillq.me"), 7)
+        self.assertEqual(sorted(c), sorted(anisette.SERVERS))
+        self.assertEqual(anisette.candidates(None), anisette.SERVERS)
+        self.assertEqual(anisette.candidates("https://own.example")[:2], ["https://own.example", "https://anisette.lillq.me"])
+        self.assertEqual(anisette.same_library("https://anisette.lillq.me"), ["https://anisette.lillq.me"])
+        mac = anisette.same_library("https://ani2.stikstore.app")
+        self.assertEqual(len(mac), 7)
+        self.assertTrue(all(anisette.library(u) == anisette.MAC for u in mac))
+        self.assertEqual(anisette.same_library("https://win.ani.sidestore.io"), ["https://win.ani.sidestore.io"])
+
 
 def sign_in():
     return handoff.SignIn("a@b.c", "000123-45-6789", "ABCDE12345", "tok", 1900000000, b"\x01\x02\x03", "MACHINE-ID",

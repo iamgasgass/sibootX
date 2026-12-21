@@ -83,7 +83,8 @@ def report(app, checks):
     chosen = anisette.chosen()
     add("anisette", chosen or "Auto")
     if checks:
-        servers = [chosen] if chosen else anisette.SERVERS
+        route = gsa.saved_route()
+        servers = [chosen] if chosen else anisette.candidates(route[0] if route else None)
         for server in servers:
             add("anisette", "%-32s %s" % (server, reach(server + "/v3/client_info")))
         # A made-up account through the first (or the chosen) server: tells
