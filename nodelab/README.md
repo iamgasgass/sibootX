@@ -131,19 +131,6 @@ again) and until the page is opened. Port 80 answers only with the way to siboot
 
 ## Quick refresh and steadier Devices (2.10.1-nodelab.1)
 
-- **Look on this Wi-Fi finds the iPhone next to you again.** An iPhone's address is the one it answered
-  from when it's one of its own, else the one on this Wi-Fi, and never this iPhone's: this iPhone
-  answers the question too, and an address of its own given to the other iPhone left it out as this
-  one. The same in iLoader X.
-- **Look on this Wi-Fi says who answered.** Each search asks this iPhone first, and asks every address
-  also for its list of services, which any Apple device answers. The log has one line, `device: mDNS:`,
-  with how many addresses were asked, how many questions didn't go out, and who answered with which
-  services. When no other iPhone is found, the answer says why: nothing answered at all, only this
-  iPhone, only devices that aren't iPhones (a Chromecast, a Matter plug: then the other iPhone was
-  silent, usually because it was locked, and turning on Developer Mode wouldn't help), an Apple device
-  without the pairing service, or most of the Wi-Fi held back (iOS holds back for about 20 seconds an
-  address that didn't answer, so look again after 30 seconds, not at once). It names the addresses
-  that answered, and points to Pair another iPhone, which works even when the other iPhone is silent.
 - **An address on an Italian (or French, German…) keypad.** The address and Minimum iOS fields use the
   number keypad, which shows the phone's own decimal separator: a comma, with no dot. A comma typed is
   now a dot as it's typed (192,168,1,42 becomes 192.168.1.42), and siboot X takes one as a dot too.
@@ -175,7 +162,22 @@ again) and until the page is opened. Port 80 answers only with the way to siboot
     the tunnel failed (or said to pair again). Now the iPhone is looked for once by its authTag and
     opened where it is;
   - an iPhone that publishes an A record for each network (Personal Hotspot, a cable) could be taken
-    at an address that isn't on this Wi-Fi: the one on the Wi-Fi's subnet is used.
+    at an address that isn't on this Wi-Fi: the one on the Wi-Fi's subnet is used;
+  - Look on this Wi-Fi didn't find the iPhone next to you: this iPhone answers the question too, and
+    an address of its own given to the other iPhone left that one out as this one. An iPhone's address
+    is now the one it answered from when it's one of its own, else the one on this Wi-Fi, and never
+    this iPhone's (the same in iLoader X);
+  - Look on this Wi-Fi didn't say why it found nothing. Each search now asks this iPhone first, and
+    asks every address also for its list of services, which any Apple device answers. The log has one
+    line, `device: mDNS:`, with how many addresses were asked, how many questions didn't go out, and
+    who answered with which services. When no other iPhone is found, the answer says why: nothing
+    answered at all, only this iPhone, only devices that aren't iPhones (a Chromecast, a Matter plug:
+    then the other iPhone was silent, usually because it was locked, and turning on Developer Mode
+    wouldn't help), an Apple device without the pairing service, or most of the Wi-Fi held back (iOS
+    holds back for about 20 seconds an address that didn't answer, so look again after 30 seconds, not
+    at once). It names the addresses that answered, and points to Pair another iPhone, which works
+    even when the other iPhone is silent. The other iPhone answers while it's unlocked with its screen
+    on; a locked one may not.
 
 **Full screen** isn't offered here: Node.js Lab shows the page in its own browser, which siboot X can't
 replace.
