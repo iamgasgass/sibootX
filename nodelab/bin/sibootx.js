@@ -8111,7 +8111,7 @@ class Tunnel {
       if (e instanceof lockdown.HungUp) { log('device: ' + e.message); throw new LockdownClosed(LOCKDOWN_CLOSED); }
       if (e instanceof lockdown.Refused) {
         log('device: ' + e.message);
-        const links = netinfo.links();
+        const links = await netinfo.links();
         if (links.mobileOnly) {
           log('device: on mobile data, not Wi-Fi (' + links.summary() + ')');
           throw new RefusedOnMobileData(REFUSED_ON_MOBILE_DATA.replace('%s', where.host).replace('%d', where.port));

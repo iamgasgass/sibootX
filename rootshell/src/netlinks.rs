@@ -239,19 +239,26 @@ pub const INTERNET: (&str, u16) = ("gsa.apple.com", 443);
 /// limit (rootshell's connect has none).
 pub async fn internet(wait: Duration) -> bool {
     #[cfg(test)]
-    if let Some(answers) = *FAKE_TUNNEL.lock().unwrap_or_else(|e| e.into_inner()) {
-        return answers;
+    if FAKE_TUNNEL.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        // As it goes: an answer comes at once, none is waited for.
+        let until = std::time::Instant::now() + wait;
+        loop {
+            if *FAKE_TUNNEL.lock().unwrap_or_else(|e| e.into_inner()) == Some(true) {
+                return true;
+            }
+            if std::time::Instant::now() > until {
+                return false;
+            }
+            crate::rt::time::sleep(Duration::from_millis(50)).await;
+        }
     }
     #[cfg(test)]
     if let Some(l) = *FAKE.lock().unwrap_or_else(|e| e.into_inner()) {
         return l.online;
     }
     let full = full_tunnel();
-    // Through a full-tunnel VPN a connection is taken by the VPN itself, so
-    // only an answer tells (`answers`), from either host.
-    let hosts: &[(&'static str, u16)] = if full { &ANSWERS } else { &[INTERNET] };
     let (tx, rx) = std::sync::mpsc::channel();
-    for &host in hosts {
+    let ask = |host: (&'static str, u16)| {
         let tx = tx.clone();
         std::thread::spawn(move || {
             use std::net::ToSocketAddrs;
@@ -260,33 +267,141 @@ pub async fn internet(wait: Duration) -> bool {
             });
             let _ = tx.send(ok);
         });
-    }
-    drop(tx);
-    // `answers` connects (at once, through such a VPN), then waits for the
-    // answer; a name's DNS can take far longer in Airplane Mode, and isn't
-    // waited for.
-    let until = std::time::Instant::now() + wait + Duration::from_secs(if full { 1 } else { 3 });
+    };
+    // Through a full-tunnel VPN a connection is taken by the VPN itself, so
+    // only an answer tells (`answers`), from either host.
+    if full { ANSWERS.into_iter().for_each(&ask) } else { ask(INTERNET) }
+    let started = std::time::Instant::now();
+    let until = started + if full { wait } else { wait + Duration::from_secs(3) };
+    let mut again = started + ASK_AGAIN;
     loop {
         match rx.try_recv() {
             Ok(true) => return true,
-            Ok(false) => {}
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => return false,
-            Err(_) if std::time::Instant::now() > until => return false,
-            Err(_) => crate::rt::time::sleep(Duration::from_millis(50)).await,
+            Ok(false) if !full => return false,
+            _ => {}
         }
+        let now = std::time::Instant::now();
+        if now > until {
+            return false;
+        }
+        // One asked before mobile data was back may never be answered: asked
+        // afresh meanwhile, so that its return shows at once.
+        if full && now > again {
+            again = now + ASK_AGAIN;
+            ask(ANSWERS[0]);
+        }
+        crate::rt::time::sleep(Duration::from_millis(25)).await;
     }
 }
 
-/// `links`, as everything that decides needs it. Through a full-tunnel VPN
-/// (`full_tunnel`) the address says nothing of the network under it, so the
-/// internet's answer does: none is Airplane Mode, whatever the user said of
-/// that address while mobile data was on.
+/// How often `internet` asks again through a full-tunnel VPN.
+const ASK_AGAIN: Duration = Duration::from_millis(700);
+/// How long no answer means there's none. On mobile data one comes in
+/// tenths of a second.
+const NO_ANSWER: Duration = Duration::from_secs(3);
+/// The same while the pairing port answers, which it doesn't on mobile data
+/// alone.
+const NO_ANSWER_PORT: Duration = Duration::from_secs(1);
+
+/// What a full-tunnel VPN lets through, whichever shows first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sign {
+    /// The iPhone's pairing port answers: iOS takes a tunnel now (Airplane
+    /// Mode, or Wi-Fi). On mobile data alone it refuses.
+    Port,
+    /// The internet answers, and the pairing port doesn't.
+    Online,
+    /// Neither, for NO_ANSWER.
+    Silent,
+}
+
+/// Whether iOS takes a tunnel now, through a full-tunnel VPN. The pairing
+/// port says so in milliseconds, where the internet's silence takes seconds
+/// to tell; it's knocked on all the while, as iOS reopens it a moment after
+/// Airplane Mode comes on.
+pub async fn sign() -> Sign {
+    use crate::device::session::pairing_answers;
+    let port = async {
+        while !pairing_answers().await {
+            crate::rt::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+    // The port first: on Wi-Fi both answer. Bounded, for a loopback that's gone.
+    let first = crate::rt::time::timeout(Duration::from_millis(1500), pairing_answers()).await;
+    let sign = if matches!(first, Ok(true)) {
+        Sign::Port
+    } else {
+        tokio::select! {
+            biased;
+            _ = port => Sign::Port,
+            online = internet(NO_ANSWER) => if online { Sign::Online } else { Sign::Silent },
+        }
+    };
+    if sign != Sign::Port {
+        remember(sign == Sign::Online);
+    }
+    sign
+}
+
+/// The last verdict on the internet through a full-tunnel VPN, and when.
+static LAST: Mutex<Option<(std::time::Instant, bool)>> = Mutex::new(None);
+
+fn remember(online: bool) {
+    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), online));
+}
+
+fn verdict(online: bool) -> Links {
+    if online { links() } else { Links { online: false, wifi: None, addr: None } }
+}
+
+/// Whether only the internet's answer can tell what `l` is.
+fn unsure(l: &Links) -> bool {
+    l.online && l.wifi != Some(true) && full_tunnel()
+}
+
+/// `links`, as what decides on the internet needs it. Through a full-tunnel
+/// VPN (`full_tunnel`) the address says nothing of the network under it, so
+/// the internet's answer does: none is Airplane Mode, whatever the user said
+/// of that address while mobile data was on.
 pub async fn links_now() -> Links {
     let l = links();
-    if !l.online || l.wifi == Some(true) || !full_tunnel() || internet(Duration::from_secs(3)).await {
+    if !unsure(&l) {
         return l;
     }
-    Links { online: false, wifi: None, addr: None }
+    let quiet = async {
+        crate::rt::time::sleep(NO_ANSWER_PORT).await;
+        while !crate::device::session::pairing_answers().await {
+            crate::rt::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+    let online = tokio::select! {
+        biased;
+        online = internet(NO_ANSWER) => online,
+        _ = quiet => false,
+    };
+    remember(online);
+    verdict(online)
+}
+
+/// `links_now`, or what it (or `sign`) found within `age`: for a step right
+/// after another, and for the log.
+pub async fn links_recent(age: Duration) -> Links {
+    let l = links();
+    if !unsure(&l) {
+        return l;
+    }
+    let last = *LAST.lock().unwrap_or_else(|e| e.into_inner());
+    match last {
+        Some((at, online)) if at.elapsed() < age => verdict(online),
+        _ => links_now().await,
+    }
+}
+
+/// `links`, before a dial: through a full-tunnel VPN, offline (Airplane
+/// Mode, as far as a dial goes) unless `sign` says mobile data.
+pub async fn links_to_dial() -> Links {
+    let l = links();
+    if !unsure(&l) { l } else { verdict(sign().await == Sign::Online) }
 }
 
 /// Where `internet` asks through a full-tunnel VPN, over plain HTTP
@@ -344,6 +459,7 @@ static FAKE_TUNNEL: Mutex<Option<bool>> = Mutex::new(None);
 
 #[cfg(test)]
 pub fn fake_tunnel(answers: Option<bool>) {
+    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *FAKE_TUNNEL.lock().unwrap_or_else(|e| e.into_inner()) = answers;
 }
 
@@ -432,6 +548,7 @@ mod tests {
         let at: IpAddr = "198.18.0.1".parse().unwrap();
         std::fs::write(crate::state::path(WIFI_FILE), "198.18.0.1\n").unwrap();
         fake_tunnel(Some(true));
+        *crate::device::session::FAKE_PORT.lock().unwrap() = Some(false);
         assert_eq!(links().wifi, None);
         let _ = std::fs::remove_file(crate::state::path(WIFI_FILE));
         tell(Some(at), true);
@@ -443,6 +560,14 @@ mod tests {
         assert!(crate::rt::block_on(links_now()).mobile_only());
         fake_tunnel(Some(false));
         assert!(crate::rt::block_on(links_now()).offline());
+        // Told apart by the pairing port, both ways.
+        assert_eq!(crate::rt::block_on(sign()), Sign::Silent);
+        fake_tunnel(Some(true));
+        assert_eq!(crate::rt::block_on(sign()), Sign::Online);
+        *crate::device::session::FAKE_PORT.lock().unwrap() = Some(true);
+        assert_eq!(crate::rt::block_on(sign()), Sign::Port);
+        assert!(crate::rt::block_on(links_to_dial()).offline());
+        *crate::device::session::FAKE_PORT.lock().unwrap() = None;
         forget_tunnel();
         fake_tunnel(None);
     }

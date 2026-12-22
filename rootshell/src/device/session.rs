@@ -215,7 +215,7 @@ pub async fn route() -> Result<(), &'static str> {
 pub async fn route_selected(log: bool) -> Result<(), &'static str> {
     if override_endpoint().is_none() {
         if let Some(other) = remote() {
-            let links = crate::netlinks::links_now().await;
+            let links = crate::netlinks::links();
             if links.wifi == Some(false) || (!links.online && WIFI.get().copied().flatten() == Some(false)) {
                 if log {
                     logf!("device: {} needs Wi-Fi ({})", other.udid, links.summary());
@@ -256,7 +256,8 @@ pub async fn vpn_up(tries: u32, log: bool) -> bool {
         // The echo that answered last first: Clash Mi's loopback hands back
         // connections, not datagrams, and the datagram's 600 ms would be
         // waited at every check otherwise.
-        let order = if ECHO.load(Ordering::Relaxed) == ECHO_TCP { [ECHO_TCP, ECHO_UDP] } else { [ECHO_UDP, ECHO_TCP] };
+        // Through a full-tunnel VPN too, whose loopback-address does the same.
+        let order = if ECHO.load(Ordering::Relaxed) == ECHO_TCP || crate::netlinks::full_tunnel() { [ECHO_TCP, ECHO_UDP] } else { [ECHO_UDP, ECHO_TCP] };
         for kind in order {
             if echo(&host, kind, log).await {
                 ECHO.store(kind, Ordering::Relaxed);
@@ -305,7 +306,12 @@ async fn mobile_data_or_not(log: bool) -> Result<(), &'static str> {
     if override_endpoint().is_some() {
         return Ok(());
     }
-    let links = crate::netlinks::links_now().await;
+    // Only an address said to be mobile data needs a second look: through a
+    // full-tunnel VPN it's the same in Airplane Mode (`links_to_dial`).
+    if !crate::netlinks::links().mobile_only() {
+        return Ok(());
+    }
+    let links = crate::netlinks::links_to_dial().await;
     if links.mobile_only() {
         if log {
             logf!("device: on mobile data, not Wi-Fi ({})", links.summary());
@@ -464,6 +470,46 @@ pub async fn endpoint_progress(progress: &dyn Fn(u32), stop_at_refusal: bool) ->
 /// pairing listener a moment after the network changes.
 pub const AIRPLANE_SETTLE: Duration = Duration::from_secs(20);
 
+/// How long what was found of the network holds for the dial's next step.
+const JUST_NOW: Duration = Duration::from_secs(5);
+
+/// The ports the pairing service was seen on, the saved one first, then
+/// PAIRING_PORT.
+fn known_ports() -> Vec<u16> {
+    let saved = std::fs::read_to_string(state::path("device-port")).ok().and_then(|s| s.trim().parse::<u16>().ok());
+    let mut known: Vec<u16> = Vec::new();
+    for p in saved.into_iter().chain(seen_ports("")).filter(|p| *p != PAIRING_PORT) {
+        if !known.contains(&p) {
+            known.push(p);
+        }
+    }
+    known.push(PAIRING_PORT);
+    known
+}
+
+/// Whether this iPhone's pairing service answers through the loopback now, on
+/// a port it was seen on: milliseconds, refused or not. iOS refuses it on
+/// mobile data alone and takes it in Airplane Mode, which tells the two
+/// apart where the address can't (netlinks.rs, `sign`).
+pub async fn pairing_answers() -> bool {
+    #[cfg(test)]
+    if let Some(answers) = *FAKE_PORT.lock().unwrap_or_else(|e| e.into_inner()) {
+        return answers;
+    }
+    for port in known_ports() {
+        match knock(LOOPBACK, port, Duration::from_secs(1)).await {
+            Knock::Answered => return true,
+            Knock::Closed => {}
+            Knock::Silent => return false,
+        }
+    }
+    false
+}
+
+/// Tests: what `pairing_answers` says (None: the real knock).
+#[cfg(test)]
+pub static FAKE_PORT: std::sync::Mutex<Option<bool>> = std::sync::Mutex::new(None);
+
 /// The known ports kept refusing in Airplane Mode: no search, which would
 /// only find every other port refusing too.
 pub fn refused_in_airplane_mode(port: u16) -> String {
@@ -484,14 +530,8 @@ pub async fn endpoint_dial(progress: &dyn Fn(u32), stop_at_refusal: bool, airpla
     }
     let saved = std::fs::read_to_string(state::path("device-port")).ok()
         .and_then(|s| s.trim().parse::<u16>().ok()).filter(|p| *p != PAIRING_PORT);
-    let mut known: Vec<u16> = saved.into_iter().collect();
-    for p in seen_ports("") {
-        if !known.contains(&p) {
-            known.push(p);
-        }
-    }
-    let latest = known.first().copied();
-    let first: Vec<u16> = known.iter().copied().chain([PAIRING_PORT]).collect();
+    let first = known_ports();
+    let latest = first.first().copied().filter(|p| *p != PAIRING_PORT);
     let started = std::time::Instant::now();
     let mut rounds = 0u32;
     loop {
@@ -521,7 +561,7 @@ pub async fn endpoint_dial(progress: &dyn Fn(u32), stop_at_refusal: bool, airpla
             }
         }
         // Only for a port seen before: with none, 49152 alone isn't worth the wait.
-        if !airplane || latest.is_none() || !crate::netlinks::links_now().await.offline() || started.elapsed() >= AIRPLANE_SETTLE {
+        if !airplane || latest.is_none() || !crate::netlinks::links_recent(JUST_NOW).await.offline() || started.elapsed() >= AIRPLANE_SETTLE {
             break;
         }
         if rounds == 1 {
@@ -539,7 +579,7 @@ pub async fn endpoint_dial(progress: &dyn Fn(u32), stop_at_refusal: bool, airpla
     // On mobile data alone every port refuses (`route` says so first, but
     // mobile data can come back while the dial waits): Airplane Mode, not
     // the other ports, is what it takes (siboot 2.2.0).
-    let links = crate::netlinks::links_now().await;
+    let links = crate::netlinks::links_recent(JUST_NOW).await;
     if links.mobile_only() {
         logf!("device: on mobile data, not Wi-Fi ({}): not searching the other ports", links.summary());
         return Err(OpenError::RefusedOnMobileData(refused_on_mobile_data(tried.last().copied().unwrap_or(PAIRING_PORT))));
@@ -858,7 +898,7 @@ impl Tunnel {
             }
             Err(lockdown::LockdownError::Refused(why)) => {
                 logf!("device: {why}");
-                let links = crate::netlinks::links_now().await;
+                let links = crate::netlinks::links_recent(JUST_NOW).await;
                 if links.mobile_only() {
                     logf!("device: on mobile data, not Wi-Fi ({})", links.summary());
                     return Err(OpenError::RefusedOnMobileData(refused_on_mobile_data(port)));
@@ -1122,6 +1162,45 @@ mod clash_mi {
 mod airplane {
     use super::*;
     use crate::netlinks::{self, Links};
+
+    /// The pairing port tells Airplane Mode from mobile data in milliseconds:
+    /// refused, then open. Run with 10.7.0.1 on this machine: `--ignored`.
+    #[test]
+    #[ignore]
+    fn the_pairing_port_tells_at_once() {
+        use std::io::{Read, Write};
+        let _home = state::test_home();
+        let _ = std::fs::remove_file(state::path("device-port"));
+        let _ = std::fs::remove_file(state::path(PORTS_FILE));
+        let service = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+        let port = service.local_addr().unwrap().port();
+        drop(service);
+        save_port(port, "");
+        rt::block_on(async {
+            let started = std::time::Instant::now();
+            assert!(!pairing_answers().await);
+            assert!(started.elapsed() < Duration::from_millis(500), "{:?}", started.elapsed());
+            // Airplane Mode a second later, the internet silent all along.
+            netlinks::fake_tunnel(Some(false));
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(1));
+                let service = std::net::TcpListener::bind(("0.0.0.0", port)).unwrap();
+                for mut c in service.incoming().flatten() {
+                    let mut buf = [0u8; 64];
+                    if c.read(&mut buf).unwrap_or(0) > 0 {
+                        let _ = c.write_all(b"RPPairing\x00\x00");
+                    }
+                }
+            });
+            let started = std::time::Instant::now();
+            assert_eq!(netlinks::sign().await, netlinks::Sign::Port);
+            println!("seen {:?} after the port opened", started.elapsed().saturating_sub(Duration::from_secs(1)));
+            assert!(started.elapsed() < Duration::from_millis(1700), "{:?}", started.elapsed());
+            netlinks::fake_tunnel(None);
+        });
+        let _ = std::fs::remove_file(state::path("device-port"));
+        let _ = std::fs::remove_file(state::path(PORTS_FILE));
+    }
 
     /// Just after Airplane Mode came on, the port seen before refuses for a
     /// while, then answers (iOS reopening its listener): the dial waits for

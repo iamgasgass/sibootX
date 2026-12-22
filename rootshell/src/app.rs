@@ -1011,7 +1011,7 @@ impl App {
     /// authTag its altIRK makes (devices::which), and the address it has now
     /// is kept.
     pub async fn find_devices(&self) -> Result<String, String> {
-        if crate::netlinks::links_now().await.wifi == Some(false) {
+        if crate::netlinks::links().wifi == Some(false) {
             return Err("Join Wi-Fi first: siboot X looks for iPhones on it.".into());
         }
         self.status("Looking for iPhones on this Wi-Fi");

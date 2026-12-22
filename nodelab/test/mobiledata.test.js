@@ -20,6 +20,7 @@ const mobiledata = require('../src/mobiledata');
 const services = require('../src/device/services');
 const sessionMod = require('../src/device/session');
 const jit = require('../src/device/jit');
+const lockdown = require('../src/device/lockdown');
 const flow = require('../src/pairing/flow');
 const netinfo = require('../src/pairing/netinfo');
 const portal = require('../src/apple/portal');
@@ -192,6 +193,28 @@ describe('A full-tunnel VPN', () => {
     } finally {
       Object.assign(netinfo, saved);
     }
+  });
+});
+
+describe('lockdownd refusing the tunnel', () => {
+  const patch = patcher();
+  afterEach(() => patch.restore());
+  const refused = links => {
+    patch(lockdown, 'coreDeviceProxy', async () => { throw new lockdown.Refused('10.7.0.1:62078 refused the connection'); });
+    patch(netinfo, 'links', async () => links);
+    return sessionMod.Tunnel.open({ lockdown: {} }, new sessionMod.LockdownAt('10.7.0.1', 62078)).then(() => null, e => e);
+  };
+
+  test('on mobile data alone it is Airplane Mode it takes', async () => {
+    const e = await refused(new netinfo.Links(false, true));
+    assert.ok(e instanceof sessionMod.RefusedOnMobileData, String(e));
+    assert.ok(e.message.includes('Turn on Airplane Mode'), e.message);
+  });
+
+  test('on Wi-Fi it is what lockdownd did', async () => {
+    const e = await refused(new netinfo.Links(true, true));
+    assert.ok(e instanceof sessionMod.OpenError && !(e instanceof sessionMod.RefusedOnMobileData), String(e));
+    assert.ok(e.message.includes('10.7.0.1:62078 refused'), e.message);
   });
 });
 
