@@ -470,6 +470,13 @@ pub async fn endpoint_progress(progress: &dyn Fn(u32), stop_at_refusal: bool) ->
 /// pairing listener a moment after the network changes.
 pub const AIRPLANE_SETTLE: Duration = Duration::from_secs(20);
 
+/// The same with no port seen before: 49152, where the service usually is, is
+/// never written down, and refuses just as long.
+const AIRPLANE_SETTLE_FIRST: Duration = Duration::from_secs(6);
+
+/// How often they're knocked on meanwhile.
+const AIRPLANE_KNOCK: Duration = Duration::from_millis(300);
+
 /// How long what was found of the network holds for the dial's next step.
 const JUST_NOW: Duration = Duration::from_secs(5);
 
@@ -560,14 +567,14 @@ pub async fn endpoint_dial(progress: &dyn Fn(u32), stop_at_refusal: bool, airpla
                 }
             }
         }
-        // Only for a port seen before: with none, 49152 alone isn't worth the wait.
-        if !airplane || latest.is_none() || !crate::netlinks::links_recent(JUST_NOW).await.offline() || started.elapsed() >= AIRPLANE_SETTLE {
+        let settle = if latest.is_some() { AIRPLANE_SETTLE } else { AIRPLANE_SETTLE_FIRST };
+        if !airplane || !crate::netlinks::links_recent(JUST_NOW).await.offline() || started.elapsed() >= settle {
             break;
         }
         if rounds == 1 {
-            logf!("device: Airplane Mode just came on; knocking again for up to {} s", AIRPLANE_SETTLE.as_secs());
+            logf!("device: Airplane Mode just came on; knocking again for up to {} s", settle.as_secs());
         }
-        rt::time::sleep(Duration::from_secs(1)).await;
+        rt::time::sleep(AIRPLANE_KNOCK).await;
     }
     let mut tried = first;
     if airplane && rounds > 1 {
@@ -602,7 +609,11 @@ pub async fn endpoint_dial(progress: &dyn Fn(u32), stop_at_refusal: bool, airpla
         tried.push(port);
     }
     logf!("device: {PAIRING_PORT} is not the pairing service; searching the other dynamic ports");
-    let ports: Vec<u16> = nearest_first((PAIRING_PORT + 1..=u16::MAX).filter(|p| *p != 62078 && !tried.contains(p)).collect(),
+    // After a wait in Airplane Mode 49152 is among them: iOS may reopen it only now.
+    if airplane && rounds > 1 {
+        tried.retain(|p| *p != PAIRING_PORT);
+    }
+    let ports: Vec<u16> = nearest_first((PAIRING_PORT..=u16::MAX).filter(|p| *p != 62078 && !tried.contains(p)).collect(),
                                         latest);
     #[cfg(feature = "ish")]
     {
@@ -886,7 +897,16 @@ impl Tunnel {
         let Some(lock) = &record.lockdown else {
             return Err(OpenError::Failed("this pairing has no lockdown record".into()));
         };
-        let (reader, writer, beat) = match lockdown::core_device_proxy(host, port, lock).await {
+        // As the pairing port: refused until iOS has reopened it in Airplane Mode.
+        let started = std::time::Instant::now();
+        let opened = loop {
+            match lockdown::core_device_proxy(host, port, lock).await {
+                Err(lockdown::LockdownError::Refused(_)) if started.elapsed() < AIRPLANE_SETTLE_FIRST
+                    && crate::netlinks::links_recent(JUST_NOW).await.offline() => rt::time::sleep(AIRPLANE_KNOCK).await,
+                opened => break opened,
+            }
+        };
+        let (reader, writer, beat) = match opened {
             Ok(opened) => opened,
             Err(lockdown::LockdownError::NotPaired(why)) => {
                 logf!("device: {why}");
@@ -1233,6 +1253,23 @@ mod airplane {
             let r = endpoint_dial(&|p| panic!("searched ({p}%)"), true, true).await;
             assert_eq!(r.ok().map(|e| e.1), Some(port));
             assert!((Duration::from_secs(3)..Duration::from_secs(6)).contains(&started.elapsed()), "{:?}", started.elapsed());
+
+            // 49152 with no port seen before, never written down: waited for as well.
+            let _ = std::fs::remove_file(state::path("device-port"));
+            let _ = std::fs::remove_file(state::path(PORTS_FILE));
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(2));
+                let service = std::net::TcpListener::bind(("0.0.0.0", PAIRING_PORT)).unwrap();
+                let (mut c, _) = service.accept().unwrap();
+                let mut buf = [0u8; 64];
+                if c.read(&mut buf).unwrap_or(0) > 0 {
+                    let _ = c.write_all(b"RPPairing\x00\x00");
+                }
+            });
+            let started = std::time::Instant::now();
+            let r = endpoint_dial(&|p| panic!("searched ({p}%)"), true, true).await;
+            assert_eq!(r.ok().map(|e| e.1), Some(PAIRING_PORT));
+            assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
 
             // A port nothing listens on: refused to the end, then said, without a search.
             let gone = std::net::TcpListener::bind("0.0.0.0:0").unwrap().local_addr().unwrap().port();

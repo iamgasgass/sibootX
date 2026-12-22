@@ -57,6 +57,14 @@ const MOBILE_DATA_WIREGUARD = "This iPhone is on mobile data, not Wi-Fi, and iOS
   "through the loopback then. Join Wi-Fi: WireGuard stops in Airplane Mode, so Mobile Data Mode can't use it.";
 const REFUSED_ON_MOBILE_DATA = 'This iPhone is on mobile data, and iOS keeps its pairing port closed then, so %s:%d ' +
   'refused the connection. Turn on Airplane Mode, keep Loopback on, then try again.';
+// Airplane Mode, and no port took the connection: the known ones waited for, then all.
+const REFUSED_IN_AIRPLANE_MODE = 'In Airplane Mode the iPhone still refused the connection on its pairing port (%s:%d) ' +
+  'and on every other one. Keep Loopback on and try again, or join Wi-Fi.';
+// How long a refusal in Airplane Mode is taken for iOS reopening its
+// listeners, which it does a moment after the network changes, and how often
+// the port is knocked on again meanwhile (ms).
+const AIRPLANE_SETTLE = 6000;
+const AIRPLANE_KNOCK = 300;
 const NO_ANSWER = 'The device stopped answering. Turn Loopback off and on, then try again.';
 const NOT_FOUND = "The device's pairing service does not answer. Restart the device, then try again.";
 const MOVED = "The device's pairing service moved. Try again.";
@@ -575,25 +583,40 @@ class Search {
   }
   async find() {
     if (this.other) return this.findRemote(this.other);
-    const tried = [], saved = savedPort('');
-    for (const port of [saved, PAIRING_PORT].filter(Boolean)) {
-      const k = await knock(LOOPBACK, port, 5);
-      if (k === ANSWERED) {
-        if (port === PAIRING_PORT && saved) forgetPort('');
-        return [LOOPBACK, port];
+    const saved = savedPort('');
+    const known = [saved, PAIRING_PORT].filter(Boolean);
+    const answered = port => {
+      if (port === PAIRING_PORT && saved) forgetPort('');
+      return [LOOPBACK, port];
+    };
+    const begun = Date.now();
+    let silent, links = null, looked = 0;
+    for (let round = 1; ; round++) {
+      silent = false;
+      for (const port of known) {
+        const k = await module.exports.knock(LOOPBACK, port, 5);
+        if (k === ANSWERED) {
+          if (round > 1) log('device: ' + port + ' answers in Airplane Mode after ' + ((Date.now() - begun) / 1000).toFixed(1) + ' s');
+          return answered(port);
+        }
+        if (k === SILENT) { silent = true; break; }
+        if (round > 1) continue;
+        log('device: port ' + port + ' refused');
+        links = await this.notOnMobileData(port);
+        looked = Date.now();
       }
-      if (k === SILENT) throw new NoRoute(NO_ROUTE);
-      log('device: port ' + port + ' refused');
-      // On mobile data alone every port refuses (`route` says so first, but
-      // mobile data can come back while the dial waits): Airplane Mode, not
-      // the other ports, is what it takes (siboot 2.2.0).
-      const links = await netinfo.links();
-      if (links.mobileOnly) {
-        log('device: on mobile data, not Wi-Fi (' + links.summary() + '): not searching the other ports');
-        throw new RefusedOnMobileData(REFUSED_ON_MOBILE_DATA.replace('%s', LOOPBACK).replace('%d', port));
-      }
-      tried.push(port);
+      // The network again every other second: with no pdp_ip0 to read, that
+      // asks the internet, which can take longer than a knock.
+      if (!links || Date.now() - looked >= 2000) { links = await this.notOnMobileData(known[0]); looked = Date.now(); }
+      // In Airplane Mode a refusal just after it came on is iOS still
+      // reopening its listener, and silence the loopback reconnecting: the
+      // search below would only find every other port refusing.
+      if (!links.offline || Date.now() - begun >= AIRPLANE_SETTLE) break;
+      if (round === 1) log('device: in Airplane Mode; knocking again for up to ' + AIRPLANE_SETTLE / 1000 + ' s');
+      await sleep(AIRPLANE_KNOCK);
     }
+    if (silent) throw new NoRoute(NO_ROUTE);
+    const airplane = links.offline, tried = [...known];
     for (const port of await advertisedPorts()) {
       if (!tried.includes(port) && await knock(LOOPBACK, port, 5) === ANSWERED) {
         log('device: the pairing service answers on ' + port + ' (mDNS)');
@@ -607,12 +630,57 @@ class Search {
     const ports = [];
     for (let p = PAIRING_PORT + 1; p < 65536; p++) if (p !== 62078 && !tried.includes(p)) ports.push(p);
     this.pct = 0;
-    const found = await sweep(ports, pct => { this.pct = pct; });
+    // In Airplane Mode the known ports, which aren't among the searched, are
+    // knocked on every second too: one that answers ends the search, as
+    // mobile data coming back does.
+    const stop = { on: false };
+    const swept = module.exports.sweep(ports, pct => { this.pct = pct; }, 64, 250, 2.0, null, stop);
+    let found;
+    try {
+      found = await (airplane ? Promise.race([swept, this.watch(known, stop)]) : swept);
+    } finally {
+      stop.on = true;
+      swept.catch(() => {});
+    }
+    if (known.includes(found)) {
+      log('device: ' + found + ' answers in Airplane Mode, ' + Math.round((Date.now() - started) / 1000) + ' s into the search');
+      return answered(found);
+    }
     log('device: searched ' + ports.length + ' ports in ' + Math.round((Date.now() - started) / 1000) + ' s');
-    if (found === null) throw new OpenError(NOT_FOUND);
+    if (found === null) {
+      throw new OpenError(airplane ? REFUSED_IN_AIRPLANE_MODE.replace('%s', LOOPBACK).replace('%d', known[0]) : NOT_FOUND);
+    }
     log('device: the pairing service answers on ' + found);
     savePort(found, '');
     return [LOOPBACK, found];
+  }
+
+  /** The network now, after `port` didn't answer. On mobile data alone every
+   *  port refuses (`route` says so first, but mobile data can come back while
+   *  the dial waits): Airplane Mode, not the other ports, is what it takes
+   *  (siboot 2.2.0). */
+  async notOnMobileData(port) {
+    const links = await netinfo.links();
+    if (links.mobileOnly) {
+      log('device: on mobile data, not Wi-Fi (' + links.summary() + '): not searching the other ports');
+      throw new RefusedOnMobileData(REFUSED_ON_MOBILE_DATA.replace('%s', LOOPBACK).replace('%d', port));
+    }
+    return links;
+  }
+
+  /** The first of the `known` ports to answer, until `stop.on`; throws once mobile data is back. */
+  async watch(known, stop) {
+    for (;;) {
+      await sleep(1000);
+      if (stop.on) return null;
+      for (const port of known) {
+        const k = await module.exports.knock(LOOPBACK, port, 2);
+        if (k === ANSWERED) return port;
+        if (k === SILENT) break;
+      }
+      if (stop.on) return null;
+      await this.notOnMobileData(known[0]);
+    }
   }
 
   /** Another iPhone's pairing service: at the address it last answered at
@@ -693,16 +761,17 @@ function searching() { return search && !search.done ? search.pct : null; }
  *  service, or null: connections opened `window` at a time and at most
  *  `rate` a second; one that accepts is asked the handshake. Those that got
  *  no answer in `wait` seconds are tried again at the end, slower. Throws
- *  NoRoute when no port answered at all. */
-async function sweep(ports, progress, window = 64, rate = 250, waitSec = 2.0, host = null) {
+ *  NoRoute when no port answered at all. `stop.on` ends it early. */
+async function sweep(ports, progress, window = 64, rate = 250, waitSec = 2.0, host = null, stop = null) {
   const total = ports.length, answered = [false];
   const accepted = async (batch, win, r, offset) => {
     const silent = [];
     const found = await connects(batch, win, r, waitSec, silent, answered,
-      n => progress(Math.min(99, Math.floor((offset + n) * 100 / Math.max(total, 1)))), host);
+      n => progress(Math.min(99, Math.floor((offset + n) * 100 / Math.max(total, 1)))), host, stop);
     return [found, silent];
   };
   let [found, silent] = await accepted(ports, window, rate, 0);
+  if (stop && stop.on) return found;
   if (found === null && silent.length) {
     log('device: ' + silent.length + " ports did not answer; trying them again");
     [found, silent] = await accepted(silent, 16, 50, total - silent.length);
@@ -714,7 +783,7 @@ async function sweep(ports, progress, window = 64, rate = 250, waitSec = 2.0, ho
 /** Opens connections to `ports`; the first that accepts and answers the
  *  handshake is returned (null when none does). `silent` gets those that did
  *  not answer, answered[0] turns true when any did. */
-function connects(ports, window, rate, waitSec, silent, answered, done, host = null) {
+function connects(ports, window, rate, waitSec, silent, answered, done, host = null, stop = null) {
   host = host || LOOPBACK;
   return new Promise(resolve => {
     let next = 0, active = 0, finished = 0, settled = false, knocking = 0;
@@ -758,6 +827,7 @@ function connects(ports, window, rate, waitSec, silent, answered, done, host = n
     };
     const pump = () => {
       if (settled) return;
+      if (stop && stop.on) { finish(null); return; }
       const allowed = (Date.now() - begun) / 1000 * rate + window;
       while (active < window && next < ports.length && next < allowed) start(ports[next++]);
       check();
@@ -791,7 +861,16 @@ class Tunnel {
     if (!record.lockdown) throw new OpenError('this pairing has no lockdown record');
     let stream;
     try {
-      [stream, this.heartbeat] = await lockdown.coreDeviceProxy(where.host, where.port, record.lockdown);
+      for (const begun = Date.now(); ;) {
+        try {
+          [stream, this.heartbeat] = await lockdown.coreDeviceProxy(where.host, where.port, record.lockdown);
+          break;
+        } catch (e) {
+          // As the pairing port: refused until iOS has reopened it in Airplane Mode.
+          if (!(e instanceof lockdown.Refused) || Date.now() - begun >= AIRPLANE_SETTLE || !(await netinfo.links()).offline) throw e;
+          await sleep(AIRPLANE_KNOCK);
+        }
+      }
     } catch (e) {
       if (e instanceof lockdown.NotPaired) { log('device: ' + e.message); throw new NotPaired(); }
       if (e instanceof lockdown.HungUp) { log('device: ' + e.message); throw new LockdownClosed(LOCKDOWN_CLOSED); }
@@ -983,7 +1062,7 @@ class Session {
 }
 
 module.exports = { LOOPBACK, PAIRING_PORT, WIREGUARD, LOCALDEVVPN, NO_VPN, NO_ROUTE, WIREGUARD_TAKEN, MOBILE_DATA,
-  MOBILE_DATA_WIREGUARD, REFUSED_ON_MOBILE_DATA, NO_ANSWER, NOT_FOUND, MOVED, SEARCHING, REMOTE_NEEDS_WIFI,
+  MOBILE_DATA_WIREGUARD, REFUSED_ON_MOBILE_DATA, REFUSED_IN_AIRPLANE_MODE, AIRPLANE_SETTLE, NO_ANSWER, NOT_FOUND, MOVED, SEARCHING, REMOTE_NEEDS_WIFI,
   REMOTE_NOT_FOUND, LOCKDOWN_CLOSED, LOCKDOWN_REFUSED, LockdownClosed, LockdownAt, lockdownEndpoint, remote, remoteName, browse, ownAddresses, txt, Search, OpenError, NoRoute,
   RefusedOnMobileData, Searching, NotPaired, hostUuid, overrideEndpoint, tcpEcho, vpnUp, loopbackKind, notUpWhy, route,
   knock, ANSWERED, CLOSED, SILENT, advertisedPorts, endpoint, searching, sweep, Tunnel, Session, savedPort, savePort,

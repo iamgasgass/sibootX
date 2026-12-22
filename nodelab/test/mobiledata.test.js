@@ -196,6 +196,71 @@ describe('A full-tunnel VPN', () => {
   });
 });
 
+describe('Just after Airplane Mode came on', () => {
+  const patch = patcher();
+  let env, net, swept;
+  // `answers(port)`: what a knock finds; `sweep(stop)`: what the search does.
+  const airplane = (answers, saved = 51899, sweep = async () => null) => {
+    net = { now: 'airplane' };
+    swept = [];
+    patch(netinfo, 'interfaces', () => NETWORKS[net.now]);
+    patch(netinfo, 'reachable', async () => ONLINE(net.now));
+    patch(netinfo, 'fullTunnel', async () => false);
+    patch(sessionMod, 'knock', async (hst, port) => answers(port));
+    patch(sessionMod, 'sweep', (ports, progress, w, r, s, hst, stop) => { swept.push(ports); return sweep(stop); });
+    sessionMod.forgetPort('');
+    if (saved) sessionMod.savePort(saved, '');
+  };
+  const { ANSWERED, CLOSED, SILENT } = sessionMod;
+  beforeEach(() => { env = process.env.SIBOOTX_DEVICE; delete process.env.SIBOOTX_DEVICE; });
+  afterEach(() => {
+    patch.restore();
+    sessionMod.forgetPort('');
+    if (env !== undefined) process.env.SIBOOTX_DEVICE = env;
+  });
+
+  test('the port is waited for, with no search', async () => {
+    // The a-Shell build's log: refused 66 ms after Airplane Mode was seen.
+    let opens = Date.now() + 700;
+    airplane(port => (port === 51899 && Date.now() > opens ? ANSWERED : CLOSED));
+    assert.deepStrictEqual(await sessionMod.endpoint(), ['10.7.0.1', 51899]);
+    assert.deepStrictEqual(swept, []);
+    // 49152, never saved, the same; and the loopback silent while it reconnects.
+    opens = Date.now() + 700;
+    airplane(() => (Date.now() > opens ? ANSWERED : SILENT), null);
+    assert.deepStrictEqual(await sessionMod.endpoint(), ['10.7.0.1', 49152]);
+    assert.deepStrictEqual(swept, []);
+  });
+
+  test('mobile data back during the wait asks again', async () => {
+    airplane(() => CLOSED);
+    setTimeout(() => { net.now = 'mobile'; }, 500);
+    await assert.rejects(sessionMod.endpoint(), sessionMod.RefusedOnMobileData);
+    assert.deepStrictEqual(swept, []);
+  });
+
+  test('then every port is searched, the known ones knocked on meanwhile', async () => {
+    let searching = null;
+    airplane(port => (searching && port === 51899 ? ANSWERED : CLOSED), 51899, stop => { searching = stop; return new Promise(() => {}); });
+    assert.deepStrictEqual(await sessionMod.endpoint(), ['10.7.0.1', 51899]);
+    assert.strictEqual(searching.on, true, 'the search is ended');
+    assert.ok(!swept[0].includes(51899));
+  });
+
+  test('none at all is said as what it is', async () => {
+    airplane(() => CLOSED);
+    await assert.rejects(sessionMod.endpoint(), e => e.message.startsWith('In Airplane Mode the iPhone still refused') && e.message.includes('10.7.0.1:51899'));
+  });
+
+  test('lockdownd is waited for too', async () => {
+    airplane(() => CLOSED);
+    let tries = 0;
+    patch(lockdown, 'coreDeviceProxy', async () => { throw ++tries < 3 ? new lockdown.Refused('refused') : new lockdown.HungUp('it answered'); });
+    await assert.rejects(sessionMod.Tunnel.open({ lockdown: {} }, new sessionMod.LockdownAt('10.7.0.1', 62078)), sessionMod.LockdownClosed);
+    assert.strictEqual(tries, 3);
+  });
+});
+
 describe('lockdownd refusing the tunnel', () => {
   const patch = patcher();
   afterEach(() => patch.restore());

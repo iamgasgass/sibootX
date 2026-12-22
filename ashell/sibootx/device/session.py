@@ -57,6 +57,9 @@ MOBILE_DATA_WIREGUARD = ("This iPhone is on mobile data, not Wi-Fi, and iOS does
                          "can't use it.")
 REFUSED_ON_MOBILE_DATA = ("This iPhone is on mobile data, and iOS keeps its pairing port closed then, so %s:%d "
                           "refused the connection. Turn on Airplane Mode, keep Loopback on, then try again.")
+# Airplane Mode, and no port took the connection: the known ones waited for, then all.
+REFUSED_IN_AIRPLANE_MODE = ("In Airplane Mode the iPhone still refused the connection on its pairing port (%s:%d) and on "
+                            "every other one. Keep Loopback on and try again, or join Wi-Fi.")
 NO_ANSWER = "The device stopped answering. Turn Loopback off and on, then try again."
 NOT_FOUND = "The device's pairing service does not answer. Restart the device, then try again."
 MOVED = "The device's pairing service moved. Try again."
@@ -630,6 +633,21 @@ def on_network(other, tried=None):
     return None
 
 
+# How long a refusal in Airplane Mode is taken for iOS reopening its
+# listeners, which it does a moment after the network changes, and how often
+# the port is knocked on again meanwhile.
+AIRPLANE_SETTLE = 6.0
+AIRPLANE_KNOCK = 0.3
+
+
+class _Opened(Exception):
+    """A known port answered while the others were searched."""
+
+    def __init__(self, port):
+        super().__init__(port)
+        self.port = port
+
+
 class _Search:
     """Where the RemotePairing service answers, looked for once for everyone
     who asks meanwhile (the page's checks and a task used to search side by
@@ -656,24 +674,37 @@ class _Search:
     def _find(self):
         if self.other is not None:
             return self._find_remote(self.other)
-        tried, saved = [], _saved_port("")
-        for port in [p for p in (saved, PAIRING_PORT) if p]:
-            k = knock(LOOPBACK, port, 5)
-            if k == ANSWERED:
-                if port == PAIRING_PORT and saved:
-                    _forget_port("")
-                return LOOPBACK, port
-            if k == SILENT:
-                raise NoRoute(NO_ROUTE)
-            log("device: port %d refused" % port)
-            # On mobile data alone every port refuses (`route` says so first,
-            # but mobile data can come back while the dial waits): Airplane
-            # Mode, not the other ports, is what it takes (siboot 2.2.0).
-            links = netinfo.links()
-            if links.mobile_only:
-                log("device: on mobile data, not Wi-Fi (%s): not searching the other ports" % links.summary())
-                raise RefusedOnMobileData(REFUSED_ON_MOBILE_DATA % (LOOPBACK, port))
-            tried.append(port)
+        saved = _saved_port("")
+        known = [p for p in (saved, PAIRING_PORT) if p]
+        started, rounds = time.monotonic(), 0
+        while True:
+            rounds += 1
+            silent, links = False, None
+            for port in known:
+                k = knock(LOOPBACK, port, 5)
+                if k == ANSWERED:
+                    if rounds > 1:
+                        log("device: %d answers in Airplane Mode after %.1f s" % (port, time.monotonic() - started))
+                    return self._known(port, saved)
+                if k == SILENT:
+                    silent = True
+                    break
+                if rounds == 1:
+                    log("device: port %d refused" % port)
+                links = self._not_on_mobile_data(port)
+            links = links or netinfo.links()
+            # In Airplane Mode a refusal just after it came on is iOS still
+            # reopening its listener, and silence the loopback reconnecting:
+            # the search below would only find every other port refusing.
+            airplane = links.offline
+            if not airplane or time.monotonic() - started >= AIRPLANE_SETTLE:
+                break
+            if rounds == 1:
+                log("device: in Airplane Mode; knocking again for up to %d s" % AIRPLANE_SETTLE)
+            time.sleep(AIRPLANE_KNOCK)
+        if silent:
+            raise NoRoute(NO_ROUTE)
+        tried = list(known)
         for port in advertised_ports():
             if port not in tried and knock(LOOPBACK, port, 5) == ANSWERED:
                 log("device: the pairing service answers on %d (mDNS)" % port)
@@ -684,13 +715,53 @@ class _Search:
         started = time.monotonic()
         ports = [p for p in range(PAIRING_PORT + 1, 65536) if p != 62078 and p not in tried]
         self.pct = 0
-        found = _sweep(ports, self._progress)
+        try:
+            found = _sweep(ports, self._watching(known) if airplane else self._progress)
+        except _Opened as e:
+            log("device: %d answers in Airplane Mode, %.0f s into the search" % (e.port, time.monotonic() - started))
+            return self._known(e.port, saved)
         log("device: searched %d ports in %.0f s" % (len(ports), time.monotonic() - started))
         if found is None:
-            raise OpenError(NOT_FOUND)
+            raise OpenError(REFUSED_IN_AIRPLANE_MODE % (LOOPBACK, known[0]) if airplane else NOT_FOUND)
         log("device: the pairing service answers on %d" % found)
         _save_port(found, "")
         return LOOPBACK, found
+
+    def _known(self, port, saved):
+        if port == PAIRING_PORT and saved:
+            _forget_port("")
+        return LOOPBACK, port
+
+    def _not_on_mobile_data(self, port):
+        """The network now, after `port` refused. On mobile data alone every
+        port refuses (`route` says so first, but mobile data can come back
+        while the dial waits): Airplane Mode, not the other ports, is what it
+        takes (siboot 2.2.0)."""
+        links = netinfo.links()
+        if links.mobile_only:
+            log("device: on mobile data, not Wi-Fi (%s): not searching the other ports" % links.summary())
+            raise RefusedOnMobileData(REFUSED_ON_MOBILE_DATA % (LOOPBACK, port))
+        return links
+
+    def _watching(self, known):
+        """`_progress` for a search in Airplane Mode: every second it knocks
+        on the known ports too (they aren't among the searched), and stops
+        the search when one answers or mobile data is back."""
+        last = [time.monotonic()]
+
+        def progress(pct):
+            self.pct = pct
+            if time.monotonic() - last[0] < 1:
+                return
+            for port in known:
+                k = knock(LOOPBACK, port, 2)
+                if k == ANSWERED:
+                    raise _Opened(port)
+                if k == SILENT:
+                    break
+            self._not_on_mobile_data(known[0])
+            last[0] = time.monotonic()
+        return progress
 
     def _find_remote(self, other):
         """Another iPhone's pairing service: at the address it last answered
@@ -888,8 +959,17 @@ class Tunnel:
     def _open_lockdown(self, record, where):
         if record.lockdown is None:
             raise OpenError("this pairing has no lockdown record")
+        started = time.monotonic()
         try:
-            stream, self.heartbeat = lockdown.core_device_proxy(where.host, where.port, record.lockdown)
+            while True:
+                try:
+                    stream, self.heartbeat = lockdown.core_device_proxy(where.host, where.port, record.lockdown)
+                    break
+                except lockdown.Refused:
+                    # As the pairing port: refused until iOS has reopened it in Airplane Mode.
+                    if time.monotonic() - started >= AIRPLANE_SETTLE or not netinfo.links().offline:
+                        raise
+                    time.sleep(AIRPLANE_KNOCK)
         except lockdown.NotPaired as e:
             log("device: %s" % e)
             raise NotPaired()

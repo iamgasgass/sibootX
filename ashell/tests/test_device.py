@@ -24,7 +24,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import helpers  # noqa: E402,F401  (a scratch SIBOOTX_HOME)
 import mock_pairing_device  # noqa: E402
 from sibootx import awake, crypto  # noqa: E402
-from sibootx.device import jit, rppairing, session, tls_psk, xpc  # noqa: E402
+from sibootx.device import jit, lockdown, rppairing, session, tls_psk, xpc  # noqa: E402
 from sibootx.pairing import identity, netinfo, tlv8  # noqa: E402
 
 
@@ -849,6 +849,94 @@ class MobileData(unittest.TestCase):
         self.patch(session.state, "write_private", lambda path, text: None)
         self.assertEqual(session.endpoint(), (session.LOOPBACK, 49160))
         self.assertEqual(len(swept), 1)
+
+    def airplane(self, answers, saved=51899, sweep=None):
+        """Airplane Mode just came on: `answers(port)` says what a knock
+        finds. The ports knocked on and the searches, noted."""
+        knocked, swept = [], []
+        self.now = {"ifconfig": LO + EN0_OFF + PDP_AIRPLANE + VPN}
+        self.patch(netinfo, "run_ifconfig", lambda: (self.now["ifconfig"], "test"))
+        self.patch(session, "knock", lambda host, port, answer: knocked.append(port) or answers(port))
+        self.patch(session, "_saved_port", lambda *a: saved)
+        self.patch(session, "_forget_port", lambda *a: None)
+        self.patch(session, "_save_port", lambda *a: None)
+        self.patch(session, "advertised_ports", lambda wait=1.0: [])
+        self.patch(session, "AIRPLANE_KNOCK", 0.02)
+        self.patch(session, "_sweep", lambda ports, progress, **kw: swept.append(list(ports)) or (
+            sweep(progress) if sweep else None))
+        return knocked, swept
+
+    def test_just_after_airplane_mode_the_port_is_waited_for(self):
+        # The owner's log (2.10.1, 5G): 51899 refused 66 ms after Airplane Mode
+        # was seen, and every other port was searched for a port left out of it.
+        opens = time.monotonic() + 0.4
+        knocked, swept = self.airplane(
+            lambda port: session.ANSWERED if port == 51899 and time.monotonic() > opens else session.CLOSED)
+        self.assertEqual(session.endpoint(), (session.LOOPBACK, 51899))
+        self.assertGreater(len(knocked), 4)
+        self.assertEqual(swept, [])
+        # 49152, never saved, the same; and the loopback silent while it reconnects.
+        opens = time.monotonic() + 0.4
+        knocked, swept = self.airplane(
+            lambda port: session.ANSWERED if time.monotonic() > opens else session.SILENT, saved=None)
+        self.assertEqual(session.endpoint(), (session.LOOPBACK, session.PAIRING_PORT))
+        self.assertEqual(swept, [])
+
+    def test_mobile_data_back_during_the_wait_asks_again(self):
+        knocked, swept = self.airplane(lambda port: session.CLOSED)
+        threading.Timer(0.3, lambda: self.now.update(ifconfig=LO + EN0_OFF + PDP_V4 + VPN)).start()
+        with self.assertRaises(session.RefusedOnMobileData):
+            session.endpoint()
+        self.assertEqual(swept, [])
+
+    def test_a_port_that_changed_is_searched_for_in_airplane_mode(self):
+        self.patch(session, "AIRPLANE_SETTLE", 0.2)
+        knocked, swept = self.airplane(lambda port: session.CLOSED, sweep=lambda progress: 60001)
+        self.assertEqual(session.endpoint(), (session.LOOPBACK, 60001))
+        # None at all: said as what it is.
+        self.airplane(lambda port: session.CLOSED)
+        with self.assertRaises(session.OpenError) as raised:
+            session.endpoint()
+        self.assertEqual(str(raised.exception), session.REFUSED_IN_AIRPLANE_MODE % (session.LOOPBACK, 51899))
+
+    def test_a_known_port_that_opens_late_ends_the_search(self):
+        self.patch(session, "AIRPLANE_SETTLE", 0.2)
+        searching = []
+
+        def sweep(progress):
+            searching.append(True)
+            for pct in range(400):
+                time.sleep(0.01)
+                progress(pct // 4)
+            self.fail("searched to the end")
+        knocked, swept = self.airplane(
+            lambda port: session.ANSWERED if searching and port == 51899 else session.CLOSED, sweep=sweep)
+        self.assertEqual(session.endpoint(), (session.LOOPBACK, 51899))
+        # Mobile data back meanwhile: Airplane Mode is asked for again.
+        self.airplane(lambda port: session.CLOSED, sweep=lambda progress: (
+            self.now.update(ifconfig=LO + EN0_OFF + PDP_V4 + VPN), sweep(progress)))
+        with self.assertRaises(session.RefusedOnMobileData):
+            session.endpoint()
+
+    def test_lockdownd_is_waited_for_in_airplane_mode(self):
+        self.airplane(lambda port: session.CLOSED)
+        tries = []
+
+        def refused(host, port, record):
+            tries.append(port)
+            raise lockdown.Refused("refused") if len(tries) < 4 else lockdown.HungUp("it answered")
+        self.patch(lockdown, "core_device_proxy", refused)
+        tunnel = session.Tunnel.__new__(session.Tunnel)
+        record = type("Record", (), {"lockdown": {}})()
+        with self.assertRaises(session.LockdownClosed):
+            tunnel._open_lockdown(record, session.LockdownAt(session.LOOPBACK, 62078))
+        self.assertEqual(len(tries), 4)
+        # On Wi-Fi a refusal is final.
+        self.now["ifconfig"] = LO + WIFI + VPN
+        del tries[:]
+        with self.assertRaises(session.OpenError):
+            tunnel._open_lockdown(record, session.LockdownAt(session.LOOPBACK, 62078))
+        self.assertEqual(len(tries), 1)
 
 
 if __name__ == "__main__":
