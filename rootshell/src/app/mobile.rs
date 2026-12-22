@@ -200,7 +200,9 @@ impl App {
         if a.accepted == Some(true) || a.airplane > 0 {
             self.mobile_log(&format!("{} ended after {:.0} s: {} tunnel(s) opened in Airplane Mode, Airplane Mode asked \
                                       for {} time(s).", a.name, a.started.elapsed().as_secs_f64(), a.tunnels, a.airplane));
-            if on && netlinks::links().offline() {
+            // Through a full-tunnel VPN `links` can't see Airplane Mode: the
+            // note goes up, and goes once the internet answers.
+            if on && (netlinks::links().offline() || netlinks::full_tunnel()) {
                 self.mobile_note();
             }
         }
@@ -227,7 +229,7 @@ impl App {
         let has_action = lock(&self.inner).action.is_some();
         if !links.mobile_only() && !unknown {
             // Airplane Mode is on already (or it can't tell): the tunnel opens as it is.
-            if self.mobile_on() && links.offline() && has_action {
+            if self.mobile_on() && has_action && !netlinks::online_now().await {
                 self.dialing.store(true, Ordering::SeqCst);
                 self.set_mobile(|m| {
                     m.connecting = true;
@@ -284,7 +286,9 @@ impl App {
                     me.mobile_log("Wi-Fi came on instead, so the tunnel opens the usual way.");
                     return None;
                 }
-                if now.online {
+                // Through a full-tunnel VPN the tunnel's address is the route
+                // out in Airplane Mode too: the internet's answer tells.
+                if now.online && netlinks::online_now().await {
                     return Some(WAIT_AIRPLANE.to_string());
                 }
                 if session::vpn_up(1, false).await {
@@ -456,7 +460,7 @@ impl App {
     /// turned off and waits until the iPhone is online again. The tunnel
     /// stays open meanwhile. Nothing otherwise.
     pub(super) async fn require_internet(&self, need: Need) -> Result<(), String> {
-        if !self.mobile_on() || !self.can_ask() || !netlinks::links().offline() {
+        if !self.mobile_on() || !self.can_ask() || netlinks::online_now().await {
             return Ok(());
         }
         if let Some(a) = lock(&self.inner).action.as_mut() {
@@ -478,7 +482,7 @@ impl App {
             let me = me.clone();
             async move {
                 let now = netlinks::links();
-                if now.online {
+                if netlinks::online_now().await {
                     me.mobile_log(&format!("online again after {:.1} s ({}).", started.elapsed().as_secs_f64(), now.summary()));
                     return None;
                 }
@@ -622,7 +626,7 @@ impl App {
                 if !lock(&me.inner).mobile.note {
                     break;
                 }
-                if netlinks::links().online {
+                if netlinks::online_now().await {
                     me.set_mobile(|m| m.note = false);
                     break;
                 }

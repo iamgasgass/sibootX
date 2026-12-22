@@ -310,6 +310,6 @@ class Mode {
 }
 
 /** Whether a request gets through now: mobile data has an address a moment before it does. */
-function internet(ms = 2000) { return netinfo.reachable(netinfo.INTERNET[0], netinfo.INTERNET[1], ms); }
+function internet(ms = 2000) { return netinfo.internetAnswers(ms); }
 
 module.exports = { NEEDS, WAIT_AIRPLANE, WAIT_MOBILE, waitVpn, keepOn, Action, Mode, internet, log: line };

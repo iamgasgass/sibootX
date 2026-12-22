@@ -72,12 +72,63 @@ INTERNET = ("gsa.apple.com", 443)
 
 def internet(timeout=2):
     """Whether a request gets through now: mobile data has an address a
-    moment before it does."""
+    moment before it does. Through a full-tunnel VPN (`full_tunnel`) only an
+    answer tells (`answers`)."""
+    if full_tunnel():
+        return answers(ANSWERS, timeout)
     try:
         socket.create_connection(INTERNET, timeout=timeout).close()
         return True
     except OSError:
         return False
+
+
+# Where `internet` asks through a full-tunnel VPN: Apple's own check that the
+# internet answers, over plain HTTP (`answers`).
+ANSWERS = ("captive.apple.com", 80)
+
+
+def answers(at, timeout=2):
+    """Whether `at` answers an HTTP request with anything at all. A
+    full-tunnel VPN on a gVisor stack (mihomo's, sing-tun's
+    TCPForwarder.Forward) takes every connection itself before it dials out,
+    Airplane Mode or not, and closes it without a byte when its own dial
+    fails: so a connection alone says nothing there, and the answer does."""
+    try:
+        with socket.create_connection(at, timeout=timeout) as s:
+            s.settimeout(timeout)
+            s.sendall(("GET /hotspot-detect.html HTTP/1.0\r\nHost: %s\r\nConnection: close\r\n\r\n"
+                       % ANSWERS[0]).encode())
+            return len(s.recv(1)) > 0
+    except OSError:
+        return False
+
+
+def _route_source(host, port):
+    """The address this iPhone sends from toward host:port (a UDP connect
+    sends nothing), or None."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect((host, port))
+            addr = s.getsockname()[0]
+            return None if addr == "0.0.0.0" else addr
+    except OSError:
+        return None
+
+
+def full_tunnel():
+    """True when the route toward the internet goes out through the same
+    tunnel as the route to 10.7.0.1: a VPN that takes every route (some
+    mihomo apps build their TUN from their own settings, at 198.18.0.1,
+    whatever Loopback.yaml says), with its loopback-address handing 10.7.0.1
+    back. The address has to be a utun's or ipsec's: without any VPN both
+    routes go out from Wi-Fi or mobile data."""
+    out = _route_source("1.1.1.1", 53)
+    if out is None or out != _route_source(netinfo.VPN_PEER, 62078):
+        return False
+    ifaces = netinfo.parse_ifconfig(netinfo.run_ifconfig()[0])
+    return any(i["name"].startswith(("utun", "ipsec")) and any(e["addr"] == out for e in i["inet"])
+               for i in ifaces)
 
 
 class Action:

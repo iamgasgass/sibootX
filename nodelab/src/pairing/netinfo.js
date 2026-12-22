@@ -178,6 +178,68 @@ function reachable(host, port, ms) {
   });
 }
 
+/** The address this iPhone sends from toward host:port (a UDP connect
+ *  sends nothing), or null. */
+function routeSource(host, port) {
+  return new Promise(resolve => {
+    const s = dgram.createSocket('udp4');
+    let settled = false;
+    const done = v => { if (!settled) { settled = true; clearTimeout(t); try { s.close(); } catch (e) { /* closed */ } resolve(v); } };
+    const t = setTimeout(() => done(null), 1000);
+    s.on('error', () => done(null));
+    try {
+      s.connect(port, host, () => {
+        try { done(s.address().address); } catch (e) { done(null); }
+      });
+    } catch (e) { done(null); }
+  });
+}
+
+/** True when the route toward the internet goes out through the same tunnel
+ *  as the route to 10.7.0.1: a VPN that takes every route (some mihomo apps
+ *  build their TUN from their own settings, at 198.18.0.1, whatever
+ *  Loopback.yaml says), with its loopback-address handing 10.7.0.1 back.
+ *  The address has to be a utun's or ipsec's: without any VPN both routes go
+ *  out from Wi-Fi or mobile data. */
+async function fullTunnel() {
+  const [out, back] = await Promise.all([module.exports.routeSource('1.1.1.1', 53),
+    module.exports.routeSource(VPN_PEER, 62078)]);
+  if (!out || out === '0.0.0.0' || out !== back) return false;
+  return module.exports.interfaces().some(i => /^(utun|ipsec)/.test(i.name) && i.inet.some(e => e.addr === out));
+}
+
+// Where the internet is asked through a full-tunnel VPN: Apple's own check
+// that the internet answers, over plain HTTP (`answers`).
+const ANSWERS = ['captive.apple.com', 80];
+
+/** Whether host:port answers an HTTP request with anything at all within
+ *  `ms`. A full-tunnel VPN on a gVisor stack (mihomo's, sing-tun's
+ *  TCPForwarder.Forward) takes every connection itself before it dials out,
+ *  Airplane Mode or not, and closes it without a byte when its own dial
+ *  fails: so a connection alone says nothing there, and the answer does. */
+function answers(host, port, ms) {
+  return new Promise(resolve => {
+    let settled = false;
+    const s = net.connect({ host, port });
+    const done = v => { if (!settled) { settled = true; clearTimeout(t); s.destroy(); resolve(v); } };
+    const t = setTimeout(() => done(false), ms);
+    s.once('connect', () => {
+      s.write(`GET /hotspot-detect.html HTTP/1.0\r\nHost: ${ANSWERS[0]}\r\nConnection: close\r\n\r\n`);
+    });
+    s.once('data', () => done(true));
+    s.once('end', () => done(false));
+    s.once('close', () => done(false));
+    s.once('error', () => done(false));
+  });
+}
+
+/** Whether the internet answers now: a connection to INTERNET, or, through a
+ *  full-tunnel VPN (`fullTunnel`), an answer from ANSWERS. */
+async function internetAnswers(ms) {
+  if (await module.exports.fullTunnel()) return module.exports.answers(ANSWERS[0], ANSWERS[1], ms);
+  return module.exports.reachable(INTERNET[0], INTERNET[1], ms);
+}
+
 /** Links now. Node lists only interfaces that are up and running (libuv's
  *  uv_interface_addresses), and iOS shows pdp_ip0 up but not running
  *  (`flags=8011<UP,POINTOPOINT,MULTICAST>`), so mobile data is often not
@@ -205,10 +267,10 @@ async function links() {
   const ifaces = module.exports.interfaces();
   const l = linksOf(ifaces);
   if (!l.known || l.wifi || l.mobile || ifaces.some(i => i.name.startsWith('pdp_ip'))) return l;
-  l.mobile = await module.exports.reachable(INTERNET[0], INTERNET[1], 1500);
+  l.mobile = await module.exports.internetAnswers(1500);
   l.probed = true;
   return l;
 }
 
-module.exports = { VPN_PEER, VPN_KINDS, INTERNET, SUBNET_LIMIT, vpnOf, discoverVpn, interfaces, lan, discover, Links, linksOf,
-  links, reachable, routeAddress, broadcast, subnetHosts, isVpn };
+module.exports = { VPN_PEER, VPN_KINDS, INTERNET, ANSWERS, SUBNET_LIMIT, vpnOf, discoverVpn, interfaces, lan, discover, Links,
+  linksOf, links, reachable, routeSource, fullTunnel, answers, internetAnswers, routeAddress, broadcast, subnetHosts, isVpn };

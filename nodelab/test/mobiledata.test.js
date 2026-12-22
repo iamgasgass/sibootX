@@ -131,6 +131,70 @@ describe('Links', () => {
   });
 });
 
+describe('A full-tunnel VPN', () => {
+  // A mihomo app's TUN at 198.18.0.1, every route: the VPN takes each
+  // connection itself, Airplane Mode or not, so only an answer tells.
+  const net = require('net');
+  const serve = reply => new Promise(resolve => {
+    const asked = [];
+    const server = net.createServer(c => {
+      c.once('data', d => {
+        asked.push(d.toString());
+        if (reply) c.end(reply); else c.destroy();
+        server.close();
+      });
+    });
+    server.listen(0, '127.0.0.1', () => resolve({ port: server.address().port, asked }));
+  });
+
+  test('only an answer says the internet is there', async () => {
+    const ok = await serve('HTTP/1.0 200 OK\r\n\r\nSuccess');
+    assert.strictEqual(await netinfo.answers('127.0.0.1', ok.port, 2000), true);
+    assert.ok(ok.asked[0].startsWith('GET /hotspot-detect.html HTTP/1.0\r\n'));
+    const vpn = await serve('');
+    assert.strictEqual(await netinfo.answers('127.0.0.1', vpn.port, 2000), false);
+    const gone = await new Promise(r => { const s = net.createServer(); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => r(p)); }); });
+    assert.strictEqual(await netinfo.answers('127.0.0.1', gone, 2000), false);
+  });
+
+  test('is both routes through one utun, and then the answer decides', async () => {
+    const saved = { routeSource: netinfo.routeSource, interfaces: netinfo.interfaces, answers: netinfo.answers,
+      reachable: netinfo.reachable };
+    const sources = {};
+    const full = { name: 'utun4', flags: [], inet: [{ addr: '198.18.0.1', peer: null, mask: '255.255.255.255', broadcast: null }], inet6: [] };
+    const vpn = { name: 'utun5', flags: [], inet: [{ addr: '10.7.0.0', peer: null, mask: '255.255.255.0', broadcast: null }], inet6: [] };
+    let ifaces = [full];
+    let answering = true;
+    netinfo.routeSource = async host => sources[host] || null;
+    netinfo.interfaces = () => ifaces;
+    netinfo.answers = async (host, port) => answering && host === netinfo.ANSWERS[0] && port === netinfo.ANSWERS[1];
+    netinfo.reachable = async () => true;   // what the VPN says to any connection
+    try {
+      Object.assign(sources, { '1.1.1.1': '198.18.0.1', '10.7.0.1': '198.18.0.1' });
+      assert.strictEqual(await netinfo.fullTunnel(), true);
+      assert.strictEqual(await netinfo.internetAnswers(1500), true);
+      assert.strictEqual(await mobiledata.internet(), true);
+      answering = false;                      // Airplane Mode
+      assert.strictEqual(await netinfo.internetAnswers(1500), false);
+      assert.strictEqual(await mobiledata.internet(), false);
+      // No interface shows mobile data: links goes by the answer, not by the connection.
+      const l = await netinfo.links();
+      assert.strictEqual(l.mobile, false);
+      assert.strictEqual(l.offline, true);
+      // The usual loopback: 10.7.0.1 through its utun, the internet elsewhere.
+      ifaces = [vpn];
+      Object.assign(sources, { '1.1.1.1': '10.98.76.54', '10.7.0.1': '10.7.0.0' });
+      assert.strictEqual(await netinfo.fullTunnel(), false);
+      assert.strictEqual(await netinfo.internetAnswers(1500), true);
+      // No VPN: both through mobile data, which isn't a utun.
+      Object.assign(sources, { '1.1.1.1': '10.98.76.54', '10.7.0.1': '10.98.76.54' });
+      assert.strictEqual(await netinfo.fullTunnel(), false);
+    } finally {
+      Object.assign(netinfo, saved);
+    }
+  });
+});
+
 describe('MobileDataMode', () => {
   const patch = patcher();
   let net, logged, dials, installedOn, rec, ipa, env, seen;

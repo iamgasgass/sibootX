@@ -2916,6 +2916,65 @@ class MobileDataMode(unittest.TestCase):
         self.assertEqual(siboot.snapshot()["task"]["result"], "own")
 
 
+class FullTunnelInternet(unittest.TestCase):
+    """Through a full-tunnel VPN (a mihomo app's TUN at 198.18.0.1, every
+    route) the VPN takes each connection itself, Airplane Mode or not: only
+    an answer says the internet is there."""
+
+    def serve(self, reply):
+        server = socket.socket()
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        asked = []
+
+        def run():
+            c, _ = server.accept()
+            with c:
+                asked.append(c.recv(256))
+                if reply:
+                    c.sendall(reply)
+            server.close()
+
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        return server.getsockname(), t, asked
+
+    def test_only_an_answer_says_the_internet_is_there(self):
+        at, t, asked = self.serve(b"HTTP/1.0 200 OK\r\n\r\nSuccess")
+        self.assertTrue(mobiledata.answers(at, 2))
+        t.join(5)
+        self.assertTrue(asked[0].startswith(b"GET /hotspot-detect.html HTTP/1.0\r\n"))
+        # The VPN in Airplane Mode: it takes the connection, then closes it without a byte.
+        at, t, _ = self.serve(b"")
+        self.assertFalse(mobiledata.answers(at, 2))
+        t.join(5)
+        gone = socket.socket()
+        gone.bind(("127.0.0.1", 0))
+        addr = gone.getsockname()
+        gone.close()
+        self.assertFalse(mobiledata.answers(addr, 2))
+
+    def test_a_full_tunnel_is_both_routes_through_one_utun(self):
+        full = "utun4: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1500\n\tinet 198.18.0.1 --> 198.18.0.1 netmask 0xffffffff\n"
+        sources = {}
+        with mock.patch.object(mobiledata, "_route_source", lambda host, port: sources.get(host)), \
+                mock.patch.object(netinfo, "run_ifconfig", lambda: (NETWORKS["mobile"] + full, "test")):
+            sources.update({"1.1.1.1": "198.18.0.1", "10.7.0.1": "198.18.0.1"})
+            self.assertTrue(mobiledata.full_tunnel())
+            with mock.patch.object(mobiledata, "answers", lambda at, timeout=2: at == mobiledata.ANSWERS):
+                self.assertTrue(mobiledata.internet())
+            with mock.patch.object(mobiledata, "answers", lambda at, timeout=2: False):
+                self.assertFalse(mobiledata.internet())
+            # The usual loopback: 10.7.0.1 through its utun, the internet through mobile data.
+            sources.update({"1.1.1.1": "10.98.76.54", "10.7.0.1": "10.7.0.0"})
+            self.assertFalse(mobiledata.full_tunnel())
+            # No VPN: both through mobile data, which isn't a utun.
+            sources.update({"1.1.1.1": "10.98.76.54", "10.7.0.1": "10.98.76.54"})
+            self.assertFalse(mobiledata.full_tunnel())
+            sources.clear()
+            self.assertFalse(mobiledata.full_tunnel())
+
+
 class Capabilities(unittest.TestCase):
     """Tools › Entitlements: what it asks Apple for, as GetMoreRam does."""
 
