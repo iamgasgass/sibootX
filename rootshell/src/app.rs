@@ -866,7 +866,7 @@ impl App {
         // Wi-Fi (and Loopback), so that's said when it's asked for.
         let import = !other;
         if !import {
-            self.pairing_network()?;
+            self.pairing_network().await?;
         }
         let picked = |answer: &Option<Json>| answer.as_ref().and_then(|a| a.get("import")).and_then(Json::as_str)
             .map(|data| (data.to_string(), answer.as_ref().and_then(|a| a.get("name")).and_then(Json::as_str)
@@ -889,7 +889,7 @@ impl App {
             return Err("Pairing cancelled.".into());
         }
         if import {
-            self.pairing_network()?;
+            self.pairing_network().await?;
             if route && !cfg!(feature = "ish") {
                 self.check_route().await.map_err(str::to_string)?;
             }
@@ -1011,7 +1011,7 @@ impl App {
     /// authTag its altIRK makes (devices::which), and the address it has now
     /// is kept.
     pub async fn find_devices(&self) -> Result<String, String> {
-        if crate::netlinks::links().wifi == Some(false) {
+        if crate::netlinks::links_now().await.wifi == Some(false) {
             return Err("Join Wi-Fi first: siboot X looks for iPhones on it.".into());
         }
         self.status("Looking for iPhones on this Wi-Fi");

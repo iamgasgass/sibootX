@@ -84,6 +84,9 @@ pub fn tell(addr: Option<IpAddr>, wifi: bool) {
         t.retain(|(x, _)| *x != a);
         t.push((a, wifi));
         drop(t);
+        if full_tunnel() {
+            return; // the tunnel's address, on every network: `forget_tunnel`
+        }
         let mut saved = wifi_saved();
         saved.retain(|x| *x != a);
         if wifi {
@@ -93,6 +96,20 @@ pub fn tell(addr: Option<IpAddr>, wifi: bool) {
         let text: String = saved[start..].iter().map(|a| format!("{a}\n")).collect();
         let _ = std::fs::write(crate::state::path(WIFI_FILE), text);
     }
+}
+
+/// Once an action has ended: a full-tunnel VPN has one address on every
+/// network, so what the user said of it holds for that action only.
+pub fn forget_tunnel() {
+    if full_tunnel() {
+        let at = links().addr;
+        told().retain(|(x, _)| Some(*x) != at);
+    }
+}
+
+/// 198.18.0.0/15, which mihomo apps give their TUN: never a network's own.
+fn tunnel_range(a: IpAddr) -> bool {
+    matches!(a, IpAddr::V4(v) if v.octets()[0] == 198 && (18..20).contains(&v.octets()[1]))
 }
 
 /// The addresses the user said were Wi-Fi, in ~/.sibootx.
@@ -145,7 +162,7 @@ pub fn guess(v4: Option<Ipv4Addr>, v6: Option<Ipv6Addr>) -> Option<bool> {
         if let Some((_, wifi)) = told().iter().find(|(x, _)| *x == a) {
             return Some(*wifi);
         }
-        if wifi_saved().contains(&a) {
+        if !tunnel_range(a) && wifi_saved().contains(&a) {
             return Some(true);
         }
     }
@@ -165,8 +182,15 @@ pub fn guess(v4: Option<Ipv4Addr>, v6: Option<Ipv6Addr>) -> Option<bool> {
     }
 }
 
-/// Wi-Fi, mobile data or neither, now.
+/// Wi-Fi, mobile data or neither, now, by the address iOS sends from.
+/// Through a full-tunnel VPN that is the tunnel's, Airplane Mode or not:
+/// `links_now` is what decides.
 pub fn links() -> Links {
+    #[cfg(test)]
+    if FAKE_TUNNEL.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        let v4 = Ipv4Addr::new(198, 18, 0, 1);
+        return Links { online: true, wifi: guess(Some(v4), None), addr: Some(v4.into()) };
+    }
     #[cfg(test)]
     if let Some(l) = *FAKE.lock().unwrap_or_else(|e| e.into_inner()) {
         return l;
@@ -215,31 +239,37 @@ pub const INTERNET: (&str, u16) = ("gsa.apple.com", 443);
 /// limit (rootshell's connect has none).
 pub async fn internet(wait: Duration) -> bool {
     #[cfg(test)]
+    if let Some(answers) = *FAKE_TUNNEL.lock().unwrap_or_else(|e| e.into_inner()) {
+        return answers;
+    }
+    #[cfg(test)]
     if let Some(l) = *FAKE.lock().unwrap_or_else(|e| e.into_inner()) {
         return l.online;
     }
     let full = full_tunnel();
+    // Through a full-tunnel VPN a connection is taken by the VPN itself, so
+    // only an answer tells (`answers`), from either host.
+    let hosts: &[(&'static str, u16)] = if full { &ANSWERS } else { &[INTERNET] };
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        use std::net::ToSocketAddrs;
-        // Through a full-tunnel VPN a connection is taken by the VPN itself,
-        // so only an answer tells (`answers`).
-        let ok = if full {
-            (ANSWERS.0, ANSWERS.1).to_socket_addrs().ok()
-                .and_then(|mut a| a.next())
-                .is_some_and(|a| answers(a, wait))
-        } else {
-            (INTERNET.0, INTERNET.1).to_socket_addrs().ok()
-                .and_then(|mut a| a.next())
-                .is_some_and(|a| std::net::TcpStream::connect_timeout(&a, wait).is_ok())
-        };
-        let _ = tx.send(ok);
-    });
-    // `answers` connects, then waits for the answer: twice `wait` at most.
-    let until = std::time::Instant::now() + if full { wait * 2 } else { wait } + Duration::from_secs(3);
+    for &host in hosts {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            use std::net::ToSocketAddrs;
+            let ok = host.to_socket_addrs().ok().and_then(|mut a| a.next()).is_some_and(|a| {
+                if full { answers(a, host.0, wait) } else { std::net::TcpStream::connect_timeout(&a, wait).is_ok() }
+            });
+            let _ = tx.send(ok);
+        });
+    }
+    drop(tx);
+    // `answers` connects (at once, through such a VPN), then waits for the
+    // answer; a name's DNS can take far longer in Airplane Mode, and isn't
+    // waited for.
+    let until = std::time::Instant::now() + wait + Duration::from_secs(if full { 1 } else { 3 });
     loop {
         match rx.try_recv() {
-            Ok(ok) => return ok,
+            Ok(true) => return true,
+            Ok(false) => {}
             Err(std::sync::mpsc::TryRecvError::Disconnected) => return false,
             Err(_) if std::time::Instant::now() > until => return false,
             Err(_) => crate::rt::time::sleep(Duration::from_millis(50)).await,
@@ -247,24 +277,21 @@ pub async fn internet(wait: Duration) -> bool {
     }
 }
 
-/// Whether the iPhone is online now, as Mobile Data Mode needs it: `links`,
-/// except through a full-tunnel VPN (`full_tunnel`), where the address iOS
-/// sends from toward the internet is the tunnel's own, Airplane Mode or not,
-/// so the internet's answer decides (`internet`).
-pub async fn online_now() -> bool {
+/// `links`, as everything that decides needs it. Through a full-tunnel VPN
+/// (`full_tunnel`) the address says nothing of the network under it, so the
+/// internet's answer does: none is Airplane Mode, whatever the user said of
+/// that address while mobile data was on.
+pub async fn links_now() -> Links {
     let l = links();
-    if !l.online {
-        return false;
+    if !l.online || l.wifi == Some(true) || !full_tunnel() || internet(Duration::from_secs(3)).await {
+        return l;
     }
-    if !full_tunnel() {
-        return true;
-    }
-    internet(Duration::from_secs(2)).await
+    Links { online: false, wifi: None, addr: None }
 }
 
-/// Where `internet` asks through a full-tunnel VPN: Apple's own check that
-/// the internet answers, over plain HTTP (`answers`).
-pub const ANSWERS: (&str, u16) = ("captive.apple.com", 80);
+/// Where `internet` asks through a full-tunnel VPN, over plain HTTP
+/// (`answers`): an address that needs no DNS, and Apple's own check.
+pub const ANSWERS: [(&str, u16); 2] = [("1.1.1.1", 80), ("captive.apple.com", 80)];
 
 /// Whether `at` answers an HTTP request with anything at all within `wait`
 /// for the connection and `wait` for the answer. A full-tunnel VPN on a
@@ -273,13 +300,18 @@ pub const ANSWERS: (&str, u16) = ("captive.apple.com", 80);
 /// it without a byte when its own dial fails: so a connection alone says
 /// nothing there, and the answer does.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-fn answers(at: SocketAddr, wait: Duration) -> bool {
+fn answers(at: SocketAddr, host: &str, wait: Duration) -> bool {
     use std::io::{Read, Write};
     let Ok(mut s) = std::net::TcpStream::connect_timeout(&at, wait) else { return false };
     let _ = s.set_read_timeout(Some(wait));
     let _ = s.set_write_timeout(Some(wait));
-    let ask = format!("GET /hotspot-detect.html HTTP/1.0\r\nHost: {}\r\nConnection: close\r\n\r\n", ANSWERS.0);
+    let ask = format!("GET /hotspot-detect.html HTTP/1.0\r\nHost: {host}\r\nConnection: close\r\n\r\n");
     if s.write_all(ask.as_bytes()).is_err() {
+        return false;
+    }
+    // iSH can't set a receive time limit (native.rs, `readable`).
+    #[cfg(feature = "ish")]
+    if crate::rootshell::readable(&s, Some(wait)).is_err() {
         return false;
     }
     let mut byte = [0u8; 1];
@@ -290,12 +322,12 @@ fn answers(at: SocketAddr, wait: Duration) -> bool {
 /// as the route to 10.7.0.1: a VPN that takes every route (some mihomo apps
 /// build their TUN from their own settings, at 198.18.0.1, whatever
 /// Loopback.yaml says), with its `loopback-address` handing 10.7.0.1 back.
-/// Without any VPN the two match too; `online_now` then only asks the
+/// Without any VPN the two match too; `links_now` then only asks the
 /// internet, which is right there as well.
 pub fn full_tunnel() -> bool {
     // Tests: no full tunnel unless one is faked, whatever this machine routes.
     #[cfg(test)]
-    return FAKE_FULL.lock().unwrap_or_else(|e| e.into_inner()).unwrap_or(false);
+    return FAKE_TUNNEL.lock().unwrap_or_else(|e| e.into_inner()).is_some();
     #[cfg(all(not(test), target_arch = "wasm32"))]
     return false;
     #[cfg(all(not(test), not(target_arch = "wasm32")))]
@@ -305,14 +337,14 @@ pub fn full_tunnel() -> bool {
     }
 }
 
-/// Tests: what `full_tunnel` says (None: the real one again).
+/// Tests: a full-tunnel VPN at 198.18.0.1 is on, and whether the internet
+/// answers through it (None: no such VPN).
 #[cfg(test)]
-static FAKE_FULL: Mutex<Option<bool>> = Mutex::new(None);
+static FAKE_TUNNEL: Mutex<Option<bool>> = Mutex::new(None);
 
 #[cfg(test)]
-#[allow(dead_code)]
-pub fn fake_full_tunnel(full: Option<bool>) {
-    *FAKE_FULL.lock().unwrap_or_else(|e| e.into_inner()) = full;
+pub fn fake_tunnel(answers: Option<bool>) {
+    *FAKE_TUNNEL.lock().unwrap_or_else(|e| e.into_inner()) = answers;
 }
 
 #[cfg(test)]
@@ -368,7 +400,7 @@ mod tests {
             assert!(std::str::from_utf8(&ask[..n]).unwrap().starts_with("GET /hotspot-detect.html HTTP/1.0\r\n"));
             c.write_all(b"HTTP/1.0 200 OK\r\n\r\nSuccess").unwrap();
         });
-        assert!(answers(at, wait));
+        assert!(answers(at, "captive.apple.com", wait));
         t.join().unwrap();
         // A full-tunnel VPN in Airplane Mode: it takes the connection, then
         // closes it without a byte once its own dial out fails.
@@ -380,11 +412,39 @@ mod tests {
             let _ = c.read(&mut ask);
             drop(c);
         });
-        assert!(!answers(at, wait));
+        assert!(!answers(at, "captive.apple.com", wait));
         t.join().unwrap();
+        // One that takes it and stays silent: given up on in time.
+        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+        let started = std::time::Instant::now();
+        assert!(!answers(silent.local_addr().unwrap(), "captive.apple.com", Duration::from_millis(500)));
+        assert!(started.elapsed() < Duration::from_secs(3));
         // Nothing there at all.
         let gone = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-        assert!(!answers(gone, wait));
+        assert!(!answers(gone, "captive.apple.com", wait));
+    }
+
+    /// 198.18.0.1 on every network: what the user said of it is never kept,
+    /// and an answer an earlier version kept isn't read.
+    #[test]
+    fn a_tunnels_address_is_not_a_network() {
+        let _home = crate::state::test_home();
+        let at: IpAddr = "198.18.0.1".parse().unwrap();
+        std::fs::write(crate::state::path(WIFI_FILE), "198.18.0.1\n").unwrap();
+        fake_tunnel(Some(true));
+        assert_eq!(links().wifi, None);
+        let _ = std::fs::remove_file(crate::state::path(WIFI_FILE));
+        tell(Some(at), true);
+        assert_eq!(links().wifi, Some(true));
+        assert!(wifi_saved().is_empty());
+        forget_tunnel();
+        assert_eq!(links().wifi, None);
+        tell(Some(at), false);
+        assert!(crate::rt::block_on(links_now()).mobile_only());
+        fake_tunnel(Some(false));
+        assert!(crate::rt::block_on(links_now()).offline());
+        forget_tunnel();
+        fake_tunnel(None);
     }
 
     #[test]

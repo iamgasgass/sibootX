@@ -196,12 +196,13 @@ impl App {
             (i.action.take(), i.mobile.on)
         };
         self.dialing.store(false, Ordering::SeqCst);
+        netlinks::forget_tunnel();
         let Some(a) = action else { return false };
         if a.accepted == Some(true) || a.airplane > 0 {
             self.mobile_log(&format!("{} ended after {:.0} s: {} tunnel(s) opened in Airplane Mode, Airplane Mode asked \
                                       for {} time(s).", a.name, a.started.elapsed().as_secs_f64(), a.tunnels, a.airplane));
             // Through a full-tunnel VPN `links` can't see Airplane Mode: the
-            // note goes up, and goes once the internet answers.
+            // note goes by itself once the internet answers.
             if on && (netlinks::links().offline() || netlinks::full_tunnel()) {
                 self.mobile_note();
             }
@@ -221,7 +222,7 @@ impl App {
         if cfg!(target_arch = "wasm32") || session::override_endpoint().is_some() {
             return Ok(());
         }
-        let links = netlinks::links();
+        let links = netlinks::links_now().await;
         if links.wifi == Some(true) {
             self.leave_for_wifi();
             return Ok(());
@@ -229,7 +230,7 @@ impl App {
         let has_action = lock(&self.inner).action.is_some();
         if !links.mobile_only() && !unknown {
             // Airplane Mode is on already (or it can't tell): the tunnel opens as it is.
-            if self.mobile_on() && has_action && !netlinks::online_now().await {
+            if self.mobile_on() && links.offline() && has_action {
                 self.dialing.store(true, Ordering::SeqCst);
                 self.set_mobile(|m| {
                     m.connecting = true;
@@ -281,17 +282,20 @@ impl App {
         self.hold(q, move || {
             let me = me.clone();
             async move {
-                let now = netlinks::links();
+                let now = netlinks::links_now().await;
                 if now.wifi == Some(true) {
                     me.mobile_log("Wi-Fi came on instead, so the tunnel opens the usual way.");
                     return None;
                 }
-                // Through a full-tunnel VPN the tunnel's address is the route
-                // out in Airplane Mode too: the internet's answer tells.
-                if now.online && netlinks::online_now().await {
+                if now.online {
                     return Some(WAIT_AIRPLANE.to_string());
                 }
                 if session::vpn_up(1, false).await {
+                    // Through a full-tunnel VPN, one slow answer on mobile data
+                    // looks the same: asked twice.
+                    if netlinks::full_tunnel() && netlinks::links_now().await.online {
+                        return Some(WAIT_AIRPLANE.to_string());
+                    }
                     me.mobile_log(&format!("Airplane Mode is on after {:.1} s ({}).", started.elapsed().as_secs_f64(),
                                            now.summary()));
                     return None;
@@ -299,7 +303,7 @@ impl App {
                 Some(wait_vpn(via))
             }
         }).await?;
-        let dialing = netlinks::links().wifi != Some(true);
+        let dialing = netlinks::links_now().await.wifi != Some(true);
         self.dialing.store(dialing, Ordering::SeqCst);
         if dialing {
             self.set_mobile(|m| m.connecting = true);
@@ -308,12 +312,12 @@ impl App {
     }
 
     /// After the dial `mobile_prepare` was for, whichever way it went.
-    pub(super) fn mobile_dial_ended(&self, opened: bool) {
+    pub(super) async fn mobile_dial_ended(&self, opened: bool) {
         if self.dialing.swap(false, Ordering::SeqCst) && opened {
             if let Some(a) = lock(&self.inner).action.as_mut() {
                 a.tunnels += 1;
             }
-            self.mobile_log(&format!("tunnel opened in Airplane Mode ({}).", netlinks::links().summary()));
+            self.mobile_log(&format!("tunnel opened in Airplane Mode ({}).", netlinks::links_now().await.summary()));
         }
         self.set_mobile(|m| m.connecting = false);
     }
@@ -370,7 +374,7 @@ impl App {
             match opened {
                 // Mobile data came back between the check and the dial (siboot 2.2.0).
                 Err(OpenError::RefusedOnMobileData(why)) => {
-                    self.mobile_dial_ended(false);
+                    self.mobile_dial_ended(false).await;
                     if attempt >= 2 || !self.mobile_on() || !self.can_ask() {
                         return Err(OpenError::RefusedOnMobileData(why));
                     }
@@ -380,12 +384,12 @@ impl App {
                     // A page's own load, or a command without the page: nothing to ask, so
                     // nothing searched either. A load is let go as on mobile data alone; a
                     // tap asks, and "This iPhone Is on Wi-Fi" searches.
-                    self.mobile_dial_ended(false);
+                    self.mobile_dial_ended(false).await;
                     let skipped = lock(&self.inner).action.as_mut().filter(|a| a.quiet).map(|a| {
                         a.skipped = true;
                         a.name.clone()
                     });
-                    let links = netlinks::links();
+                    let links = netlinks::links_now().await;
                     if let Some(name) = skipped {
                         self.mobile_log(&format!("{name} not started: the pairing port refused ({}), and it wasn't \
                                                   a tap.", links.summary()));
@@ -393,22 +397,22 @@ impl App {
                     return Err(OpenError::NoVpn(session::REFUSED_MAYBE_MOBILE.into()));
                 }
                 Err(OpenError::MaybeMobile) if attempt < 3 => {
-                    self.mobile_dial_ended(false);
+                    self.mobile_dial_ended(false).await;
                     let accepted = lock(&self.inner).action.as_ref().and_then(|a| a.accepted);
                     if accepted == Some(true) {
                         // Mobile data came back between the check and the dial, at a new address.
-                        netlinks::tell(netlinks::links().addr, false);
+                        netlinks::tell(netlinks::links_now().await.addr, false);
                         logf!("Mobile Data Mode: the dial was refused on mobile data; asking for Airplane Mode again");
                     } else {
                         unknown = true;
                     }
                 }
                 Err(e) => {
-                    self.mobile_dial_ended(false);
+                    self.mobile_dial_ended(false).await;
                     return Err(e);
                 }
                 Ok(s) => {
-                    self.mobile_dial_ended(true);
+                    self.mobile_dial_ended(true).await;
                     return Ok(s);
                 }
             }
@@ -460,7 +464,7 @@ impl App {
     /// turned off and waits until the iPhone is online again. The tunnel
     /// stays open meanwhile. Nothing otherwise.
     pub(super) async fn require_internet(&self, need: Need) -> Result<(), String> {
-        if !self.mobile_on() || !self.can_ask() || netlinks::online_now().await {
+        if !self.mobile_on() || !self.can_ask() || !netlinks::links_now().await.offline() {
             return Ok(());
         }
         if let Some(a) = lock(&self.inner).action.as_mut() {
@@ -481,8 +485,8 @@ impl App {
         self.hold(q, move || {
             let me = me.clone();
             async move {
-                let now = netlinks::links();
-                if netlinks::online_now().await {
+                let now = netlinks::links_now().await;
+                if now.online {
                     me.mobile_log(&format!("online again after {:.1} s ({}).", started.elapsed().as_secs_f64(), now.summary()));
                     return None;
                 }
@@ -510,11 +514,11 @@ impl App {
 
     /// Pairing needs Wi-Fi, mobile data or not: siboot X announces itself to
     /// Settings at the Wi-Fi address. Said where siboot X can tell.
-    pub(super) fn pairing_network(&self) -> Result<(), String> {
+    pub(super) async fn pairing_network(&self) -> Result<(), String> {
         if cfg!(target_arch = "wasm32") || session::override_endpoint().is_some() {
             return Ok(());
         }
-        let links = netlinks::links();
+        let links = netlinks::links_now().await;
         if links.offline() || links.mobile_only() {
             logf!("pairing: not on Wi-Fi ({})", links.summary());
             return Err(PAIRING_NEEDS_WIFI.into());
@@ -626,7 +630,7 @@ impl App {
                 if !lock(&me.inner).mobile.note {
                     break;
                 }
-                if netlinks::online_now().await {
+                if netlinks::links_now().await.online {
                     me.set_mobile(|m| m.note = false);
                     break;
                 }
@@ -682,6 +686,7 @@ mod tests {
     impl Drop for Net {
         fn drop(&mut self) {
             netlinks::fake(None);
+            netlinks::fake_tunnel(None);
             netlinks::fake_kind(None);
             *session::FAKE_VPN.lock().unwrap() = None;
         }
@@ -725,7 +730,7 @@ mod tests {
             assert!(question(&app).is_none());
             let m = lock(&app.inner).mobile;
             assert!(m.on && m.connecting);
-            app.mobile_dial_ended(true);
+            app.mobile_dial_ended(true).await;
             assert!(!lock(&app.inner).mobile.connecting);
             assert_eq!(lock(&app.inner).action.as_ref().map(|a| (a.tunnels, a.airplane)), Some((1, 1)));
             // A second tunnel in the same action, in Airplane Mode: nothing asked.
@@ -734,6 +739,44 @@ mod tests {
             // Done in Airplane Mode: "you can turn off Airplane Mode".
             app.mobile_finish();
             assert!(lock(&app.inner).mobile.note);
+            app.close_mobile_note();
+        });
+    }
+
+    /// Through a full-tunnel VPN (a mihomo app at 198.18.0.1, on every
+    /// network): the user says mobile data, turns Airplane Mode on, and the
+    /// route check lets the dial through; off again for the internet.
+    #[test]
+    fn airplane_mode_through_a_full_tunnel() {
+        let _net = Net::new(UNKNOWN, "Loopback");
+        netlinks::fake_tunnel(Some(true));
+        rt::block_on(async {
+            let app = App::new();
+            app.mobile_begin("Reading the iPhone", false, "Cancelled.");
+            let me = app.clone();
+            let prepared = rt::spawn(async move { me.mobile_prepare(false, true).await });
+            let offer = shown(&app, "offer").await;
+            app.answer(offer.id, Some(json!(true)));
+            shown(&app, "airplane_on").await;
+            rt::time::sleep(Duration::from_millis(600)).await;
+            assert_eq!(question(&app).and_then(|q| q.waiting).as_deref(), Some(WAIT_AIRPLANE));
+            assert_eq!(session::route().await, Err(session::MOBILE_DATA));
+            netlinks::fake_tunnel(Some(false));
+            assert_eq!(prepared.await.unwrap(), Ok(()));
+            assert_eq!(session::route().await, Ok(()), "Airplane Mode, though the address was said to be mobile data");
+            app.mobile_dial_ended(true).await;
+            // Another tunnel in Airplane Mode: nothing asked.
+            assert_eq!(app.mobile_prepare(false, false).await, Ok(()));
+            assert!(question(&app).is_none());
+            app.mobile_dial_ended(true).await;
+            // The internet: Airplane Mode off.
+            let me = app.clone();
+            let ready = rt::spawn(async move { me.require_internet(Need::Install).await });
+            shown(&app, "airplane_off").await;
+            netlinks::fake_tunnel(Some(true));
+            assert_eq!(ready.await.unwrap(), Ok(()));
+            app.mobile_finish();
+            assert_eq!(netlinks::links().wifi, None, "said of the tunnel's address for that action only");
             app.close_mobile_note();
         });
     }
@@ -881,11 +924,11 @@ mod tests {
     fn pairing_and_the_header() {
         let net = Net::new(MOBILE, "Loopback");
         let app = App::new();
-        assert_eq!(app.pairing_network(), Err(PAIRING_NEEDS_WIFI.to_string()));
+        assert_eq!(rt::block_on(app.pairing_network()), Err(PAIRING_NEEDS_WIFI.to_string()));
         net.set(AIRPLANE);
-        assert!(app.pairing_network().is_err());
+        assert!(rt::block_on(app.pairing_network()).is_err());
         net.set(UNKNOWN);
-        assert_eq!(app.pairing_network(), Ok(()));
+        assert_eq!(rt::block_on(app.pairing_network()), Ok(()));
         app.note_route(&Err(session::MOBILE_DATA));
         let d = lock(&app.inner).device.clone();
         assert_eq!((d.vpn, d.mobile), (Some(true), Some(true)));

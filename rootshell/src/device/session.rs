@@ -215,7 +215,7 @@ pub async fn route() -> Result<(), &'static str> {
 pub async fn route_selected(log: bool) -> Result<(), &'static str> {
     if override_endpoint().is_none() {
         if let Some(other) = remote() {
-            let links = crate::netlinks::links();
+            let links = crate::netlinks::links_now().await;
             if links.wifi == Some(false) || (!links.online && WIFI.get().copied().flatten() == Some(false)) {
                 if log {
                     logf!("device: {} needs Wi-Fi ({})", other.udid, links.summary());
@@ -235,7 +235,7 @@ async fn route_logged(log: bool) -> Result<(), &'static str> {
     // Two tries: back in the foreground, the first can go nowhere while
     // the VPN comes back (the owner's log, 1.1.0).
     if vpn_up(2, log).await {
-        return mobile_data_or_not(log);
+        return mobile_data_or_not(log).await;
     }
     Err(not_up_why())
 }
@@ -301,11 +301,11 @@ pub static FAKE_VPN: std::sync::Mutex<Option<bool>> = std::sync::Mutex::new(None
 /// refuses the dial all the same, so that's said at once, before any port
 /// is knocked on. In Airplane Mode the device takes it again, which Mobile
 /// Data Mode has the user turn on (app/mobile.rs; siboot 2.2.0).
-fn mobile_data_or_not(log: bool) -> Result<(), &'static str> {
+async fn mobile_data_or_not(log: bool) -> Result<(), &'static str> {
     if override_endpoint().is_some() {
         return Ok(());
     }
-    let links = crate::netlinks::links();
+    let links = crate::netlinks::links_now().await;
     if links.mobile_only() {
         if log {
             logf!("device: on mobile data, not Wi-Fi ({})", links.summary());
@@ -521,7 +521,7 @@ pub async fn endpoint_dial(progress: &dyn Fn(u32), stop_at_refusal: bool, airpla
             }
         }
         // Only for a port seen before: with none, 49152 alone isn't worth the wait.
-        if !airplane || latest.is_none() || !crate::netlinks::links().offline() || started.elapsed() >= AIRPLANE_SETTLE {
+        if !airplane || latest.is_none() || !crate::netlinks::links_now().await.offline() || started.elapsed() >= AIRPLANE_SETTLE {
             break;
         }
         if rounds == 1 {
@@ -539,7 +539,7 @@ pub async fn endpoint_dial(progress: &dyn Fn(u32), stop_at_refusal: bool, airpla
     // On mobile data alone every port refuses (`route` says so first, but
     // mobile data can come back while the dial waits): Airplane Mode, not
     // the other ports, is what it takes (siboot 2.2.0).
-    let links = crate::netlinks::links();
+    let links = crate::netlinks::links_now().await;
     if links.mobile_only() {
         logf!("device: on mobile data, not Wi-Fi ({}): not searching the other ports", links.summary());
         return Err(OpenError::RefusedOnMobileData(refused_on_mobile_data(tried.last().copied().unwrap_or(PAIRING_PORT))));
@@ -858,7 +858,7 @@ impl Tunnel {
             }
             Err(lockdown::LockdownError::Refused(why)) => {
                 logf!("device: {why}");
-                let links = crate::netlinks::links();
+                let links = crate::netlinks::links_now().await;
                 if links.mobile_only() {
                     logf!("device: on mobile data, not Wi-Fi ({})", links.summary());
                     return Err(OpenError::RefusedOnMobileData(refused_on_mobile_data(port)));
