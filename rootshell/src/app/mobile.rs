@@ -340,6 +340,9 @@ impl App {
                 format!(" ({})", netlinks::links().summary())
             }));
         }
+        if opened {
+            lock(&self.inner).device.mobile = Some(false); // iOS took it: not on mobile data alone
+        }
         self.set_mobile(|m| m.connecting = false);
     }
 
@@ -811,6 +814,45 @@ mod tests {
             app.mobile_finish();
             assert_eq!(netlinks::links().wifi, None, "said of the tunnel's address for that action only");
             app.close_mobile_note();
+        });
+    }
+
+    /// The header through a full-tunnel VPN: "On mobile data" with nothing
+    /// accepted yet, as a-Shell says it, and not in Airplane Mode or on Wi-Fi.
+    /// A dial's route check goes on as ever.
+    #[test]
+    fn the_header_through_a_full_tunnel() {
+        let _net = Net::new(UNKNOWN, "Loopback");
+        netlinks::fake_tunnel(Some(true));
+        rt::block_on(async {
+            let app = App::new();
+            let says = |app: &App| { let i = lock(&app.inner); (i.device.vpn, i.device.mobile) };
+            let checked = |app: App, mobile: bool| async move {
+                app.check_network();
+                for _ in 0..250 {
+                    if says(&app) == (Some(true), Some(mobile)) {
+                        return;
+                    }
+                    rt::time::sleep(Duration::from_millis(20)).await;
+                }
+                panic!("mobile {mobile} expected: {:?}", says(&app));
+            };
+            checked(app.clone(), true).await;
+            // Something started: its route check passes, the words stay.
+            assert_eq!(app.check_route().await, Ok(()));
+            assert_eq!(says(&app), (Some(true), Some(true)));
+            // A tunnel opened: not on mobile data alone.
+            app.mobile_dial_ended(true);
+            assert_eq!(says(&app), (Some(true), Some(false)));
+            checked(app.clone(), true).await;
+            // Wi-Fi: the internet and the pairing port both answer.
+            *session::FAKE_PORT.lock().unwrap() = Some(true);
+            checked(app.clone(), false).await;
+            *session::FAKE_PORT.lock().unwrap() = Some(false);
+            checked(app.clone(), true).await;
+            // Airplane Mode.
+            netlinks::fake_tunnel(Some(false));
+            checked(app.clone(), false).await;
         });
     }
 

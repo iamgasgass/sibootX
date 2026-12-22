@@ -359,6 +359,19 @@ fn unsure(l: &Links) -> bool {
     l.online && l.wifi != Some(true) && full_tunnel()
 }
 
+/// For the header's words, through a full-tunnel VPN: its address doesn't
+/// say mobile data, but the internet answering while the iPhone's pairing
+/// port refuses does. Only shown: no dial goes by it, as on Wi-Fi a port
+/// never seen (after a restart) looks the same.
+pub async fn seems_mobile() -> bool {
+    unsure(&links()) && sign().await == Sign::Online
+}
+
+/// Whether the address leaves mobile data untold (`seems_mobile`).
+pub fn untold() -> bool {
+    unsure(&links())
+}
+
 /// `links`, as what decides on the internet needs it. Through a full-tunnel
 /// VPN (`full_tunnel`) the address says nothing of the network under it, so
 /// the internet's answer does: none is Airplane Mode, whatever the user said

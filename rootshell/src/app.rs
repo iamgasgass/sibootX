@@ -680,8 +680,15 @@ impl App {
         }
         let app = self.clone();
         rt::spawn(async move {
-            let route = session::route_selected(false).await;
-            app.note_route(&route);
+            let mut route = session::route_selected(false).await;
+            if route.is_ok() && session::remote().is_none() && session::override_endpoint().is_none()
+                && crate::netlinks::seems_mobile().await {
+                route = Err(session::MOBILE_DATA); // for the header alone
+            }
+            // Something started meanwhile: it notes its own.
+            if !app.busy() && !lock(&app.inner).run.running {
+                app.note_route(&route);
+            }
         });
     }
 
@@ -694,7 +701,12 @@ impl App {
 
     async fn check_route(&self) -> Result<(), &'static str> {
         let route = session::route_selected(true).await;
-        self.note_route(&route);
+        if route.is_ok() && session::remote().is_none() && crate::netlinks::untold() {
+            // Mobile data or not isn't known here: what the header says of it stays.
+            lock(&self.inner).device.vpn = Some(true);
+        } else {
+            self.note_route(&route);
+        }
         route
     }
 
