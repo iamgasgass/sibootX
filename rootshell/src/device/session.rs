@@ -468,11 +468,8 @@ pub async fn endpoint_progress(progress: &dyn Fn(u32), stop_at_refusal: bool) ->
 /// How long a dial just after Airplane Mode came on knocks again on the
 /// ports the service was seen on, while they refuse: iOS reopens the
 /// pairing listener a moment after the network changes.
-pub const AIRPLANE_SETTLE: Duration = Duration::from_secs(20);
-
-/// The same with no port seen before: 49152, where the service usually is, is
-/// never written down, and refuses just as long.
-const AIRPLANE_SETTLE_FIRST: Duration = Duration::from_secs(6);
+/// Then the other ports are searched, these knocked on meanwhile.
+pub const AIRPLANE_SETTLE: Duration = Duration::from_secs(6);
 
 /// How often they're knocked on meanwhile.
 const AIRPLANE_KNOCK: Duration = Duration::from_millis(300);
@@ -494,6 +491,18 @@ fn known_ports() -> Vec<u16> {
     known
 }
 
+/// The first of the `known` ports to answer now.
+async fn known_opened(known: &[u16]) -> Option<u16> {
+    for &port in known {
+        match knock(LOOPBACK, port, Duration::from_secs(1)).await {
+            Knock::Answered => return Some(port),
+            Knock::Closed => {}
+            Knock::Silent => return None,
+        }
+    }
+    None
+}
+
 /// Whether this iPhone's pairing service answers through the loopback now, on
 /// a port it was seen on: milliseconds, refused or not. iOS refuses it on
 /// mobile data alone and takes it in Airplane Mode, which tells the two
@@ -503,26 +512,19 @@ pub async fn pairing_answers() -> bool {
     if let Some(answers) = *FAKE_PORT.lock().unwrap_or_else(|e| e.into_inner()) {
         return answers;
     }
-    for port in known_ports() {
-        match knock(LOOPBACK, port, Duration::from_secs(1)).await {
-            Knock::Answered => return true,
-            Knock::Closed => {}
-            Knock::Silent => return false,
-        }
-    }
-    false
+    known_opened(&known_ports()).await.is_some()
 }
 
 /// Tests: what `pairing_answers` says (None: the real knock).
 #[cfg(test)]
 pub static FAKE_PORT: std::sync::Mutex<Option<bool>> = std::sync::Mutex::new(None);
 
-/// The known ports kept refusing in Airplane Mode: no search, which would
-/// only find every other port refusing too.
-pub fn refused_in_airplane_mode(port: u16) -> String {
-    format!("In Airplane Mode the iPhone's pairing port (10.7.0.1:{port}) still refused the connection after \
-             {} s, so iOS doesn't take it through this loopback there. Join Wi-Fi and keep Loopback on, then try \
-             again.", AIRPLANE_SETTLE.as_secs())
+/// Airplane Mode, and no port took the connection: the known ones waited
+/// for, then all.
+#[cfg(feature = "ish")]
+fn refused_in_airplane_mode(port: u16) -> String {
+    format!("In Airplane Mode the iPhone still refused the connection on its pairing port (10.7.0.1:{port}) and on every \
+             other one. Keep Loopback on and try again, or join Wi-Fi.")
 }
 
 /// `endpoint_progress`; `airplane`: Mobile Data Mode just had Airplane Mode
@@ -567,22 +569,20 @@ pub async fn endpoint_dial(progress: &dyn Fn(u32), stop_at_refusal: bool, airpla
                 }
             }
         }
-        let settle = if latest.is_some() { AIRPLANE_SETTLE } else { AIRPLANE_SETTLE_FIRST };
-        if !airplane || !crate::netlinks::links_recent(JUST_NOW).await.offline() || started.elapsed() >= settle {
+        if !airplane || !crate::netlinks::links_recent(JUST_NOW).await.offline() || started.elapsed() >= AIRPLANE_SETTLE {
             break;
         }
         if rounds == 1 {
-            logf!("device: Airplane Mode just came on; knocking again for up to {} s", settle.as_secs());
+            logf!("device: Airplane Mode just came on; knocking again for up to {} s", AIRPLANE_SETTLE.as_secs());
         }
         rt::time::sleep(AIRPLANE_KNOCK).await;
     }
+    // Refused all along in Airplane Mode: restarting the iPhone may have given
+    // the service another port, so the others are searched, and these are
+    // knocked on meanwhile (`known_opened`).
+    #[cfg(feature = "ish")]
+    let known = (airplane && rounds > 1).then(|| first.clone());
     let mut tried = first;
-    if airplane && rounds > 1 {
-        if let Some(port) = latest {
-            logf!("device: {port} still refused in Airplane Mode after {:.0} s: not searching", started.elapsed().as_secs_f64());
-            return Err(OpenError::NoVpn(refused_in_airplane_mode(port)));
-        }
-    }
     // On mobile data alone every port refuses (`route` says so first, but
     // mobile data can come back while the dial waits): Airplane Mode, not
     // the other ports, is what it takes (siboot 2.2.0).
@@ -609,11 +609,7 @@ pub async fn endpoint_dial(progress: &dyn Fn(u32), stop_at_refusal: bool, airpla
         tried.push(port);
     }
     logf!("device: {PAIRING_PORT} is not the pairing service; searching the other dynamic ports");
-    // After a wait in Airplane Mode 49152 is among them: iOS may reopen it only now.
-    if airplane && rounds > 1 {
-        tried.retain(|p| *p != PAIRING_PORT);
-    }
-    let ports: Vec<u16> = nearest_first((PAIRING_PORT..=u16::MAX).filter(|p| *p != 62078 && !tried.contains(p)).collect(),
+    let ports: Vec<u16> = nearest_first((PAIRING_PORT + 1..=u16::MAX).filter(|p| *p != 62078 && !tried.contains(p)).collect(),
                                         latest);
     #[cfg(feature = "ish")]
     {
@@ -621,9 +617,28 @@ pub async fn endpoint_dial(progress: &dyn Fn(u32), stop_at_refusal: bool, airpla
         let host: std::net::Ipv4Addr = LOOPBACK.parse().unwrap_or(std::net::Ipv4Addr::new(10, 7, 0, 1));
         let search = super::sweep::start(host.octets(), ports);
         let mut shown = None;
+        let mut looked = std::time::Instant::now();
         let found = loop {
             if let Some(found) = search.result() {
                 break found;
+            }
+            if let Some(known) = known.as_deref().filter(|_| looked.elapsed() >= Duration::from_secs(1)) {
+                if let Some(port) = known_opened(known).await {
+                    logf!("device: {port} answers in Airplane Mode after {:.0} s", started.elapsed().as_secs_f64());
+                    search.end(Found::Port(port));
+                    continue;
+                }
+                let links = crate::netlinks::links_recent(JUST_NOW).await;
+                if links.online && links.wifi != Some(true) {
+                    logf!("device: mobile data is back ({}): not searching on", links.summary());
+                    search.end(Found::Nothing);
+                    return Err(if links.mobile_only() {
+                        OpenError::RefusedOnMobileData(refused_on_mobile_data(known[0]))
+                    } else {
+                        OpenError::MaybeMobile
+                    });
+                }
+                looked = std::time::Instant::now();
             }
             let pct = search.pct();
             if shown != Some(pct) {
@@ -635,9 +650,12 @@ pub async fn endpoint_dial(progress: &dyn Fn(u32), stop_at_refusal: bool, airpla
         match found {
             Found::Port(port) => {
                 logf!("device: the pairing service answers on {port}");
-                save_port(port, "");
+                if port != PAIRING_PORT {
+                    save_port(port, "");
+                }
                 Ok((LOOPBACK.to_string(), port))
             }
+            Found::Nothing if known.is_some() => Err(OpenError::NoVpn(refused_in_airplane_mode(tried[0]))),
             Found::NoRoute => Err(OpenError::NoVpn(NO_ROUTE.into())),
             Found::Nothing => Err(OpenError::Failed(NOT_FOUND.into())),
         }
@@ -901,7 +919,7 @@ impl Tunnel {
         let started = std::time::Instant::now();
         let opened = loop {
             match lockdown::core_device_proxy(host, port, lock).await {
-                Err(lockdown::LockdownError::Refused(_)) if started.elapsed() < AIRPLANE_SETTLE_FIRST
+                Err(lockdown::LockdownError::Refused(_)) if started.elapsed() < AIRPLANE_SETTLE
                     && crate::netlinks::links_recent(JUST_NOW).await.offline() => rt::time::sleep(AIRPLANE_KNOCK).await,
                 opened => break opened,
             }
@@ -1224,8 +1242,8 @@ mod airplane {
 
     /// Just after Airplane Mode came on, the port seen before refuses for a
     /// while, then answers (iOS reopening its listener): the dial waits for
-    /// it. A port that keeps refusing ends the dial after AIRPLANE_SETTLE,
-    /// with no search. (Without `airplane`, a dial of its own, the first
+    /// it. A port that keeps refusing has the others searched after
+    /// AIRPLANE_SETTLE, as after a restart. (Without `airplane`, a dial of its own, the first
     /// refusals are final, as `a_port_seen_before_answers_without_a_search`
     /// and the others show.) Run with mihomo up: `--ignored`.
     #[test]
@@ -1271,14 +1289,44 @@ mod airplane {
             assert_eq!(r.ok().map(|e| e.1), Some(PAIRING_PORT));
             assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
 
-            // A port nothing listens on: refused to the end, then said, without a search.
-            let gone = std::net::TcpListener::bind("0.0.0.0:0").unwrap().local_addr().unwrap().port();
-            let _ = std::fs::remove_file(state::path(PORTS_FILE));
-            save_port(gone, "");
+            let answering = |service: std::net::TcpListener| for mut c in service.incoming().flatten() {
+                let mut buf = [0u8; 64];
+                if c.read(&mut buf).unwrap_or(0) > 0 {
+                    let _ = c.write_all(b"RPPairing\x00\x00");
+                }
+            };
+            // The known port opening only once the others are searched ends that.
+            save_port(64000, "");
+            std::thread::spawn(move || {
+                std::thread::sleep(AIRPLANE_SETTLE + Duration::from_secs(2));
+                answering(std::net::TcpListener::bind(("0.0.0.0", 64000)).unwrap());
+            });
             let started = std::time::Instant::now();
-            let r = endpoint_dial(&|p| panic!("searched ({p}%)"), true, true).await;
-            assert!(matches!(&r, Err(OpenError::NoVpn(why)) if *why == refused_in_airplane_mode(gone)), "{r:?}");
-            assert!(started.elapsed() >= AIRPLANE_SETTLE && started.elapsed() < AIRPLANE_SETTLE + Duration::from_secs(5));
+            let r = endpoint_dial(&|_| {}, true, true).await;
+            assert_eq!(r.ok().map(|e| e.1), Some(64000));
+            assert!(started.elapsed() < AIRPLANE_SETTLE + Duration::from_secs(5), "{:?}", started.elapsed());
+
+            // The iPhone restarted: the port it was on refuses to the end, and the
+            // service is on another, which the search finds and keeps.
+            let _ = std::fs::remove_file(state::path(PORTS_FILE));
+            save_port(62500, "");
+            let moved = std::net::TcpListener::bind(("0.0.0.0", 62700)).unwrap();
+            std::thread::spawn(move || answering(moved));
+            let started = std::time::Instant::now();
+            let r = endpoint_dial(&|_| {}, true, true).await;
+            assert_eq!(r.ok().map(|e| e.1), Some(62700));
+            assert!((AIRPLANE_SETTLE..AIRPLANE_SETTLE + Duration::from_secs(8)).contains(&started.elapsed()), "{:?}", started.elapsed());
+            assert_eq!(saved_port(""), Some(62700));
+
+            // Mobile data back during the search: Airplane Mode is what it takes.
+            save_port(61000, "");
+            let _ = std::fs::write(state::path(PORTS_FILE), "61000\n");
+            std::thread::spawn(|| {
+                std::thread::sleep(AIRPLANE_SETTLE + Duration::from_secs(1));
+                netlinks::fake(Some(Links { online: true, wifi: Some(false), addr: None }));
+            });
+            let r = endpoint_dial(&|_| {}, true, true).await;
+            assert!(matches!(&r, Err(OpenError::RefusedOnMobileData(_))), "{r:?}");
             netlinks::fake(None);
         });
         let _ = std::fs::remove_file(state::path("device-port"));

@@ -34,6 +34,8 @@ pub struct Search {
     pct: AtomicU32,
     done: AtomicBool,
     result: Mutex<Option<Found>>,
+    /// Ended before its ports ran out (`end`).
+    ended: AtomicBool,
 }
 
 impl Search {
@@ -46,6 +48,16 @@ impl Search {
             return None;
         }
         *self.result.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Ends the search with `found`, for everyone who waits for it.
+    pub fn end(&self, found: Found) {
+        let mut result = self.result.lock().unwrap_or_else(|e| e.into_inner());
+        if result.is_none() {
+            *result = Some(found);
+        }
+        self.ended.store(true, Ordering::Release);
+        self.done.store(true, Ordering::Release);
     }
 }
 
@@ -64,16 +76,19 @@ pub fn start(host: [u8; 4], ports: Vec<u16>) -> Arc<Search> {
     if let Some(s) = slot.as_ref().filter(|s| !s.done.load(Ordering::Acquire)) {
         return s.clone();
     }
-    let search = Arc::new(Search { pct: AtomicU32::new(0), done: AtomicBool::new(false), result: Mutex::new(None) });
+    let search = Arc::new(Search { pct: AtomicU32::new(0), done: AtomicBool::new(false), result: Mutex::new(None),
+                                   ended: AtomicBool::new(false) });
     *slot = Some(search.clone());
     let s = search.clone();
     std::thread::spawn(move || {
         let started = Instant::now();
         let n = ports.len();
-        let found = sweep(host, &ports, 64, 250.0, Duration::from_secs(2), &|pct| s.pct.store(pct, Ordering::Relaxed));
-        logf!("device: searched {n} ports in {:.0} s", started.elapsed().as_secs_f64());
-        *s.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(found);
-        s.done.store(true, Ordering::Release);
+        let found = sweep(host, &ports, 64, 250.0, Duration::from_secs(2),
+                          &|pct| s.pct.store(pct, Ordering::Relaxed), &s.ended);
+        if !s.ended.load(Ordering::Acquire) {
+            logf!("device: searched {n} ports in {:.0} s", started.elapsed().as_secs_f64());
+        }
+        s.end(found);
     });
     search
 }
@@ -109,21 +124,22 @@ pub fn knock(addr: SocketAddr, frame: &[u8], wait: Duration) -> bool {
 }
 
 /// The first of `ports` on `host` that answers as the RemotePairing
-/// service.
-pub fn sweep(host: [u8; 4], ports: &[u16], window: usize, rate: f64, wait: Duration, progress: &(dyn Fn(u32) + Sync))
-             -> Found {
+/// service. `ended` gives it up.
+pub fn sweep(host: [u8; 4], ports: &[u16], window: usize, rate: f64, wait: Duration, progress: &(dyn Fn(u32) + Sync),
+             ended: &AtomicBool) -> Found {
     let total = ports.len().max(1);
     let answered = AtomicBool::new(false);
     // The first pass is 0–90 %, the second (the ports that didn't answer in
     // time) 90–99 %, so it moves on to the end instead of waiting at 99 %.
-    let (found, silent) = pass(host, ports, window, rate, wait, &answered, &|n| progress((n * 90 / total).min(90) as u32));
+    let (found, silent) = pass(host, ports, window, rate, wait, &answered, &|n| progress((n * 90 / total).min(90) as u32),
+                               ended);
     let found = match found {
         Some(p) => Some(p),
-        None if !silent.is_empty() => {
+        None if !silent.is_empty() && !ended.load(Ordering::Acquire) => {
             logf!("device: {} ports did not answer; trying them again", silent.len());
             let again = silent.len();
             pass(host, &silent, (window / 2).max(1), rate / 2.5, wait, &answered,
-                 &|n| progress((90 + n * 9 / again).min(99) as u32)).0
+                 &|n| progress((90 + n * 9 / again).min(99) as u32), ended).0
         }
         None => None,
     };
@@ -137,7 +153,7 @@ pub fn sweep(host: [u8; 4], ports: &[u16], window: usize, rate: f64, wait: Durat
 
 /// One pass: (the port found, the ports that didn't answer in `wait`).
 fn pass(host: [u8; 4], ports: &[u16], window: usize, rate: f64, wait: Duration, answered: &AtomicBool,
-        done: &(dyn Fn(usize) + Sync)) -> (Option<u16>, Vec<u16>) {
+        done: &(dyn Fn(usize) + Sync), ended: &AtomicBool) -> (Option<u16>, Vec<u16>) {
     let frame = crate::device::session::knock_frame();
     let next = AtomicUsize::new(0);
     let finished = AtomicUsize::new(0);
@@ -147,7 +163,7 @@ fn pass(host: [u8; 4], ports: &[u16], window: usize, rate: f64, wait: Duration, 
     std::thread::scope(|scope| {
         for _ in 0..window.min(ports.len()) {
             scope.spawn(|| loop {
-                if found.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+                if ended.load(Ordering::Acquire) || found.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
                     return;
                 }
                 let i = next.fetch_add(1, Ordering::Relaxed);
@@ -210,10 +226,11 @@ mod tests {
         ports.insert(17, other_port);
         ports.insert(30, port);
         let last = AtomicU32::new(0);
-        let found = sweep([127, 0, 0, 1], &ports, 8, 1000.0, Duration::from_secs(1), &|p| last.store(p, Ordering::Relaxed));
+        let found = sweep([127, 0, 0, 1], &ports, 8, 1000.0, Duration::from_secs(1), &|p| last.store(p, Ordering::Relaxed),
+                          &AtomicBool::new(false));
         assert_eq!(found, Found::Port(port));
         assert_eq!(last.load(Ordering::Relaxed), 100);
         let refused: Vec<u16> = ports.iter().copied().filter(|p| *p != port && *p != other_port).collect();
-        assert_eq!(sweep([127, 0, 0, 1], &refused, 8, 1000.0, Duration::from_secs(1), &|_| {}), Found::Nothing);
+        assert_eq!(sweep([127, 0, 0, 1], &refused, 8, 1000.0, Duration::from_secs(1), &|_| {}, &AtomicBool::new(false)), Found::Nothing);
     }
 }

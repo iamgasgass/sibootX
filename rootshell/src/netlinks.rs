@@ -456,9 +456,19 @@ pub fn full_tunnel() -> bool {
     // Tests: no full tunnel unless one is faked, whatever this machine routes.
     #[cfg(test)]
     return FAKE_TUNNEL.lock().unwrap_or_else(|e| e.into_inner()).is_some();
-    #[cfg(all(not(test), target_arch = "wasm32"))]
-    return false;
-    #[cfg(all(not(test), not(target_arch = "wasm32")))]
+    #[cfg(not(test))]
+    one_way_out()
+}
+
+/// `full_tunnel`, as this machine routes.
+#[cfg(target_arch = "wasm32")]
+fn one_way_out() -> bool {
+    false
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(test, allow(dead_code))]
+fn one_way_out() -> bool {
     match (route_source("1.1.1.1:53".parse().unwrap()), route_source("10.7.0.1:62078".parse().unwrap())) {
         (Some(out), Some(back)) => out == back,
         _ => false,
@@ -583,6 +593,16 @@ mod tests {
         *crate::device::session::FAKE_PORT.lock().unwrap() = None;
         forget_tunnel();
         fake_tunnel(None);
+    }
+
+    /// What this machine's own routes say, printed: run with the addresses and
+    /// routes of each loopback app on each network, `--ignored`.
+    #[test]
+    #[ignore]
+    fn the_routes_as_they_are() {
+        let _home = crate::state::test_home();
+        let l = read_links();
+        println!("ROUTES online={} wifi={:?} full={} kind={}", l.online, l.wifi, one_way_out(), loopback_kind());
     }
 
     #[test]
