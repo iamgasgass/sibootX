@@ -83,6 +83,14 @@ impl std::fmt::Display for PortalError {
     }
 }
 
+/// The developer services' answer to a token they no longer take.
+const SESSION_EXPIRED: i64 = 1100;
+
+fn token_refused(status: u16, text: &str) -> bool {
+    status == 401 || plist::from_bytes::<Dictionary>(text.as_bytes()).ok()
+        .and_then(|r| r.get("resultCode").and_then(Value::as_signed_integer)) == Some(SESSION_EXPIRED)
+}
+
 fn err(message: impl Into<String>) -> PortalError {
     PortalError { code: 0, message: message.into() }
 }
@@ -165,13 +173,14 @@ fn list<'d>(d: &'d Dictionary, k: &str) -> Vec<&'d Dictionary> {
 }
 
 impl Portal<'_> {
-    async fn headers(&self) -> Result<crate::http::HeaderMap, PortalError> {
+    /// `token`: the sign-in's.
+    async fn headers(&self, token: String) -> Result<crate::http::HeaderMap, PortalError> {
         let a = self.gs.portal_headers().await.map_err(err)?;
         let mut h = self.gs.base_headers(false);
         for (k, v) in a.pairs() {
             h.insert(k, v);
         }
-        h.insert("X-Apple-GS-Token", self.account.xcode_token.clone());
+        h.insert("X-Apple-GS-Token", token);
         h.insert("X-Apple-I-Identity-Id", self.account.adsid.clone());
         Ok(h)
     }
@@ -186,11 +195,26 @@ impl Portal<'_> {
         if let Some(team) = team {
             body.insert("teamId".into(), Value::String(team.into()));
         }
-        let resp = self.gs.http.post(&url).headers(self.headers().await?)
-            .body(crate::pairing::record::plist_xml(&body)).send().await
-            .map_err(|e| err(format!("developer services: {e}")))?;
-        let status = resp.status();
-        let text = resp.text().await.map_err(|e| err(e.to_string()))?;
+        let mut again = true;
+        let (status, text) = loop {
+            let token = self.gs.current(self.account).xcode_token;
+            let resp = self.gs.http.post(&url).headers(self.headers(token.clone()).await?)
+                .body(crate::pairing::record::plist_xml(&body)).send().await
+                .map_err(|e| err(format!("developer services: {e}")))?;
+            let status = resp.status();
+            let text = resp.text().await.map_err(|e| err(e.to_string()))?;
+            if !token_refused(status.as_u16(), &text) {
+                break (status, text);
+            }
+            // The token ended before its time: a new one from the saved sign-in, and the request once more.
+            logf!("portal: {endpoint}: Apple no longer takes the sign-in's token");
+            if !again {
+                return Err(PortalError { code: SESSION_EXPIRED, message: self.gs.end(self.account, "its token was refused") });
+            }
+            self.gs.renew(self.account, &token).await
+                .map_err(|(message, ended)| PortalError { code: if ended { SESSION_EXPIRED } else { 0 }, message })?;
+            again = false;
+        };
         let reply: Dictionary = plist::from_bytes(text.as_bytes())
             .map_err(|_| err(format!("developer services answered HTTP {status}: {}", text.chars().take(160).collect::<String>())))?;
         let code = reply.get("resultCode").and_then(Value::as_signed_integer).unwrap_or(0);
@@ -370,7 +394,7 @@ impl Portal<'_> {
     pub async fn add_capabilities(&self, team: &str, app: &AppId, capabilities: &[String]) -> Result<(), PortalError> {
         let body = capabilities_body(team, app, capabilities);
         let capability = capabilities.join(", ");
-        let mut h = self.headers().await?;
+        let mut h = self.headers(self.gs.current(self.account).xcode_token).await?;
         h.insert("Content-Type", "application/vnd.api+json");
         h.insert("Accept", "application/vnd.api+json");
         let resp = self.gs.http.patch(format!("https://developerservices2.apple.com/services/v1/bundleIds/{}", app.id))
@@ -496,6 +520,17 @@ fn build_csr(key: &RsaPrivateKey) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_token_apple_no_longer_takes() {
+        let answer = |code: i64| {
+            let mut d = Dictionary::new();
+            d.insert("resultCode".into(), Value::Integer(code.into()));
+            String::from_utf8(crate::pairing::record::plist_xml(&d)).unwrap()
+        };
+        assert!(token_refused(200, &answer(1100)) && token_refused(401, "no"));
+        assert!(!token_refused(200, &answer(0)) && !token_refused(200, &answer(7460)) && !token_refused(500, "no"));
+    }
 
     /// The PATCH StosSign's updateAppID sends for GetMoreRam: the App ID's
     /// attributes and one bundleIdCapabilities entry for each capability.

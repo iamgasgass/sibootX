@@ -122,10 +122,11 @@ async function sign(ent, ipaPath, build, opts, status, progress) {
     const wanted = opts.appId.trim();
     mainNew = wanted.startsWith(prefix) ? wanted : prefix + install.newIdentifier(wanted, ent.team);
   } else mainNew = prefix + install.newIdentifier(main.id, ent.team);
+  const ids = install.identifiers(bundles.filter(b => b.kind !== bundle.FRAMEWORK), main, mainNew);
   const planned = {};
   for (const b of bundles) {
     if (b.kind === bundle.FRAMEWORK) continue;
-    const newId = b.dir === main.dir ? mainNew : install.extensionIdentifier(b.id, main.id, mainNew);
+    const newId = ids[b.dir];
     const entitlements = { ...ent.entitlements };
     entitlements['application-identifier'] = `${ent.team}.${ent.oneApp() ? ent.appId : newId}`;
     entitlements['com.apple.developer.team-identifier'] = ent.team;

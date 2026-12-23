@@ -119,6 +119,10 @@ class Failure extends Error {
 class Cancelled extends Failure {}
 class NotPairedYet extends Error {}
 
+// How long the iPhone is asked whether an app landed after iOS's answer was
+// lost: at least `least` ms, and a second more every `rate` bytes, every `every` ms.
+const CONFIRM = { least: 30000, rate: 20e6, every: 3000 };
+
 const MB = n => Math.floor(n / 1000000);
 
 /** `f()` at most `secs` seconds: after Node.js Lab was in the background, a
@@ -1520,6 +1524,7 @@ class App {
       throw e;
     }
     this.setStep('install', DONE);
+    session = this.session || session;       // a lost answer opened the tunnel again
 
     // 8 · Finish setup.
     this.setStep('finish', ACTIVE);
@@ -1677,7 +1682,7 @@ class App {
       throw new Failure(only ? "siboot X didn't install this app, so it has no IPA to sign it again from."
         : "siboot X hasn't installed an app yet: there's nothing to refresh.");
     }
-    const session = await this.deviceForTool();
+    let session = await this.deviceForTool();
     if (enterprise.load() === null) await this.mobile.requireInternet('refresh');
     const [sign, team, ent] = await this.signer();
     let listed = [];
@@ -1732,6 +1737,8 @@ class App {
           moved.push(entry.name);
         }
         let prepared = await sign(entry.ipa, catalog.fromKey(entry.build), opts);
+        // Opened again after a lost answer, or to be.
+        if (this.session !== session) session = this.session || await this.deviceForTool();
         [prepared, opts] = await this.installOrAsk(session, prepared, opts, ent, o => sign(entry.ipa, catalog.fromKey(entry.build), o));
         entry.options = opts;
         resigned(entry, prepared, team);
@@ -1897,12 +1904,16 @@ class App {
   async updateAll() {
     const listed = this.updates();
     if (!listed.length) return 'No updates.';
-    const session = await this.deviceForTool();
+    let session = await this.deviceForTool();
     const sign = (await this.signer())[0];
     const failed = [];
     for (const [n, u] of listed.entries()) {
       if (this.i.task) this.i.task.title = `Updating ${n + 1} of ${listed.length}`;
-      try { await this.updateOne(session, sign, u.bundle_id); } catch (e) {
+      try {
+        // Opened again after a lost answer, or to be.
+        if (this.session !== session) session = this.session || await this.deviceForTool();
+        await this.updateOne(session, sign, u.bundle_id);
+      } catch (e) {
         if (e instanceof Cancelled) throw e;
         log(`update: ${u.name}: ${e.message}`);
         failed.push(`${u.name}: ${words(e)}`);
@@ -1980,10 +1991,20 @@ class App {
    *  (BariStore 1.3.4). [what was installed, the options it was signed with] */
   async installOrAsk(session, prepared, opts, ent, again) {
     for (;;) {
+      let before = null, size = 0;
+      try {
+        before = await bounded(() => services.installedApps(session), 8, 'no app list');
+        size = fs.statSync(prepared.ipa).size;
+      } catch (e) { log(`install: no list of the apps before it: ${e.message}`); }
       try {
         await install.install(session, prepared, (stage, pct) => this.progress(`${stage} ${pct}%`, pct));
         return [prepared, opts];
       } catch (e) {
+        if (e instanceof install.Unconfirmed) {
+          if (before === null || !(await this.confirmLanded(prepared, before, size))) throw e;
+          log(`install: ${prepared.name} is on the iPhone: the lost answer was only the answer`);
+          return [prepared, opts];
+        }
         if (!(e instanceof install.InstallError)) throw e;
         const other = await this.mainProfileRefused(e, opts, prepared, ent);
         if (other === null) throw e;
@@ -1992,6 +2013,31 @@ class App {
         prepared = await again(opts);
       }
     }
+  }
+
+  /** Whether the app is on the iPhone after all, when iOS's answer to its install was lost (BariStore 1.6.4): the
+   *  tunnel is opened again and the apps are read until it's there, longer for a big app, which iOS goes on with by
+   *  itself. The install is never sent twice. */
+  async confirmLanded(prepared, before, size) {
+    this.show(`Checking whether ${prepared.name} is on the iPhone`);
+    await this.dropSession();
+    const end = Date.now() + CONFIRM.least + size / CONFIRM.rate * 1000;
+    let done = false;
+    for (;;) {
+      this.checkCancel();
+      try {
+        const s = await this.device();
+        done = install.landed(prepared, before, await bounded(() => services.installedApps(s), 12, 'no app list'));
+      } catch (e) {
+        if (e instanceof Cancelled) throw e;
+        log(`install: couldn't check the app: ${e.message}`);
+        await this.dropSession();
+      }
+      if (done || Date.now() >= end) break;
+      await sleep(CONFIRM.every);
+    }
+    if (this.session !== null) await services.clearStaging(this.session);
+    return done;
   }
 
   /** How to install an app iOS refused with its extensions on its profile:
@@ -3049,7 +3095,7 @@ function labelAppIds(ids, apps, entries) {
   return out;
 }
 
-module.exports = { memoryNote, STEPS, PENDING, ACTIVE, WAITING, DONE, FAILED, DEVMODE_OFF, NO_DEVICE, NEEDS_PAIRING_FILE,
+module.exports = { CONFIRM, memoryNote, STEPS, PENDING, ACTIVE, WAITING, DONE, FAILED, DEVMODE_OFF, NO_DEVICE, NEEDS_PAIRING_FILE,
   IMPORTED_REFUSED, IMPORT_STEPS, IMPORT_GUIDE, LOCKDOWN_THIS_IPHONE, unpairedDevice, notPaired, BUSY, PAIRING_NEEDS_WIFI,
   WAITING_LOOPBACK, routeGuide, Failure, Cancelled,
   NotPairedYet, bounded, words, bootId, displayName, stepsFor, signFailure, day, savedTeam, offer, tracks, sourcesUpdates,

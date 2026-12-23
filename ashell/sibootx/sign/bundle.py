@@ -78,11 +78,21 @@ class Plan:
         self.info_edits, self.add_files = info_edits or {}, add_files or []
 
 
+def open_zip(path):
+    """The archive at `path`. Some archivers leave out the flag that says a
+    name is UTF-8: names are read as UTF-8 first, else as the zip format's
+    own characters."""
+    try:
+        return zipfile.ZipFile(path, metadata_encoding="utf-8")
+    except (UnicodeDecodeError, TypeError):     # TypeError: Python before 3.11
+        return zipfile.ZipFile(path)
+
+
 def archive(path):
     """The IPA's zip directory. Python's zipfile looks for it in the last
     64 KB only, so a file that is no zip is refused at once."""
     try:
-        return zipfile.ZipFile(path)
+        return open_zip(path)
     except (zipfile.BadZipFile, OSError, ValueError):
         raise BundleError("This file is not an IPA.")
 
@@ -301,7 +311,7 @@ class Packing:
     in its code (codesign.jit_requests)."""
 
     def __init__(self, out_path, source_path):
-        self.reader = zipfile.ZipFile(source_path)
+        self.reader = open_zip(source_path)
         self.source = open(source_path, "rb")
         self.zip = ZipWriter(out_path)
         self.requests = set()
@@ -377,8 +387,8 @@ class Ipa:
         mode = _mode(info)
         symlink = mode & 0o170000 == 0o120000
         with z.open(info) as f:
-            head = codesign.read_exact(f, 4)
-            if not symlink and codesign.is_thin(head):
+            head = codesign.read_exact(f, 16)
+            if not symlink and codesign.is_macho(head) and codesign.is_thin(head):
                 first = codesign.read_head(f, info.file_size, head)
                 return Entry(first, mode, raw=info, streamed=info.file_size)
             name = info.filename
@@ -794,8 +804,10 @@ def _sign(ipa, plan, packing, progress):
             info["CFBundleIdentifier"] = s.new_id
             tasks = info.get("BGTaskSchedulerPermittedIdentifiers")
             if isinstance(tasks, list):
-                info["BGTaskSchedulerPermittedIdentifiers"] = [
-                    t.replace(b.id, s.new_id, 1) if isinstance(t, str) else t for t in tasks]
+                # An app names its tasks by a fixed text or by its identifier now: both are permitted, the new
+                # ones first, for an app that takes the first of a kind (as iLoader X's).
+                renamed = [t.replace(b.id, s.new_id, 1) for t in tasks if isinstance(t, str) and b.id and b.id in t]
+                info["BGTaskSchedulerPermittedIdentifiers"] = [t for t in renamed if t not in tasks] + tasks
             b.id = s.new_id
             changed = True
         edits = plan.info_edits.get(b.dir)

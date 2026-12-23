@@ -114,8 +114,10 @@ class ZipWriter:
         raw, flags = self._name(info.filename)
         dostime, dosdate = _dos_time(info.date_time)
         big = info.compress_size >= _MAX32 or info.file_size >= _MAX32
+        # Packed without Unix modes (a Windows tool): a plain file's, or nobody could read it.
+        external = info.external_attr if info.external_attr >> 16 else info.external_attr | 0o100644 << 16
         rec = _Record(raw, flags | (info.flag_bits & 0x6), info.compress_type, dostime, dosdate, info.CRC,
-                      info.compress_size, info.file_size, 0, info.external_attr, 45 if big else 20)
+                      info.compress_size, info.file_size, 0, external, 45 if big else 20)
         extra = struct.pack("<HHQQ", 1, 16, info.file_size, info.compress_size) if big else b""
         self._local(rec, extra)
         left = info.compress_size

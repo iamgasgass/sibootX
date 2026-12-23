@@ -78,6 +78,17 @@ class Other(LoginError):
     pass
 
 
+class TokenRefused(Other):
+    """Apple answered the token request and refused it."""
+
+
+class SessionEnded(LoginError):
+    """Apple refused the saved sign-in: only signing in again helps."""
+
+    def __str__(self):
+        return "Apple ended the saved sign-in (%s). Try again: siboot X asks for the password." % self.args[0]
+
+
 def check(response):
     status = response.get("Status") if isinstance(response.get("Status"), dict) else {}
     code = status.get("ec", 0) if isinstance(status.get("ec", 0), int) else 0
@@ -231,6 +242,15 @@ class Account:
 
     def token_fresh(self):
         return self.xcode_expiry_ms > time.time() * 1000 + 10 * 60 * 1000
+
+    def end(self):
+        """Apple refused this sign-in: its tokens go, the email stays for the
+        next one, which asks for the password."""
+        self.xcode_token, self.xcode_expiry_ms, self.idms_token = "", 0, ""
+        try:
+            self.save()
+        except OSError:
+            pass
 
 
 def _session_hmac(key, label):
@@ -611,7 +631,7 @@ def app_token(gs, account):
     if token is None:
         raise Other("the app token is not a plist")
     if token.get("status-code") != 200:
-        raise Other("app token refused: %r" % token)
+        raise TokenRefused("app token refused: %r" % token)
     entry = (token.get("t") or {}).get(app) if isinstance(token.get("t"), dict) else None
     if not isinstance(entry, dict):
         raise Other("no xcode token")
@@ -640,9 +660,11 @@ def login_on(gs, email, password, ask):
     return account
 
 
-def _save_route(server, claim):
+def _save_route(server, claim, adv):
+    """`adv`: what the server advertises, so the sign-in can be used while
+    the server doesn't answer (another of its library gives the headers)."""
     try:
-        state.write_private(state.path("anisette-server"), "%s\n%s" % (server, claim))
+        state.write_private(state.path("anisette-server"), "%s\n%s\n%s" % (server, claim, json.dumps(adv)))
     except OSError:
         pass
 
@@ -654,6 +676,18 @@ def saved_route():
         return None
     claim = lines[1] if len(lines) > 1 and lines[1] in anisette.CLAIMS else anisette.ADVERTISED
     return lines[0], claim
+
+
+def saved_advertised():
+    """What the server that signed in last advertised then, or None."""
+    lines = state.read_text("anisette-server").splitlines()
+    try:
+        adv = json.loads(lines[2])
+        if all(isinstance(adv[k], str) for k in ("client_info", "user_agent")) and adv["client_info"]:
+            return {"client_info": adv["client_info"], "user_agent": adv["user_agent"]}
+    except (IndexError, KeyError, TypeError, ValueError):
+        pass
+    return None
 
 
 def candidate_servers(client):
@@ -720,7 +754,7 @@ def login(email, password, ask, status, store_client):
             log("gsa: trying %s as %s (%s)" % (host, claim, gs.info["client_info"]))
             try:
                 account = login_on(gs, email, password, ask)
-                _save_route(server, claim)
+                _save_route(server, claim, adv)
                 return gs, account
             except ServiceRefused as e:
                 log("gsa: %s as %s: %s" % (host, claim, e.args[0]))
@@ -745,24 +779,46 @@ def login(email, password, ask, status, store_client):
 
 def resume():
     """Reuses the saved session: refreshes the Xcode token without a
-    password, through the server and claim that signed in (the token belongs
-    to that anisette identity)."""
+    password, with the anisette identity that signed in (the token belongs
+    to it; when its server doesn't answer, another of its library gives its
+    headers). SessionEnded when Apple refuses it."""
     account = Account.load()
     if account is None:
         raise RuntimeError("not signed in")
+    if not account.idms_token:
+        raise SessionEnded("its session is over")
     route = saved_route() or (anisette.chosen() or anisette.SERVERS[0], anisette.ADVERTISED)
-    adv = anisette.advertised(http_client(), route[0])
+    kept = saved_advertised()
+    adv = kept or anisette.advertised_for(http_client(), *route)
     gs = GrandSlam(route[0], adv, route[1])
+    if kept is None and saved_route():
+        _save_route(route[0], route[1], adv)
     if not account.token_fresh():
+        renew(gs, account, account.xcode_token)
+    return gs, account
+
+
+_renewing = threading.Lock()
+
+
+def renew(gs, account, stale):
+    """A new Xcode token in place of `stale`, unless another request got one
+    meanwhile. SessionEnded when Apple refuses the sign-in, RuntimeError when
+    it couldn't be asked."""
+    with _renewing:
+        if account.xcode_token != stale:
+            return
         try:
             app_token(gs, account)
+        except (WrongPassword, IdentityRefused, TokenRefused) as e:
+            account.end()
+            raise SessionEnded(e.args[0]) from e
         except LoginError as e:
             raise RuntimeError(str(e)) from e
         try:
             account.save()
         except OSError:
             pass
-    return gs, account
 
 
 def probe(server, claim):

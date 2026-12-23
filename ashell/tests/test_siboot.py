@@ -328,8 +328,12 @@ class Install(unittest.TestCase):
     def test_extensions_go_under_the_app(self):
         self.assertEqual(install.new_identifier("com.SideStore.SideStore", "T1"), "com.SideStore.SideStore.T1")
         self.assertEqual(install.new_identifier("com.a.b.T1", "T1"), "com.a.b.T1")
-        self.assertEqual(install.extension_identifier("com.a.b.Widget", "com.a.b", "com.a.b.T1"), "com.a.b.T1.Widget")
-        self.assertEqual(install.extension_identifier("org.other.Widget", "com.a.b", "com.a.b.T1"), "com.a.b.T1.Widget")
+        b = lambda d, i: bundle.Bundle(d, bundle.APP if d == "A" else bundle.EXTENSION, i, d, "1", d, {})
+        apps = [b("A", "com.a.b"), b("A/1", "x.y.ui"), b("A/2", "com.a.b.ui"), b("A/3", "z.ui"), b("A/4", "com.a.b.Widget"),
+                b("A/5", "org.other.Lone")]
+        self.assertEqual(install.identifiers(apps, apps[0], "com.a.b.T1"), {
+            "A": "com.a.b.T1", "A/1": "com.a.b.T1.ui2", "A/2": "com.a.b.T1.ui", "A/3": "com.a.b.T1.ui3",
+            "A/4": "com.a.b.T1.Widget", "A/5": "com.a.b.T1.Lone"})
 
     def test_the_pairing_is_sealed_for_altstore(self):
         sealed = install.seal_pairing(b"pairing", "MACHINE")

@@ -167,11 +167,12 @@ def sign(ent, ipa_path, build, opts, status, progress):
         main_new = wanted if wanted.startswith(prefix) else prefix + install.new_identifier(wanted, ent.team)
     else:
         main_new = prefix + install.new_identifier(main.id, ent.team)
+    ids = install.identifiers([b for b in bundles if b.kind != bundle.FRAMEWORK], main, main_new)
     planned = {}
     for b in bundles:
         if b.kind == bundle.FRAMEWORK:
             continue
-        new_id = main_new if b.dir == main.dir else install.extension_identifier(b.id, main.id, main_new)
+        new_id = ids[b.dir]
         entitlements = dict(ent.entitlements)
         entitlements["application-identifier"] = "%s.%s" % (ent.team, ent.app_id if ent.one_app() else new_id)
         entitlements["com.apple.developer.team-identifier"] = ent.team

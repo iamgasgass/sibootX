@@ -124,6 +124,12 @@ def same_library(server):
     return [server] + ([u for u in SERVERS if u != server and library(u) == kind] if kind in (MAC, WINDOWS) else [])
 
 
+def siblings(server):
+    """The other servers asked for `server`'s identity when it doesn't answer: those of its library, none when the
+    user chose one server."""
+    return [] if chosen() else same_library(server)[1:]
+
+
 AKD_USER_AGENT = "akd/1.0 CFNetwork/808.1.4"
 # "Mac OS X", not "macOS": since 2026-11-19 Apple answers a client info with
 # `<macOS;` with HTTP 503 (iloader #1203/#1205), the same Mac as
@@ -230,6 +236,25 @@ def advertised(client, server):
     return info
 
 
+def advertised_for(client, server, claim):
+    """What `server` advertises, for a sign-in saved before its route kept it; when it doesn't answer, what another
+    server of its library does, if `claim` with it gives the identity `server` made here."""
+    first = None
+    for other in [server] + siblings(server):
+        try:
+            adv = advertised(client, other)
+        except RuntimeError as e:
+            log("anisette: %s" % e)
+            first = first or e
+            continue
+        if other == server:
+            return adv
+        a = Anisette.for_claim(server, adv, claim)
+        if a is not None and a.adi_pb is not None:
+            return adv
+    raise first
+
+
 class Headers:
     def __init__(self, machine_id, otp, routing_info, device_id):
         self.machine_id, self.otp, self.routing_info, self.device_id = machine_id, otp, routing_info, device_id
@@ -247,7 +272,8 @@ class Headers:
 
 class Anisette:
     def __init__(self, server, info):
-        self.server = server
+        self.server = server      # made the identity, names its file, provisions
+        self.via = server         # the server that answered last, kept with the identity
         self.info = info
         self.keychain_id = os.urandom(16)
         self.adi_pb = None
@@ -256,6 +282,8 @@ class Anisette:
                 d = plistlib.load(f)
             if len(d["keychain_identifier"]) == 16 and d["adi_pb"]:
                 self.keychain_id, self.adi_pb = bytes(d["keychain_identifier"]), bytes(d["adi_pb"])
+            if d.get("via") in siblings(server):
+                self.via = d["via"]
         except (OSError, ValueError, KeyError, TypeError, plistlib.InvalidFileException):
             pass
 
@@ -289,6 +317,8 @@ class Anisette:
         d = {"keychain_identifier": self.keychain_id}
         if self.adi_pb:
             d["adi_pb"] = self.adi_pb
+        if self.via != self.server:
+            d["via"] = self.via
         try:
             state.write_private(self.state_path(), plistlib.dumps(d, fmt=plistlib.FMT_XML))
         except OSError:
@@ -304,7 +334,7 @@ class Anisette:
                     "adi_pb": base64.b64encode(self.adi_pb).decode()}
             if sim is not None:
                 body.update({"sim": sim, "device_id": self.device_id(), "md_lu": self.local_user()})
-            reply = self._get_headers(client, body)
+            reply = self._ask(client, body)
             if reply.get("result") == "Headers":
                 return Headers(str(reply.get("X-Apple-I-MD-M") or ""), str(reply.get("X-Apple-I-MD") or ""),
                                str(reply.get("X-Apple-I-MD-RINFO") or "17106176"), self.device_id())
@@ -316,15 +346,50 @@ class Anisette:
             raise RuntimeError("anisette server refused: %s" % message)
         raise RuntimeError("anisette provisioning kept failing")
 
-    def _get_headers(self, client, body):
-        """POST /v3/get_headers; a 5xx is asked again twice (servers have
-        answered one request in three with 502 at times)."""
-        for asked in range(1, 4):
+    def _ask(self, client, body):
+        """The reply of the server that answered last, else of the identity's
+        own, else of another of its library, which stays the one asked (kept
+        with the identity; BariStore 1.6.2). Only the identity's own server
+        can say it's lost (-45061): another that refuses it is passed over."""
+        servers = [self.via]
+        for s in [self.server] + siblings(self.server):
+            if s not in servers:
+                servers.append(s)
+        first, refused = None, None
+        for server in servers:
             try:
-                r = client.post(self.server + "/v3/get_headers", json=body, timeout=20)
-                if r.status >= 500 and asked < 3:
+                reply = self._get_headers(client, server, body, 3 if len(servers) == 1 else 2)
+            except RuntimeError as e:
+                log("anisette: %s" % e)
+                first = first or e
+                continue
+            if reply.get("result") != "Headers":
+                if server == self.server:
+                    if "-45061" in str(reply.get("message") or ""):
+                        return reply
+                    refused = reply
+                log("anisette: %s refuses %s's identity: %s" % (server, self.server, reply.get("message")))
+                first = first or RuntimeError("%s refused the identity" % server)
+                continue
+            if server != self.via:
+                log("anisette: %s answers for %s's identity" % (server, self.server))
+                self.via = server
+                self._save()
+            return reply
+        if refused is not None:
+            return refused
+        raise first
+
+    @staticmethod
+    def _get_headers(client, server, body, tries):
+        """POST /v3/get_headers; a 5xx is asked again (servers have answered
+        one request in three with 502 at times), `tries` times in all."""
+        for asked in range(1, tries + 1):
+            try:
+                r = client.post(server + "/v3/get_headers", json=body, timeout=20)
+                if r.status >= 500 and asked < tries:
                     r.read()
-                    log("anisette: %s answered %d; asking again" % (self.server, r.status))
+                    log("anisette: %s answered %d; asking again" % (server, r.status))
                     time.sleep(1)
                     continue
                 if not r.ok:
@@ -332,8 +397,8 @@ class Anisette:
                 reply = r.json()
                 return reply if isinstance(reply, dict) else {}
             except http.HttpError as e:
-                raise RuntimeError("%s: %s" % (self.server, e)) from e
-        raise RuntimeError("%s: no answer" % self.server)
+                raise RuntimeError("%s: %s" % (server, e)) from e
+        raise RuntimeError("%s: no answer" % server)
 
     def _provision(self, gs):
         start, finish = gs.url("midStartProvisioning"), gs.url("midFinishProvisioning")

@@ -52,10 +52,19 @@ pub struct Target<'a> {
     pub code_resources: Option<&'a [u8]>,
 }
 
+/// Code iOS loads: a program, a library or a bundle, thin or fat, by its
+/// first 16 bytes. Not a Java class (it starts as a fat one does; its version
+/// stands where the count of slices would), an object file or a dSYM's:
+/// those are sealed as any other file (BariStore 1.6.4).
 pub fn is_macho(data: &[u8]) -> bool {
-    matches!(data.get(..4), Some([0xCF, 0xFA, 0xED, 0xFE]) | Some([0xFE, 0xED, 0xFA, 0xCF])
-        | Some([0xCE, 0xFA, 0xED, 0xFE]) | Some([0xFE, 0xED, 0xFA, 0xCE])
-        | Some([0xCA, 0xFE, 0xBA, 0xBE]) | Some([0xCA, 0xFE, 0xBA, 0xBF]))
+    let Some(head) = data.get(..16) else { return false };
+    let word = |at: usize| [head[at], head[at + 1], head[at + 2], head[at + 3]];
+    match word(0) {
+        [0xCA, 0xFE, 0xBA, 0xBE | 0xBF] => (1..=16).contains(&u32::from_be_bytes(word(4))),
+        [0xCE | 0xCF, 0xFA, 0xED, 0xFE] => matches!(u32::from_le_bytes(word(12)), 2 | 6 | 8),
+        [0xFE, 0xED, 0xFA, 0xCE | 0xCF] => matches!(u32::from_be_bytes(word(12)), 2 | 6 | 8),
+        _ => false,
+    }
 }
 
 #[derive(Clone, Copy)]

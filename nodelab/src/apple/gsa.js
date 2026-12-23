@@ -38,6 +38,12 @@ class NoCode extends LoginError {
 class Stop extends LoginError {}
 class Cancelled extends LoginError { constructor() { super('', 'sign-in cancelled'); } }
 class Other extends LoginError {}
+/** Apple answered the token request and refused it. */
+class TokenRefused extends Other {}
+/** Apple refused the saved sign-in: only signing in again helps. */
+class SessionEnded extends LoginError {
+  constructor(why) { super(`Apple ended the saved sign-in (${why}). Try again: siboot X asks for the password.`); }
+}
 
 const isDict = plist.isDict;
 const isInt = v => (typeof v === 'number' && Number.isInteger(v)) || typeof v === 'bigint';
@@ -173,6 +179,12 @@ class Account {
     const a = new Account(str(d, 'email'), str(d, 'adsid'), str(d, 'GsIdmsToken'), bytes(d, 'sk'), bytes(d, 'c'),
       str(d, 'firstName'), str(d, 'lastName'), str(d, 'xcodeToken'), isInt(d.xcodeExpiry) ? Number(d.xcodeExpiry) : 0);
     return a.email ? a : null;
+  }
+
+  /** Apple refused this sign-in: its tokens go, the email stays for the next one, which asks for the password. */
+  end() {
+    this.xcodeToken = ''; this.xcodeExpiryMs = 0; this.idmsToken = '';
+    try { this.save(); } catch (e) { /* in memory */ }
   }
 
   tokenFresh() { return this.xcodeExpiryMs > Date.now() + 10 * 60 * 1000; }
@@ -466,7 +478,7 @@ async function appToken(gs, account) {
   }
   const token = barePlist(opened);
   if (token === null) throw new Other('the app token is not a plist');
-  if (Number(token['status-code']) !== 200) throw new Other('app token refused: ' + JSON.stringify(token, (k, v) => (typeof v === 'bigint' ? String(v) : v)));
+  if (Number(token['status-code']) !== 200) throw new TokenRefused('app token refused: ' + JSON.stringify(token, (k, v) => (typeof v === 'bigint' ? String(v) : v)));
   const entry = isDict(token.t) ? token.t[app] : null;
   if (!isDict(entry)) throw new Other('no xcode token');
   account.xcodeToken = typeof entry.token === 'string' ? entry.token : '';
@@ -489,8 +501,10 @@ async function loginOn(gs, email, password, ask) {
   return account;
 }
 
-function saveRoute(server, claim) {
-  try { state.writePrivate(state.path('anisette-server'), server + '\n' + claim); } catch (e) { /* next time from the start */ }
+/** `adv`: what the server advertises, so the sign-in can be used while the server doesn't answer (another of its
+ *  library gives the headers). */
+function saveRoute(server, claim, adv) {
+  try { state.writePrivate(state.path('anisette-server'), server + '\n' + claim + '\n' + JSON.stringify(adv)); } catch (e) { /* next time from the start */ }
 }
 
 /** [server, claim] that signed in last, or null. */
@@ -499,6 +513,17 @@ function savedRoute() {
   if (!lines.length || !lines[0]) return null;
   const claim = lines.length > 1 && anisette.CLAIMS.includes(lines[1]) ? lines[1] : anisette.ADVERTISED;
   return [lines[0], claim];
+}
+
+/** What the server that signed in last advertised then, or null. */
+function savedAdvertised() {
+  try {
+    const adv = JSON.parse(state.readText('anisette-server').split(/\r?\n/)[2]);
+    if (typeof adv.client_info === 'string' && adv.client_info && typeof adv.user_agent === 'string') {
+      return { client_info: adv.client_info, user_agent: adv.user_agent };
+    }
+  } catch (e) { /* not kept */ }
+  return null;
 }
 
 /** The server chosen in Options alone; else Auto's order (iLoader X's: the
@@ -550,7 +575,7 @@ async function login(email, password, ask, status, storeClient) {
       log('gsa: trying ' + hostName + ' as ' + claim + ' (' + gs.info.client_info + ')');
       try {
         const account = await loginOn(gs, email, password, ask);
-        saveRoute(server, claim);
+        saveRoute(server, claim, adv);
         return [gs, account];
       } catch (e) {
         if (e instanceof ServiceRefused) { log('gsa: ' + hostName + ' as ' + claim + ': ' + e.detail); refused.push(claim); last = e; }
@@ -568,21 +593,38 @@ async function login(email, password, ask, status, storeClient) {
   throw last;
 }
 
-/** Reuses the saved session: refreshes the Xcode token without a password. */
+/** Reuses the saved session: refreshes the Xcode token without a password, with the anisette identity that signed in
+ *  (when its server doesn't answer, another of its library gives its headers). SessionEnded when Apple refuses it. */
 async function resume() {
   const account = Account.load();
   if (account === null) throw new Error('not signed in');
+  if (!account.idmsToken) throw new SessionEnded('its session is over');
   const route = savedRoute() || [anisette.chosen() || anisette.SERVERS[0], anisette.ADVERTISED];
-  const adv = await anisette.advertised(httpClient(), route[0]);
+  const kept = savedAdvertised();
+  const adv = kept || await anisette.advertisedFor(httpClient(), route[0], route[1]);
   const gs = await GrandSlam.open(route[0], adv, route[1]);
-  if (!account.tokenFresh()) {
-    try { await appToken(gs, account); } catch (e) {
+  if (kept === null && savedRoute()) saveRoute(route[0], route[1], adv);
+  if (!account.tokenFresh()) await renew(gs, account, account.xcodeToken);
+  return [gs, account];
+}
+
+const renewing = new Lock();
+
+/** A new Xcode token in place of `stale`, unless another request got one meanwhile. SessionEnded when Apple refuses the
+ *  sign-in, another error when it couldn't be asked. */
+function renew(gs, account, stale) {
+  return renewing.run(async () => {
+    if (account.xcodeToken !== stale) return;
+    try { await module.exports.appToken(gs, account); } catch (e) {
+      if (e instanceof WrongPassword || e instanceof IdentityRefused || e instanceof TokenRefused) {
+        account.end();
+        throw new SessionEnded(e.detail || e.message);
+      }
       if (e instanceof LoginError) throw new Error(e.message);
       throw e;
     }
     try { account.save(); } catch (e) { /* in memory */ }
-  }
-  return [gs, account];
+  });
 }
 
 /** Whether Apple takes `claim` through `server` right now, asked with a made-up account. */
@@ -602,5 +644,5 @@ async function probe(server, claim) {
 }
 
 module.exports = { URL_BAG, SERVER_LIST, httpClient, LoginError, WrongPassword, IdentityRefused, ServiceRefused, NoCode, Stop,
-  Cancelled, Other, check, requestBody, barePlist, GrandSlam, Account, resyncSim, srpLogin, DEVICES, Ways, waysOf, serviceError,
+  Cancelled, Other, TokenRefused, SessionEnded, renew, saveRoute, savedAdvertised, check, requestBody, barePlist, GrandSlam, Account, resyncSim, srpLogin, DEVICES, Ways, waysOf, serviceError,
   sendCode, checkCode, CodePrompt, prompt, answerOf, secondFactor, appToken, loginOn, savedRoute, candidateServers, login, resume, probe };

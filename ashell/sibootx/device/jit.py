@@ -163,16 +163,71 @@ def ddi_urls(name, variant=CRYPTEX_DDI):
     return ["%s/%s/%s" % (mirror, variant[0], name) for mirror in DDI_MIRRORS]
 
 
-def _manifest(client):
-    path = os.path.join(state.path("ddi"), "BuildManifest.plist")
+def _manifest(client, variant=CRYPTEX_DDI, fresh=False):
+    """The disk image's BuildManifest: the one kept unless `fresh`, or when that one can't be read."""
+    kept = None if fresh else _kept("BuildManifest.plist", variant)
+    for data in (kept, None):
+        if data is None:
+            data = _fetch(client, "BuildManifest.plist", variant, fresh=True)
+        try:
+            manifest = plistlib.loads(data)
+            if isinstance(manifest, dict):
+                return manifest
+        except Exception as e:
+            log("jit: the disk image's BuildManifest can't be read: %s" % e)
+        if kept is None:
+            break
+    raise JitError("The disk image's BuildManifest can't be read. Try again later.")
+
+
+def _digests(manifest, item):
+    """The SHA-384 digests the manifest's builds give `item`: what its file must have."""
+    found = (_d(i, "Manifest", item, "Digest") for i in manifest.get("BuildIdentities") or [])
+    return {d for d in found if isinstance(d, bytes) and len(d) == 48}
+
+
+def _kept(name, variant, digests=()):
+    """A disk image file kept (`_fetch`), else None; with `digests`, only while it's what the manifest signs: a
+    download cut short was kept for good, and JIT failed at every try (BariStore 1.6.4)."""
     try:
-        with open(path, "rb") as f:
+        with open(os.path.join(state.path(variant[1]), name), "rb") as f:
             data = f.read()
-        if data:
-            return plistlib.loads(data)
-    except (OSError, plistlib.InvalidFileException):
-        pass
-    return plistlib.loads(_fetch(client, "BuildManifest.plist"))
+    except OSError:
+        return None
+    return data if data and (not digests or hashlib.sha384(data).digest() in digests) else None
+
+
+class NotWhole(JitError):
+    """No mirror has the file the manifest signs."""
+
+
+def _files(client, variant, wanted):
+    """The manifest and its files, `wanted(manifest)` as (name, digests): with the manifest kept, else with a new
+    one, when the mirrors have moved on to another image."""
+    for fresh in (False, True):
+        manifest = _manifest(client, variant, fresh=True) if fresh else _manifest(client, variant)
+        try:
+            return manifest, [_fetch(client, name, variant, digests) for name, digests in wanted(manifest)]
+        except NotWhole as e:
+            log("jit: %s" % e)
+            if fresh:
+                raise
+
+
+def _personalized(manifest):
+    return [("Image.dmg", _digests(manifest, "PersonalizedDMG")),
+            ("Image.dmg.trustcache", _digests(manifest, "LoadableTrustCache"))]
+
+
+def _payloads(manifest):
+    """The cryptex's PAYLOADS as (name, digests)."""
+    identity, out = cryptex_identity(manifest), []
+    for key in PAYLOADS:
+        name, digest = _payload_name(identity, key), _d(identity, "Manifest", key, "Digest")
+        if not name:
+            raise JitError("the manifest names no file for %s" % key)
+        out.append((name, {digest} if isinstance(digest, bytes) and len(digest) == 48 else set()))
+    return out
 
 
 def _size(client, name, variant):
@@ -193,10 +248,14 @@ def ddi_download_size(client, session=None):
     server gives; the personalized image's three files (`session` on iOS 17
     to 26.3)."""
     if session is not None and not uses_cryptex(session):
-        d = state.path(PERSONALIZED_DDI[1])
-        return sum(_size(client, n, PERSONALIZED_DDI) for n in PERSONALIZED_FILES
-                   if not (os.path.isfile(os.path.join(d, n)) and os.path.getsize(os.path.join(d, n)) > 0))
-    d = state.path("ddi")
+        data = _kept("BuildManifest.plist", PERSONALIZED_DDI)
+        try:
+            files = _personalized(plistlib.loads(data)) if data else []
+        except Exception:
+            data, files = None, []
+        files = files or [(n, ()) for n in PERSONALIZED_FILES if n != "BuildManifest.plist"]
+        return (0 if data else _size(client, "BuildManifest.plist", PERSONALIZED_DDI)) + sum(
+            _size(client, n, PERSONALIZED_DDI) for n, digests in files if _kept(n, PERSONALIZED_DDI, digests) is None)
     try:
         identity = cryptex_identity(_manifest(client))
     except (http.HttpError, plistlib.InvalidFileException) as e:
@@ -206,27 +265,24 @@ def ddi_download_size(client, session=None):
         name = _payload_name(identity, key)
         if not name:
             continue
-        p = os.path.join(d, name)
-        if os.path.exists(p) and os.path.getsize(p) > 0:
+        digest = _d(identity, "Manifest", key, "Digest")
+        if _kept(name, CRYPTEX_DDI, {digest} if isinstance(digest, bytes) and len(digest) == 48 else ()) is not None:
             continue
         total += _size(client, name, CRYPTEX_DDI)
     return total
 
 
-def _fetch(client, name, variant=CRYPTEX_DDI):
+def _fetch(client, name, variant=CRYPTEX_DDI, digests=(), fresh=False):
     """A disk image file, downloaded once and kept in ~/.sibootx/ddi (the
-    personalized image's in ddi-personalized)."""
+    personalized image's in ddi-personalized): the one kept unless `fresh`,
+    or when it isn't what the manifest signs (`digests`)."""
     d = state.path(variant[1])
     os.makedirs(d, exist_ok=True)
     path = os.path.join(d, name)
-    try:
-        with open(path, "rb") as f:
-            data = f.read()
-        if data:
-            return data
-    except OSError:
-        pass
-    failed = []
+    data = None if fresh else _kept(name, variant, digests)
+    if data is not None:
+        return data
+    failed, other = [], False
     for url in ddi_urls(name, variant):
         host = url.split("/")[2]
         try:
@@ -239,11 +295,12 @@ def _fetch(client, name, variant=CRYPTEX_DDI):
         except http.HttpError as e:
             failed.append("%s: %s" % (host, e))
             continue
-        if data:
+        if data and (not digests or hashlib.sha384(data).digest() in digests):
             break
-        failed.append("%s: empty" % host)
+        other = other or bool(data)
+        failed.append("%s: %s" % (host, "not the file the manifest signs" if data else "empty"))
     else:
-        raise JitError("disk image download failed (%s): %s" % (name, "; ".join(failed)))
+        raise (NotWhole if other else JitError)("disk image download failed (%s): %s" % (name, "; ".join(failed)))
     if failed:
         log("jit: %s came from jsDelivr (%s)" % (name, "; ".join(failed)))
     tmp = path + ".part"
@@ -255,14 +312,8 @@ def _fetch(client, name, variant=CRYPTEX_DDI):
 
 def _ddi_files(client, progress):
     progress("Downloading the developer disk image")
-    identity = cryptex_identity(plistlib.loads(_fetch(client, "BuildManifest.plist")))
-    payloads = []
-    for key in PAYLOADS:
-        name = _payload_name(identity, key)
-        if not name:
-            raise JitError("the manifest names no file for %s" % key)
-        payloads.append(_fetch(client, name))
-    return identity, payloads
+    manifest, payloads = _files(client, CRYPTEX_DDI, _payloads)
+    return cryptex_identity(manifest), payloads
 
 
 def _tss(client, req):
@@ -464,9 +515,7 @@ def mount_personalized(session, client, progress):
     ticket the device keeps for it, else one from Apple's TSS, then the
     image sent and mounted with its trust cache. True once it's on."""
     progress("Downloading the developer disk image")
-    manifest = plistlib.loads(_fetch(client, "BuildManifest.plist", PERSONALIZED_DDI))
-    image = _fetch(client, "Image.dmg", PERSONALIZED_DDI)
-    trustcache = _fetch(client, "Image.dmg.trustcache", PERSONALIZED_DDI)
+    manifest, (image, trustcache) = _files(client, PERSONALIZED_DDI, _personalized)
     progress("Asking Apple to sign the disk image for this device")
     s = services.ServiceConn.open(session, IMAGE_MOUNTER)
     try:

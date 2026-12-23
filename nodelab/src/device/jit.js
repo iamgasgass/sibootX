@@ -136,16 +136,64 @@ function number(v, key) {
 /** Where a disk image file comes from, in the order tried. */
 function ddiUrls(name, variant = CRYPTEX_DDI) { return DDI_MIRRORS.map(m => m + '/' + variant[0] + '/' + name); }
 
-function keptFile(name, variant = CRYPTEX_DDI) {
+/** A disk image file kept (`fetchFile`), else null; with `digests`, only while it's what the manifest signs: a
+ *  download cut short was kept for good, and JIT failed at every try (BariStore 1.6.4). */
+function keptFile(name, variant = CRYPTEX_DDI, digests = []) {
   const p = path.join(state.path(variant[1]), name);
-  try { if (fs.statSync(p).size > 0) return p; } catch (e) { /* not kept */ }
+  try {
+    if (fs.statSync(p).size > 0 && (!digests.length ||
+      digests.includes(crypto.createHash('sha384').update(fs.readFileSync(p)).digest('hex')))) return p;
+  } catch (e) { /* not kept */ }
   return null;
 }
 
-async function manifest(client) {
-  const kept = keptFile('BuildManifest.plist');
-  if (kept) { try { return plist.loads(fs.readFileSync(kept)); } catch (e) { /* downloaded again */ } }
-  return plist.loads(fs.readFileSync(await fetchFile(client, 'BuildManifest.plist')));
+/** No mirror has the file the manifest signs. */
+class NotWhole extends JitError {}
+
+/** `value` as the one SHA-384 digest a file must have, or none when it isn't one. */
+const digestsOf = values => [...new Set(values.filter(v => Buffer.isBuffer(v) && v.length === 48).map(v => v.toString('hex')))];
+
+/** What the personalized image's files must be: the digests the manifest's builds give each. */
+function personalizedWanted(m) {
+  const of = item => digestsOf((m.BuildIdentities || []).map(i => d(i, 'Manifest', item, 'Digest')));
+  return [['Image.dmg', of('PersonalizedDMG')], ['Image.dmg.trustcache', of('LoadableTrustCache')]];
+}
+
+/** The cryptex's PAYLOADS as [name, digests]. */
+function payloadsWanted(m) {
+  const identity = cryptexIdentity(m);
+  return PAYLOADS.map(key => {
+    const name = payloadName(identity, key);
+    if (!name) throw new JitError('the manifest names no file for ' + key);
+    return [name, digestsOf([d(identity, 'Manifest', key, 'Digest')])];
+  });
+}
+
+/** The manifest and its files (paths): with the manifest kept, else with a new one, when the mirrors have moved on to
+ *  another image. */
+async function files(client, variant, wanted) {
+  for (const fresh of [false, true]) {
+    const m = await manifest(client, variant, fresh);
+    try {
+      const out = [];
+      for (const [name, digests] of wanted(m)) out.push(await fetchFile(client, name, () => {}, variant, digests));
+      return [m, out];
+    } catch (e) {
+      if (!(e instanceof NotWhole)) throw e;
+      log('jit: ' + e.message);
+      if (fresh) throw e;
+    }
+  }
+  return null;
+}
+
+/** The disk image's BuildManifest: the one kept unless `fresh`, or when that one can't be read. */
+async function manifest(client, variant = CRYPTEX_DDI, fresh = false) {
+  const read = p => { try { const m = plist.loads(fs.readFileSync(p)); return isDict(m) ? m : null; } catch (e) { return null; } };
+  const kept = fresh ? null : keptFile('BuildManifest.plist', variant);
+  const m = (kept && read(kept)) || read(await fetchFile(client, 'BuildManifest.plist', () => {}, variant, [], true));
+  if (m === null) throw new JitError("The disk image's BuildManifest can't be read. Try again later.");
+  return m;
 }
 
 /** Whether the disk image this device takes was downloaded already. */
@@ -171,8 +219,13 @@ async function size(client, name, variant) {
  *  personalized image's three files (`session` on iOS 17 to 26.3). */
 async function ddiDownloadSize(client, session = null) {
   if (session && !usesCryptex(session)) {
+    const kept = keptFile('BuildManifest.plist', PERSONALIZED_DDI);
+    let wanted = null;
+    if (kept) { try { wanted = personalizedWanted(plist.loads(fs.readFileSync(kept))); } catch (e) { /* downloaded again */ } }
     let total = 0;
-    for (const n of PERSONALIZED_FILES) if (!keptFile(n, PERSONALIZED_DDI)) total += await size(client, n, PERSONALIZED_DDI);
+    for (const [n, digests] of wanted || PERSONALIZED_FILES.map(x => [x, []])) {
+      if ((n === 'BuildManifest.plist' && kept) || !keptFile(n, PERSONALIZED_DDI, digests)) total += await size(client, n, PERSONALIZED_DDI);
+    }
     return total;
   }
   let identity;
@@ -183,34 +236,37 @@ async function ddiDownloadSize(client, session = null) {
   let total = 0;
   for (const key of PAYLOADS) {
     const name = payloadName(identity, key);
-    if (!name || keptFile(name)) continue;
+    if (!name || keptFile(name, CRYPTEX_DDI, digestsOf([d(identity, 'Manifest', key, 'Digest')]))) continue;
     total += await size(client, name, CRYPTEX_DDI);
   }
   return total;
 }
 
 /** A disk image file, downloaded once into ~/.sibootx/ddi (the personalized
- * image's in ddi-personalized; streamed to disk, not held in memory): its path. */
-async function fetchFile(client, name, onBytes = () => {}, variant = CRYPTEX_DDI) {
+ * image's in ddi-personalized; streamed to disk, not held in memory): its path.
+ * The one kept unless `fresh`, or when it isn't what the manifest signs (`digests`). */
+async function fetchFile(client, name, onBytes = () => {}, variant = CRYPTEX_DDI, digests = [], fresh = false) {
   const dir = state.path(variant[1]);
   fs.mkdirSync(dir, { recursive: true });
-  const kept = keptFile(name, variant);
+  const kept = fresh ? null : keptFile(name, variant, digests);
   if (kept) return kept;
   const target = path.join(dir, name), tmp = target + '.part';
   const failed = [];
-  let ok = false;
+  let ok = false, other = false;
   for (const url of ddiUrls(name, variant)) {
     const host = url.split('/')[2];
     try {
       const r = await client.get(url, { timeout: 900000 });
       if (!r.ok) { await r.read().catch(() => {}); failed.push(host + ': HTTP ' + r.status); continue; }
       const fd = fs.openSync(tmp, 'w');
+      const hash = crypto.createHash('sha384');
       let size = 0;
       try {
         for (;;) {
           const piece = await r.chunk(1 << 20, 120000);
           if (!piece.length) break;
           fs.writeSync(fd, piece);
+          hash.update(piece);
           size += piece.length;
           onBytes(piece.length);
         }
@@ -218,8 +274,9 @@ async function fetchFile(client, name, onBytes = () => {}, variant = CRYPTEX_DDI
       } finally {
         fs.closeSync(fd);
       }
-      if (size) { ok = true; break; }
-      failed.push(host + ': empty');
+      if (size && (!digests.length || digests.includes(hash.digest('hex')))) { ok = true; break; }
+      other = other || size > 0;
+      failed.push(host + (size ? ': not the file the manifest signs' : ': empty'));
     } catch (e) {
       if (!(e instanceof http.HttpError)) throw e;
       failed.push(host + ': ' + e.message);
@@ -227,7 +284,7 @@ async function fetchFile(client, name, onBytes = () => {}, variant = CRYPTEX_DDI
   }
   if (!ok) {
     try { fs.unlinkSync(tmp); } catch (e) { /* none */ }
-    throw new JitError('disk image download failed (' + name + '): ' + failed.join('; '));
+    throw new (other ? NotWhole : JitError)('disk image download failed (' + name + '): ' + failed.join('; '));
   }
   if (failed.length) log('jit: ' + name + ' came from jsDelivr (' + failed.join('; ') + ')');
   fs.renameSync(tmp, target);
@@ -236,14 +293,8 @@ async function fetchFile(client, name, onBytes = () => {}, variant = CRYPTEX_DDI
 
 async function ddiFiles(client, progress) {
   progress('Downloading the developer disk image');
-  const identity = cryptexIdentity(plist.loads(fs.readFileSync(await fetchFile(client, 'BuildManifest.plist'))));
-  const payloads = [];
-  for (const key of PAYLOADS) {
-    const name = payloadName(identity, key);
-    if (!name) throw new JitError('the manifest names no file for ' + key);
-    payloads.push(fs.readFileSync(await fetchFile(client, name)));
-  }
-  return [identity, payloads];
+  const [m, paths] = await files(client, CRYPTEX_DDI, payloadsWanted);
+  return [cryptexIdentity(m), paths.map(p => fs.readFileSync(p))];
 }
 
 /** Apple's Cryptex1 ticket for this device and nonce (TSS). */
@@ -433,9 +484,8 @@ const mounterError = reply => reply.DetailedError || reply.Error || reply.Status
  *  and mounted with its trust cache. true once it's on. */
 async function mountPersonalized(session, client, progress) {
   progress('Downloading the developer disk image');
-  const manifest = plist.loads(fs.readFileSync(await fetchFile(client, 'BuildManifest.plist', () => {}, PERSONALIZED_DDI)));
-  const image = fs.readFileSync(await fetchFile(client, 'Image.dmg', () => {}, PERSONALIZED_DDI));
-  const trustcache = fs.readFileSync(await fetchFile(client, 'Image.dmg.trustcache', () => {}, PERSONALIZED_DDI));
+  const [buildManifest, paths] = await files(client, PERSONALIZED_DDI, personalizedWanted);
+  const [image, trustcache] = paths.map(p => fs.readFileSync(p));
   progress('Asking Apple to sign the disk image for this device');
   let s = await services.ServiceConn.open(session, IMAGE_MOUNTER);
   try {
@@ -454,7 +504,7 @@ async function mountPersonalized(session, client, progress) {
       if (!isDict(ids)) throw new JitError('the image mounter sent no personalization identifiers');
       const nonce = (await s.request({ Command: 'QueryNonce', PersonalizedImageType: 'DeveloperDiskImage' })).PersonalizationNonce;
       if (!Buffer.isBuffer(nonce)) throw new JitError('the image mounter sent no nonce');
-      ticket = (await tss(client, personalizedRequest(manifest, ids, await ecid(session), nonce))).ApImg4Ticket;
+      ticket = (await tss(client, personalizedRequest(buildManifest, ids, await ecid(session), nonce))).ApImg4Ticket;
       if (!Buffer.isBuffer(ticket)) throw new JitError("Apple's answer has no ApImg4Ticket");
     }
     progress('Sending the developer disk image');
@@ -1122,7 +1172,7 @@ async function enable(session, openOwn, bundleId, name, progress, script, args =
 module.exports = { DDI_PATH, PERSONALIZED_PATH, CRYPTEX_DDI, PERSONALIZED_DDI, PERSONALIZED_FILES, CRYPTEX_FROM, IMAGE_MOUNTER,
   DDI_MIRRORS, TSS_URL, CRYPTEXD, APP_SERVICE, DEBUG_PROXY, DDI_IDENTIFIER, PAYLOADS, JitError, usesCryptex, ddiKept,
   imagesMounted, RULE_PARAMETERS, applyRules, personalizedRequest, mountPersonalized, tss,
-  cryptexd, ddiInstalled, cryptexIdentity, payloadName, number, ddiUrls, ddiDownloadSize, fetchFile, cryptexTicket,
+  cryptexd, ddiInstalled, cryptexIdentity, payloadName, number, ddiUrls, ddiDownloadSize, fetchFile, files, personalizedWanted, NotWhole, cryptexTicket,
   ensureDdi, AppService, parseProcesses, processName, launch, Gdb, packetBytes, openGdb, isOutput, resume, attach,
   exitStatus, register, threadOf, leHex, prepareRegion, copyMemory, DETACH, UNIVERSAL_JS, LEGACY_JS, GEODE_JS,
   MACIOS_JS, SCRIPTS, ASSIGNED, UNIVERSAL_BRK, LEGACY_BRK, SCRIPT_BRK, COPY_BRK, LET_GO_BRK, RELAUNCH_STATUS,

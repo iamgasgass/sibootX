@@ -362,12 +362,53 @@ pub fn new_identifier(original: &str, team: &str) -> String {
     if original.ends_with(&format!(".{team}")) { original.to_string() } else { format!("{original}.{team}") }
 }
 
-/// Each extension's identifier under the app's new one.
-fn extension_identifier(ext: &str, main_old: &str, main_new: &str) -> String {
-    match ext.strip_prefix(&format!("{main_old}.")) {
-        Some(rest) => format!("{main_new}.{rest}"),
-        None => format!("{main_new}.{}", ext.rsplit('.').next().unwrap_or("extension")),
+/// The identifier each app/extension bundle gets, by its folder: the app's
+/// new one, an extension's own under it, and one that isn't under the app's
+/// by its last part, numbered when another has that already (iOS refuses two
+/// extensions with one identifier).
+fn identifiers<'a>(apps: impl Iterator<Item = &'a bundle::Bundle> + Clone, main: &bundle::Bundle, main_new: &str)
+    -> HashMap<String, String>
+{
+    let under = format!("{}.", main.id);
+    let mut out: HashMap<String, String> = apps.clone().filter(|b| b.dir != main.dir)
+        .filter_map(|b| b.id.strip_prefix(&under).map(|rest| (b.dir.clone(), format!("{main_new}.{rest}")))).collect();
+    out.insert(main.dir.clone(), main_new.to_string());
+    for b in apps {
+        if out.contains_key(&b.dir) {
+            continue;
+        }
+        let last = b.id.rsplit('.').next().filter(|l| !l.is_empty()).unwrap_or("extension");
+        let mut id = format!("{main_new}.{last}");
+        let mut n = 2;
+        while out.values().any(|v| *v == id) {
+            id = format!("{main_new}.{last}{n}");
+            n += 1;
+        }
+        out.insert(b.dir.clone(), id);
     }
+    out
+}
+
+/// Whether `apps` (the iPhone's, now) has what `prepared` was signed from,
+/// put there since `before` (its apps just before the install; BariStore
+/// 1.6.4). The version alone doesn't tell a reinstall or a refresh from the
+/// copy that was there; its folder does: iOS gives an app a new one at every
+/// install.
+pub fn landed(prepared: &Prepared, before: &[Dictionary], apps: &[Dictionary]) -> bool {
+    landed_as(&prepared.bundle_id, &prepared.info, before, apps)
+}
+
+fn landed_as(bundle_id: &str, info: &Dictionary, before: &[Dictionary], apps: &[Dictionary]) -> bool {
+    fn text<'a>(d: &'a Dictionary, k: &str) -> Option<&'a str> {
+        d.get(k).and_then(Value::as_string).filter(|v| !v.is_empty())
+    }
+    let app = |listed: &'_ [Dictionary]| listed.iter()
+        .find(|a| text(a, "CFBundleIdentifier") == Some(bundle_id)).cloned();
+    let Some(now) = app(apps) else { return false };
+    now.get("ProfileValidated").and_then(Value::as_boolean) == Some(true)
+        && ["CFBundleVersion", "CFBundleShortVersionString"].iter()
+            .all(|k| text(info, k).is_some() && text(&now, k) == text(info, k))
+        && app(before).is_none_or(|old| matches!((text(&old, "Path"), text(&now, "Path")), (Some(a), Some(b)) if a != b))
 }
 
 /// Apple's intermediate and root certificates, to chain the signature to.
@@ -461,8 +502,7 @@ pub async fn sign(ctx: &Context<'_>, shared: &mut Shared, ipa_path: &Path, build
     };
     let main_new = if opts.app_id.is_empty() { new_identifier(&main.id, team) } else { custom_identifier(&opts.app_id, team)? };
     let apps: Vec<&bundle::Bundle> = bundles.iter().filter(|b| b.kind != Kind::Framework).collect();
-    let ids: HashMap<String, String> = apps.iter().map(|b| (b.dir.clone(),
-        if b.dir == main.dir { main_new.clone() } else { extension_identifier(&b.id, &main.id, &main_new) })).collect();
+    let ids = identifiers(apps.iter().copied(), &main, &main_new);
     // Use main profile (the default): the app alone gets an App ID and a profile; else each extension too.
     let own: Vec<&bundle::Bundle> = apps.iter().copied().filter(|b| b.dir == main.dir || !opts.main_profile).collect();
 
@@ -734,9 +774,10 @@ pub fn sign_enterprise(ent: &crate::enterprise::Enterprise, ipa_path: &Path, bui
             format!("{prefix}{}", new_identifier(wanted, team))
         }
     };
+    let ids = identifiers(bundles.iter().filter(|b| b.kind != Kind::Framework), &main, &main_new);
     let mut planned = HashMap::new();
     for b in bundles.iter().filter(|b| b.kind != Kind::Framework) {
-        let new_id = if b.dir == main.dir { main_new.clone() } else { extension_identifier(&b.id, &main.id, &main_new) };
+        let new_id = ids[&b.dir].clone();
         let mut entitlements = ent.entitlements.clone();
         let app_identifier = if ent.one_app() { ent.app_id.clone() } else { new_id.clone() };
         entitlements.insert("application-identifier".into(), Value::String(format!("{team}.{app_identifier}")));
@@ -1169,12 +1210,36 @@ mod tests {
         assert_eq!(memory_note(""), "Apple didn't add Increased Memory Limit to its profile.");
     }
 
+    /// After a lost answer: the app is there when what was signed is, put
+    /// there since; the copy that was there before isn't it.
+    #[test]
+    fn whether_an_app_landed() {
+        let app = |version: &str, path: &str| Dictionary::from_iter([
+            ("CFBundleIdentifier", Value::from("a.T")), ("CFBundleVersion", Value::from(version)),
+            ("CFBundleShortVersionString", Value::from("1.2")), ("ProfileValidated", Value::from(true)),
+            ("Path", Value::from(path))]);
+        let is = |before: &[Dictionary], apps: &[Dictionary]| landed_as("a.T", &app("7", ""), before, apps);
+        assert!(is(&[], &[app("7", "/new")]));
+        assert!(is(&[app("7", "/old")], &[app("7", "/new")]));
+        assert!(!is(&[app("7", "/new")], &[app("7", "/new")]));
+        assert!(!is(&[], &[app("6", "/new")]));
+        assert!(!is(&[], &[]));
+    }
+
     #[test]
     fn extensions_go_under_the_app() {
         assert_eq!(new_identifier("com.SideStore.SideStore", "T1"), "com.SideStore.SideStore.T1");
         assert_eq!(new_identifier("com.a.b.T1", "T1"), "com.a.b.T1");
-        assert_eq!(extension_identifier("com.a.b.Widget", "com.a.b", "com.a.b.T1"), "com.a.b.T1.Widget");
-        assert_eq!(extension_identifier("org.other.Widget", "com.a.b", "com.a.b.T1"), "com.a.b.T1.Widget");
+        let apps: Vec<bundle::Bundle> = [("A", "com.a.b"), ("A/1", "x.y.ui"), ("A/2", "com.a.b.ui"), ("A/3", "z.ui"),
+            ("A/4", "com.a.b.Widget"), ("A/5", "org.other.Lone")].into_iter()
+            .map(|(dir, id)| bundle::Bundle { dir: dir.into(), id: id.into(),
+                kind: if dir == "A" { Kind::App } else { Kind::Extension }, name: dir.into(), version: "1".into(),
+                executable: dir.into(), info: Dictionary::new() }).collect();
+        let ids = identifiers(apps.iter(), &apps[0], "com.a.b.T1");
+        for (dir, id) in [("A", "com.a.b.T1"), ("A/1", "com.a.b.T1.ui2"), ("A/2", "com.a.b.T1.ui"), ("A/3", "com.a.b.T1.ui3"),
+                          ("A/4", "com.a.b.T1.Widget"), ("A/5", "com.a.b.T1.Lone")] {
+            assert_eq!(ids[dir], id);
+        }
     }
 
     /// Sealed as AltServer seals it: AltStore opens it with SHA-256 of the

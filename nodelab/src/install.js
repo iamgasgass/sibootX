@@ -32,6 +32,8 @@ const KEEP_IT = "Don't revoke anything";
 const LIVECONTAINER_COPIES = ['LiveContainer2', 'LiveContainer3'];
 
 class InstallError extends Error {}
+/** The install was sent, but iOS's answer was lost: only the iPhone knows whether the app is on it (`landed`). */
+class Unconfirmed extends InstallError {}
 
 /** What the user chose for an install, kept with the app so every later signing applies them. */
 /** What the user chose for an install, kept with the app so every later signing applies them; with what changes
@@ -165,10 +167,25 @@ class Prepared {
   }
 }
 
-/** Each extension's identifier under the app's new one. */
-function extensionIdentifier(ext, mainOld, mainNew) {
-  if (ext.startsWith(mainOld + '.')) return `${mainNew}.${ext.slice(mainOld.length + 1)}`;
-  return `${mainNew}.${ext.split('.').pop() || 'extension'}`;
+/** The identifier each app/extension bundle gets, by its folder: the app's new one, an extension's own under it, and
+ *  one that isn't under the app's by its last part, numbered when another has that already (iOS refuses two
+ *  extensions with one identifier). */
+function identifiers(apps, main, mainNew) {
+  const out = { [main.dir]: mainNew }, taken = new Set([mainNew]);
+  const give = (b, id) => { out[b.dir] = id; taken.add(id); };
+  const others = [];
+  for (const b of apps) {
+    if (b.dir === main.dir) continue;
+    if (b.id.startsWith(main.id + '.')) give(b, `${mainNew}.${b.id.slice(main.id.length + 1)}`);
+    else others.push(b);
+  }
+  for (const b of others) {
+    const name = `${mainNew}.${b.id.split('.').pop() || 'extension'}`;
+    let id = name;
+    for (let n = 2; taken.has(id); n++) id = name + n;
+    give(b, id);
+  }
+  return out;
 }
 
 /** The name an App ID is registered with: the bundle's name under the app's
@@ -256,8 +273,7 @@ async function sign(ctx, sh, ipaPath, build, record, opts = null) {
   else memory = PREFERRED;
   const mainNew = opts.appId ? customIdentifier(opts.appId, team) : newIdentifier(main.id, team);
   const apps = bundles.filter(b => b.kind !== bundle.FRAMEWORK);
-  const ids = {};
-  for (const b of apps) ids[b.dir] = b.dir === main.dir ? mainNew : extensionIdentifier(b.id, main.id, mainNew);
+  const ids = identifiers(apps, main, mainNew);
   const own = apps.filter(b => b.dir === main.dir || !opts.mainProfile);
 
   // The App IDs: the team's, new ones only for what is missing.
@@ -416,11 +432,23 @@ async function sign(ctx, sh, ipaPath, build, record, opts = null) {
 /** Where a task's signed IPA is written (one task at a time), removed once it's installed. */
 const signedPath = () => state.path('signed.ipa');
 
+/** Whether `apps` (the iPhone's, now) has what `prepared` was signed from, put there since `before` (its apps just
+ *  before the install; BariStore 1.6.4). The version alone doesn't tell a reinstall or a refresh from the copy that
+ *  was there; its folder does: iOS gives an app a new one at every install. */
+function landed(prepared, before, apps) {
+  const app = listed => listed.find(a => a.CFBundleIdentifier === prepared.bundleId);
+  const old = app(before), now = app(apps);
+  return !!now && now.ProfileValidated === true &&
+    ['CFBundleVersion', 'CFBundleShortVersionString'].every(k => prepared.info[k] && now[k] === prepared.info[k]) &&
+    (!old || (!!old.Path && !!now.Path && old.Path !== now.Path));
+}
+
 /** Installs the signed IPA, and removes it. */
 async function install(session, prepared, status) {
   try {
     await services.install(session, prepared.ipa, status);
   } catch (e) {
+    if (e instanceof services.InstallUnconfirmed) throw new Unconfirmed(e.message);
     const m = String(e.message).toLowerCase();
     if (m.includes('maximum number of installed apps') || m.includes('maximum number of apps for free')) {
       throw new InstallError('A free Apple Account can have 3 apps at once. Delete one, then try again.');
@@ -618,6 +646,6 @@ async function installQuick(session, plans, fetched, status) {
 
 module.exports = { INCREASED_MEMORY, INCREASED_MEMORY_ENTITLEMENT, OFF, REQUIRED, PREFERRED, SIDESTORE, SIDESTORE_LC, LIVECONTAINER,
   ALTSTORE, STIKSTORE, STORES, KEEP_IT, LIVECONTAINER_COPIES, InstallError, Options, applyInfo, customIdentifier, specialOf, Shared, Context,
-  date, leftOut, certificate, shared, Prepared, newIdentifier, extensionIdentifier, appIdName, fewer, INTERMEDIATES, ROOTS, chain, sealPairing,
+  date, leftOut, certificate, shared, Prepared, newIdentifier, identifiers, landed, Unconfirmed, appIdName, fewer, INTERMEDIATES, ROOTS, chain, sealPairing,
   appIdCost, sign, signedPath, install, FIELDS, Installed, installed, remember, save, now, APP_GROUPS, QUICK_AT_ONCE,
   ANOTHER_CERTIFICATE, APP_ID_EXPIRED, NO_NEW_PROFILE, Quick, wantedBy, quickPlans, fetchQuick, installQuick };

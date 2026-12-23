@@ -217,10 +217,30 @@ fn open(path: &std::path::Path) -> Result<BufReader<std::fs::File>, String> {
     Ok(BufReader::with_capacity(crate::rootshell::MOST_RECEIVED, std::fs::File::open(path).map_err(|e| e.to_string())?))
 }
 
+/// An entry's name. Some archivers leave out the flag that says a name is
+/// UTF-8: read as UTF-8 when it is.
+fn entry_name<R: Read>(f: &zip::read::ZipFile<R>) -> String {
+    std::str::from_utf8(f.name_raw()).unwrap_or_else(|_| f.name()).to_string()
+}
+
+/// `entry_name` of the entry at `i`, from the directory alone when it's plain.
+fn name_at<R: Read + std::io::Seek>(zip: &mut zip::ZipArchive<R>, i: usize) -> Option<String> {
+    match zip.name_for_index(i) {
+        Some(n) if n.is_ascii() => Some(n.to_string()),
+        _ => zip.by_index_raw(i).ok().map(|f| entry_name(&f)),
+    }
+}
+
+/// An entry's mode; a plain file's when it was packed without Unix modes (a
+/// Windows tool), or nobody could read it.
+fn entry_mode<R: Read>(f: &zip::read::ZipFile<R>) -> u32 {
+    f.unix_mode().filter(|m| *m != 0).unwrap_or(0o644)
+}
+
 /// The file names inside an IPA (its zip directory only).
 pub fn names(path: &std::path::Path) -> Result<Vec<String>, String> {
-    let zip = zip::ZipArchive::new(open(path)?).map_err(|_| "This file is not an IPA.".to_string())?;
-    Ok(zip.file_names().map(str::to_string).collect())
+    let mut zip = zip::ZipArchive::new(open(path)?).map_err(|_| "This file is not an IPA.".to_string())?;
+    Ok((0..zip.len()).filter_map(|i| name_at(&mut zip, i)).collect())
 }
 
 /// An AppleDouble file's first bytes.
@@ -283,17 +303,19 @@ pub fn peek(path: &std::path::Path) -> Result<Peek, String> {
 /// siboot X looked (1.1.2 and older).
 pub fn jit_requests(path: &std::path::Path) -> Result<Vec<String>, String> {
     let mut zip = zip::ZipArchive::new(open(path)?).map_err(|_| "This file is not an IPA.".to_string())?;
-    let info_name = (0..zip.len()).filter_map(|i| zip.name_for_index(i).map(str::to_string))
+    let names: Vec<String> = (0..zip.len()).map(|i| name_at(&mut zip, i).unwrap_or_default()).collect();
+    let at = |name: &str| names.iter().position(|n| n == name).unwrap_or(usize::MAX);
+    let info_name = names.iter()
         .find(|n| n.starts_with("Payload/") && n.ends_with(".app/Info.plist") && n.matches('/').count() == 2)
         .ok_or("This IPA has no app in Payload/.")?;
     let mut data = Vec::new();
-    zip.by_name(&info_name).map_err(|e| e.to_string())?.read_to_end(&mut data).map_err(|e| e.to_string())?;
+    zip.by_index(at(info_name)).map_err(|e| e.to_string())?.read_to_end(&mut data).map_err(|e| e.to_string())?;
     let info = plist::from_bytes::<Value>(&data).ok().and_then(Value::into_dictionary)
         .ok_or("The app's Info.plist cannot be read.")?;
     let exe = info.get("CFBundleExecutable").and_then(Value::as_string).ok_or("The app has no executable.")?;
     let exe_name = format!("{}{exe}", &info_name[..info_name.len() - "Info.plist".len()]);
     let mut code = Vec::new();
-    zip.by_name(&exe_name).map_err(|_| "The app's executable is missing.".to_string())?
+    zip.by_index(at(&exe_name)).map_err(|_| "The app's executable is missing.".to_string())?
         .read_to_end(&mut code).map_err(|e| e.to_string())?;
     Ok(codesign::jit_requests(&code))
 }
@@ -374,7 +396,7 @@ impl Ipa {
                 if f.is_dir() {
                     continue;
                 }
-                let name = f.name().to_string();
+                let name = entry_name(&f);
                 let size = f.compressed_size();
                 drop(f);
                 if name.split('/').any(|p| p == "..") || name.starts_with('/') {
@@ -732,7 +754,12 @@ impl Ipa {
             let Some(entry) = self.files.get(path) else { continue };
             if let Some(index) = entry.raw {
                 let file = source.by_index_raw(index).map_err(|e| e.to_string())?;
-                out.raw_copy_file(file).map_err(|e| e.to_string())?;
+                if file.unix_mode() == Some(0) {
+                    let at = file.last_modified().filter(|t| t.is_valid()).unwrap_or_default();
+                    out.raw_copy_file_touch(file, at, Some(0o644)).map_err(|e| e.to_string())?;
+                } else {
+                    out.raw_copy_file_rename(file, path).map_err(|e| e.to_string())?;
+                }
             } else if entry.symlink {
                 let target = String::from_utf8_lossy(&entry.data).into_owned();
                 out.add_symlink(path, target, zip::write::SimpleFileOptions::default())
@@ -772,12 +799,12 @@ fn each<T, R>(items: &[T], f: impl Fn(&T) -> Result<R, String>) -> Result<Vec<R>
 /// only hashed.
 fn read_entry(zip: &mut zip::ZipArchive<Source>, i: usize) -> Result<(String, Entry), String> {
     let mut f = zip.by_index(i).map_err(|e| e.to_string())?;
-    let name = f.name().to_string();
-    let mode = f.unix_mode().unwrap_or(0o644);
+    let name = entry_name(&f);
+    let mode = entry_mode(&f);
     let symlink = mode & 0o170000 == 0o120000;
-    let mut head = [0u8; 4];
+    let mut head = [0u8; 16];
     let mut got = 0;
-    while got < 4 {
+    while got < head.len() {
         let n = f.read(&mut head[got..]).map_err(|e| e.to_string())?;
         if n == 0 {
             break;
@@ -786,11 +813,13 @@ fn read_entry(zip: &mut zip::ZipArchive<Source>, i: usize) -> Result<(String, En
     }
     let keep = symlink || codesign::is_macho(&head[..got]) || name.ends_with(".plist") || name.ends_with(".mobileprovision")
         || name.ends_with(INFO_STRINGS);
-    if keep {
+    // The raw copy sets a mode or a name, not both: an entry that needs both is packed anew.
+    let anew = f.unix_mode() == Some(0) && f.name() != name;
+    if keep || anew {
         let mut data = Vec::with_capacity(f.size() as usize);
         data.extend_from_slice(&head[..got]);
         f.read_to_end(&mut data).map_err(|e| e.to_string())?;
-        return Ok((name, Entry::new(data, mode, symlink, Some(i))));
+        return Ok((name, Entry::new(data, mode, symlink, (!anew).then_some(i))));
     }
     let (mut sha1, mut sha256) = (Sha1::new(), Sha256::new());
     sha1.update(&head[..got]);
@@ -829,13 +858,14 @@ pub fn sign(ipa: &mut Ipa, plan: &Plan, progress: &mut dyn FnMut(usize, usize)) 
             if b.id != s.new_id {
                 info.insert("CFBundleIdentifier".into(), Value::String(s.new_id.clone()));
                 if let Some(Value::Array(tasks)) = info.get("BGTaskSchedulerPermittedIdentifiers").cloned() {
-                    let old = b.id.clone();
-                    let new = s.new_id.clone();
-                    let tasks = tasks.into_iter().map(|t| match t {
-                        Value::String(x) => Value::String(x.replacen(&old, &new, 1)),
-                        other => other,
-                    }).collect();
-                    info.insert("BGTaskSchedulerPermittedIdentifiers".into(), Value::Array(tasks));
+                    // An app names its tasks by a fixed text or by its identifier now: both are permitted, the
+                    // new ones first, for an app that takes the first of a kind (as iLoader X's).
+                    let mut both: Vec<Value> = tasks.iter().filter_map(Value::as_string)
+                        .filter(|t| !b.id.is_empty() && t.contains(&b.id))
+                        .map(|t| Value::String(t.replacen(&b.id, &s.new_id, 1)))
+                        .filter(|t| !tasks.contains(t)).collect();
+                    both.extend(tasks);
+                    info.insert("BGTaskSchedulerPermittedIdentifiers".into(), Value::Array(both));
                 }
                 b.id = s.new_id.clone();
                 changed = true;
@@ -1167,6 +1197,63 @@ pub fn renamed_strings(data: &[u8], name: &str) -> Option<Vec<u8>> {
 pub mod tests {
     use super::*;
     use crate::sign::codesign::tests::{blob_at, identity, macho};
+
+    /// An IPA from an unusual archiver: a name in UTF-8 without the flag, an
+    /// entry without a Unix mode, a Java class and an object file (sealed,
+    /// not signed); and its background tasks under both names.
+    #[test]
+    fn an_unusual_ipa() {
+        assert!(codesign::is_macho(&macho(0x4000)));
+        assert!(codesign::is_macho(&[&[0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 1][..], &[0; 8]].concat()));
+        assert!(!codesign::is_macho(&[&[0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 0x34][..], &[0; 8]].concat()));
+        let mut object = macho(0x4000);
+        object[12] = 1;
+        assert!(!codesign::is_macho(&object));
+
+        let song = "Payload/A.app/\u{15e}ark\u{131}.txt";
+        let tasks = Value::Array(vec![Value::String("com.a.refresh".into()), Value::String("fixed".into())]);
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, data, mode) in [("Payload/A.app/Info.plist", info("com.a", "A", &[("BGTaskSchedulerPermittedIdentifiers", tasks)]), 0o644),
+                                   ("Payload/A.app/A", macho(0x4000), 0o755), ("Payload/A.app/x.o", object, 0o644),
+                                   (song, b"song".to_vec(), 0o644)] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default().unix_permissions(mode)).unwrap();
+            zip.write_all(&data).unwrap();
+        }
+        let mut data = zip.finish().unwrap().into_inner();
+        let at: Vec<usize> = data.windows(song.len()).enumerate().filter(|(_, w)| *w == song.as_bytes()).map(|(i, _)| i).collect();
+        let (local, central) = (at[0] - 30, at[1] - 46);
+        assert_eq!((&data[local..local + 4], &data[central..central + 4]), (&b"PK\x03\x04"[..], &b"PK\x01\x02"[..]));
+        data[local + 7] &= !8;
+        data[central + 9] &= !8;
+        data[central + 38..central + 42].copy_from_slice(&[0x20, 0, 0, 0]);
+        let dir = crate::state::scratch("unusual");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (input, output) = (dir.join("in.ipa"), dir.join("out.ipa"));
+        std::fs::write(&input, data).unwrap();
+        assert!(names(&input).unwrap().iter().any(|n| n == song));
+        jit_requests(&input).unwrap();
+        let mut ipa = Ipa::read(&input, &|_, _| {}).unwrap();
+        let plan = Plan { identity: identity(), info_edits: HashMap::new(), add_files: vec![], bundles: HashMap::from([
+            ("Payload/A.app".to_string(), Signing { new_id: "com.a.T".into(), profile: b"p".to_vec(), entitlements: Dictionary::new() })]) };
+        sign(&mut ipa, &plan, &mut |_, _| {}).unwrap();
+        ipa.write(&output).unwrap();
+        let mut back = zip::ZipArchive::new(std::fs::File::open(&output).unwrap()).unwrap();
+        let mut f = back.by_name(song).unwrap();
+        let mut text = String::new();
+        f.read_to_string(&mut text).unwrap();
+        assert_eq!((text.as_str(), f.unix_mode().unwrap() & 0o777), ("song", 0o644));
+        drop(f);
+        let mut plist_data = Vec::new();
+        back.by_name("Payload/A.app/Info.plist").unwrap().read_to_end(&mut plist_data).unwrap();
+        let signed: Dictionary = plist::from_bytes(&plist_data).unwrap();
+        let tasks: Vec<&str> = signed["BGTaskSchedulerPermittedIdentifiers"].as_array().unwrap().iter()
+            .filter_map(Value::as_string).collect();
+        assert_eq!(tasks, ["com.a.T.refresh", "com.a.refresh", "fixed"]);
+        let mut seal = String::new();
+        back.by_name("Payload/A.app/_CodeSignature/CodeResources").unwrap().read_to_string(&mut seal).unwrap();
+        assert!(seal.contains(&song["Payload/A.app/".len()..]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     pub fn info(id: &str, exe: &str, extra: &[(&str, Value)]) -> Vec<u8> {
         let mut d = Dictionary::new();

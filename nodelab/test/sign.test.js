@@ -106,7 +106,7 @@ test('an app with a framework and loose dylibs signs as the a-Shell build does, 
     for (const n of ['Payload/A.app/A', 'Payload/A.app/Frameworks/libx.dylib', 'Payload/A.app/Frameworks/libfat.dylib', 'Payload/A.app/Frameworks/F.framework/F']) assertPages(z.read(n), n);
     const info = plist.loads(z.read('Payload/A.app/Info.plist'));
     assert.strictEqual(info.CFBundleIdentifier, 'com.a.T');
-    assert.deepStrictEqual(info.BGTaskSchedulerPermittedIdentifiers, ['com.a.T.refresh']);
+    assert.deepStrictEqual(info.BGTaskSchedulerPermittedIdentifiers, ['com.a.T.refresh', 'com.a.refresh']);
     assert.strictEqual((z.getinfo('Payload/A.app/A').externalAttr >>> 16) & 0o777, 0o755);
   } finally { z.close(); }
   // The signed IPA signed again: its binaries carry a signature to replace.

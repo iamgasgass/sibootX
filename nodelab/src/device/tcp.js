@@ -324,9 +324,10 @@ class Stack {
       if (c.out.length < SEND_BUFFER) c.changed.notifyAll();
       if (c.closing !== null && !c.out.length) { this.close(c); return; }
     }
-    let needAck = false;
+    // A segment below what is awaited is a keepalive probe (iOS sends one after some idle seconds, and resets the
+    // connection when nothing comes back), or a repeat whose acknowledgment was lost: both are answered.
+    let needAck = payload.length > 0 || lt(seq, c.rcvNxt);
     if (payload.length) {
-      needAck = true;
       if (seq === c.rcvNxt) {
         c.rcvNxt = (c.rcvNxt + payload.length) >>> 0;
         c.incoming.push(Buffer.from(payload)); c.incomingLen += payload.length;

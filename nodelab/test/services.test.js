@@ -9,6 +9,7 @@ const path = require('path');
 
 process.env.SIBOOTX_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'sibootx-test-'));
 const plist = require('../src/plist');
+const { TcpError } = require('../src/device/tcp');
 const services = require('../src/device/services');
 const { Event, TimeoutError } = require('../src/util');
 
@@ -19,7 +20,7 @@ class Pipe {
   async readExact(n, timeout = 60) {
     const end = Date.now() + timeout * 1000;
     while (this.len < n) {
-      if (this.closed) throw new Error('closed');
+      if (this.closed) throw new TcpError('closed');
       const left = end - Date.now();
       if (left <= 0) throw new TimeoutError('timeout');
       await new Promise(r => { const t = setTimeout(r, left); this.waiters.push(() => { clearTimeout(t); r(); }); });
@@ -66,6 +67,7 @@ class Phone {
         assert.ok(this.files.has(req.PackagePath));
         for (const pct of [10, 50, 90]) await sendPlist(c, { Status: 'Installing', PercentComplete: pct });
         this.installed.push(this.files.get(req.PackagePath));
+        if (this.loseAnswer) { c.close(); return; }
         await sendPlist(c, { Status: 'Complete' });
       } else if (req.Command === 'Browse') {
         await sendPlist(c, { CurrentList: [{ CFBundleIdentifier: 'a.b' }], Status: 'BrowsingApplications' });
@@ -105,7 +107,10 @@ class Phone {
       };
       const status = code => { const b = Buffer.alloc(8); b.writeBigUInt64LE(BigInt(code)); return reply(1, b); };
       if (op === 0x09) { const p = str(hp); if (this.dirs.has(p)) await status(16); else { this.dirs.add(p); await status(0); } }
-      else if (op === 0x08) { this.files.delete(str(hp)); await status(0); }
+      else if (op === 0x03) {
+        const names = [...this.files.keys()].filter(p => p.startsWith(str(hp) + '/')).map(p => p.slice(p.lastIndexOf('/') + 1));
+        await reply(2, Buffer.from(['.', '..', ...names, ''].join('\0')));
+      } else if (op === 0x08) { this.files.delete(str(hp)); await status(0); }
       else if (op === 0x0D) {
         const mode = Number(hp.readBigUInt64LE(0)), p = str(hp.subarray(8));
         if (mode === 3) this.files.set(p, Buffer.alloc(0));
@@ -138,6 +143,22 @@ test('install: AFC upload in 1 MiB writes, progress, installd, staging removed',
   await new Promise(r => setTimeout(r, 20));
   assert.strictEqual([...phone.files.keys()].length, 0, 'staging file removed');
   assert.ok(phone.dirs.has('/PublicStaging'));
+});
+
+test('a lost answer to an install keeps the package, and a later clean-up takes only ours', async () => {
+  const phone = new Phone();
+  phone.loseAnswer = true;
+  phone.files.set('/PublicStaging/sibootx-old.ipa', Buffer.from('x'));
+  phone.files.set('/PublicStaging/other.ipa', Buffer.from('x'));
+  const ipa = path.join(process.env.SIBOOTX_HOME, 'lost.ipa');
+  fs.writeFileSync(ipa, 'app');
+  await assert.rejects(services.install(phone.session(), ipa, () => {}), services.InstallUnconfirmed);
+  assert.strictEqual(phone.installed.length, 1);
+  const left = [...phone.files.keys()];
+  assert.strictEqual(left.length, 2, 'the one iOS may still be reading, and the other tool’s');
+  assert.ok(!left.includes('/PublicStaging/sibootx-old.ipa'));
+  await services.clearStaging(phone.session());
+  assert.deepStrictEqual([...phone.files.keys()], ['/PublicStaging/other.ipa']);
 });
 
 test('AFC read, missing file is an AFC error', async () => {

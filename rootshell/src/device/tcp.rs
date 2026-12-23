@@ -352,9 +352,10 @@ impl Actor {
                 return;
             }
         }
-        let mut need_ack = false;
+        // A segment below what is awaited is a keepalive probe (iOS sends one after some idle seconds, and resets
+        // the connection when nothing comes back), or a repeat whose acknowledgment was lost: both are answered.
+        let mut need_ack = !payload.is_empty() || lt(seq, c.rcv_nxt);
         if !payload.is_empty() {
-            need_ack = true;
             if seq == c.rcv_nxt {
                 c.rcv_nxt = c.rcv_nxt.wrapping_add(payload.len() as u32);
                 let _ = c.to_app.send(Incoming::Data(payload.to_vec()));
@@ -622,6 +623,47 @@ impl Reassembler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// iOS asks an idle connection whether it is still there with an empty
+    /// segment one below the next byte, and resets it when nothing comes
+    /// back; a plain acknowledgment gets none, or two stacks would answer
+    /// each other for ever.
+    #[test]
+    fn a_keepalive_probe_and_repeats_are_answered() {
+        let (a, b) = (Ipv6Addr::from([1u8; 16]), Ipv6Addr::from([2u8; 16]));
+        let (link_tx, mut link_rx) = mpsc::unbounded_channel();
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let mut act = Actor { local: a, remote: b, max_mss: 1400, tick_ids: vec![], conns: HashMap::new(), link_tx, cmd_tx,
+                              down: None };
+        let (to_app, from_app) = mpsc::unbounded_channel();
+        act.conns.insert(7000, Conn { remote_port: 5000, state: State::Established, iss: 1, snd_una: 2, snd_nxt: 2,
+            rcv_nxt: 1000, peer_window: 65535, peer_shift: 0, mss: 1000, out: SendBuf::default(), ooo: BTreeMap::new(),
+            rto: Duration::from_millis(400), retransmit_at: Instant::now(), syn_deadline: Instant::now(), fin_sent: false,
+            fin_received: false, closing: None, connect_reply: None, to_app, from_app: Some(from_app), writers: vec![] });
+        let mut acks = |flags: u8, seq: u32, data: &[u8]| -> Vec<u32> {
+            let mut t = vec![];
+            for v in [5000u16, 7000] { t.extend(v.to_be_bytes()); }
+            for v in [seq, 2] { t.extend(v.to_be_bytes()); }
+            t.extend([0x50, flags, 0xff, 0xff, 0, 0, 0, 0]);
+            t.extend(data);
+            let mut p = vec![0x60, 0, 0, 0];
+            p.extend((t.len() as u16).to_be_bytes());
+            p.extend([6, 64]);
+            p.extend(b.octets());
+            p.extend(a.octets());
+            p.extend(&t);
+            act.packet(&p);
+            std::iter::from_fn(|| link_rx.try_recv().ok())
+                .map(|p| u32::from_be_bytes(p[48..52].try_into().unwrap())).collect()
+        };
+        assert_eq!(acks(ACK, 999, b""), [1000]);
+        assert!(acks(ACK, 1000, b"").is_empty());
+        assert_eq!(acks(ACK, 1000, b"hello"), [1005]);
+        assert_eq!(acks(ACK, 1004, b""), [1005]);
+        assert_eq!(acks(SYN | ACK, 999, b""), [1005]);
+        assert_eq!(acks(FIN | ACK, 1005, b""), [1006]);
+        assert_eq!(acks(FIN | ACK, 1005, b""), [1006]);
+    }
 
     #[test]
     fn checksum_over_parts_with_an_odd_tail() {

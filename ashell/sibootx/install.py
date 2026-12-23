@@ -269,11 +269,20 @@ def new_identifier(original, team):
     return original if original.endswith("." + team) else "%s.%s" % (original, team)
 
 
-def extension_identifier(ext, main_old, main_new):
-    """Each extension's identifier under the app's new one."""
-    if ext.startswith(main_old + "."):
-        return "%s.%s" % (main_new, ext[len(main_old) + 1:])
-    return "%s.%s" % (main_new, ext.rsplit(".", 1)[-1] or "extension")
+def identifiers(apps, main, main_new):
+    """The identifier each app/extension bundle gets, by its folder: the app's
+    new one, an extension's own under it, and one that isn't under the app's
+    by its last part, numbered when another has that already (iOS refuses two
+    extensions with one identifier)."""
+    under = [b for b in apps if b.dir != main.dir and b.id.startswith(main.id + ".")]
+    out = {b.dir: "%s.%s" % (main_new, b.id[len(main.id) + 1:]) for b in under}
+    out[main.dir] = main_new
+    for b in apps:
+        if b.dir not in out:
+            name = "%s.%s" % (main_new, b.id.rsplit(".", 1)[-1] or "extension")
+            out[b.dir] = next(i for i in [name] + ["%s%d" % (name, n) for n in range(2, len(apps) + 2)]
+                              if i not in out.values())
+    return out
 
 
 def app_id_name(original, main_identifier, identifier, name, team):
@@ -393,7 +402,7 @@ def sign(ctx, sh, ipa_path, build, record, opts=None):
         memory = PREFERRED
     main_new = custom_identifier(opts.app_id, team) if opts.app_id else new_identifier(main.id, team)
     apps = [b for b in bundles if b.kind != bundle.FRAMEWORK]
-    ids = {b.dir: main_new if b.dir == main.dir else extension_identifier(b.id, main.id, main_new) for b in apps}
+    ids = identifiers(apps, main, main_new)
     # Use main profile (the default): the app alone gets an App ID and a profile; else each extension too.
     own = [b for b in apps if b.dir == main.dir or not opts.main_profile]
 
@@ -561,10 +570,28 @@ def signed_path():
     return state.path("signed.ipa")
 
 
+def landed(prepared, before, apps):
+    """Whether `apps` (the iPhone's, now) has what `prepared` was signed from, put there since `before` (its apps
+    just before the install; BariStore 1.6.4). The version alone doesn't tell a reinstall or a refresh from the copy
+    that was there; its folder does: iOS gives an app a new one at every install."""
+    app = lambda listed: next((a for a in listed if a.get("CFBundleIdentifier") == prepared.bundle_id), None)
+    old, new = app(before), app(apps)
+    return bool(new and new.get("ProfileValidated") is True and
+                all(prepared.info.get(k) and new.get(k) == prepared.info[k]
+                    for k in ("CFBundleVersion", "CFBundleShortVersionString")) and
+                (old is None or bool(old.get("Path") and new.get("Path")) and old["Path"] != new["Path"]))
+
+
+class Unconfirmed(InstallError):
+    """The install was sent, but iOS's answer was lost: only the iPhone knows whether the app is on it (`landed`)."""
+
+
 def install(session, prepared, status):
     """Installs the signed IPA, and removes it."""
     try:
         services.install(session, prepared.ipa, status)
+    except services.InstallUnconfirmed as e:
+        raise Unconfirmed(str(e))
     except (services.ServiceError, OSError, Exception) as e:
         m = str(e).lower()
         if "maximum number of installed apps" in m or "maximum number of apps for free" in m:

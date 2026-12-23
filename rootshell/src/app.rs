@@ -773,6 +773,8 @@ impl App {
                               -> Result<Arc<Session>, String> {
         const LOST_TRIES: u32 = 4;
         let remote = services::staging_path();
+        let size = std::fs::metadata(&prepared.ipa).map_or(0, |m| m.len());
+        let mut before = None;
         let mut lost = 0;
         let result = loop {
             let session = match self.device_for_tool().await {
@@ -780,18 +782,34 @@ impl App {
                 Err(e) if lost > 0 => break Err(format!("the connection to the iPhone went and couldn't be made again: {e}")),
                 Err(e) => break Err(e),
             };
+            if lost == 0 {
+                services::clear_staging(&session).await;
+                before = rt::time::timeout(Duration::from_secs(8), services::installed_apps(&session)).await.ok()
+                    .and_then(Result::ok);
+                if before.is_none() {
+                    logf!("install: no list of the apps before it");
+                }
+            }
             let step = async {
                 services::upload(&session, &prepared.ipa, &remote, &mut |stage, pct| progress(stage, pct)).await?;
                 services::install_staged(&session, &remote, &mut |stage, pct| progress(stage, pct)).await
             }.await;
             match step {
                 Ok(()) => break Ok(session),
-                Err(services::Fault::Lost(why)) if lost < LOST_TRIES => {
+                Err(f @ (services::Fault::Lost(_) | services::Fault::Unconfirmed(_))) if lost < LOST_TRIES => {
+                    let sent = matches!(f, services::Fault::Unconfirmed(_));
+                    let why = f.text();
                     lost += 1;
                     logf!("install: the connection went ({why}); a new tunnel, try {lost} of {LOST_TRIES}");
                     *self.session.lock().await = None;
                     self.status(format!("Connecting to the iPhone again ({lost}/{LOST_TRIES})"));
                     rt::time::sleep(Duration::from_millis(500 * u64::from(lost))).await;
+                    if let (true, Some(before)) = (sent, &before) {
+                        if let Some(s) = self.confirm_landed(prepared, before, size).await {
+                            logf!("install: {} is on the iPhone: the lost answer was only the answer", prepared.name);
+                            break Ok(s);
+                        }
+                    }
                 }
                 Err(f) => break Err(f.text()),
             }
@@ -799,6 +817,41 @@ impl App {
         let _ = std::fs::remove_file(&prepared.ipa);
         result.map_err(|e| if e.starts_with("the connection") { format!("{}{}.", e[..1].to_uppercase(), &e[1..]) }
                            else { install::explain(&e) })
+    }
+
+    /// The device once the app is on it after all, when iOS's answer to its
+    /// install was lost (BariStore 1.6.4): the apps are read through a new
+    /// tunnel until it's there, longer for a big app, which iOS goes on with
+    /// by itself. None when it isn't: only then is it sent again.
+    async fn confirm_landed(&self, prepared: &install::Prepared, before: &[Dictionary], size: u64)
+                            -> Option<Arc<Session>> {
+        self.status(format!("Checking whether {} is on the iPhone", prepared.name));
+        let end = std::time::Instant::now() + Duration::from_secs(30 + size / 20_000_000);
+        loop {
+            let listed = match self.device_for_tool().await {
+                Ok(s) => match rt::time::timeout(Duration::from_secs(12), services::installed_apps(&s)).await {
+                    Ok(Ok(apps)) => Ok((s, apps)),
+                    Ok(Err(e)) => Err(e),
+                    Err(_) => Err("no app list".into()),
+                },
+                Err(e) => Err(e),
+            };
+            match listed {
+                Ok((s, apps)) if install::landed(prepared, before, &apps) => {
+                    services::clear_staging(&s).await;
+                    return Some(s);
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    logf!("install: couldn't check the app: {e}");
+                    *self.session.lock().await = None;
+                }
+            }
+            if std::time::Instant::now() >= end {
+                return None;
+            }
+            rt::time::sleep(Duration::from_secs(3)).await;
+        }
     }
 
     /// `install_prepared`, and when iOS refuses an app whose extensions are
@@ -1093,7 +1146,7 @@ impl App {
     async fn apple(&self) -> Result<Arc<Apple>, String> {
         self.require_internet(Need::Apple).await?;
         let mut guard = self.apple.lock().await;
-        if let Some(a) = guard.as_ref().filter(|a| a.1.token_fresh()) {
+        if let Some(a) = guard.as_ref().filter(|a| a.0.current(&a.1).token_fresh()) {
             return Ok(a.clone());
         }
         let saved = gsa::Account::load();
@@ -1179,9 +1232,10 @@ impl App {
         // The servers that take this identity (iLoader X's sameLibrary).
         let servers = anisette::same_library(&server);
         let p12 = crate::sign::p12::pkcs12(&cert.der, &cert.key, &cert.machine_id, "siboot X").ok()?;
+        let now = apple.0.current(&apple.1);
         Some(SignIn {
             email: apple.1.email.clone(), adsid: apple.1.adsid.clone(), team: team.id.clone(),
-            token: apple.1.xcode_token.clone(), token_expires: apple.1.xcode_expiry_ms / 1000, p12,
+            token: now.xcode_token, token_expires: now.xcode_expiry_ms / 1000, p12,
             p12_password: cert.machine_id.clone(), anisette_identifier: identifier, anisette_adi_pb: adi_pb,
             anisette_servers: servers,
         })

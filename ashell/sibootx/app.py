@@ -105,6 +105,12 @@ class NotPairedYet(Exception):
     pass
 
 
+# How long the iPhone is asked whether an app landed after iOS's answer was
+# lost: at least CONFIRM_FOR seconds, and a second more every CONFIRM_RATE
+# bytes, every CONFIRM_EVERY.
+CONFIRM_FOR, CONFIRM_RATE, CONFIRM_EVERY = 30, 20e6, 3
+
+
 def _bounded(f, secs, why):
     """f() on a thread of its own, at most `secs` seconds: after a-Shell was
     in the background, a tunnel iOS took away may never answer. What it
@@ -1662,6 +1668,8 @@ class App:
             raise Failure(str(e))
         self.set_step("install", DONE)
 
+        session = self.session or session       # a lost answer opened the tunnel again
+
         # 8 · Finish setup.
         self.set_step("finish", ACTIVE)
         self.status("Handing over the pairing")
@@ -1893,6 +1901,8 @@ class App:
                     # another application-identifier, so it's installed anew beside that copy (BariStore 1.3.3).
                     moved.append(entry.name)
                 prepared = sign(entry.ipa, catalog.from_key(entry.build), opts)
+                if self.session is not session:         # opened again after a lost answer, or to be
+                    session = self.session or self.device_for_tool()
                 prepared, opts = self.install_or_ask(session, prepared, opts, ent,
                                                      lambda o: sign(entry.ipa, catalog.from_key(entry.build), o))
                 entry.options = opts
@@ -2083,6 +2093,8 @@ class App:
                 if self.i["task"]:
                     self.i["task"]["title"] = "Updating %d of %d" % (n + 1, len(listed))
             try:
+                if self.session is not session:         # opened again after a lost answer, or to be
+                    session = self.session or self.device_for_tool()
                 self._update_one(session, sign, u["bundle_id"])
             except Cancelled:
                 raise
@@ -2173,8 +2185,19 @@ class App:
         app is signed again that way (`again(opts)`) and installed. What was
         installed, and the options it was signed with."""
         while True:
+            before = None
             try:
+                before = _bounded(lambda: services.installed_apps(session), 8, "no app list")
+            except Exception as e:
+                log("install: no list of the apps before it: %s" % e)
+            try:
+                size = os.path.getsize(prepared.ipa) if before is not None else 0
                 install.install(session, prepared, lambda stage, pct: self.progress("%s %d%%" % (stage, pct), pct))
+                return prepared, opts
+            except install.Unconfirmed:
+                if before is None or not self.confirm_landed(prepared, before, size):
+                    raise
+                log("install: %s is on the iPhone: the lost answer was only the answer" % prepared.name)
                 return prepared, opts
             except install.InstallError as e:
                 other = self.main_profile_refused(e, opts, prepared, ent)
@@ -2183,6 +2206,31 @@ class App:
                 opts = other
                 self.status("Signing %s again" % prepared.name)
                 prepared = again(opts)
+
+    def confirm_landed(self, prepared, before, size):
+        """Whether the app is on the iPhone after all, when iOS's answer to
+        its install was lost (BariStore 1.6.4): the tunnel is opened again and
+        the apps are read until it's there, longer for a big app, which iOS
+        goes on with by itself. The install is never sent twice."""
+        self.show("Checking whether %s is on the iPhone" % prepared.name)
+        self.drop_session()
+        end, done = time.monotonic() + CONFIRM_FOR + size / CONFIRM_RATE, False
+        while True:
+            self.check_cancel()
+            try:
+                s = self.device()
+                done = install.landed(prepared, before, _bounded(lambda: services.installed_apps(s), 12, "no app list"))
+            except Cancelled:
+                raise
+            except Exception as e:
+                log("install: couldn't check the app: %s" % e)
+                self.drop_session()
+            if done or time.monotonic() >= end:
+                break
+            time.sleep(CONFIRM_EVERY)
+        if self.session is not None:
+            services.clear_staging(self.session)
+        return done
 
     def main_profile_refused(self, error, opts, prepared, ent):
         """How to install an app iOS refused with its extensions on its

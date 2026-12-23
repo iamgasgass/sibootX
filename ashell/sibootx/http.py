@@ -122,7 +122,7 @@ class Response:
         self._release = release
         encoding = (self.headers.get("Content-Encoding") or "").lower()
         self._inflate = zlib.decompressobj(47) if encoding in ("gzip", "x-gzip", "deflate") else None
-        self._done = False
+        self._inflating = self._done = False
 
     @property
     def ok(self):
@@ -146,11 +146,16 @@ class Response:
                 self.close(False)
                 raise HttpError("the answer broke off: %s" % cause(e), isinstance(e, socket.timeout)) from e
             if not data:
+                # http.client's read1 ends quietly where the connection did, before what Content-Length promised.
+                if self.raw.length or self._inflating and not self._inflate.eof:
+                    self.close(False)
+                    raise HttpError("the answer broke off: the server closed the connection")
                 self._done = True
                 tail = self._inflate.flush() if self._inflate is not None else b""
                 self.close(not self.raw.will_close)
                 return tail
             if self._inflate is not None:
+                self._inflating = True
                 data = self._inflate.decompress(data)
                 if not data:
                     continue

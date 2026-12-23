@@ -137,7 +137,9 @@ class ZipReader {
         }
         e += 4 + len;
       }
-      const filename = rawName.toString(flagBits & 0x800 ? 'utf8' : 'latin1');
+      // Some archivers leave out the flag that says a name is UTF-8: read as UTF-8 when it is.
+      const utf8 = rawName.toString('utf8');
+      const filename = flagBits & 0x800 || Buffer.from(utf8, 'utf8').equals(rawName) ? utf8 : rawName.toString('latin1');
       const info = new Info({ filename, flagBits, compressType: method, crc: crc >>> 0, compressSize: csize, fileSize: usize,
         headerOffset: offset + Math.max(concat, 0), externalAttr: external >>> 0,
         dateTime: [((dd >> 9) & 0x7f) + 1980, (dd >> 5) & 0xf, dd & 0x1f, (dt >> 11) & 0x1f, (dt >> 5) & 0x3f, (dt & 0x1f) * 2] });
@@ -364,8 +366,10 @@ class ZipWriter {
     const [y, mo, d, h, mi, s] = info.dateTime;
     const dostime = ((h << 11) | (mi << 5) | Math.floor(s / 2)) & 0xFFFF, dosdate = (((Math.max(y, 1980) - 1980) << 9) | (mo << 5) | d) & 0xFFFF;
     const big = info.compressSize >= MAX32 || info.fileSize >= MAX32;
+    // Packed without Unix modes (a Windows tool): a plain file's, or nobody could read it.
+    const external = info.externalAttr >>> 16 ? info.externalAttr : (info.externalAttr | 0o100644 << 16) >>> 0;
     const rec = new Record(raw, flags | (info.flagBits & 0x6), info.compressType, dostime, dosdate, info.crc, info.compressSize,
-      info.fileSize, 0, info.externalAttr, big ? 45 : 20);
+      info.fileSize, 0, external, big ? 45 : 20);
     let extra = Buffer.alloc(0);
     if (big) {
       extra = Buffer.alloc(20);

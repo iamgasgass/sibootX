@@ -339,12 +339,15 @@ pub fn staging_path() -> String {
 pub enum Fault {
     Refused(String),
     Lost(String),
+    /// The install was sent, but its answer was lost: iOS may still be at it,
+    /// or done.
+    Unconfirmed(String),
 }
 
 impl Fault {
     pub fn text(self) -> String {
         match self {
-            Fault::Refused(t) | Fault::Lost(t) => t,
+            Fault::Refused(t) | Fault::Lost(t) | Fault::Unconfirmed(t) => t,
         }
     }
 }
@@ -390,12 +393,33 @@ pub async fn upload(session: &Session, ipa: &std::path::Path, remote: &str, prog
     Ok(())
 }
 
-/// Installs the IPA staged at `remote` as a developer package, then removes it.
+/// Deletes the packages siboot X left in the iPhone's staging folder: the
+/// one just installed, and those of an install that was stopped in the
+/// middle, which took their whole size for good.
+pub async fn clear_staging(session: &Session) {
+    let result = async {
+        let mut afc = Afc::open(session).await?;
+        for name in afc.read_dir("/PublicStaging").await? {
+            if name.starts_with("sibootx-") && name.ends_with(".ipa") {
+                afc.remove(&format!("/PublicStaging/{name}")).await?;
+            }
+        }
+        Ok::<(), String>(())
+    }.await;
+    if let Err(e) = result {
+        crate::logf!("install: staging folder not cleared: {e}");
+    }
+}
+
+/// Installs the IPA staged at `remote` as a developer package, then removes
+/// it, unless iOS may still be reading it (`Unconfirmed`).
 pub async fn install_staged(session: &Session, remote: &str, progress: &mut dyn FnMut(&str, u32))
     -> Result<(), Fault>
 {
+    let mut sent = false;
     let result = async {
         let mut s = ServiceConn::open(session, INSTALL).await?;
+        sent = true;
         s.send(&dict(&[
             ("Command", Value::String("Install".into())),
             ("ClientOptions", Value::Dictionary(dict(&[("PackageType", Value::String("Developer".into()))]))),
@@ -415,12 +439,14 @@ pub async fn install_staged(session: &Session, remote: &str, progress: &mut dyn 
             progress(status, pct as u32);
         }
     }.await.map_err(fault);
-    if !matches!(result, Err(Fault::Lost(_))) {
-        if let Ok(mut afc) = Afc::open(session).await {
-            let _ = afc.remove(remote).await;
+    match result {
+        Err(Fault::Lost(why)) if sent => Err(Fault::Unconfirmed(why)),
+        Err(Fault::Lost(why)) => Err(Fault::Lost(why)),
+        done => {
+            clear_staging(session).await;
+            done
         }
     }
-    result
 }
 
 pub async fn uninstall(session: &Session, bundle_id: &str) -> Result<(), String> {

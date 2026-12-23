@@ -51,7 +51,16 @@ function jitRequests(page, found) {
 }
 
 const isThin = data => data.length >= 4 && data.subarray(0, 4).equals(THIN);
-const isMacho = data => data.length >= 4 && MACHO_MAGICS.includes(data.subarray(0, 4).toString('hex'));
+/** Code iOS loads: a program, a library or a bundle, thin or fat, by its first 16 bytes. Not a Java class (it starts
+ *  as a fat one does; its version stands where the count of slices would), an object file or a dSYM's: those are
+ *  sealed as any other file (BariStore 1.6.4). */
+function isMacho(data) {
+  if (data.length < 16) return false;
+  const magic = data.subarray(0, 4).toString('hex');
+  if (!MACHO_MAGICS.includes(magic)) return false;
+  if (magic.startsWith('cafe')) { const n = data.readUInt32BE(4); return n > 0 && n <= 16; }
+  return [2, 6, 8].includes(magic.endsWith('edfe') ? data.readUInt32LE(12) : data.readUInt32BE(12));
+}
 const le32 = (d, o) => d.readUInt32LE(o);
 const le64 = (d, o) => Number(d.readBigUInt64LE(o));
 const sha256 = b => nodeCrypto.createHash('sha256').update(b).digest();

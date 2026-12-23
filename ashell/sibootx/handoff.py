@@ -34,6 +34,7 @@ import zipfile
 from . import catalog
 from .device import services
 from .pairing import flow
+from .sign import bundle
 from .log import line as log
 
 # SideStore's server "SideStore (New)", and the current Mac iLoader X
@@ -121,7 +122,7 @@ class Signed:
         if not self.ipa or not self.executable:
             return False
         try:
-            with zipfile.ZipFile(self.ipa) as z, z.open(self.executable) as f:
+            with bundle.open_zip(self.ipa) as z, z.open(self.executable) as f:
                 tail = b""
                 while True:
                     piece = f.read(1 << 20)

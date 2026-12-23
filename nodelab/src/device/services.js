@@ -9,6 +9,7 @@ const crypto = require('crypto');
 const plist = require('../plist');
 const { TimeoutError } = require('../util');
 const { line: log } = require('../log');
+const { TcpError } = require('./tcp');
 
 const LOCKDOWN = ['com.apple.mobile.lockdown.remote.trusted', 'com.apple.mobile.lockdown.remote.untrusted'];
 const AFC = ['com.apple.afc.shim.remote'];
@@ -228,15 +229,36 @@ class Afc {
 
 // --- installation_proxy -------------------------------------------------------
 
+const STAGING = '/PublicStaging';
+
+/** The install was sent, but its final answer was lost: iOS may still be at it, reading the package, which is left
+ *  where it is (`clearStaging` once that is known). */
+class InstallUnconfirmed extends ServiceError {}
+
+/** Deletes the packages siboot X left in the iPhone's staging folder: the one just installed, and those of an install
+ *  that was stopped in the middle, which took their whole size for good. */
+async function clearStaging(session) {
+  try {
+    const afc = await Afc.open(session);
+    try {
+      for (const name of await afc.readDir(STAGING)) {
+        if (name.startsWith('sibootx-') && name.endsWith('.ipa')) await afc.remove(STAGING + '/' + name);
+      }
+    } finally { afc.close(); }
+  } catch (e) { log("install: staging folder not cleared: " + e.message); }
+}
+
 /** Uploads the IPA at `ipa` to /PublicStaging and installs it as a developer
- * package. progress(status, percent). */
+ * package. progress(status, percent). InstallUnconfirmed when iOS's answer to
+ * the install was lost. */
 async function install(session, ipa, progress) {
-  const remote = '/PublicStaging/sibootx-' + crypto.randomBytes(6).toString('hex') + '.ipa';
+  await clearStaging(session);
+  const remote = STAGING + '/sibootx-' + crypto.randomBytes(6).toString('hex') + '.ipa';
   const started = Date.now();
   const size = fs.statSync(ipa).size;
-  let afc = await Afc.open(session);
+  const afc = await Afc.open(session);
   try {
-    try { await afc.mkdir('/PublicStaging'); } catch (e) { if (!(e instanceof ServiceError)) throw e; }
+    try { await afc.mkdir(STAGING); } catch (e) { if (!(e instanceof ServiceError)) throw e; }
     let last = -1;
     await afc.writeFile(remote, ipa, size, (done, total) => {
       const pct = Math.floor(done * 100 / Math.max(total, 1));
@@ -247,11 +269,18 @@ async function install(session, ipa, progress) {
   }
   const secs = Math.max((Date.now() - started) / 1000, 0.001);
   log('install: sent ' + Math.floor(size / 1e6) + ' MB in ' + secs.toFixed(1) + ' s (' + (size / 1e6 / secs).toFixed(1) + ' MB/s)');
+  let unconfirmed = false;
   try {
     await using(session, INSTALL, async s => {
       await s.send({ Command: 'Install', ClientOptions: { PackageType: 'Developer' }, PackagePath: remote });
       for (;;) {
-        const reply = await s.recv(300);
+        let reply;
+        try { reply = await s.recv(300); } catch (e) {
+          if (!(e instanceof TcpError || e instanceof TimeoutError)) throw e;
+          unconfirmed = true;
+          log("install: iOS's answer was lost: " + e.message);
+          throw new InstallUnconfirmed("iOS's answer to the install was lost: check whether the app is on the iPhone before you try again");
+        }
         if ('Error' in reply) {
           throw new ServiceError('install failed: ' + (reply.Error || 'error') + ' ' + (reply.ErrorDescription || ''));
         }
@@ -262,10 +291,7 @@ async function install(session, ipa, progress) {
       }
     });
   } finally {
-    try {
-      afc = await Afc.open(session);
-      try { await afc.remove(remote); } finally { afc.close(); }
-    } catch (_) { /* installd usually removed it already */ }
+    if (!unconfirmed) await clearStaging(session);
   }
 }
 
@@ -371,5 +397,5 @@ async function appContainer(session, bundleId, documentsOnly) {
 }
 
 module.exports = { LOCKDOWN, AFC, INSTALL, HOUSE_ARREST, MISAGENT, HEARTBEAT, AMFI, ServiceError, ServiceConn, using,
-  heartbeat, developerMode, deviceValues, Afc, install, uninstall, installProfile, installProfiles, profiles, removeProfile, installedApps,
+  heartbeat, developerMode, deviceValues, Afc, clearStaging, InstallUnconfirmed, install, uninstall, installProfile, installProfiles, profiles, removeProfile, installedApps,
   SHOW_DEVELOPER_MODE, TURN_ON_DEVELOPER_MODE, developerModeRequest, appContainer };

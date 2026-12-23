@@ -94,6 +94,10 @@ function sameLibrary(server) {
   return [server].concat(kind === MAC || kind === WINDOWS ? SERVERS.filter(u => u !== server && library(u) === kind) : []);
 }
 
+/** The other servers asked for `server`'s identity when it doesn't answer: those of its library, none when the user
+ *  chose one server. */
+const siblings = server => (chosen() ? [] : sameLibrary(server).slice(1));
+
 const AKD_USER_AGENT = 'akd/1.0 CFNetwork/808.1.4';
 const CURRENT_MAC_CLIENT_INFO = '<MacBookPro18,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>';
 const CURRENT_MAC_USER_AGENT = 'AuthKit/1 (Macintosh; OS X 26.6) (com.apple.akd/1.0)';
@@ -184,6 +188,24 @@ async function advertised(client, server) {
   return info;
 }
 
+/** What `server` advertises, for a sign-in saved before its route kept it; when it doesn't answer, what another server
+ *  of its library does, if `claim` with it gives the identity `server` made here. */
+async function advertisedFor(client, server, claim) {
+  let first = null;
+  for (const other of [server, ...siblings(server)]) {
+    let adv;
+    try { adv = await advertised(client, other); } catch (e) {
+      log('anisette: ' + e.message);
+      first = first || e;
+      continue;
+    }
+    if (other === server) return adv;
+    const a = Anisette.forClaim(server, adv, claim);
+    if (a !== null && a.adiPb !== null) return adv;
+  }
+  throw first;
+}
+
 class Headers {
   constructor(machineId, otp, routingInfo, deviceId) {
     this.machineId = machineId; this.otp = otp; this.routingInfo = routingInfo; this.deviceId = deviceId;
@@ -204,13 +226,16 @@ function uuidFromBytes(b) {
 
 class Anisette {
   constructor(server, info) {
-    this.server = server; this.info = info;
+    this.server = server;     // made the identity, names its file, provisions
+    this.via = server;        // the server that answered last, kept with the identity
+    this.info = info;
     this.keychainId = crypto.randomBytes(16); this.adiPb = null;
     try {
       const d = plist.loads(fs.readFileSync(this.statePath()));
       if (Buffer.isBuffer(d.keychain_identifier) && d.keychain_identifier.length === 16 && Buffer.isBuffer(d.adi_pb) && d.adi_pb.length) {
         this.keychainId = Buffer.from(d.keychain_identifier); this.adiPb = Buffer.from(d.adi_pb);
       }
+      if (siblings(server).includes(d.via)) this.via = d.via;
     } catch (e) { /* a new identity */ }
   }
 
@@ -237,6 +262,7 @@ class Anisette {
   save() {
     const d = { keychain_identifier: this.keychainId };
     if (this.adiPb) d.adi_pb = this.adiPb;
+    if (this.via !== this.server) d.via = this.via;
     try { state.writePrivate(this.statePath(), plist.dumpsXml(d)); } catch (e) { /* kept in memory */ }
   }
 
@@ -247,7 +273,7 @@ class Anisette {
       if (this.adiPb === null) await this.provision(gs);
       const body = { identifier: this.keychainId.toString('base64'), adi_pb: this.adiPb.toString('base64') };
       if (sim !== null) Object.assign(body, { sim, device_id: this.deviceId(), md_lu: this.localUser() });
-      const reply = await this.getHeaders(client, body);
+      const reply = await this.askHeaders(client, body);
       if (reply.result === 'Headers') {
         return new Headers(String(reply['X-Apple-I-MD-M'] || ''), String(reply['X-Apple-I-MD'] || ''),
           String(reply['X-Apple-I-MD-RINFO'] || '17106176'), this.deviceId());
@@ -260,14 +286,47 @@ class Anisette {
     throw new Error('anisette provisioning kept failing');
   }
 
-  /** POST /v3/get_headers; a 5xx is asked again twice. */
-  async getHeaders(client, body) {
-    for (let asked = 1; asked <= 3; asked++) {
+  /** The reply of the server that answered last, else of the identity's own, else of another of its library, which
+   * stays the one asked (kept with the identity; BariStore 1.6.2). Only the identity's own server can say it's lost
+   * (-45061): another that refuses it is passed over. */
+  async askHeaders(client, body) {
+    const servers = [...new Set([this.via, this.server, ...siblings(this.server)])];
+    let first = null, refused = null;
+    for (const server of servers) {
+      let reply;
+      try { reply = await Anisette.getHeaders(client, server, body, servers.length === 1 ? 3 : 2); } catch (e) {
+        log('anisette: ' + e.message);
+        first = first || e;
+        continue;
+      }
+      if (reply.result !== 'Headers') {
+        if (server === this.server) {
+          if (String(reply.message || '').includes('-45061')) return reply;
+          refused = reply;
+        }
+        log('anisette: ' + server + ' refuses ' + this.server + "'s identity: " + reply.message);
+        first = first || new Error(server + ' refused the identity');
+        continue;
+      }
+      if (server !== this.via) {
+        log('anisette: ' + server + ' answers for ' + this.server + "'s identity");
+        this.via = server;
+        this.save();
+      }
+      return reply;
+    }
+    if (refused !== null) return refused;
+    throw first;
+  }
+
+  /** POST /v3/get_headers; a 5xx is asked again, `tries` times in all. */
+  static async getHeaders(client, server, body, tries) {
+    for (let asked = 1; asked <= tries; asked++) {
       try {
-        const r = await client.post(this.server + '/v3/get_headers', { json: body, timeout: 20000 });
-        if (r.status >= 500 && asked < 3) {
+        const r = await client.post(server + '/v3/get_headers', { json: body, timeout: 20000 });
+        if (r.status >= 500 && asked < tries) {
           await r.read().catch(() => {});
-          log('anisette: ' + this.server + ' answered ' + r.status + '; asking again');
+          log('anisette: ' + server + ' answered ' + r.status + '; asking again');
           await sleep(1000);
           continue;
         }
@@ -275,11 +334,11 @@ class Anisette {
         const reply = await r.json();
         return reply && typeof reply === 'object' && !Array.isArray(reply) ? reply : {};
       } catch (e) {
-        if (e instanceof http.HttpError) throw new Error(this.server + ': ' + e.message);
+        if (e instanceof http.HttpError) throw new Error(server + ': ' + e.message);
         throw e;
       }
     }
-    throw new Error(this.server + ': no answer');
+    throw new Error(server + ': no answer');
   }
 
   async provision(gs) {
@@ -326,4 +385,4 @@ class Anisette {
 }
 
 module.exports = { LIST, NAMES, SERVERS, POOL, MAC, WINDOWS, ANDROID, library, candidates, sameLibrary, AKD_USER_AGENT, CURRENT_MAC_CLIENT_INFO, CURRENT_MAC_USER_AGENT, STOCK_CLIENTS, chosen, added, choose,
-  androidAdi, macVersion, CURRENT_MAC, ADVERTISED, CLAIMS, claimInfo, advertised, Headers, Anisette };
+  androidAdi, macVersion, CURRENT_MAC, ADVERTISED, CLAIMS, claimInfo, siblings, advertised, advertisedFor, Headers, Anisette };

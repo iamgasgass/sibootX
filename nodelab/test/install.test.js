@@ -70,8 +70,10 @@ test.after(() => { install.chain = realChain; });
 test('extensions go under the app; the pairing is sealed for AltStore; Apple’s certificates chain', () => {
   assert.strictEqual(install.newIdentifier('com.SideStore.SideStore', 'T1'), 'com.SideStore.SideStore.T1');
   assert.strictEqual(install.newIdentifier('com.a.b.T1', 'T1'), 'com.a.b.T1');
-  assert.strictEqual(install.extensionIdentifier('com.a.b.Widget', 'com.a.b', 'com.a.b.T1'), 'com.a.b.T1.Widget');
-  assert.strictEqual(install.extensionIdentifier('org.other.Widget', 'com.a.b', 'com.a.b.T1'), 'com.a.b.T1.Widget');
+  const apps = [['A', 'com.a.b'], ['A/1', 'x.y.ui'], ['A/2', 'com.a.b.ui'], ['A/3', 'z.ui'], ['A/4', 'com.a.b.Widget'],
+    ['A/5', 'org.other.Lone']].map(([dir, id]) => ({ dir, id }));
+  assert.deepStrictEqual(install.identifiers(apps, apps[0], 'com.a.b.T1'), { A: 'com.a.b.T1', 'A/1': 'com.a.b.T1.ui2',
+    'A/2': 'com.a.b.T1.ui', 'A/3': 'com.a.b.T1.ui3', 'A/4': 'com.a.b.T1.Widget', 'A/5': 'com.a.b.T1.Lone' });
   const sealed = install.sealPairing(Buffer.from('pairing'), 'MACHINE');
   assert.strictEqual(sealed.length, 12 + 7 + 16);
   assert.strictEqual(open(sealed, 'MACHINE').toString(), 'pairing');

@@ -12,10 +12,12 @@ import uuid
 
 from .. import crypto, der, http, state
 from ..log import line as log
+from . import gsa
 
 MACHINE_NAME = "siboot X"
 CERTS_FULL = 7460           # submitDevelopmentCSR's code when the team has no room for a certificate
 FREE_APP_IDS = 10           # App IDs a free team may hold at once (they expire 7 days after creation)
+SESSION_EXPIRED = 1100      # the developer services' answer to a token they no longer take
 
 
 class PortalError(Exception):
@@ -190,16 +192,31 @@ class Portal:
                      "requestId": str(uuid.uuid4()).upper(), "userLocale": ["en_US"]})
         if team:
             body["teamId"] = team
-        try:
-            r = self.gs.http.post(url, headers=self._headers(), body=plistlib.dumps(body, fmt=plistlib.FMT_XML))
-            text = r.read()
-        except http.HttpError as e:
-            raise PortalError("developer services: %s" % e) from e
-        try:
-            reply = plistlib.loads(text)
-            if not isinstance(reply, dict):
-                raise ValueError
-        except Exception:
+        for again in (True, False):
+            token = self.account.xcode_token
+            try:
+                r = self.gs.http.post(url, headers=self._headers(), body=plistlib.dumps(body, fmt=plistlib.FMT_XML))
+                text = r.read()
+            except http.HttpError as e:
+                raise PortalError("developer services: %s" % e) from e
+            try:
+                reply = plistlib.loads(text)
+                if not isinstance(reply, dict):
+                    raise ValueError
+            except Exception:
+                reply = None
+            if r.status != 401 and (reply is None or reply.get("resultCode") != SESSION_EXPIRED):
+                break
+            # The token ended before its time: a new one from the saved sign-in, and the request once more.
+            log("portal: %s: Apple no longer takes the sign-in's token" % endpoint)
+            if not again:
+                self.account.end()
+                raise PortalError(str(gsa.SessionEnded("its token was refused")), SESSION_EXPIRED)
+            try:
+                gsa.renew(self.gs, self.account, token)
+            except (gsa.SessionEnded, RuntimeError) as e:
+                raise PortalError(str(e), SESSION_EXPIRED if isinstance(e, gsa.SessionEnded) else 0) from e
+        if reply is None:
             raise PortalError("developer services answered HTTP %d: %s" % (r.status, text[:160].decode(
                 "utf-8", "replace")))
         code = reply.get("resultCode", 0)

@@ -88,7 +88,16 @@ def is_thin(data):
 
 
 def is_macho(data):
-    return data[:4] in MACHO_MAGICS
+    """Code iOS loads: a program, a library or a bundle, thin or fat, by its
+    first 16 bytes. Not a Java class (it starts as a fat one does; its version
+    stands where the count of slices would), an object file or a dSYM's: those
+    are sealed as any other file (BariStore 1.6.4)."""
+    magic = data[:4]
+    if magic not in MACHO_MAGICS or len(data) < 16:
+        return False
+    if magic[:2] == b"\xca\xfe":
+        return 0 < struct.unpack_from(">I", data, 4)[0] <= 16
+    return struct.unpack_from("<I" if magic[1:] == b"\xfa\xed\xfe" else ">I", data, 12)[0] in (2, 6, 8)
 
 
 def _le32(d, o):

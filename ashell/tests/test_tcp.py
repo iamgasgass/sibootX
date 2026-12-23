@@ -10,6 +10,7 @@ import struct
 import sys
 import subprocess
 import threading
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -55,6 +56,62 @@ class Pieces(unittest.TestCase):
             pass
         self.assertTrue(ticks, "no tick while a connection was being made")
         stack.link_down("test over")
+
+
+class Segments(unittest.TestCase):
+    """The stack against segments made by hand, as iOS's own TCP sends them."""
+
+    def setUp(self):
+        self.ours, self.theirs = (socket.inet_pton(socket.AF_INET6, a) for a in ("fd00::2", "fd00::1"))
+        self.sent = []
+        self.stack = tcp.Stack(self.ours, self.theirs, 16000, self.sent.append)
+        out = {}
+        t = threading.Thread(target=lambda: out.update(conn=self.stack.connect(5000)))
+        t.start()
+        while not self.sent:
+            time.sleep(0.01)
+        self.port, _, iss = struct.unpack_from(">HHI", self.sent[0], 40)
+        self.ack = (iss + 1) & 0xFFFFFFFF
+        self.deliver(tcp.SYN | tcp.ACK, 999)
+        t.join(5)
+        self.conn = out["conn"]
+        self.sent.clear()
+
+    def tearDown(self):
+        self.stack.link_down("test over")
+
+    def deliver(self, flags, seq, payload=b""):
+        t = struct.pack(">HHIIBBHHH", 5000, self.port, seq, self.ack, 5 << 4, flags, 65535, 0, 0) + payload
+        self.stack.deliver(struct.pack(">IHBB", 0x60000000, len(t), 6, 64) + self.theirs + self.ours + t)
+
+    def acks(self):
+        """The acknowledgment number of every segment sent since the last ask."""
+        out = [struct.unpack_from(">I", p, 48)[0] for p in self.sent]
+        self.sent.clear()
+        return out
+
+    def test_a_keepalive_probe_is_answered(self):
+        """iOS asks an idle connection whether it is still there with an empty segment one below the next byte, and
+        resets it when nothing comes back: an install iOS said nothing about for 31 s failed (issues 87 and 94)."""
+        self.deliver(tcp.ACK, 999)
+        self.assertEqual(self.acks(), [1000])
+        self.deliver(tcp.ACK | tcp.PSH, 1000, b"hello")
+        self.assertEqual(self.acks(), [1005])
+        self.deliver(tcp.ACK, 1004)
+        self.assertEqual(self.acks(), [1005])
+        self.assertEqual(self.conn.read_exact(5), b"hello")
+
+    def test_a_plain_acknowledgment_is_not(self):
+        self.deliver(tcp.ACK, 1000)
+        self.assertEqual(self.acks(), [], "two stacks would answer each other for ever")
+
+    def test_a_repeated_syn_ack_or_fin_is_answered(self):
+        """Our answer to it was lost: without another one the device sends it again until it gives up."""
+        self.deliver(tcp.SYN | tcp.ACK, 999)
+        self.assertEqual(self.acks(), [1000])
+        for _ in range(2):
+            self.deliver(tcp.FIN | tcp.ACK, 1000)
+            self.assertEqual(self.acks(), [1001])
 
 
 @unittest.skipUnless(SMOLPEER, "SMOLPEER (tests/peers/smolpeer) not built")

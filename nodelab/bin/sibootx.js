@@ -126,6 +126,10 @@ class Failure extends Error {
 class Cancelled extends Failure {}
 class NotPairedYet extends Error {}
 
+// How long the iPhone is asked whether an app landed after iOS's answer was
+// lost: at least `least` ms, and a second more every `rate` bytes, every `every` ms.
+const CONFIRM = { least: 30000, rate: 20e6, every: 3000 };
+
 const MB = n => Math.floor(n / 1000000);
 
 /** `f()` at most `secs` seconds: after Node.js Lab was in the background, a
@@ -1527,6 +1531,7 @@ class App {
       throw e;
     }
     this.setStep('install', DONE);
+    session = this.session || session;       // a lost answer opened the tunnel again
 
     // 8 · Finish setup.
     this.setStep('finish', ACTIVE);
@@ -1684,7 +1689,7 @@ class App {
       throw new Failure(only ? "siboot X didn't install this app, so it has no IPA to sign it again from."
         : "siboot X hasn't installed an app yet: there's nothing to refresh.");
     }
-    const session = await this.deviceForTool();
+    let session = await this.deviceForTool();
     if (enterprise.load() === null) await this.mobile.requireInternet('refresh');
     const [sign, team, ent] = await this.signer();
     let listed = [];
@@ -1739,6 +1744,8 @@ class App {
           moved.push(entry.name);
         }
         let prepared = await sign(entry.ipa, catalog.fromKey(entry.build), opts);
+        // Opened again after a lost answer, or to be.
+        if (this.session !== session) session = this.session || await this.deviceForTool();
         [prepared, opts] = await this.installOrAsk(session, prepared, opts, ent, o => sign(entry.ipa, catalog.fromKey(entry.build), o));
         entry.options = opts;
         resigned(entry, prepared, team);
@@ -1904,12 +1911,16 @@ class App {
   async updateAll() {
     const listed = this.updates();
     if (!listed.length) return 'No updates.';
-    const session = await this.deviceForTool();
+    let session = await this.deviceForTool();
     const sign = (await this.signer())[0];
     const failed = [];
     for (const [n, u] of listed.entries()) {
       if (this.i.task) this.i.task.title = `Updating ${n + 1} of ${listed.length}`;
-      try { await this.updateOne(session, sign, u.bundle_id); } catch (e) {
+      try {
+        // Opened again after a lost answer, or to be.
+        if (this.session !== session) session = this.session || await this.deviceForTool();
+        await this.updateOne(session, sign, u.bundle_id);
+      } catch (e) {
         if (e instanceof Cancelled) throw e;
         log(`update: ${u.name}: ${e.message}`);
         failed.push(`${u.name}: ${words(e)}`);
@@ -1987,10 +1998,20 @@ class App {
    *  (BariStore 1.3.4). [what was installed, the options it was signed with] */
   async installOrAsk(session, prepared, opts, ent, again) {
     for (;;) {
+      let before = null, size = 0;
+      try {
+        before = await bounded(() => services.installedApps(session), 8, 'no app list');
+        size = fs.statSync(prepared.ipa).size;
+      } catch (e) { log(`install: no list of the apps before it: ${e.message}`); }
       try {
         await install.install(session, prepared, (stage, pct) => this.progress(`${stage} ${pct}%`, pct));
         return [prepared, opts];
       } catch (e) {
+        if (e instanceof install.Unconfirmed) {
+          if (before === null || !(await this.confirmLanded(prepared, before, size))) throw e;
+          log(`install: ${prepared.name} is on the iPhone: the lost answer was only the answer`);
+          return [prepared, opts];
+        }
         if (!(e instanceof install.InstallError)) throw e;
         const other = await this.mainProfileRefused(e, opts, prepared, ent);
         if (other === null) throw e;
@@ -1999,6 +2020,31 @@ class App {
         prepared = await again(opts);
       }
     }
+  }
+
+  /** Whether the app is on the iPhone after all, when iOS's answer to its install was lost (BariStore 1.6.4): the
+   *  tunnel is opened again and the apps are read until it's there, longer for a big app, which iOS goes on with by
+   *  itself. The install is never sent twice. */
+  async confirmLanded(prepared, before, size) {
+    this.show(`Checking whether ${prepared.name} is on the iPhone`);
+    await this.dropSession();
+    const end = Date.now() + CONFIRM.least + size / CONFIRM.rate * 1000;
+    let done = false;
+    for (;;) {
+      this.checkCancel();
+      try {
+        const s = await this.device();
+        done = install.landed(prepared, before, await bounded(() => services.installedApps(s), 12, 'no app list'));
+      } catch (e) {
+        if (e instanceof Cancelled) throw e;
+        log(`install: couldn't check the app: ${e.message}`);
+        await this.dropSession();
+      }
+      if (done || Date.now() >= end) break;
+      await sleep(CONFIRM.every);
+    }
+    if (this.session !== null) await services.clearStaging(this.session);
+    return done;
   }
 
   /** How to install an app iOS refused with its extensions on its profile:
@@ -3056,7 +3102,7 @@ function labelAppIds(ids, apps, entries) {
   return out;
 }
 
-module.exports = { memoryNote, STEPS, PENDING, ACTIVE, WAITING, DONE, FAILED, DEVMODE_OFF, NO_DEVICE, NEEDS_PAIRING_FILE,
+module.exports = { CONFIRM, memoryNote, STEPS, PENDING, ACTIVE, WAITING, DONE, FAILED, DEVMODE_OFF, NO_DEVICE, NEEDS_PAIRING_FILE,
   IMPORTED_REFUSED, IMPORT_STEPS, IMPORT_GUIDE, LOCKDOWN_THIS_IPHONE, unpairedDevice, notPaired, BUSY, PAIRING_NEEDS_WIFI,
   WAITING_LOOPBACK, routeGuide, Failure, Cancelled,
   NotPairedYet, bounded, words, bootId, displayName, stepsFor, signFailure, day, savedTeam, offer, tracks, sourcesUpdates,
@@ -3161,6 +3207,10 @@ function sameLibrary(server) {
   return [server].concat(kind === MAC || kind === WINDOWS ? SERVERS.filter(u => u !== server && library(u) === kind) : []);
 }
 
+/** The other servers asked for `server`'s identity when it doesn't answer: those of its library, none when the user
+ *  chose one server. */
+const siblings = server => (chosen() ? [] : sameLibrary(server).slice(1));
+
 const AKD_USER_AGENT = 'akd/1.0 CFNetwork/808.1.4';
 const CURRENT_MAC_CLIENT_INFO = '<MacBookPro18,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>';
 const CURRENT_MAC_USER_AGENT = 'AuthKit/1 (Macintosh; OS X 26.6) (com.apple.akd/1.0)';
@@ -3251,6 +3301,24 @@ async function advertised(client, server) {
   return info;
 }
 
+/** What `server` advertises, for a sign-in saved before its route kept it; when it doesn't answer, what another server
+ *  of its library does, if `claim` with it gives the identity `server` made here. */
+async function advertisedFor(client, server, claim) {
+  let first = null;
+  for (const other of [server, ...siblings(server)]) {
+    let adv;
+    try { adv = await advertised(client, other); } catch (e) {
+      log('anisette: ' + e.message);
+      first = first || e;
+      continue;
+    }
+    if (other === server) return adv;
+    const a = Anisette.forClaim(server, adv, claim);
+    if (a !== null && a.adiPb !== null) return adv;
+  }
+  throw first;
+}
+
 class Headers {
   constructor(machineId, otp, routingInfo, deviceId) {
     this.machineId = machineId; this.otp = otp; this.routingInfo = routingInfo; this.deviceId = deviceId;
@@ -3271,13 +3339,16 @@ function uuidFromBytes(b) {
 
 class Anisette {
   constructor(server, info) {
-    this.server = server; this.info = info;
+    this.server = server;     // made the identity, names its file, provisions
+    this.via = server;        // the server that answered last, kept with the identity
+    this.info = info;
     this.keychainId = crypto.randomBytes(16); this.adiPb = null;
     try {
       const d = plist.loads(fs.readFileSync(this.statePath()));
       if (Buffer.isBuffer(d.keychain_identifier) && d.keychain_identifier.length === 16 && Buffer.isBuffer(d.adi_pb) && d.adi_pb.length) {
         this.keychainId = Buffer.from(d.keychain_identifier); this.adiPb = Buffer.from(d.adi_pb);
       }
+      if (siblings(server).includes(d.via)) this.via = d.via;
     } catch (e) { /* a new identity */ }
   }
 
@@ -3304,6 +3375,7 @@ class Anisette {
   save() {
     const d = { keychain_identifier: this.keychainId };
     if (this.adiPb) d.adi_pb = this.adiPb;
+    if (this.via !== this.server) d.via = this.via;
     try { state.writePrivate(this.statePath(), plist.dumpsXml(d)); } catch (e) { /* kept in memory */ }
   }
 
@@ -3314,7 +3386,7 @@ class Anisette {
       if (this.adiPb === null) await this.provision(gs);
       const body = { identifier: this.keychainId.toString('base64'), adi_pb: this.adiPb.toString('base64') };
       if (sim !== null) Object.assign(body, { sim, device_id: this.deviceId(), md_lu: this.localUser() });
-      const reply = await this.getHeaders(client, body);
+      const reply = await this.askHeaders(client, body);
       if (reply.result === 'Headers') {
         return new Headers(String(reply['X-Apple-I-MD-M'] || ''), String(reply['X-Apple-I-MD'] || ''),
           String(reply['X-Apple-I-MD-RINFO'] || '17106176'), this.deviceId());
@@ -3327,14 +3399,47 @@ class Anisette {
     throw new Error('anisette provisioning kept failing');
   }
 
-  /** POST /v3/get_headers; a 5xx is asked again twice. */
-  async getHeaders(client, body) {
-    for (let asked = 1; asked <= 3; asked++) {
+  /** The reply of the server that answered last, else of the identity's own, else of another of its library, which
+   * stays the one asked (kept with the identity; BariStore 1.6.2). Only the identity's own server can say it's lost
+   * (-45061): another that refuses it is passed over. */
+  async askHeaders(client, body) {
+    const servers = [...new Set([this.via, this.server, ...siblings(this.server)])];
+    let first = null, refused = null;
+    for (const server of servers) {
+      let reply;
+      try { reply = await Anisette.getHeaders(client, server, body, servers.length === 1 ? 3 : 2); } catch (e) {
+        log('anisette: ' + e.message);
+        first = first || e;
+        continue;
+      }
+      if (reply.result !== 'Headers') {
+        if (server === this.server) {
+          if (String(reply.message || '').includes('-45061')) return reply;
+          refused = reply;
+        }
+        log('anisette: ' + server + ' refuses ' + this.server + "'s identity: " + reply.message);
+        first = first || new Error(server + ' refused the identity');
+        continue;
+      }
+      if (server !== this.via) {
+        log('anisette: ' + server + ' answers for ' + this.server + "'s identity");
+        this.via = server;
+        this.save();
+      }
+      return reply;
+    }
+    if (refused !== null) return refused;
+    throw first;
+  }
+
+  /** POST /v3/get_headers; a 5xx is asked again, `tries` times in all. */
+  static async getHeaders(client, server, body, tries) {
+    for (let asked = 1; asked <= tries; asked++) {
       try {
-        const r = await client.post(this.server + '/v3/get_headers', { json: body, timeout: 20000 });
-        if (r.status >= 500 && asked < 3) {
+        const r = await client.post(server + '/v3/get_headers', { json: body, timeout: 20000 });
+        if (r.status >= 500 && asked < tries) {
           await r.read().catch(() => {});
-          log('anisette: ' + this.server + ' answered ' + r.status + '; asking again');
+          log('anisette: ' + server + ' answered ' + r.status + '; asking again');
           await sleep(1000);
           continue;
         }
@@ -3342,11 +3447,11 @@ class Anisette {
         const reply = await r.json();
         return reply && typeof reply === 'object' && !Array.isArray(reply) ? reply : {};
       } catch (e) {
-        if (e instanceof http.HttpError) throw new Error(this.server + ': ' + e.message);
+        if (e instanceof http.HttpError) throw new Error(server + ': ' + e.message);
         throw e;
       }
     }
-    throw new Error(this.server + ': no answer');
+    throw new Error(server + ': no answer');
   }
 
   async provision(gs) {
@@ -3393,7 +3498,7 @@ class Anisette {
 }
 
 module.exports = { LIST, NAMES, SERVERS, POOL, MAC, WINDOWS, ANDROID, library, candidates, sameLibrary, AKD_USER_AGENT, CURRENT_MAC_CLIENT_INFO, CURRENT_MAC_USER_AGENT, STOCK_CLIENTS, chosen, added, choose,
-  androidAdi, macVersion, CURRENT_MAC, ADVERTISED, CLAIMS, claimInfo, advertised, Headers, Anisette };
+  androidAdi, macVersion, CURRENT_MAC, ADVERTISED, CLAIMS, claimInfo, siblings, advertised, advertisedFor, Headers, Anisette };
 
 };
 MODULES["src/apple/gsa.js"] = function (module, exports, require, __filename, __dirname) {
@@ -3437,6 +3542,12 @@ class NoCode extends LoginError {
 class Stop extends LoginError {}
 class Cancelled extends LoginError { constructor() { super('', 'sign-in cancelled'); } }
 class Other extends LoginError {}
+/** Apple answered the token request and refused it. */
+class TokenRefused extends Other {}
+/** Apple refused the saved sign-in: only signing in again helps. */
+class SessionEnded extends LoginError {
+  constructor(why) { super(`Apple ended the saved sign-in (${why}). Try again: siboot X asks for the password.`); }
+}
 
 const isDict = plist.isDict;
 const isInt = v => (typeof v === 'number' && Number.isInteger(v)) || typeof v === 'bigint';
@@ -3572,6 +3683,12 @@ class Account {
     const a = new Account(str(d, 'email'), str(d, 'adsid'), str(d, 'GsIdmsToken'), bytes(d, 'sk'), bytes(d, 'c'),
       str(d, 'firstName'), str(d, 'lastName'), str(d, 'xcodeToken'), isInt(d.xcodeExpiry) ? Number(d.xcodeExpiry) : 0);
     return a.email ? a : null;
+  }
+
+  /** Apple refused this sign-in: its tokens go, the email stays for the next one, which asks for the password. */
+  end() {
+    this.xcodeToken = ''; this.xcodeExpiryMs = 0; this.idmsToken = '';
+    try { this.save(); } catch (e) { /* in memory */ }
   }
 
   tokenFresh() { return this.xcodeExpiryMs > Date.now() + 10 * 60 * 1000; }
@@ -3865,7 +3982,7 @@ async function appToken(gs, account) {
   }
   const token = barePlist(opened);
   if (token === null) throw new Other('the app token is not a plist');
-  if (Number(token['status-code']) !== 200) throw new Other('app token refused: ' + JSON.stringify(token, (k, v) => (typeof v === 'bigint' ? String(v) : v)));
+  if (Number(token['status-code']) !== 200) throw new TokenRefused('app token refused: ' + JSON.stringify(token, (k, v) => (typeof v === 'bigint' ? String(v) : v)));
   const entry = isDict(token.t) ? token.t[app] : null;
   if (!isDict(entry)) throw new Other('no xcode token');
   account.xcodeToken = typeof entry.token === 'string' ? entry.token : '';
@@ -3888,8 +4005,10 @@ async function loginOn(gs, email, password, ask) {
   return account;
 }
 
-function saveRoute(server, claim) {
-  try { state.writePrivate(state.path('anisette-server'), server + '\n' + claim); } catch (e) { /* next time from the start */ }
+/** `adv`: what the server advertises, so the sign-in can be used while the server doesn't answer (another of its
+ *  library gives the headers). */
+function saveRoute(server, claim, adv) {
+  try { state.writePrivate(state.path('anisette-server'), server + '\n' + claim + '\n' + JSON.stringify(adv)); } catch (e) { /* next time from the start */ }
 }
 
 /** [server, claim] that signed in last, or null. */
@@ -3898,6 +4017,17 @@ function savedRoute() {
   if (!lines.length || !lines[0]) return null;
   const claim = lines.length > 1 && anisette.CLAIMS.includes(lines[1]) ? lines[1] : anisette.ADVERTISED;
   return [lines[0], claim];
+}
+
+/** What the server that signed in last advertised then, or null. */
+function savedAdvertised() {
+  try {
+    const adv = JSON.parse(state.readText('anisette-server').split(/\r?\n/)[2]);
+    if (typeof adv.client_info === 'string' && adv.client_info && typeof adv.user_agent === 'string') {
+      return { client_info: adv.client_info, user_agent: adv.user_agent };
+    }
+  } catch (e) { /* not kept */ }
+  return null;
 }
 
 /** The server chosen in Options alone; else Auto's order (iLoader X's: the
@@ -3949,7 +4079,7 @@ async function login(email, password, ask, status, storeClient) {
       log('gsa: trying ' + hostName + ' as ' + claim + ' (' + gs.info.client_info + ')');
       try {
         const account = await loginOn(gs, email, password, ask);
-        saveRoute(server, claim);
+        saveRoute(server, claim, adv);
         return [gs, account];
       } catch (e) {
         if (e instanceof ServiceRefused) { log('gsa: ' + hostName + ' as ' + claim + ': ' + e.detail); refused.push(claim); last = e; }
@@ -3967,21 +4097,38 @@ async function login(email, password, ask, status, storeClient) {
   throw last;
 }
 
-/** Reuses the saved session: refreshes the Xcode token without a password. */
+/** Reuses the saved session: refreshes the Xcode token without a password, with the anisette identity that signed in
+ *  (when its server doesn't answer, another of its library gives its headers). SessionEnded when Apple refuses it. */
 async function resume() {
   const account = Account.load();
   if (account === null) throw new Error('not signed in');
+  if (!account.idmsToken) throw new SessionEnded('its session is over');
   const route = savedRoute() || [anisette.chosen() || anisette.SERVERS[0], anisette.ADVERTISED];
-  const adv = await anisette.advertised(httpClient(), route[0]);
+  const kept = savedAdvertised();
+  const adv = kept || await anisette.advertisedFor(httpClient(), route[0], route[1]);
   const gs = await GrandSlam.open(route[0], adv, route[1]);
-  if (!account.tokenFresh()) {
-    try { await appToken(gs, account); } catch (e) {
+  if (kept === null && savedRoute()) saveRoute(route[0], route[1], adv);
+  if (!account.tokenFresh()) await renew(gs, account, account.xcodeToken);
+  return [gs, account];
+}
+
+const renewing = new Lock();
+
+/** A new Xcode token in place of `stale`, unless another request got one meanwhile. SessionEnded when Apple refuses the
+ *  sign-in, another error when it couldn't be asked. */
+function renew(gs, account, stale) {
+  return renewing.run(async () => {
+    if (account.xcodeToken !== stale) return;
+    try { await module.exports.appToken(gs, account); } catch (e) {
+      if (e instanceof WrongPassword || e instanceof IdentityRefused || e instanceof TokenRefused) {
+        account.end();
+        throw new SessionEnded(e.detail || e.message);
+      }
       if (e instanceof LoginError) throw new Error(e.message);
       throw e;
     }
     try { account.save(); } catch (e) { /* in memory */ }
-  }
-  return [gs, account];
+  });
 }
 
 /** Whether Apple takes `claim` through `server` right now, asked with a made-up account. */
@@ -4001,7 +4148,7 @@ async function probe(server, claim) {
 }
 
 module.exports = { URL_BAG, SERVER_LIST, httpClient, LoginError, WrongPassword, IdentityRefused, ServiceRefused, NoCode, Stop,
-  Cancelled, Other, check, requestBody, barePlist, GrandSlam, Account, resyncSim, srpLogin, DEVICES, Ways, waysOf, serviceError,
+  Cancelled, Other, TokenRefused, SessionEnded, renew, saveRoute, savedAdvertised, check, requestBody, barePlist, GrandSlam, Account, resyncSim, srpLogin, DEVICES, Ways, waysOf, serviceError,
   sendCode, checkCode, CodePrompt, prompt, answerOf, secondFactor, appToken, loginOn, savedRoute, candidateServers, login, resume, probe };
 
 };
@@ -4020,10 +4167,12 @@ const http = require('../http');
 const plist = require('../plist');
 const state = require('../state');
 const { line: log } = require('../log');
+const gsa = require('./gsa');
 
 const MACHINE_NAME = 'siboot X';
 const CERTS_FULL = 7460;
 const FREE_APP_IDS = 10;
+const SESSION_EXPIRED = 1100;     // the developer services' answer to a token they no longer take
 
 /** Whether a certificate from listAllDevelopmentCerts is an iOS one, which revokeDevelopmentCert takes. The list
  *  has the cross-platform "Apple Development" certificates Xcode makes too, whose type names no platform, and
@@ -4137,16 +4286,28 @@ class Portal {
     const url = 'https://developerservices2.apple.com/services/QH65B2/' + platform + endpoint + '.action?clientId=XABBG36SBA';
     body = Object.assign({}, body || {}, { clientId: 'XABBG36SBA', protocolVersion: 'QH65B2', requestId: upperUuid(), userLocale: ['en_US'] });
     if (team) body.teamId = team;
-    let r, text;
-    try {
-      r = await this.gs.http.post(url, { headers: await this.headers(), body: plist.dumpsXml(body) });
-      text = await r.read();
-    } catch (e) {
-      if (e instanceof http.HttpError) throw new PortalError('developer services: ' + e.message);
-      throw e;
+    let r, text, reply;
+    for (const again of [true, false]) {
+      const token = this.account.xcodeToken;
+      try {
+        r = await this.gs.http.post(url, { headers: await this.headers(), body: plist.dumpsXml(body) });
+        text = await r.read();
+      } catch (e) {
+        if (e instanceof http.HttpError) throw new PortalError('developer services: ' + e.message);
+        throw e;
+      }
+      try { reply = plist.loads(text); } catch (e) { reply = null; }
+      if (r.status !== 401 && !(isDict(reply) && Number(reply.resultCode) === SESSION_EXPIRED)) break;
+      // The token ended before its time: a new one from the saved sign-in, and the request once more.
+      log('portal: ' + endpoint + ": Apple no longer takes the sign-in's token");
+      if (!again) {
+        this.account.end();
+        throw new PortalError(new gsa.SessionEnded('its token was refused').message, SESSION_EXPIRED);
+      }
+      try { await gsa.renew(this.gs, this.account, token); } catch (e) {
+        throw new PortalError(e.message, e instanceof gsa.SessionEnded ? SESSION_EXPIRED : 0);
+      }
     }
-    let reply;
-    try { reply = plist.loads(text); } catch (e) { reply = null; }
     if (!isDict(reply)) throw new PortalError('developer services answered HTTP ' + r.status + ': ' + text.subarray(0, 160).toString('utf8'));
     const code = reply.resultCode === undefined ? 0 : reply.resultCode;
     if ((typeof code === 'number' || typeof code === 'bigint') && Number(code) !== 0) {
@@ -5420,16 +5581,64 @@ function number(v, key) {
 /** Where a disk image file comes from, in the order tried. */
 function ddiUrls(name, variant = CRYPTEX_DDI) { return DDI_MIRRORS.map(m => m + '/' + variant[0] + '/' + name); }
 
-function keptFile(name, variant = CRYPTEX_DDI) {
+/** A disk image file kept (`fetchFile`), else null; with `digests`, only while it's what the manifest signs: a
+ *  download cut short was kept for good, and JIT failed at every try (BariStore 1.6.4). */
+function keptFile(name, variant = CRYPTEX_DDI, digests = []) {
   const p = path.join(state.path(variant[1]), name);
-  try { if (fs.statSync(p).size > 0) return p; } catch (e) { /* not kept */ }
+  try {
+    if (fs.statSync(p).size > 0 && (!digests.length ||
+      digests.includes(crypto.createHash('sha384').update(fs.readFileSync(p)).digest('hex')))) return p;
+  } catch (e) { /* not kept */ }
   return null;
 }
 
-async function manifest(client) {
-  const kept = keptFile('BuildManifest.plist');
-  if (kept) { try { return plist.loads(fs.readFileSync(kept)); } catch (e) { /* downloaded again */ } }
-  return plist.loads(fs.readFileSync(await fetchFile(client, 'BuildManifest.plist')));
+/** No mirror has the file the manifest signs. */
+class NotWhole extends JitError {}
+
+/** `value` as the one SHA-384 digest a file must have, or none when it isn't one. */
+const digestsOf = values => [...new Set(values.filter(v => Buffer.isBuffer(v) && v.length === 48).map(v => v.toString('hex')))];
+
+/** What the personalized image's files must be: the digests the manifest's builds give each. */
+function personalizedWanted(m) {
+  const of = item => digestsOf((m.BuildIdentities || []).map(i => d(i, 'Manifest', item, 'Digest')));
+  return [['Image.dmg', of('PersonalizedDMG')], ['Image.dmg.trustcache', of('LoadableTrustCache')]];
+}
+
+/** The cryptex's PAYLOADS as [name, digests]. */
+function payloadsWanted(m) {
+  const identity = cryptexIdentity(m);
+  return PAYLOADS.map(key => {
+    const name = payloadName(identity, key);
+    if (!name) throw new JitError('the manifest names no file for ' + key);
+    return [name, digestsOf([d(identity, 'Manifest', key, 'Digest')])];
+  });
+}
+
+/** The manifest and its files (paths): with the manifest kept, else with a new one, when the mirrors have moved on to
+ *  another image. */
+async function files(client, variant, wanted) {
+  for (const fresh of [false, true]) {
+    const m = await manifest(client, variant, fresh);
+    try {
+      const out = [];
+      for (const [name, digests] of wanted(m)) out.push(await fetchFile(client, name, () => {}, variant, digests));
+      return [m, out];
+    } catch (e) {
+      if (!(e instanceof NotWhole)) throw e;
+      log('jit: ' + e.message);
+      if (fresh) throw e;
+    }
+  }
+  return null;
+}
+
+/** The disk image's BuildManifest: the one kept unless `fresh`, or when that one can't be read. */
+async function manifest(client, variant = CRYPTEX_DDI, fresh = false) {
+  const read = p => { try { const m = plist.loads(fs.readFileSync(p)); return isDict(m) ? m : null; } catch (e) { return null; } };
+  const kept = fresh ? null : keptFile('BuildManifest.plist', variant);
+  const m = (kept && read(kept)) || read(await fetchFile(client, 'BuildManifest.plist', () => {}, variant, [], true));
+  if (m === null) throw new JitError("The disk image's BuildManifest can't be read. Try again later.");
+  return m;
 }
 
 /** Whether the disk image this device takes was downloaded already. */
@@ -5455,8 +5664,13 @@ async function size(client, name, variant) {
  *  personalized image's three files (`session` on iOS 17 to 26.3). */
 async function ddiDownloadSize(client, session = null) {
   if (session && !usesCryptex(session)) {
+    const kept = keptFile('BuildManifest.plist', PERSONALIZED_DDI);
+    let wanted = null;
+    if (kept) { try { wanted = personalizedWanted(plist.loads(fs.readFileSync(kept))); } catch (e) { /* downloaded again */ } }
     let total = 0;
-    for (const n of PERSONALIZED_FILES) if (!keptFile(n, PERSONALIZED_DDI)) total += await size(client, n, PERSONALIZED_DDI);
+    for (const [n, digests] of wanted || PERSONALIZED_FILES.map(x => [x, []])) {
+      if ((n === 'BuildManifest.plist' && kept) || !keptFile(n, PERSONALIZED_DDI, digests)) total += await size(client, n, PERSONALIZED_DDI);
+    }
     return total;
   }
   let identity;
@@ -5467,34 +5681,37 @@ async function ddiDownloadSize(client, session = null) {
   let total = 0;
   for (const key of PAYLOADS) {
     const name = payloadName(identity, key);
-    if (!name || keptFile(name)) continue;
+    if (!name || keptFile(name, CRYPTEX_DDI, digestsOf([d(identity, 'Manifest', key, 'Digest')]))) continue;
     total += await size(client, name, CRYPTEX_DDI);
   }
   return total;
 }
 
 /** A disk image file, downloaded once into ~/.sibootx/ddi (the personalized
- * image's in ddi-personalized; streamed to disk, not held in memory): its path. */
-async function fetchFile(client, name, onBytes = () => {}, variant = CRYPTEX_DDI) {
+ * image's in ddi-personalized; streamed to disk, not held in memory): its path.
+ * The one kept unless `fresh`, or when it isn't what the manifest signs (`digests`). */
+async function fetchFile(client, name, onBytes = () => {}, variant = CRYPTEX_DDI, digests = [], fresh = false) {
   const dir = state.path(variant[1]);
   fs.mkdirSync(dir, { recursive: true });
-  const kept = keptFile(name, variant);
+  const kept = fresh ? null : keptFile(name, variant, digests);
   if (kept) return kept;
   const target = path.join(dir, name), tmp = target + '.part';
   const failed = [];
-  let ok = false;
+  let ok = false, other = false;
   for (const url of ddiUrls(name, variant)) {
     const host = url.split('/')[2];
     try {
       const r = await client.get(url, { timeout: 900000 });
       if (!r.ok) { await r.read().catch(() => {}); failed.push(host + ': HTTP ' + r.status); continue; }
       const fd = fs.openSync(tmp, 'w');
+      const hash = crypto.createHash('sha384');
       let size = 0;
       try {
         for (;;) {
           const piece = await r.chunk(1 << 20, 120000);
           if (!piece.length) break;
           fs.writeSync(fd, piece);
+          hash.update(piece);
           size += piece.length;
           onBytes(piece.length);
         }
@@ -5502,8 +5719,9 @@ async function fetchFile(client, name, onBytes = () => {}, variant = CRYPTEX_DDI
       } finally {
         fs.closeSync(fd);
       }
-      if (size) { ok = true; break; }
-      failed.push(host + ': empty');
+      if (size && (!digests.length || digests.includes(hash.digest('hex')))) { ok = true; break; }
+      other = other || size > 0;
+      failed.push(host + (size ? ': not the file the manifest signs' : ': empty'));
     } catch (e) {
       if (!(e instanceof http.HttpError)) throw e;
       failed.push(host + ': ' + e.message);
@@ -5511,7 +5729,7 @@ async function fetchFile(client, name, onBytes = () => {}, variant = CRYPTEX_DDI
   }
   if (!ok) {
     try { fs.unlinkSync(tmp); } catch (e) { /* none */ }
-    throw new JitError('disk image download failed (' + name + '): ' + failed.join('; '));
+    throw new (other ? NotWhole : JitError)('disk image download failed (' + name + '): ' + failed.join('; '));
   }
   if (failed.length) log('jit: ' + name + ' came from jsDelivr (' + failed.join('; ') + ')');
   fs.renameSync(tmp, target);
@@ -5520,14 +5738,8 @@ async function fetchFile(client, name, onBytes = () => {}, variant = CRYPTEX_DDI
 
 async function ddiFiles(client, progress) {
   progress('Downloading the developer disk image');
-  const identity = cryptexIdentity(plist.loads(fs.readFileSync(await fetchFile(client, 'BuildManifest.plist'))));
-  const payloads = [];
-  for (const key of PAYLOADS) {
-    const name = payloadName(identity, key);
-    if (!name) throw new JitError('the manifest names no file for ' + key);
-    payloads.push(fs.readFileSync(await fetchFile(client, name)));
-  }
-  return [identity, payloads];
+  const [m, paths] = await files(client, CRYPTEX_DDI, payloadsWanted);
+  return [cryptexIdentity(m), paths.map(p => fs.readFileSync(p))];
 }
 
 /** Apple's Cryptex1 ticket for this device and nonce (TSS). */
@@ -5717,9 +5929,8 @@ const mounterError = reply => reply.DetailedError || reply.Error || reply.Status
  *  and mounted with its trust cache. true once it's on. */
 async function mountPersonalized(session, client, progress) {
   progress('Downloading the developer disk image');
-  const manifest = plist.loads(fs.readFileSync(await fetchFile(client, 'BuildManifest.plist', () => {}, PERSONALIZED_DDI)));
-  const image = fs.readFileSync(await fetchFile(client, 'Image.dmg', () => {}, PERSONALIZED_DDI));
-  const trustcache = fs.readFileSync(await fetchFile(client, 'Image.dmg.trustcache', () => {}, PERSONALIZED_DDI));
+  const [buildManifest, paths] = await files(client, PERSONALIZED_DDI, personalizedWanted);
+  const [image, trustcache] = paths.map(p => fs.readFileSync(p));
   progress('Asking Apple to sign the disk image for this device');
   let s = await services.ServiceConn.open(session, IMAGE_MOUNTER);
   try {
@@ -5738,7 +5949,7 @@ async function mountPersonalized(session, client, progress) {
       if (!isDict(ids)) throw new JitError('the image mounter sent no personalization identifiers');
       const nonce = (await s.request({ Command: 'QueryNonce', PersonalizedImageType: 'DeveloperDiskImage' })).PersonalizationNonce;
       if (!Buffer.isBuffer(nonce)) throw new JitError('the image mounter sent no nonce');
-      ticket = (await tss(client, personalizedRequest(manifest, ids, await ecid(session), nonce))).ApImg4Ticket;
+      ticket = (await tss(client, personalizedRequest(buildManifest, ids, await ecid(session), nonce))).ApImg4Ticket;
       if (!Buffer.isBuffer(ticket)) throw new JitError("Apple's answer has no ApImg4Ticket");
     }
     progress('Sending the developer disk image');
@@ -6406,7 +6617,7 @@ async function enable(session, openOwn, bundleId, name, progress, script, args =
 module.exports = { DDI_PATH, PERSONALIZED_PATH, CRYPTEX_DDI, PERSONALIZED_DDI, PERSONALIZED_FILES, CRYPTEX_FROM, IMAGE_MOUNTER,
   DDI_MIRRORS, TSS_URL, CRYPTEXD, APP_SERVICE, DEBUG_PROXY, DDI_IDENTIFIER, PAYLOADS, JitError, usesCryptex, ddiKept,
   imagesMounted, RULE_PARAMETERS, applyRules, personalizedRequest, mountPersonalized, tss,
-  cryptexd, ddiInstalled, cryptexIdentity, payloadName, number, ddiUrls, ddiDownloadSize, fetchFile, cryptexTicket,
+  cryptexd, ddiInstalled, cryptexIdentity, payloadName, number, ddiUrls, ddiDownloadSize, fetchFile, files, personalizedWanted, NotWhole, cryptexTicket,
   ensureDdi, AppService, parseProcesses, processName, launch, Gdb, packetBytes, openGdb, isOutput, resume, attach,
   exitStatus, register, threadOf, leHex, prepareRegion, copyMemory, DETACH, UNIVERSAL_JS, LEGACY_JS, GEODE_JS,
   MACIOS_JS, SCRIPTS, ASSIGNED, UNIVERSAL_BRK, LEGACY_BRK, SCRIPT_BRK, COPY_BRK, LET_GO_BRK, RELAUNCH_STATUS,
@@ -6945,6 +7156,7 @@ const crypto = require('crypto');
 const plist = require('../plist');
 const { TimeoutError } = require('../util');
 const { line: log } = require('../log');
+const { TcpError } = require('./tcp');
 
 const LOCKDOWN = ['com.apple.mobile.lockdown.remote.trusted', 'com.apple.mobile.lockdown.remote.untrusted'];
 const AFC = ['com.apple.afc.shim.remote'];
@@ -7164,15 +7376,36 @@ class Afc {
 
 // --- installation_proxy -------------------------------------------------------
 
+const STAGING = '/PublicStaging';
+
+/** The install was sent, but its final answer was lost: iOS may still be at it, reading the package, which is left
+ *  where it is (`clearStaging` once that is known). */
+class InstallUnconfirmed extends ServiceError {}
+
+/** Deletes the packages siboot X left in the iPhone's staging folder: the one just installed, and those of an install
+ *  that was stopped in the middle, which took their whole size for good. */
+async function clearStaging(session) {
+  try {
+    const afc = await Afc.open(session);
+    try {
+      for (const name of await afc.readDir(STAGING)) {
+        if (name.startsWith('sibootx-') && name.endsWith('.ipa')) await afc.remove(STAGING + '/' + name);
+      }
+    } finally { afc.close(); }
+  } catch (e) { log("install: staging folder not cleared: " + e.message); }
+}
+
 /** Uploads the IPA at `ipa` to /PublicStaging and installs it as a developer
- * package. progress(status, percent). */
+ * package. progress(status, percent). InstallUnconfirmed when iOS's answer to
+ * the install was lost. */
 async function install(session, ipa, progress) {
-  const remote = '/PublicStaging/sibootx-' + crypto.randomBytes(6).toString('hex') + '.ipa';
+  await clearStaging(session);
+  const remote = STAGING + '/sibootx-' + crypto.randomBytes(6).toString('hex') + '.ipa';
   const started = Date.now();
   const size = fs.statSync(ipa).size;
-  let afc = await Afc.open(session);
+  const afc = await Afc.open(session);
   try {
-    try { await afc.mkdir('/PublicStaging'); } catch (e) { if (!(e instanceof ServiceError)) throw e; }
+    try { await afc.mkdir(STAGING); } catch (e) { if (!(e instanceof ServiceError)) throw e; }
     let last = -1;
     await afc.writeFile(remote, ipa, size, (done, total) => {
       const pct = Math.floor(done * 100 / Math.max(total, 1));
@@ -7183,11 +7416,18 @@ async function install(session, ipa, progress) {
   }
   const secs = Math.max((Date.now() - started) / 1000, 0.001);
   log('install: sent ' + Math.floor(size / 1e6) + ' MB in ' + secs.toFixed(1) + ' s (' + (size / 1e6 / secs).toFixed(1) + ' MB/s)');
+  let unconfirmed = false;
   try {
     await using(session, INSTALL, async s => {
       await s.send({ Command: 'Install', ClientOptions: { PackageType: 'Developer' }, PackagePath: remote });
       for (;;) {
-        const reply = await s.recv(300);
+        let reply;
+        try { reply = await s.recv(300); } catch (e) {
+          if (!(e instanceof TcpError || e instanceof TimeoutError)) throw e;
+          unconfirmed = true;
+          log("install: iOS's answer was lost: " + e.message);
+          throw new InstallUnconfirmed("iOS's answer to the install was lost: check whether the app is on the iPhone before you try again");
+        }
         if ('Error' in reply) {
           throw new ServiceError('install failed: ' + (reply.Error || 'error') + ' ' + (reply.ErrorDescription || ''));
         }
@@ -7198,10 +7438,7 @@ async function install(session, ipa, progress) {
       }
     });
   } finally {
-    try {
-      afc = await Afc.open(session);
-      try { await afc.remove(remote); } finally { afc.close(); }
-    } catch (_) { /* installd usually removed it already */ }
+    if (!unconfirmed) await clearStaging(session);
   }
 }
 
@@ -7307,7 +7544,7 @@ async function appContainer(session, bundleId, documentsOnly) {
 }
 
 module.exports = { LOCKDOWN, AFC, INSTALL, HOUSE_ARREST, MISAGENT, HEARTBEAT, AMFI, ServiceError, ServiceConn, using,
-  heartbeat, developerMode, deviceValues, Afc, install, uninstall, installProfile, installProfiles, profiles, removeProfile, installedApps,
+  heartbeat, developerMode, deviceValues, Afc, clearStaging, InstallUnconfirmed, install, uninstall, installProfile, installProfiles, profiles, removeProfile, installedApps,
   SHOW_DEVELOPER_MODE, TURN_ON_DEVELOPER_MODE, developerModeRequest, appContainer };
 
 };
@@ -8710,9 +8947,10 @@ class Stack {
       if (c.out.length < SEND_BUFFER) c.changed.notifyAll();
       if (c.closing !== null && !c.out.length) { this.close(c); return; }
     }
-    let needAck = false;
+    // A segment below what is awaited is a keepalive probe (iOS sends one after some idle seconds, and resets the
+    // connection when nothing comes back), or a repeat whose acknowledgment was lost: both are answered.
+    let needAck = payload.length > 0 || lt(seq, c.rcvNxt);
     if (payload.length) {
-      needAck = true;
       if (seq === c.rcvNxt) {
         c.rcvNxt = (c.rcvNxt + payload.length) >>> 0;
         c.incoming.push(Buffer.from(payload)); c.incomingLen += payload.length;
@@ -10225,10 +10463,11 @@ async function sign(ent, ipaPath, build, opts, status, progress) {
     const wanted = opts.appId.trim();
     mainNew = wanted.startsWith(prefix) ? wanted : prefix + install.newIdentifier(wanted, ent.team);
   } else mainNew = prefix + install.newIdentifier(main.id, ent.team);
+  const ids = install.identifiers(bundles.filter(b => b.kind !== bundle.FRAMEWORK), main, mainNew);
   const planned = {};
   for (const b of bundles) {
     if (b.kind === bundle.FRAMEWORK) continue;
-    const newId = b.dir === main.dir ? mainNew : install.extensionIdentifier(b.id, main.id, mainNew);
+    const newId = ids[b.dir];
     const entitlements = { ...ent.entitlements };
     entitlements['application-identifier'] = `${ent.team}.${ent.oneApp() ? ent.appId : newId}`;
     entitlements['com.apple.developer.team-identifier'] = ent.team;
@@ -11306,6 +11545,8 @@ const KEEP_IT = "Don't revoke anything";
 const LIVECONTAINER_COPIES = ['LiveContainer2', 'LiveContainer3'];
 
 class InstallError extends Error {}
+/** The install was sent, but iOS's answer was lost: only the iPhone knows whether the app is on it (`landed`). */
+class Unconfirmed extends InstallError {}
 
 /** What the user chose for an install, kept with the app so every later signing applies them. */
 /** What the user chose for an install, kept with the app so every later signing applies them; with what changes
@@ -11439,10 +11680,25 @@ class Prepared {
   }
 }
 
-/** Each extension's identifier under the app's new one. */
-function extensionIdentifier(ext, mainOld, mainNew) {
-  if (ext.startsWith(mainOld + '.')) return `${mainNew}.${ext.slice(mainOld.length + 1)}`;
-  return `${mainNew}.${ext.split('.').pop() || 'extension'}`;
+/** The identifier each app/extension bundle gets, by its folder: the app's new one, an extension's own under it, and
+ *  one that isn't under the app's by its last part, numbered when another has that already (iOS refuses two
+ *  extensions with one identifier). */
+function identifiers(apps, main, mainNew) {
+  const out = { [main.dir]: mainNew }, taken = new Set([mainNew]);
+  const give = (b, id) => { out[b.dir] = id; taken.add(id); };
+  const others = [];
+  for (const b of apps) {
+    if (b.dir === main.dir) continue;
+    if (b.id.startsWith(main.id + '.')) give(b, `${mainNew}.${b.id.slice(main.id.length + 1)}`);
+    else others.push(b);
+  }
+  for (const b of others) {
+    const name = `${mainNew}.${b.id.split('.').pop() || 'extension'}`;
+    let id = name;
+    for (let n = 2; taken.has(id); n++) id = name + n;
+    give(b, id);
+  }
+  return out;
 }
 
 /** The name an App ID is registered with: the bundle's name under the app's
@@ -11530,8 +11786,7 @@ async function sign(ctx, sh, ipaPath, build, record, opts = null) {
   else memory = PREFERRED;
   const mainNew = opts.appId ? customIdentifier(opts.appId, team) : newIdentifier(main.id, team);
   const apps = bundles.filter(b => b.kind !== bundle.FRAMEWORK);
-  const ids = {};
-  for (const b of apps) ids[b.dir] = b.dir === main.dir ? mainNew : extensionIdentifier(b.id, main.id, mainNew);
+  const ids = identifiers(apps, main, mainNew);
   const own = apps.filter(b => b.dir === main.dir || !opts.mainProfile);
 
   // The App IDs: the team's, new ones only for what is missing.
@@ -11690,11 +11945,23 @@ async function sign(ctx, sh, ipaPath, build, record, opts = null) {
 /** Where a task's signed IPA is written (one task at a time), removed once it's installed. */
 const signedPath = () => state.path('signed.ipa');
 
+/** Whether `apps` (the iPhone's, now) has what `prepared` was signed from, put there since `before` (its apps just
+ *  before the install; BariStore 1.6.4). The version alone doesn't tell a reinstall or a refresh from the copy that
+ *  was there; its folder does: iOS gives an app a new one at every install. */
+function landed(prepared, before, apps) {
+  const app = listed => listed.find(a => a.CFBundleIdentifier === prepared.bundleId);
+  const old = app(before), now = app(apps);
+  return !!now && now.ProfileValidated === true &&
+    ['CFBundleVersion', 'CFBundleShortVersionString'].every(k => prepared.info[k] && now[k] === prepared.info[k]) &&
+    (!old || (!!old.Path && !!now.Path && old.Path !== now.Path));
+}
+
 /** Installs the signed IPA, and removes it. */
 async function install(session, prepared, status) {
   try {
     await services.install(session, prepared.ipa, status);
   } catch (e) {
+    if (e instanceof services.InstallUnconfirmed) throw new Unconfirmed(e.message);
     const m = String(e.message).toLowerCase();
     if (m.includes('maximum number of installed apps') || m.includes('maximum number of apps for free')) {
       throw new InstallError('A free Apple Account can have 3 apps at once. Delete one, then try again.');
@@ -11892,7 +12159,7 @@ async function installQuick(session, plans, fetched, status) {
 
 module.exports = { INCREASED_MEMORY, INCREASED_MEMORY_ENTITLEMENT, OFF, REQUIRED, PREFERRED, SIDESTORE, SIDESTORE_LC, LIVECONTAINER,
   ALTSTORE, STIKSTORE, STORES, KEEP_IT, LIVECONTAINER_COPIES, InstallError, Options, applyInfo, customIdentifier, specialOf, Shared, Context,
-  date, leftOut, certificate, shared, Prepared, newIdentifier, extensionIdentifier, appIdName, fewer, INTERMEDIATES, ROOTS, chain, sealPairing,
+  date, leftOut, certificate, shared, Prepared, newIdentifier, identifiers, landed, Unconfirmed, appIdName, fewer, INTERMEDIATES, ROOTS, chain, sealPairing,
   appIdCost, sign, signedPath, install, FIELDS, Installed, installed, remember, save, now, APP_GROUPS, QUICK_AT_ONCE,
   ANOTHER_CERTIFICATE, APP_ID_EXPIRED, NO_NEW_PROFILE, Quick, wantedBy, quickPlans, fetchQuick, installQuick };
 
@@ -15620,8 +15887,8 @@ class Ipa {
     if (info.compressSize <= (4 << 20) && info.fileSize <= (16 << 20)) {
       // Small: read whole at once (synchronous, CRC checked).
       const data = z.read(info);
-      const head = data.subarray(0, 4);
-      if (!symlink && codesign.isThin(head)) {
+      const head = data.subarray(0, 16);
+      if (!symlink && codesign.isMacho(head) && codesign.isThin(head)) {
         const first = await codesign.readHead(new codesign.BytesReader(data), info.fileSize);
         return new Entry(Buffer.from(first), mode, false, info, null, info.fileSize);
       }
@@ -15630,8 +15897,8 @@ class Ipa {
     }
     const f = z.open(info);
     try {
-      const head = await codesign.readExact(f, 4);
-      if (!symlink && codesign.isThin(head)) {
+      const head = await codesign.readExact(f, 16);
+      if (!symlink && codesign.isMacho(head) && codesign.isThin(head)) {
         const first = await codesign.readHead(f, info.fileSize, head);
         return new Entry(first, mode, false, info, null, info.fileSize);
       }
@@ -16015,7 +16282,12 @@ async function signAll(ipa, plan, packing, progress, now) {
     if (s && b.id !== s.newId) {
       info.CFBundleIdentifier = s.newId;
       const tasks = info.BGTaskSchedulerPermittedIdentifiers;
-      if (Array.isArray(tasks)) info.BGTaskSchedulerPermittedIdentifiers = tasks.map(t => (typeof t === 'string' ? t.replace(b.id, s.newId) : t));
+      if (Array.isArray(tasks)) {
+        // An app names its tasks by a fixed text or by its identifier now: both are permitted, the new ones first,
+        // for an app that takes the first of a kind (as iLoader X's).
+        const renamed = tasks.filter(t => typeof t === 'string' && b.id && t.includes(b.id)).map(t => t.replace(b.id, () => s.newId));
+        info.BGTaskSchedulerPermittedIdentifiers = renamed.filter(t => !tasks.includes(t)).concat(tasks);
+      }
       b.id = s.newId;
       changed = true;
     }
@@ -16189,7 +16461,16 @@ function jitRequests(page, found) {
 }
 
 const isThin = data => data.length >= 4 && data.subarray(0, 4).equals(THIN);
-const isMacho = data => data.length >= 4 && MACHO_MAGICS.includes(data.subarray(0, 4).toString('hex'));
+/** Code iOS loads: a program, a library or a bundle, thin or fat, by its first 16 bytes. Not a Java class (it starts
+ *  as a fat one does; its version stands where the count of slices would), an object file or a dSYM's: those are
+ *  sealed as any other file (BariStore 1.6.4). */
+function isMacho(data) {
+  if (data.length < 16) return false;
+  const magic = data.subarray(0, 4).toString('hex');
+  if (!MACHO_MAGICS.includes(magic)) return false;
+  if (magic.startsWith('cafe')) { const n = data.readUInt32BE(4); return n > 0 && n <= 16; }
+  return [2, 6, 8].includes(magic.endsWith('edfe') ? data.readUInt32LE(12) : data.readUInt32BE(12));
+}
 const le32 = (d, o) => d.readUInt32LE(o);
 const le64 = (d, o) => Number(d.readBigUInt64LE(o));
 const sha256 = b => nodeCrypto.createHash('sha256').update(b).digest();
@@ -17021,7 +17302,9 @@ class ZipReader {
         }
         e += 4 + len;
       }
-      const filename = rawName.toString(flagBits & 0x800 ? 'utf8' : 'latin1');
+      // Some archivers leave out the flag that says a name is UTF-8: read as UTF-8 when it is.
+      const utf8 = rawName.toString('utf8');
+      const filename = flagBits & 0x800 || Buffer.from(utf8, 'utf8').equals(rawName) ? utf8 : rawName.toString('latin1');
       const info = new Info({ filename, flagBits, compressType: method, crc: crc >>> 0, compressSize: csize, fileSize: usize,
         headerOffset: offset + Math.max(concat, 0), externalAttr: external >>> 0,
         dateTime: [((dd >> 9) & 0x7f) + 1980, (dd >> 5) & 0xf, dd & 0x1f, (dt >> 11) & 0x1f, (dt >> 5) & 0x3f, (dt & 0x1f) * 2] });
@@ -17248,8 +17531,10 @@ class ZipWriter {
     const [y, mo, d, h, mi, s] = info.dateTime;
     const dostime = ((h << 11) | (mi << 5) | Math.floor(s / 2)) & 0xFFFF, dosdate = (((Math.max(y, 1980) - 1980) << 9) | (mo << 5) | d) & 0xFFFF;
     const big = info.compressSize >= MAX32 || info.fileSize >= MAX32;
+    // Packed without Unix modes (a Windows tool): a plain file's, or nobody could read it.
+    const external = info.externalAttr >>> 16 ? info.externalAttr : (info.externalAttr | 0o100644 << 16) >>> 0;
     const rec = new Record(raw, flags | (info.flagBits & 0x6), info.compressType, dostime, dosdate, info.crc, info.compressSize,
-      info.fileSize, 0, info.externalAttr, big ? 45 : 20);
+      info.fileSize, 0, external, big ? 45 : 20);
     let extra = Buffer.alloc(0);
     if (big) {
       extra = Buffer.alloc(20);

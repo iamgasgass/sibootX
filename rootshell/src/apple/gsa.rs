@@ -45,7 +45,14 @@ pub enum LoginError {
     /// Retrying cannot help now (429, locked account).
     Stop(String),
     Cancelled,
+    /// Apple answered the token request and refused it.
+    TokenRefused(String),
     Other(String),
+}
+
+/// Apple refused the saved sign-in: only signing in again helps.
+fn session_ended(why: &str) -> String {
+    format!("Apple ended the saved sign-in ({why}). Try again: siboot X asks for the password.")
 }
 
 impl std::fmt::Display for LoginError {
@@ -63,7 +70,7 @@ impl std::fmt::Display for LoginError {
                  phone, say), add a phone number at account.apple.com (Sign-In and Security), or sign in with it \
                  once on an iPhone, iPad or Mac; else wait a while and try again"),
             LoginError::Cancelled => write!(f, "sign-in cancelled"),
-            LoginError::Other(why) => write!(f, "{why}"),
+            LoginError::TokenRefused(why) | LoginError::Other(why) => write!(f, "{why}"),
         }
     }
 }
@@ -92,6 +99,9 @@ pub struct GrandSlam {
     /// The developer services' last headers: one set serves the requests of
     /// a few seconds, as AltStore and SideStore use one per operation.
     recent: std::sync::Mutex<Option<(std::time::Instant, Headers)>>,
+    /// The account once its token was renewed, or ended, before its time.
+    renewed: std::sync::Mutex<Option<Account>>,
+    renewing: tokio::sync::Mutex<()>,
 }
 
 fn check(response: &Dictionary) -> Result<(), LoginError> {
@@ -132,7 +142,8 @@ impl GrandSlam {
             .ok_or_else(|| format!("{server} cannot sign in as {}", claim.name()))?;
         let info = anisette.info.clone();
         let mut gs = GrandSlam { http, anisette: tokio::sync::Mutex::new(anisette), info, bag: Dictionary::new(),
-                                 recent: std::sync::Mutex::new(None) };
+                                 recent: std::sync::Mutex::new(None), renewed: std::sync::Mutex::new(None),
+                                 renewing: tokio::sync::Mutex::new(()) };
         let text = gs.http.get(URL_BAG).headers(gs.base_headers(false)).send().await
             .map_err(|e| format!("gsa.apple.com: {e}"))?
             .text().await.map_err(|e| e.to_string())?;
@@ -204,6 +215,46 @@ impl GrandSlam {
         let h = a.headers(&self.http, self, None).await?;
         *self.recent.lock().unwrap() = Some((std::time::Instant::now(), h.clone()));
         Ok(h)
+    }
+
+    /// `account` with the token it has now (`renew`).
+    pub fn current(&self, account: &Account) -> Account {
+        self.renewed.lock().unwrap().clone().unwrap_or_else(|| account.clone())
+    }
+
+    /// A new Xcode token in place of `stale`, unless another request got one
+    /// meanwhile. Err: why there's none, and whether Apple ended the sign-in.
+    pub async fn renew(&self, account: &Account, stale: &str) -> Result<(), (String, bool)> {
+        let _one = self.renewing.lock().await;
+        let mut now = self.current(account);
+        if now.xcode_token != stale {
+            return Ok(());
+        }
+        let result = app_token(self, &mut now).await;
+        self.renewal(now, result)
+    }
+
+    /// Keeps what `renew` got.
+    fn renewal(&self, account: Account, result: Result<(), LoginError>) -> Result<(), (String, bool)> {
+        match result {
+            Ok(()) => {
+                let _ = account.save();
+                *self.renewed.lock().unwrap() = Some(account);
+                Ok(())
+            }
+            Err(LoginError::WrongPassword(why) | LoginError::IdentityRefused(why) | LoginError::TokenRefused(why)) =>
+                Err((self.end(&account, &why), true)),
+            Err(e) => Err((e.to_string(), false)),
+        }
+    }
+
+    /// Apple refused this sign-in: its tokens go, the email stays for the
+    /// next one, which asks for the password.
+    pub fn end(&self, account: &Account, why: &str) -> String {
+        let account = Account { xcode_token: String::new(), xcode_expiry_ms: 0, idms_token: String::new(), ..account.clone() };
+        let _ = account.save();
+        *self.renewed.lock().unwrap() = Some(account);
+        session_ended(why)
     }
 
     async fn resync(&self, sim: &str) -> Result<Headers, String> {
@@ -678,7 +729,7 @@ pub async fn app_token(gs: &GrandSlam, account: &mut Account) -> Result<(), Logi
         .map_err(|_| other("cannot decrypt the app token"))?;
     let token = bare_plist(&opened).ok_or_else(|| other("the app token is not a plist"))?;
     if token.get("status-code").and_then(Value::as_signed_integer) != Some(200) {
-        return Err(other(format!("app token refused: {token:?}")));
+        return Err(LoginError::TokenRefused(format!("app token refused: {token:?}")));
     }
     let entry = token.get("t").and_then(Value::as_dictionary).and_then(|t| t.get(app))
         .and_then(Value::as_dictionary).ok_or_else(|| other("no xcode token"))?;
@@ -719,8 +770,18 @@ pub struct Route {
 }
 
 impl Route {
-    fn save(&self) {
-        let _ = std::fs::write(state::path("anisette-server"), format!("{}\n{}", self.server, self.claim.name()));
+    /// `advertised`: what the server advertises, so the sign-in can be used
+    /// while the server doesn't answer (another of its library gives the
+    /// headers).
+    fn save(&self, advertised: &ClientInfo) {
+        let _ = std::fs::write(state::path("anisette-server"), format!("{}\n{}\n{}", self.server, self.claim.name(),
+                                                                       serde_json::to_string(advertised).unwrap_or_default()));
+    }
+
+    /// What the server that signed in last advertised then.
+    fn saved_advertised() -> Option<ClientInfo> {
+        let text = std::fs::read_to_string(state::path("anisette-server")).ok()?;
+        serde_json::from_str::<ClientInfo>(text.lines().nth(2)?).ok().filter(|a| !a.client_info.is_empty())
     }
 
     pub fn saved() -> Option<Route> {
@@ -784,7 +845,7 @@ pub async fn login(email: &str, password: &str, ask: &CodeAsker, status: &dyn Fn
             logf!("gsa: trying {host} as {} ({})", claim.name(), gs.info.client_info);
             match login_on(&gs, &email, password, ask).await {
                 Ok(account) => {
-                    Route { server: server.clone(), claim }.save();
+                    Route { server: server.clone(), claim }.save(&advertised);
                     return Ok((gs, account));
                 }
                 Err(LoginError::ServiceRefused(why)) => {
@@ -803,7 +864,7 @@ pub async fn login(email: &str, password: &str, ask: &CodeAsker, status: &dyn Fn
                     last = LoginError::IdentityRefused(why);
                 }
                 Err(e @ (LoginError::WrongPassword(_) | LoginError::Stop(_) | LoginError::Cancelled)) => return Err(e),
-                Err(LoginError::Other(why)) => {
+                Err(LoginError::TokenRefused(why) | LoginError::Other(why)) => {
                     logf!("gsa: {host} as {}: {why}", claim.name());
                     last = LoginError::Other(why);
                 }
@@ -814,18 +875,29 @@ pub async fn login(email: &str, password: &str, ask: &CodeAsker, status: &dyn Fn
 }
 
 /// Reuses the saved session: refreshes the Xcode token without a password,
-/// through the server and claim that signed in (the token belongs to that
-/// anisette identity).
+/// with the anisette identity that signed in (the token belongs to it; when
+/// its server doesn't answer, another of its library gives its headers).
 pub async fn resume() -> Result<(GrandSlam, Account), String> {
     let mut account = Account::load().ok_or("not signed in")?;
-    let route = Route::saved().unwrap_or_else(|| Route {
+    if account.idms_token.is_empty() {
+        return Err(session_ended("its session is over"));
+    }
+    let saved = Route::saved();
+    let route = saved.clone().unwrap_or_else(|| Route {
         server: anisette::chosen().unwrap_or_else(|| SERVERS[0].into()), claim: Claim::Advertised,
     });
-    let advertised = Anisette::advertised(&http_client(), &route.server).await?;
+    let kept = Route::saved_advertised();
+    let advertised = match &kept {
+        Some(a) => a.clone(),
+        None => Anisette::advertised_for(&http_client(), &route.server, route.claim).await?,
+    };
     let gs = GrandSlam::connect(&route.server, &advertised, route.claim).await?;
+    if kept.is_none() && saved.is_some() {
+        route.save(&advertised);
+    }
     if !account.token_fresh() {
-        app_token(&gs, &mut account).await.map_err(|e| e.to_string())?;
-        let _ = account.save();
+        gs.renew(&account, &account.xcode_token).await.map_err(|(why, _)| why)?;
+        account = gs.current(&account);
     }
     Ok((gs, account))
 }
@@ -884,6 +956,49 @@ pub async fn probe(server: &str, claim: Claim) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The route keeps what the server advertises, in the lines the other
+    /// builds write, and reads one saved without it.
+    #[test]
+    fn the_route_keeps_what_the_server_advertises() {
+        let _home = crate::state::test_home();
+        let adv = ClientInfo { client_info: "<MacBookPro18,3> <Mac OS X;26.6;25F84> <x>".into(), user_agent: "akd".into() };
+        let route = Route { server: "https://a.example".into(), claim: Claim::CurrentMac };
+        route.save(&adv);
+        assert_eq!((Route::saved(), Route::saved_advertised()), (Some(route.clone()), Some(adv.clone())));
+        std::fs::write(state::path("anisette-server"),
+                       "https://a.example\ncurrent-mac\n{\"client_info\": \"c\", \"user_agent\": \"\"}").unwrap();
+        assert_eq!(Route::saved_advertised().unwrap().client_info, "c");
+        std::fs::write(state::path("anisette-server"), "https://a.example\ncurrent-mac").unwrap();
+        assert_eq!((Route::saved(), Route::saved_advertised()), (Some(route), None));
+        let _ = std::fs::remove_file(state::path("anisette-server"));
+    }
+
+    /// A new token serves the requests after it; a sign-in Apple refused is
+    /// over (the password is asked next), one it couldn't be asked about isn't.
+    #[test]
+    fn a_renewed_or_ended_sign_in() {
+        let _home = crate::state::test_home();
+        let adv = ClientInfo { client_info: "<MacBookPro18,3> <Mac OS X;26.6;25F84> <x>".into(), user_agent: "akd".into() };
+        let anisette = Anisette::new("https://a.example", &adv, Claim::Advertised).unwrap();
+        let gs = GrandSlam { http: http_client(), info: anisette.info.clone(), anisette: tokio::sync::Mutex::new(anisette),
+            bag: Dictionary::new(), recent: Default::default(), renewed: Default::default(), renewing: Default::default() };
+        let old = Account { email: "a@b.c".into(), adsid: "1".into(), idms_token: "idms".into(), session_key: vec![1], c: vec![2],
+            first_name: String::new(), last_name: String::new(), xcode_token: "old".into(), xcode_expiry_ms: u64::MAX };
+        assert_eq!(gs.current(&old).xcode_token, "old");
+        assert!(!gs.renewal(old.clone(), Err(other("no network"))).unwrap_err().1);
+        assert_eq!(gs.current(&old).xcode_token, "old");
+        gs.renewal(Account { xcode_token: "new".into(), ..old.clone() }, Ok(())).unwrap();
+        assert_eq!((gs.current(&old).xcode_token, Account::load().unwrap().xcode_token), ("new".into(), "new".into()));
+        // Another request renewed it meanwhile: nothing is asked.
+        crate::rt::block_on(gs.renew(&old, "old")).unwrap();
+        let (why, ended) = gs.renewal(gs.current(&old), Err(LoginError::TokenRefused("no".into()))).unwrap_err();
+        assert!(ended && why.starts_with("Apple ended the saved sign-in"));
+        assert!(!gs.current(&old).token_fresh());
+        assert_eq!(Account::load().unwrap().email, "a@b.c");
+        assert!(crate::rt::block_on(resume()).err().unwrap().starts_with("Apple ended the saved sign-in"));
+        let _ = std::fs::remove_file(state::path("account.plist"));
+    }
 
     /// The account's ways and Apple's own words, from the JSON answers of
     /// /auth and /auth/verify/phone (bodies as xtool #424 and iloader #814

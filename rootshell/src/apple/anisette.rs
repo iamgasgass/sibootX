@@ -13,7 +13,7 @@
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use plist::{Dictionary, Value};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 
@@ -145,6 +145,12 @@ pub fn same_library(server: &str) -> Vec<String> {
     out
 }
 
+/// The other servers asked for `server`'s identity when it doesn't answer:
+/// those of its library, none when the user chose one server.
+fn siblings(server: &str) -> Vec<String> {
+    if chosen().is_some() { Vec::new() } else { same_library(server).split_off(1) }
+}
+
 const AKD_USER_AGENT: &str = "akd/1.0 CFNetwork/808.1.4";
 /// "Mac OS X", not "macOS": since 2026-11-19 Apple answers a client info
 /// with `<macOS;` with HTTP 503 (iloader #1203/#1205; 1.1.1's current Mac
@@ -208,7 +214,7 @@ pub fn choose(url: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ClientInfo {
     pub client_info: String,
     pub user_agent: String,
@@ -280,7 +286,10 @@ impl Claim {
 
 #[derive(Clone)]
 pub struct Anisette {
+    /// Made the identity, names its file, provisions.
     pub server: String,
+    /// The server that answered last, kept with the identity.
+    via: String,
     /// What this identity signs in as.
     pub info: ClientInfo,
     keychain_id: [u8; 16],
@@ -316,6 +325,25 @@ impl Anisette {
         Ok(advertised)
     }
 
+    /// What `server` advertises, for a sign-in saved before its route kept
+    /// it; when it doesn't answer, what another server of its library does,
+    /// if `claim` with it gives the identity `server` made here.
+    pub async fn advertised_for(http: &crate::http::Client, server: &str, claim: Claim) -> Result<ClientInfo, String> {
+        let first = match Anisette::advertised(http, server).await {
+            Ok(a) => return Ok(a),
+            Err(e) => e,
+        };
+        logf!("anisette: {first}");
+        for other in siblings(server) {
+            match Anisette::advertised(http, &other).await {
+                Ok(a) if Anisette::new(server, &a, claim).is_some_and(|i| i.adi_pb.is_some()) => return Ok(a),
+                Ok(_) => {}
+                Err(e) => logf!("anisette: {e}"),
+            }
+        }
+        Err(first)
+    }
+
     /// The anisette identity for `server` signing in as `claim`; None when
     /// the claim does not fit: only a server naming a Mac can claim another.
     pub fn new(server: &str, advertised: &ClientInfo, claim: Claim) -> Option<Anisette> {
@@ -323,7 +351,7 @@ impl Anisette {
             return None;
         }
         let info = claim.info(advertised);
-        let mut a = Anisette { server: server.into(), info,
+        let mut a = Anisette { server: server.into(), via: server.into(), info,
                                keychain_id: rand::random(), adi_pb: None };
         if let Ok(Value::Dictionary(d)) = plist::from_file::<_, Value>(a.state_path()) {
             if let (Some(id), Some(pb)) = (d.get("keychain_identifier").and_then(Value::as_data),
@@ -332,6 +360,9 @@ impl Anisette {
                     a.keychain_id = id;
                     a.adi_pb = Some(pb.to_vec());
                 }
+            }
+            if let Some(via) = d.get("via").and_then(Value::as_string).filter(|v| siblings(server).iter().any(|s| s == v)) {
+                a.via = via.into();
             }
         }
         Some(a)
@@ -372,6 +403,9 @@ impl Anisette {
         if let Some(pb) = &self.adi_pb {
             d.insert("adi_pb".into(), Value::Data(pb.clone()));
         }
+        if self.via != self.server {
+            d.insert("via".into(), Value::String(self.via.clone()));
+        }
         let _ = state::write_private(&self.state_path(), &crate::pairing::record::plist_xml(&d));
     }
 
@@ -393,7 +427,7 @@ impl Anisette {
                 body["device_id"] = self.device_id().into();
                 body["md_lu"] = self.local_user().into();
             }
-            let reply = self.get_headers(http, &body).await?;
+            let reply = self.ask_headers(|server, tries| Self::get_headers(http, server, &body, tries)).await?;
             let text = |k: &str| reply.get(k).and_then(|v| v.as_str()).map(str::to_string);
             match text("result").as_deref() {
                 Some("Headers") => return Ok(Headers {
@@ -416,22 +450,70 @@ impl Anisette {
         Err("anisette provisioning kept failing".into())
     }
 
-    /// POST /v3/get_headers; a 5xx is asked again twice (servers have
-    /// answered one request in three with 502 at times).
-    async fn get_headers(&self, http: &crate::http::Client, body: &serde_json::Value) -> Result<serde_json::Value, String> {
+    /// The reply of the server that answered last, else of the identity's
+    /// own, else of another of its library, which stays the one asked (kept
+    /// with the identity; BariStore 1.6.2). Only the identity's own server
+    /// can say it's lost (-45061): another that refuses it is passed over.
+    async fn ask_headers<F>(&mut self, ask: impl Fn(String, u32) -> F) -> Result<serde_json::Value, String>
+        where F: std::future::Future<Output = Result<serde_json::Value, String>>
+    {
+        let mut servers = vec![self.via.clone()];
+        for s in std::iter::once(self.server.clone()).chain(siblings(&self.server)) {
+            if !servers.contains(&s) {
+                servers.push(s);
+            }
+        }
+        let tries = if servers.len() == 1 { 3 } else { 2 };
+        let (mut first, mut refused) = (None, None);
+        for server in servers {
+            let reply = match ask(server.clone(), tries).await {
+                Ok(r) => r,
+                Err(e) => {
+                    logf!("anisette: {e}");
+                    first.get_or_insert(e);
+                    continue;
+                }
+            };
+            if reply["result"] != "Headers" {
+                let message = reply["message"].as_str().unwrap_or("").to_string();
+                if server == self.server {
+                    if message.contains("-45061") {
+                        return Ok(reply);
+                    }
+                    refused = Some(reply);
+                }
+                logf!("anisette: {server} refuses {}'s identity: {message}", self.server);
+                first.get_or_insert(format!("{server} refused the identity"));
+                continue;
+            }
+            if server != self.via {
+                logf!("anisette: {server} answers for {}'s identity", self.server);
+                self.via = server;
+                self.save();
+            }
+            return Ok(reply);
+        }
+        refused.ok_or_else(|| first.unwrap_or_default())
+    }
+
+    /// POST /v3/get_headers; a 5xx is asked again (servers have answered one
+    /// request in three with 502 at times), `tries` times in all.
+    async fn get_headers(http: &crate::http::Client, server: String, body: &serde_json::Value, tries: u32)
+        -> Result<serde_json::Value, String>
+    {
         let mut asked = 0;
         loop {
             asked += 1;
-            let resp = http.post(format!("{}/v3/get_headers", self.server))
+            let resp = http.post(format!("{server}/v3/get_headers"))
                 .json(body).timeout(Duration::from_secs(20)).send().await
-                .map_err(|e| format!("{}: {e}", self.server))?;
-            if resp.status().is_server_error() && asked < 3 {
-                logf!("anisette: {} answered {}; asking again", self.server, resp.status());
+                .map_err(|e| format!("{server}: {e}"))?;
+            if resp.status().is_server_error() && asked < tries {
+                logf!("anisette: {server} answered {}; asking again", resp.status());
                 crate::rt::time::sleep(Duration::from_secs(1)).await;
                 continue;
             }
-            return resp.error_for_status().map_err(|e| format!("{}: {e}", self.server))?
-                .json().await.map_err(|e| format!("{}: {e}", self.server));
+            return resp.error_for_status().map_err(|e| format!("{server}: {e}"))?
+                .json().await.map_err(|e| format!("{server}: {e}"));
         }
     }
 
@@ -512,6 +594,42 @@ impl Headers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A saved sign-in goes on through another server of its library while
+    /// its own is down; only its own can say the identity is lost, and a
+    /// server the user chose is the only one asked.
+    #[test]
+    fn another_server_of_the_library_answers() {
+        let _home = crate::state::test_home();
+        let _ = std::fs::remove_file(state::path("settings.json"));
+        const MAC: &str = "https://new.ani.sidestore.io";
+        const OTHER: &str = "https://mac-ani.jkcoxson.com";
+        let adv = ClientInfo { client_info: "<MacBookPro18,3> <Mac OS X;26.6;25F84> <x>".into(), user_agent: "akd".into() };
+        let mut a = Anisette::new(MAC, &adv, Claim::Advertised).unwrap();
+        a.adi_pb = Some(b"adi".to_vec());
+        a.save();
+        let run = |a: &mut Anisette, other: serde_json::Value| {
+            let asked = std::cell::RefCell::new(Vec::new());
+            let reply = crate::rt::block_on(a.ask_headers(|server, _| {
+                asked.borrow_mut().push(server.clone());
+                let reply = if server == MAC { Err("down".to_string()) } else { Ok(other.clone()) };
+                async move { reply }
+            }));
+            (reply, asked.into_inner())
+        };
+        assert!(run(&mut a, serde_json::json!({"result": "Error", "message": "-45061"})).0.is_err());
+        assert_eq!(a.via, MAC);
+        let good = serde_json::json!({"result": "Headers"});
+        assert_eq!(run(&mut a, good.clone()), (Ok(good.clone()), vec![MAC.to_string(), OTHER.to_string()]));
+        let mut again = Anisette::new(MAC, &adv, Claim::Advertised).unwrap();
+        assert_eq!((again.via.as_str(), again.adi_pb.as_deref()), (OTHER, Some(&b"adi"[..])));
+        assert_eq!(run(&mut again, good.clone()).1, [OTHER]);
+        choose(MAC).unwrap();
+        let mut only = Anisette::new(MAC, &adv, Claim::Advertised).unwrap();
+        assert_eq!(run(&mut only, good), (Err("down".into()), vec![MAC.to_string()]));
+        choose("").unwrap();
+        only.forget();
+    }
 
     #[test]
     fn an_old_choice_moves_into_the_settings_and_the_users_list() {

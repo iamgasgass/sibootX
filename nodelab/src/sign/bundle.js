@@ -313,8 +313,8 @@ class Ipa {
     if (info.compressSize <= (4 << 20) && info.fileSize <= (16 << 20)) {
       // Small: read whole at once (synchronous, CRC checked).
       const data = z.read(info);
-      const head = data.subarray(0, 4);
-      if (!symlink && codesign.isThin(head)) {
+      const head = data.subarray(0, 16);
+      if (!symlink && codesign.isMacho(head) && codesign.isThin(head)) {
         const first = await codesign.readHead(new codesign.BytesReader(data), info.fileSize);
         return new Entry(Buffer.from(first), mode, false, info, null, info.fileSize);
       }
@@ -323,8 +323,8 @@ class Ipa {
     }
     const f = z.open(info);
     try {
-      const head = await codesign.readExact(f, 4);
-      if (!symlink && codesign.isThin(head)) {
+      const head = await codesign.readExact(f, 16);
+      if (!symlink && codesign.isMacho(head) && codesign.isThin(head)) {
         const first = await codesign.readHead(f, info.fileSize, head);
         return new Entry(first, mode, false, info, null, info.fileSize);
       }
@@ -708,7 +708,12 @@ async function signAll(ipa, plan, packing, progress, now) {
     if (s && b.id !== s.newId) {
       info.CFBundleIdentifier = s.newId;
       const tasks = info.BGTaskSchedulerPermittedIdentifiers;
-      if (Array.isArray(tasks)) info.BGTaskSchedulerPermittedIdentifiers = tasks.map(t => (typeof t === 'string' ? t.replace(b.id, s.newId) : t));
+      if (Array.isArray(tasks)) {
+        // An app names its tasks by a fixed text or by its identifier now: both are permitted, the new ones first,
+        // for an app that takes the first of a kind (as iLoader X's).
+        const renamed = tasks.filter(t => typeof t === 'string' && b.id && t.includes(b.id)).map(t => t.replace(b.id, () => s.newId));
+        info.BGTaskSchedulerPermittedIdentifiers = renamed.filter(t => !tasks.includes(t)).concat(tasks);
+      }
       b.id = s.newId;
       changed = true;
     }

@@ -9,6 +9,7 @@ import time
 import uuid
 
 from ..log import line as log
+from .tcp import TcpError
 
 LOCKDOWN = ("com.apple.mobile.lockdown.remote.trusted", "com.apple.mobile.lockdown.remote.untrusted")
 AFC = ("com.apple.afc.shim.remote",)
@@ -21,6 +22,11 @@ AMFI = ("com.apple.amfi.lockdown.shim.remote",)
 
 class ServiceError(Exception):
     pass
+
+
+class InstallUnconfirmed(ServiceError):
+    """The install was sent, but its final answer was lost: iOS may still be at it, reading the package, which is
+    left where it is (`clear_staging` once that is known)."""
 
 
 class ServiceConn:
@@ -225,16 +231,36 @@ class Afc:
 
 # --- installation_proxy -----------------------------------------------------------
 
+STAGING = "/PublicStaging"
+
+
+def clear_staging(session):
+    """Deletes the packages siboot X left in the iPhone's staging folder: the one just installed, and those of an
+    install that was stopped in the middle, which took their whole size for good."""
+    try:
+        afc = Afc.open(session)
+        try:
+            for name in afc.read_dir(STAGING):
+                if name.startswith("sibootx-") and name.endswith(".ipa"):
+                    afc.remove(STAGING + "/" + name)
+        finally:
+            afc.close()
+    except Exception as e:
+        log("install: staging folder not cleared: %s" % e)
+
+
 def install(session, ipa, progress):
     """Uploads the IPA at `ipa` (read from the file a piece at a time) to
-    /PublicStaging and installs it as a developer package."""
-    remote = "/PublicStaging/sibootx-%s.ipa" % uuid.uuid4().hex[:12]
+    /PublicStaging and installs it as a developer package. InstallUnconfirmed
+    when iOS's answer to the install was lost."""
+    clear_staging(session)
+    remote = STAGING + "/sibootx-%s.ipa" % uuid.uuid4().hex[:12]
     started = time.monotonic()
     size = os.path.getsize(ipa)
     afc = Afc.open(session)
     try:
         try:
-            afc.mkdir("/PublicStaging")
+            afc.mkdir(STAGING)
         except ServiceError:
             pass
         with open(ipa, "rb") as f:
@@ -243,12 +269,19 @@ def install(session, ipa, progress):
         afc.close()
     secs = max(time.monotonic() - started, 0.001)
     log("install: sent %d MB in %.1f s (%.1f MB/s)" % (size // 1000000, secs, size / 1e6 / secs))
+    unconfirmed = False
     try:
         s = ServiceConn.open(session, INSTALL)
         try:
             s.send({"Command": "Install", "ClientOptions": {"PackageType": "Developer"}, "PackagePath": remote})
             while True:
-                reply = s.recv(timeout=300)
+                try:
+                    reply = s.recv(timeout=300)
+                except (TcpError, TimeoutError) as e:
+                    unconfirmed = True
+                    log("install: iOS's answer was lost: %s" % e)
+                    raise InstallUnconfirmed("iOS's answer to the install was lost: check whether the app is on the "
+                                             "iPhone before you try again") from e
                 if "Error" in reply:
                     raise ServiceError("install failed: %s %s" % (reply.get("Error") or "error",
                                                                    reply.get("ErrorDescription") or ""))
@@ -260,14 +293,8 @@ def install(session, ipa, progress):
         finally:
             s.close()
     finally:
-        try:
-            afc = Afc.open(session)
-            try:
-                afc.remove(remote)
-            finally:
-                afc.close()
-        except Exception:
-            pass
+        if not unconfirmed:
+            clear_staging(session)
 
 
 def uninstall(session, bundle_id):

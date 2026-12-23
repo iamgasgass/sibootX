@@ -55,9 +55,14 @@ pub fn ddi_urls(name: &str, variant: Variant) -> Vec<String> {
     DDI_MIRRORS.iter().map(|m| format!("{m}/{}/{name}", variant.path)).collect()
 }
 
+/// Why a mirror's file isn't taken (`files` then gets a new manifest).
+const NOT_SIGNED: &str = "not the file the manifest signs";
+
 /// A disk image file from the first mirror that gives it: GitHub, then
 /// jsDelivr (siboot 2.1.1).
-async fn ddi_download(http: &crate::http::Client, name: &str, variant: Variant) -> Result<Vec<u8>, String> {
+async fn ddi_download(http: &crate::http::Client, name: &str, variant: Variant, digests: &Digests)
+    -> Result<Vec<u8>, String>
+{
     let mut failed = Vec::new();
     for url in ddi_urls(name, variant) {
         let host = url.split('/').nth(2).unwrap_or("").to_string();
@@ -67,6 +72,7 @@ async fn ddi_download(http: &crate::http::Client, name: &str, variant: Variant) 
             Err(e) => Err(e.to_string()),
         };
         match answer {
+            Ok(bytes) if !bytes.is_empty() && !signed(&bytes, digests) => failed.push(format!("{host}: {NOT_SIGNED}")),
             Ok(bytes) if !bytes.is_empty() => {
                 if !failed.is_empty() {
                     logf!("jit: {name} came from jsDelivr ({})", failed.join("; "));
@@ -168,8 +174,43 @@ fn number(v: Option<&Value>, key: &str) -> Result<u64, String> {
     }
 }
 
-fn kept(variant: Variant, name: &str) -> bool {
-    std::fs::metadata(state::path(variant.dir).join(name)).is_ok_and(|m| m.len() > 0)
+/// The SHA-384 digests a file may have; none: any.
+type Digests = Vec<Vec<u8>>;
+
+/// A disk image file kept (`fetch`); with `digests`, only while it's what the
+/// manifest signs: a download cut short was kept for good, and JIT failed at
+/// every try (BariStore 1.6.4).
+fn kept(variant: Variant, name: &str, digests: &Digests) -> Option<Vec<u8>> {
+    std::fs::read(state::path(variant.dir).join(name)).ok().filter(|b| !b.is_empty() && signed(b, digests))
+}
+
+fn signed(data: &[u8], digests: &Digests) -> bool {
+    use sha2::Digest;
+    digests.is_empty() || digests.iter().any(|d| d[..] == sha2::Sha384::digest(data)[..])
+}
+
+fn digest(identity: &Dictionary, key: &str) -> Option<Vec<u8>> {
+    manifest_entry(identity, key).and_then(|e| get(e, "Digest")).and_then(Value::as_data)
+        .filter(|d| d.len() == 48).map(<[u8]>::to_vec)
+}
+
+/// What the personalized image's files must be: the digests the manifest's
+/// builds give each.
+fn personalized_wanted(manifest: &Dictionary) -> Result<Vec<(String, Digests)>, String> {
+    let of = |key: &str| get(manifest, "BuildIdentities").and_then(Value::as_array).into_iter().flatten()
+        .filter_map(Value::as_dictionary).filter_map(|i| digest(i, key)).collect();
+    Ok(vec![("Image.dmg".into(), of("PersonalizedDMG")), ("Image.dmg.trustcache".into(), of("LoadableTrustCache"))])
+}
+
+/// The cryptex's PAYLOADS, by the same.
+fn payloads_wanted(manifest: &Dictionary) -> Result<Vec<(String, Digests)>, String> {
+    let identity = cryptex_identity(manifest)?;
+    PAYLOADS.iter().map(|key| {
+        let name = manifest_entry(&identity, key).and_then(|e| get(e, "Info")).and_then(Value::as_dictionary)
+            .and_then(|i| get(i, "Path")).and_then(Value::as_string)
+            .ok_or(format!("the manifest names no file for {key}"))?;
+        Ok((name.to_string(), digest(&identity, key).into_iter().collect()))
+    }).collect()
 }
 
 /// Whether the disk image this device takes was downloaded already.
@@ -177,7 +218,7 @@ pub fn ddi_kept(session: &Session) -> bool {
     if uses_cryptex(session) {
         return state::path(CRYPTEX_DDI.dir).join("BuildManifest.plist").is_file();
     }
-    PERSONALIZED_FILES.iter().all(|n| kept(PERSONALIZED_DDI, n))
+    PERSONALIZED_FILES.iter().all(|n| std::fs::metadata(state::path(PERSONALIZED_DDI.dir).join(n)).is_ok_and(|m| m.len() > 0))
 }
 
 /// The size a mirror gives for a file (0 when none says).
@@ -199,24 +240,25 @@ pub async fn ddi_download_size(session: &Session) -> Result<u64, String> {
     let http = crate::http::shared();
     if !uses_cryptex(session) {
         let mut total = 0;
-        for name in PERSONALIZED_FILES.iter().filter(|n| !kept(PERSONALIZED_DDI, n)) {
-            total += remote_size(&http, name, PERSONALIZED_DDI).await;
+        let manifest = kept(PERSONALIZED_DDI, "BuildManifest.plist", &vec![])
+            .and_then(|b| plist::from_bytes::<Dictionary>(&b).ok());
+        if manifest.is_none() {
+            total += remote_size(&http, "BuildManifest.plist", PERSONALIZED_DDI).await;
+        }
+        for (name, digests) in personalized_wanted(&manifest.unwrap_or_default())? {
+            if kept(PERSONALIZED_DDI, &name, &digests).is_none() {
+                total += remote_size(&http, &name, PERSONALIZED_DDI).await;
+            }
         }
         return Ok(total);
     }
-    let dir = state::path(CRYPTEX_DDI.dir);
-    let manifest_path = dir.join("BuildManifest.plist");
-    let manifest_bytes = match std::fs::read(&manifest_path) {
-        Ok(b) if !b.is_empty() => b,
-        _ => ddi_download(&http, "BuildManifest.plist", CRYPTEX_DDI).await?,
-    };
-    let manifest: Dictionary = plist::from_bytes(&manifest_bytes).map_err(|e| format!("BuildManifest: {e}"))?;
+    let manifest = build_manifest(CRYPTEX_DDI, false).await?;
     let identity = cryptex_identity(&manifest)?;
     let mut total = 0;
     for key in PAYLOADS {
         let Some(name) = manifest_entry(&identity, key).and_then(|e| get(e, "Info")).and_then(Value::as_dictionary)
             .and_then(|i| get(i, "Path")).and_then(Value::as_string) else { continue };
-        if kept(CRYPTEX_DDI, name) {
+        if kept(CRYPTEX_DDI, name, &digest(&identity, key).into_iter().collect()).is_some() {
             continue;
         }
         total += remote_size(&http, name, CRYPTEX_DDI).await;
@@ -225,36 +267,65 @@ pub async fn ddi_download_size(session: &Session) -> Result<u64, String> {
 }
 
 /// A disk image file, downloaded once and kept in ~/.sibootx/ddi (the
-/// personalized image's in ddi-personalized).
-async fn fetch(name: &str, variant: Variant) -> Result<Vec<u8>, String> {
+/// personalized image's in ddi-personalized): the one kept unless `fresh`, or
+/// when it isn't what the manifest signs (`digests`).
+async fn fetch(name: &str, variant: Variant, digests: &Digests, fresh: bool) -> Result<Vec<u8>, String> {
+    if let Some(bytes) = kept(variant, name, digests).filter(|_| !fresh) {
+        return Ok(bytes);
+    }
+    let bytes = ddi_download(&crate::http::shared(), name, variant, digests).await?;
     let dir = state::path(variant.dir);
     crate::rootshell::files::make_dirs(&dir).map_err(|e| e.to_string())?;
-    let path = dir.join(name);
-    if let Ok(bytes) = std::fs::read(&path) {
-        if !bytes.is_empty() {
-            return Ok(bytes);
-        }
-    }
-    let bytes = ddi_download(&crate::http::shared(), name, variant).await?;
-    std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
+    // Beside its name first: stopped in the middle, no part of it is taken for the whole.
+    let part = dir.join(format!("{name}.part"));
+    std::fs::write(&part, &bytes).and_then(|()| std::fs::rename(&part, dir.join(name))).map_err(|e| e.to_string())?;
     Ok(bytes)
+}
+
+/// The disk image's BuildManifest: the one kept unless `fresh`, or when that
+/// one can't be read.
+async fn build_manifest(variant: Variant, fresh: bool) -> Result<Dictionary, String> {
+    const NAME: &str = "BuildManifest.plist";
+    let read = |b: Vec<u8>| plist::from_bytes::<Dictionary>(&b);
+    if let Some(Ok(m)) = kept(variant, NAME, &vec![]).filter(|_| !fresh).map(read) {
+        return Ok(m);
+    }
+    read(fetch(NAME, variant, &vec![], true).await?).map_err(|e| format!("BuildManifest: {e}"))
+}
+
+/// The manifest and its files: with the manifest kept, else with a new one,
+/// when the mirrors have moved on to another image.
+async fn files(variant: Variant, wanted: fn(&Dictionary) -> Result<Vec<(String, Digests)>, String>)
+    -> Result<(Dictionary, Vec<Vec<u8>>), String>
+{
+    let mut fresh = false;
+    loop {
+        let manifest = build_manifest(variant, fresh).await?;
+        let mut out = Vec::new();
+        let mut why = None;
+        for (name, digests) in wanted(&manifest)? {
+            match fetch(&name, variant, &digests, false).await {
+                Ok(bytes) => out.push(bytes),
+                Err(e) => {
+                    why = Some(e);
+                    break;
+                }
+            }
+        }
+        match why {
+            None => return Ok((manifest, out)),
+            Some(e) if fresh || !e.contains(NOT_SIGNED) => return Err(e),
+            Some(e) => logf!("jit: {e}"),
+        }
+        fresh = true;
+    }
 }
 
 /// Downloads (once, kept in ~/.sibootx/ddi) the manifest and its payloads.
 async fn ddi_files(progress: &dyn Fn(String)) -> Result<(Dictionary, Vec<Vec<u8>>), String> {
-    let fetch = |name: String| async move { fetch(&name, CRYPTEX_DDI).await };
     progress("Downloading the developer disk image".into());
-    let manifest: Dictionary = plist::from_bytes(&fetch("BuildManifest.plist".into()).await?)
-        .map_err(|e| format!("BuildManifest: {e}"))?;
-    let identity = cryptex_identity(&manifest)?;
-    let mut payloads = Vec::new();
-    for key in PAYLOADS {
-        let name = manifest_entry(&identity, key).and_then(|e| get(e, "Info")).and_then(Value::as_dictionary)
-            .and_then(|i| get(i, "Path")).and_then(Value::as_string)
-            .ok_or(format!("the manifest names no file for {key}"))?;
-        payloads.push(fetch(name.to_string()).await?);
-    }
-    Ok((identity, payloads))
+    let (manifest, payloads) = files(CRYPTEX_DDI, payloads_wanted).await?;
+    Ok((cryptex_identity(&manifest)?, payloads))
 }
 
 /// Apple's Cryptex1 ticket for this device and nonce (TSS).
@@ -491,10 +562,8 @@ pub async fn mount_personalized(session: &Session, progress: &dyn Fn(String)) ->
     use sha2::Digest;
     use super::services::ServiceConn;
     progress("Downloading the developer disk image".into());
-    let manifest: Dictionary = plist::from_bytes(&fetch("BuildManifest.plist", PERSONALIZED_DDI).await?)
-        .map_err(|e| format!("BuildManifest: {e}"))?;
-    let image = fetch("Image.dmg", PERSONALIZED_DDI).await?;
-    let trustcache = fetch("Image.dmg.trustcache", PERSONALIZED_DDI).await?;
+    let (manifest, mut payloads) = files(PERSONALIZED_DDI, personalized_wanted).await?;
+    let (Some(trustcache), Some(image)) = (payloads.pop(), payloads.pop()) else { return Err("no disk image".into()) };
     progress("Asking Apple to sign the disk image for this device".into());
     let image_type = |d: &mut Dictionary| {
         d.insert("PersonalizedImageType".into(), Value::String("DeveloperDiskImage".into()));
@@ -1397,6 +1466,31 @@ pub async fn enable(session: &Session, own: Option<std::sync::Arc<Session>>, bun
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a disk image the manifest signs is kept: one cut short, or
+    /// another's, is downloaded again.
+    #[test]
+    fn a_kept_disk_image_is_the_manifests() {
+        use sha2::Digest;
+        let _home = crate::state::test_home();
+        let dir = state::path(PERSONALIZED_DDI.dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let item = |b: &[u8]| Value::Dictionary(Dictionary::from_iter([("Digest", Value::Data(sha2::Sha384::digest(b).to_vec()))]));
+        let manifest = Dictionary::from_iter([("BuildIdentities", Value::Array(vec![Value::Dictionary(Dictionary::from_iter([
+            ("Manifest", Value::Dictionary(Dictionary::from_iter([("PersonalizedDMG", item(b"image")),
+                                                                  ("LoadableTrustCache", item(b"trust"))])))]))]))]);
+        let wanted = personalized_wanted(&manifest).unwrap();
+        for (name, data) in [("BuildManifest.plist", crate::pairing::record::plist_xml(&manifest)),
+                             ("Image.dmg", b"image".to_vec()), ("Image.dmg.trustcache", b"trust".to_vec())] {
+            std::fs::write(dir.join(name), data).unwrap();
+        }
+        let (_, got) = crate::rt::block_on(files(PERSONALIZED_DDI, personalized_wanted)).unwrap();
+        assert_eq!(got, [b"image", b"trust"]);
+        std::fs::write(dir.join("Image.dmg"), b"ima").unwrap();
+        assert!(kept(PERSONALIZED_DDI, "Image.dmg", &wanted[0].1).is_none());
+        assert!(kept(PERSONALIZED_DDI, "Image.dmg", &vec![]).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// A personalized image's manifest as Xcode's has it (two builds, rules on the trust cache).
     fn manifest() -> Dictionary {

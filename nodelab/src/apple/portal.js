@@ -12,10 +12,12 @@ const http = require('../http');
 const plist = require('../plist');
 const state = require('../state');
 const { line: log } = require('../log');
+const gsa = require('./gsa');
 
 const MACHINE_NAME = 'siboot X';
 const CERTS_FULL = 7460;
 const FREE_APP_IDS = 10;
+const SESSION_EXPIRED = 1100;     // the developer services' answer to a token they no longer take
 
 /** Whether a certificate from listAllDevelopmentCerts is an iOS one, which revokeDevelopmentCert takes. The list
  *  has the cross-platform "Apple Development" certificates Xcode makes too, whose type names no platform, and
@@ -129,16 +131,28 @@ class Portal {
     const url = 'https://developerservices2.apple.com/services/QH65B2/' + platform + endpoint + '.action?clientId=XABBG36SBA';
     body = Object.assign({}, body || {}, { clientId: 'XABBG36SBA', protocolVersion: 'QH65B2', requestId: upperUuid(), userLocale: ['en_US'] });
     if (team) body.teamId = team;
-    let r, text;
-    try {
-      r = await this.gs.http.post(url, { headers: await this.headers(), body: plist.dumpsXml(body) });
-      text = await r.read();
-    } catch (e) {
-      if (e instanceof http.HttpError) throw new PortalError('developer services: ' + e.message);
-      throw e;
+    let r, text, reply;
+    for (const again of [true, false]) {
+      const token = this.account.xcodeToken;
+      try {
+        r = await this.gs.http.post(url, { headers: await this.headers(), body: plist.dumpsXml(body) });
+        text = await r.read();
+      } catch (e) {
+        if (e instanceof http.HttpError) throw new PortalError('developer services: ' + e.message);
+        throw e;
+      }
+      try { reply = plist.loads(text); } catch (e) { reply = null; }
+      if (r.status !== 401 && !(isDict(reply) && Number(reply.resultCode) === SESSION_EXPIRED)) break;
+      // The token ended before its time: a new one from the saved sign-in, and the request once more.
+      log('portal: ' + endpoint + ": Apple no longer takes the sign-in's token");
+      if (!again) {
+        this.account.end();
+        throw new PortalError(new gsa.SessionEnded('its token was refused').message, SESSION_EXPIRED);
+      }
+      try { await gsa.renew(this.gs, this.account, token); } catch (e) {
+        throw new PortalError(e.message, e instanceof gsa.SessionEnded ? SESSION_EXPIRED : 0);
+      }
     }
-    let reply;
-    try { reply = plist.loads(text); } catch (e) { reply = null; }
     if (!isDict(reply)) throw new PortalError('developer services answered HTTP ' + r.status + ': ' + text.subarray(0, 160).toString('utf8'));
     const code = reply.resultCode === undefined ? 0 : reply.resultCode;
     if ((typeof code === 'number' || typeof code === 'bigint') && Number(code) !== 0) {
