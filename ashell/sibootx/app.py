@@ -358,7 +358,7 @@ class App:
             "mobile": {"on": False, "connecting": False, "note": False},
             "account": {"email": "", "team": "", "team_name": "", "free": None},
             "choice": None, "custom": None, "custom_source": None, "options": {},
-            "enterprise": None, "self_update": None,
+            "enterprise": [], "self_update": None,
             "run": self._run(catalog.ILOADERX), "task": None,
             "question": None, "next_id": 0, "pairing": None, "versions": None, "madeira_stable": None,
             "apps": None, "profiles": None, "certs": None, "certs_xcode": 0, "targets": None, "app_ids": None, "app_ids_info": None, "jit_apps": None, "jit_txm": False,
@@ -366,8 +366,7 @@ class App:
             "catalog": sources.cached_catalog(), "sources": sources.sources(), "refreshing": False,
         }
         i["device"].update(self._device_at_rest())
-        ent = enterprise.kept()
-        i["enterprise"] = ent.json() if ent else None
+        i["enterprise"] = [e.json() for e in enterprise.kept()]
         account = gsa.Account.load()
         if account is not None:
             i["account"]["email"] = account.email
@@ -1903,6 +1902,8 @@ class App:
                 elif other_team(entry, team):
                     moved.append(entry.name)        # signed with a certificate of another team: the same, back again
                 prepared = sign(entry.ipa, catalog.from_key(entry.build), opts)
+                if ent is not None and prepared.bundle_id != entry.bundle_id and entry.name not in moved:
+                    moved.append(entry.name)        # the same team's, under another profile's prefix
                 if self.session is not session:         # opened again after a lost answer, or to be
                     session = self.session or self.device_for_tool()
                 prepared, opts = self.install_or_ask(session, prepared, opts, ent,
@@ -2143,6 +2144,7 @@ class App:
         prepared = sign(dest, catalog.from_key(e.build), opts)
         prepared, opts = self.install_or_ask(session, prepared, opts, getattr(sign, "enterprise", None),
                                              lambda o: sign(dest, catalog.from_key(e.build), o))
+        moved = moved or (getattr(sign, "enterprise", None) is not None and prepared.bundle_id != e.bundle_id)
         e.options = opts
         e.ipa, e.version, e.source_url = dest, prepared.version or v["version"], v["url"]
         e.origin = e.origin or v.get("source_url") or ""
@@ -2333,6 +2335,7 @@ class App:
         prepared = sign(e.ipa, catalog.from_key(e.build), opts)
         prepared, opts = self.install_or_ask(session, prepared, opts, ent,
                                              lambda o: sign(e.ipa, catalog.from_key(e.build), o))
+        moved = moved or (ent is not None and prepared.bundle_id != e.bundle_id)
         e.options = opts
         resigned(e, prepared, sign.team)
         try:
@@ -2491,31 +2494,34 @@ class App:
             ent = enterprise.save(data, password, profile, udid)
         except enterprise.EnterpriseError as e:
             raise Failure(str(e))
-        with self.lock:
-            self.i["enterprise"] = ent.json()
+        self.list_enterprise()
         until = day(ent.until()) if ent.until() else "its profile ends"
         return "%s signs your apps until %s." % (ent.team_name, until)
 
-    def switch_enterprise(self, on):
-        """Signs with the kept certificate, or with the Apple ID while the
-        certificate stays for later (iLoader X's Signing)."""
-        ent = enterprise.kept()
-        if ent is None:
-            raise Failure("There's no certificate here: use one first.")
-        if on and 0 < ent.until() < time.time():
-            raise Failure("The certificate or its profile has expired: use another.")
-        enterprise.use(on)
+    def list_enterprise(self):
+        listed = [e.json() for e in enterprise.kept()]
         with self.lock:
-            self.i["enterprise"] = ent.json()
+            self.i["enterprise"] = listed
 
-    def stop_enterprise(self):
-        """Back to the Apple ID: apps signed with the enterprise certificate
-        keep working until it ends, and are signed with the Apple ID at their
-        next refresh."""
-        enterprise.forget()
-        with self.lock:
-            self.i["enterprise"] = None
-        log("enterprise: no longer in use")
+    def switch_enterprise(self, id):
+        """Signs with the kept certificate `id`, or with the Apple ID ("")
+        while the certificates stay for later (iLoader X's Signing)."""
+        if id:
+            ent = next((e for e in enterprise.kept() if e.id == id), None)
+            if ent is None:
+                raise Failure("That certificate isn't here any more.")
+            if 0 < ent.until() < time.time():
+                raise Failure("The certificate or its profile has expired: use another.")
+        enterprise.use(id)
+        self.list_enterprise()
+
+    def stop_enterprise(self, id):
+        """Deletes the kept certificate `id`: apps signed with it keep working
+        until it ends. When it was in use the Apple ID signs from now on,
+        those apps too at their next refresh."""
+        enterprise.remove(id)
+        self.list_enterprise()
+        log("enterprise: %s removed" % id)
 
     def revoke(self, serial):
         apple = self.apple()

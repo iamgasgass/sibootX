@@ -2345,6 +2345,49 @@ class Enterprise(unittest.TestCase):
                                                                ProvisionedDevices=[self.UDID]), self.UDID)
         self.assertIsNotNone(enterprise.load())
 
+    def test_several_are_kept(self):
+        from sibootx import enterprise
+        other, _, _ = identity()
+        first = enterprise.save(self.p12, "secret", enterprise_profile(self.cert), self.UDID)
+        second = enterprise.save(p12.pkcs12(other.leaf, other.key, "", "T"), "", enterprise_profile(
+            other.leaf, TeamIdentifier=["OTHERTEAM1"], Entitlements={"application-identifier": "OTHERTEAM1.*"}), self.UDID)
+        self.assertEqual({e.id for e in enterprise.kept()}, {first.id, second.id})
+        self.assertEqual(enterprise.load().team, "OTHERTEAM1", "the one just added signs")
+        enterprise.use(first.id)
+        self.assertEqual((enterprise.load().id, enterprise.load().cert_der), (first.id, self.cert))
+        self.assertEqual([e.json()["in_use"] for e in enterprise.kept()].count(True), 1)
+        # A renewed profile for the same App ID takes the old one's place.
+        later = datetime.datetime(2040, 1, 1)
+        enterprise.use(second.id)
+        renewed = enterprise.save(self.p12, "secret", enterprise_profile(self.cert, ExpirationDate=later), self.UDID)
+        self.assertEqual((renewed.id, len(enterprise.kept())), (first.id, 2))
+        self.assertEqual(enterprise.load().plist["ExpirationDate"], later)
+        # One not in use goes, and the one that signs stays; nothing outside the folder is ever deleted.
+        enterprise.remove(second.id)
+        enterprise.remove("../enterprise")
+        enterprise.remove("")
+        self.assertEqual((enterprise.load().id, len(enterprise.kept())), (first.id, 1))
+        for name in (enterprise.CERT, enterprise.KEY, enterprise.PROFILE):
+            self.assertEqual(os.stat(os.path.join(state.path("enterprise"), first.id, name)).st_mode & 0o077, 0)
+        enterprise.remove(first.id)
+        self.assertEqual((enterprise.load(), enterprise.kept()), (None, []))
+
+    def test_the_one_kept_before_moves_to_its_folder(self):
+        from sibootx import enterprise
+        for off in (False, True):
+            ent = enterprise.save(self.p12, "secret", enterprise_profile(self.cert), self.UDID)
+            top, own = state.path("enterprise"), os.path.join(state.path("enterprise"), ent.id)
+            for name in os.listdir(own):
+                os.rename(os.path.join(own, name), os.path.join(top, name))
+            os.rmdir(own)
+            os.remove(os.path.join(top, enterprise.SELECTED))
+            if off:
+                state.write_private(os.path.join(top, enterprise.OFF), b"")
+            self.assertEqual([e.id for e in enterprise.kept()], [ent.id])
+            self.assertEqual(enterprise.load() is None, off)
+            self.assertEqual(sorted(os.listdir(top)), sorted([ent.id] + ([] if off else [enterprise.SELECTED])))
+            enterprise.forget()
+
     def sign(self, ent, files, opts=None):
         from sibootx import enterprise
         src = os.path.join(scratch("ent"), "in.ipa")
@@ -2419,7 +2462,7 @@ class EnterpriseTools(unittest.TestCase):
                       siboot.use_enterprise(b64(data), "", b64(enterprise_profile(ident.leaf))))
         self.addCleanup(enterprise.forget)
         ent = enterprise.load()
-        self.assertEqual(siboot.snapshot()["enterprise"]["team"], "ENTTEAM123")
+        self.assertEqual([e["team"] for e in siboot.snapshot()["enterprise"]], ["ENTTEAM123"])
 
         def no_apple(a):
             raise AssertionError("the Apple ID was asked for")
@@ -2452,18 +2495,31 @@ class EnterpriseTools(unittest.TestCase):
         self.assertEqual((t["error"], t["result"]), ("", "Slow is signed again."))
         self.assertEqual(signed[-1], "com.example.slow.ENTTEAM123")
         # The Apple ID again, the certificate kept for later.
-        siboot.switch_enterprise(False)
+        siboot.switch_enterprise("")
         self.assertIsNone(enterprise.load())
-        self.assertEqual(enterprise.kept().serial, ent.serial)
-        self.assertIs(siboot.snapshot()["enterprise"]["in_use"], False)
-        self.assertIs(app_mod.App().snapshot()["enterprise"]["in_use"], False, "kept over a start")
-        siboot.switch_enterprise(True)
+        self.assertEqual([e.serial for e in enterprise.kept()], [ent.serial])
+        self.assertIs(siboot.snapshot()["enterprise"][0]["in_use"], False)
+        self.assertIs(app_mod.App().snapshot()["enterprise"][0]["in_use"], False, "kept over a start")
+        siboot.switch_enterprise(ent.id)
         self.assertEqual(enterprise.load().serial, ent.serial)
-        siboot.stop_enterprise()
+        # Another one of the same team, for a prefix: the app goes under it, beside its old copy.
+        siboot.use_enterprise(b64(data), "", b64(enterprise_profile(ident.leaf, Entitlements={
+            "application-identifier": "ENTTEAM123.com.corp.*"})))
+        self.assertEqual([(e["app_id"], e["in_use"]) for e in siboot.snapshot()["enterprise"]],
+                         [("*", False), ("com.corp.*", True)])
+        self.patch(enterprise, "sign", lambda e, ipa, build, opts, status, progress: install.Prepared(
+            ipa=ipa, source=ipa, bundle_id="com.corp.slow", original_id="com.example.slow", name="Slow", version="1",
+            build=None, expires=ent.until(), cert_serial=ent.serial, info={}, executable="", sidestore_executable=None))
+        t = self.task(siboot, "apps", lambda a: a.sign_again("com.example.slow.ENTTEAM123"))
+        self.assertEqual((t["error"], t["result"]), ("", "Slow is signed again. Delete its old copy."))
+        # The one in use removed: the Apple ID signs, the other stays.
+        siboot.stop_enterprise(enterprise.load().id)
         self.assertIsNone(enterprise.load())
-        self.assertIsNone(siboot.snapshot()["enterprise"])
+        self.assertEqual([(e["id"], e["in_use"]) for e in siboot.snapshot()["enterprise"]], [(ent.id, False)])
+        siboot.stop_enterprise(ent.id)
+        self.assertEqual(siboot.snapshot()["enterprise"], [])
         with self.assertRaises(app_mod.Failure):
-            siboot.switch_enterprise(True)
+            siboot.switch_enterprise(ent.id)
 
     def test_whose_copy_stays(self):
         e = install.Installed(bundle_id="com.x.ENTTEAM123", name="X", team="ENTTEAM123")

@@ -1835,27 +1835,33 @@ function certsBody() {
   ];
 }
 
-/** Settings › Enterprise certificate (BariStore's): a .p12 and the profile made for it sign every app,
- *  without the Apple ID. */
+/** Settings › Enterprise certificates (BariStore's): .p12s and the profiles made for them. The one in use signs
+ *  every app, without the Apple ID; the others stay for when they're wanted. */
 function enterpriseCard() {
-  const e = S.enterprise, d = S.device || {};
-  if (e) return card(sectionTitle('seal', 'Enterprise certificate'),
-    h('div', {class: 'rows'}, kv('Signing with', e.in_use ? 'This certificate' : 'Your Apple ID'), kv('Certificate', e.name), kv('Team', e.team_name + ' (' + e.team + ')'),
-      kv('App ID', e.app_id), kv('Signs until', e.expires ? fmtDate(e.expires) : 'Unknown')),
-    meta(!e.in_use ? 'Your Apple ID signs. The certificate stays here for when you want it.'
-      : e.one_app ? 'The profile is for one App ID: every app is signed with it, each under its own identifier, side by side.'
-                   : 'Installs, refreshes and updates sign with it, without your Apple ID: nothing needs refreshing until it ends.'),
-    h('div', {class: 'btns'},
-      secondary(e.in_use ? 'Use my Apple ID' : 'Use this certificate', () => act('enterprise_use', {on: !e.in_use}), {disabled: busy()}),
-      secondary('Remove it', () => localPopup({title: 'Remove the certificate?', ok: 'Remove', danger: true,
-      message: 'It’s deleted from here, and siboot X signs with your Apple ID. Apps signed with this certificate keep working until it ends.',
-      onok: () => act('enterprise_stop')}), {danger: true, disabled: busy()})));
-  return card(sectionTitle('seal', 'Enterprise certificate'),
+  const all = S.enterprise || [], used = all.find(e => e.in_use), d = S.device || {};
+  const add = secondary(all.length ? 'Add another certificate' : 'Use an enterprise certificate', useEnterprise,
+    {icon: 'file', disabled: busy() || !d.paired});
+  const unpaired = !d.paired && meta('Pair this iPhone first: the profile has to include it.');
+  if (!all.length) return card(sectionTitle('seal', 'Enterprise certificate'),
     meta('Sign with a certificate of your own and its provisioning profile instead of an Apple ID: no weekly refresh, no App ID limit. ' +
          'Choose the .p12, or the .zip both came in.'),
-    !d.paired && meta('Pair this iPhone first: the profile has to include it.'),
-    h('div', {class: 'btns'}, secondary('Use an enterprise certificate', useEnterprise,
-      {icon: 'file', disabled: busy() || !d.paired})));
+    unpaired, h('div', {class: 'btns'}, add));
+  return card(sectionTitle('seal', all.length > 1 ? 'Enterprise certificates' : 'Enterprise certificate'),
+    h('div', {class: 'rows'}, kv('Signing with', used ? used.name + ' (' + used.team + ')' : 'Your Apple ID')),
+    meta(!used ? 'Your Apple ID signs. ' + (all.length > 1 ? 'The certificates stay' : 'The certificate stays') + ' here for when you want ' + (all.length > 1 ? 'them.' : 'it.')
+      : used.one_app ? 'The profile is for one App ID: every app is signed with it, each under its own identifier, side by side.'
+                     : 'Installs, refreshes and updates sign with it, without your Apple ID: nothing needs refreshing until it ends.'),
+    all.map(e => [
+      h('div', {class: 'rows'}, kv('Certificate', e.name), kv('Team', e.team_name + ' (' + e.team + ')'),
+        kv('App ID', e.app_id), kv('Signs until', e.expires ? fmtDate(e.expires) : 'Unknown')),
+      h('div', {class: 'btns'},
+        secondary(e.in_use ? 'Use my Apple ID' : 'Use this certificate', () => act('enterprise_use', {id: e.in_use ? '' : e.id}), {disabled: busy()}),
+        secondary('Remove it', () => localPopup({title: 'Remove the certificate?', ok: 'Remove', danger: true,
+          message: '“' + e.name + '” (' + e.team_name + ') is deleted from here' + (e.in_use ? ', and siboot X signs with your Apple ID' : '') +
+                   '. Apps signed with it keep working until it ends.',
+          onok: () => act('enterprise_stop', {id: e.id})}), {danger: true, disabled: busy()})),
+    ]),
+    unpaired, h('div', {class: 'btns'}, add));
 }
 /** The password a certificate seller's readme names ("Password is x", "P12 password: x"), or ''. */
 function readmePassword(text) {

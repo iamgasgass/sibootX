@@ -275,8 +275,8 @@ struct Inner {
     custom_source: Option<Json>,
     /// A newer siboot X published on the branch, once checked.
     self_update: Option<String>,
-    /// The enterprise certificate in use (Settings › Signing), as the page shows it.
-    enterprise: Option<Json>,
+    /// The enterprise certificates kept (Settings › Signing), as the page shows them.
+    enterprise: Vec<Json>,
     /// Tools › Devices › Look on this Wi-Fi: what answered, once looked.
     discovered: Option<Vec<Json>>,
     /// Mobile Data Mode, as the page shows it, and what the user started
@@ -2012,6 +2012,9 @@ impl App {
             let build = Build::from_key(&entry.build);
             let result = match self.sign_with(&mut signer, &path, build, &opts).await {
                 Ok(prepared) => {
+                    if matches!(signer, Signer::Enterprise(_)) && prepared.bundle_id != entry.bundle_id && !moved.contains(&entry.name) {
+                        moved.push(entry.name.clone());     // the same team's, under another profile's prefix
+                    }
                     let app = self.clone();
                     self.install_or_ask(&mut signer, &path, build, prepared, opts, &move |stage, pct| {
                         app.progress(format!("{stage} {pct}%"), pct);
@@ -2812,6 +2815,7 @@ impl App {
         let app = self.clone();
         let (prepared, opts, _) = self.install_or_ask(&mut signer, &path, build, prepared, opts,
             &move |stage, pct| app.progress(format!("{stage} {pct}%"), pct)).await?;
+        let moved = moved || (matches!(signer, Signer::Enterprise(_)) && prepared.bundle_id != e.bundle_id);
         let mut e = e;
         keep_choice(&mut e.options, &opts);
         let (name, memory_wanted) = (e.name.clone(), e.options.increased_memory);
@@ -3339,30 +3343,39 @@ impl App {
             return Err("The files weren't received whole.".into());
         };
         let ent = crate::enterprise::save(&p12, password, &profile, &udid)?;
-        lock(&self.inner).enterprise = Some(ent.json());
+        self.list_enterprise();
         let until = if ent.until() > 0 { day(ent.until()) } else { "its profile ends".into() };
         Ok(format!("{} signs your apps until {until}.", ent.team_name))
     }
 
-    /// Signs with the kept certificate, or with the Apple ID while the
-    /// certificate stays for later (iLoader X's Signing).
-    pub fn switch_enterprise(&self, on: bool) -> Result<(), String> {
-        let ent = crate::enterprise::kept().ok_or("There's no certificate here: use one first.")?;
-        if on && ent.expired() {
-            return Err("The certificate or its profile has expired: use another.".into());
+    fn list_enterprise(&self) {
+        let listed = crate::enterprise::kept().iter().map(|e| e.json()).collect();
+        lock(&self.inner).enterprise = listed;
+    }
+
+    /// Signs with the kept certificate `id`, or with the Apple ID ("") while
+    /// the certificates stay for later (iLoader X's Signing).
+    pub fn switch_enterprise(&self, id: &str) -> Result<(), String> {
+        if !id.is_empty() {
+            let ent = crate::enterprise::kept().into_iter().find(|e| e.id == id)
+                .ok_or("That certificate isn't here any more.")?;
+            if ent.expired() {
+                return Err("The certificate or its profile has expired: use another.".into());
+            }
         }
-        crate::enterprise::switch(on)?;
-        lock(&self.inner).enterprise = Some(ent.json());
+        crate::enterprise::switch(id)?;
+        self.list_enterprise();
         Ok(())
     }
 
-    /// Back to the Apple ID: apps signed with the enterprise certificate keep
-    /// working until it ends, and are signed with the Apple ID at their next
-    /// refresh.
-    pub fn stop_enterprise(&self) {
-        crate::enterprise::forget();
-        lock(&self.inner).enterprise = None;
-        logf!("enterprise: no longer in use");
+    /// Deletes the kept certificate `id`: apps signed with it keep working
+    /// until it ends. When it was in use the Apple ID signs from now on, those
+    /// apps too at their next refresh.
+    pub fn stop_enterprise(&self, id: &str) -> Result<(), String> {
+        crate::enterprise::remove(id)?;
+        self.list_enterprise();
+        logf!("enterprise: {id} removed");
+        Ok(())
     }
 }
 
@@ -3465,6 +3478,7 @@ impl App {
         let app = self.clone();
         let (prepared, opts, _) = self.install_or_ask(signer, &dest, build, prepared, opts,
             &move |stage, pct| app.progress(format!("{stage} {pct}%"), pct)).await?;
+        let moved = moved || (matches!(signer, Signer::Enterprise(_)) && prepared.bundle_id != e.bundle_id);
         keep_choice(&mut e.options, &opts);
         e.ipa = dest.to_string_lossy().into_owned();
         e.version = if prepared.version.is_empty() { v.version.clone() } else { prepared.version.clone() };
@@ -3660,7 +3674,7 @@ fn fresh_inner() -> Inner {
     }
     i.catalog = sources::cached_catalog(); CATALOG_REV.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     i.sources = sources::sources();
-    i.enterprise = crate::enterprise::kept().map(|e| e.json());
+    i.enterprise = crate::enterprise::kept().iter().map(|e| e.json()).collect();
     i.run.steps = steps_for(Build::ILoaderX);
     i
 }

@@ -2,11 +2,13 @@
 // Signing with a certificate of the user's own instead of an Apple ID: a .p12
 // and the .mobileprovision made for it, usually an enterprise profile for
 // every device and App ID of the team (`TEAM.*`). Nothing is asked of Apple.
-// Kept in .sibootx/enterprise/, readable by this app only. Port of
+// Any number are kept, each in a folder of its own in .sibootx/enterprise/,
+// readable by this app only; one of them signs, or the Apple ID. Port of
 // ashell/sibootx/enterprise.py.
 
 const fs = require('fs');
 const path = require('path');
+const { createHash } = require('crypto');
 const crypto = require('./crypto');
 const der = require('./der');
 const state = require('./state');
@@ -16,7 +18,9 @@ const codesign = require('./sign/codesign');
 const p12 = require('./sign/p12');
 
 const DIR = 'enterprise';
-const OFF = 'off'; // there while the Apple ID signs instead
+const SELECTED = 'selected'; // the id of the one that signs; not there: the Apple ID does
+const CERT = 'cert.der', KEY = 'key.der', PROFILE = 'profile.mobileprovision';
+const OFF = 'off'; // when one was kept, its files in DIR itself: there while the Apple ID signed instead
 
 class EnterpriseError extends Error {}
 
@@ -38,6 +42,8 @@ class Enterprise {
     this.info = der.certInfo(certDer);
     this.name = der.nameValue(this.info.subject, '2.5.4.3') || 'certificate';
     this.serial = this.info.serial.toString('hex');
+    // The same certificate for the same App ID (a renewed profile) takes the place of the one kept.
+    this.id = createHash('sha256').update(certDer).update(`${this.team}.${this.appId}`).digest('hex').slice(0, 16);
   }
 
   /** A profile for one App ID (not `TEAM.*` or `TEAM.prefix.*`). */
@@ -46,8 +52,8 @@ class Enterprise {
   /** When the apps it signs stop opening: the profile's end, or the certificate's when that comes first. */
   until() { return this.expires ? Math.min(...[this.expires, this.info.notAfter].filter(Boolean)) : 0; }
 
-  json() { return { name: this.name, team: this.team, team_name: this.teamName, app_id: this.appId, expires: this.until(), one_app: this.oneApp(),
-    in_use: inUse() }; }
+  json() { return { id: this.id, name: this.name, team: this.team, team_name: this.teamName, app_id: this.appId, expires: this.until(), one_app: this.oneApp(),
+    in_use: this.id === selected() }; }
 
   /** False when the profile grants no app group SideStore takes as its own: it wouldn't start. */
   signsSidestore() {
@@ -58,28 +64,83 @@ class Enterprise {
 
 const fileOf = name => path.join(state.path(DIR), name);
 
-/** Whether the kept certificate signs, rather than the Apple ID. */
-function inUse() { return !fs.existsSync(fileOf(OFF)); }
+const removeFile = name => fs.rmSync(fileOf(name), { force: true });
 
-/** Signs with the kept certificate, or with the Apple ID while it stays. */
-function use(on) {
-  if (on) fs.rmSync(fileOf(OFF), { force: true });
-  else state.writePrivate(fileOf(OFF), Buffer.alloc(0));
-  log('enterprise: ' + (on ? 'in use' : 'kept; the Apple ID signs'));
-}
-
-/** The certificate and profile in use, or null (an Apple ID signs). */
-function load() { return inUse() ? kept() : null; }
-
-/** The certificate and profile kept, in use or not, or null. */
-function kept() {
+/** The certificate and profile in `folder`, or null. */
+function read(folder) {
   try {
-    return new Enterprise(fs.readFileSync(fileOf('cert.der')), crypto.rsaFromDer(fs.readFileSync(fileOf('key.der'))),
-      fs.readFileSync(fileOf('profile.mobileprovision')));
+    return new Enterprise(fs.readFileSync(path.join(folder, CERT)), crypto.rsaFromDer(fs.readFileSync(path.join(folder, KEY))),
+      fs.readFileSync(path.join(folder, PROFILE)));
   } catch (e) { return null; }
 }
 
-/** Checks the .p12 and the profile belong together, aren't expired and cover this iPhone, then keeps them. */
+function write(ent) {
+  const folder = fileOf(ent.id), isNew = !fs.existsSync(folder);
+  try {
+    state.writePrivate(path.join(folder, CERT), ent.certDer);
+    state.writePrivate(path.join(folder, KEY), crypto.rsaToDer(ent.key));
+    state.writePrivate(path.join(folder, PROFILE), ent.profile);
+  } catch (e) {
+    if (isNew) state.removeTree(folder);
+    throw e;
+  }
+}
+
+function select(id) {
+  if (id) state.writePrivate(fileOf(SELECTED), id);
+  else removeFile(SELECTED);
+}
+
+/** The one certificate kept before there could be several (its files in DIR
+ *  itself) goes to a folder of its own, signing if it did. */
+function moveFirst() {
+  const old = [CERT, KEY, PROFILE, OFF];
+  if (!old.some(n => fs.existsSync(fileOf(n)))) return;
+  const on = !fs.existsSync(fileOf(OFF)); // asked first and removed last
+  const ent = read(state.path(DIR));
+  if (ent === null && fs.existsSync(fileOf(CERT))) return; // it can't be read, as before: left as it is
+  try {
+    if (ent !== null) {
+      write(ent);
+      if (on) select(ent.id);
+      log(`enterprise: ${ent.name} has a folder of its own now`);
+    }
+    old.forEach(removeFile);
+  } catch (e) { log(`enterprise: the certificate stays where it was (${e.message})`); }
+}
+
+/** The id of the certificate that signs, or '' (the Apple ID). */
+function selected() {
+  try { return fs.readFileSync(fileOf(SELECTED), 'utf8').trim(); } catch (e) { return ''; }
+}
+
+/** Signs with the kept certificate `id`, or with the Apple ID ('') while they all stay. */
+function use(id) {
+  select(id);
+  log('enterprise: ' + (id ? id + ' in use' : 'kept; the Apple ID signs'));
+}
+
+/** Every certificate kept, with its profile, in use or not. */
+function kept() {
+  moveFirst();
+  let names;
+  try { names = fs.readdirSync(state.path(DIR), { withFileTypes: true }).filter(d => d.isDirectory()).map(d => d.name); } catch (e) { return []; }
+  const key = e => [e.name, e.appId, e.id];
+  return names.map(n => read(fileOf(n))).filter(Boolean).sort((a, b) => {
+    const x = key(a), y = key(b), n = x.findIndex((v, i) => v !== y[i]);
+    return n < 0 ? 0 : x[n] < y[n] ? -1 : 1;
+  });
+}
+
+/** The certificate and profile in use, or null (an Apple ID signs). */
+function load() {
+  moveFirst();
+  const id = selected();
+  return (id && kept().find(e => e.id === id)) || null;
+}
+
+/** Checks the .p12 and the profile belong together, aren't expired and cover this iPhone, then keeps them beside the
+ *  others and signs with them. */
 function save(p12Data, password, profile, udid) {
   let cert, key;
   try { [cert, key] = p12.openP12(p12Data, password); } catch (e) {
@@ -103,15 +164,20 @@ function save(p12Data, password, profile, udid) {
   }
   if (!everywhere && !devices.some(x => typeof x === 'string' && x.toLowerCase() === udid.toLowerCase())) throw new EnterpriseError("The profile doesn't include this iPhone.");
   if (!ent.team) throw new EnterpriseError('The profile names no team.');
-  fs.mkdirSync(state.path(DIR), { recursive: true });
-  state.writePrivate(fileOf('cert.der'), cert);
-  state.writePrivate(fileOf('key.der'), crypto.rsaToDer(key));
-  state.writePrivate(fileOf('profile.mobileprovision'), profile);
-  use(true);
+  moveFirst();
+  write(ent);
+  use(ent.id);
   log(`enterprise: ${ent.name} (team ${ent.team}, App ID ${ent.appId}) in use`);
   return ent;
 }
 
+/** Deletes the kept certificate `id`; the Apple ID signs if it did. */
+function remove(id) {
+  if (id === selected()) select('');
+  if (kept().some(e => e.id === id)) state.removeTree(fileOf(id));
+}
+
+/** Deletes them all. */
 function forget() { state.removeTree(state.path(DIR)); }
 
 /** install.sign for the enterprise certificate: every bundle with the one profile and its entitlements. */
@@ -187,4 +253,4 @@ async function sign(ent, ipaPath, build, opts, status, progress) {
     sidestoreExecutable: framework ? `${framework.dir}/${framework.executable}` : null, requests: [...packing.requests], watchApps: [...ipa.watchApps] });
 }
 
-module.exports = { DIR, EnterpriseError, Enterprise, inUse, use, load, kept, save, forget, sign };
+module.exports = { DIR, EnterpriseError, Enterprise, selected, use, load, kept, save, remove, forget, sign };

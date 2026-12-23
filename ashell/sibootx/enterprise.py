@@ -3,10 +3,12 @@
 key) and the .mobileprovision made for it, usually an enterprise (in-house)
 profile for every device and every App ID of the team (`TEAM.*`). Nothing is
 asked of Apple: the profile gives the team, the entitlements and how long the
-apps last, so there's nothing to refresh until it expires. Kept in
-~/Documents/.sibootx/enterprise/, readable by this app only."""
+apps last, so there's nothing to refresh until it expires. Any number are
+kept, each in a folder of its own in ~/Documents/.sibootx/enterprise/, readable
+by this app only; one of them signs, or the Apple ID."""
 
 import datetime
+import hashlib
 import os
 import time
 
@@ -15,7 +17,9 @@ from .log import line as log
 from .sign import bundle, codesign, p12
 
 DIR = "enterprise"
-OFF = "off"         # there while the Apple ID signs instead
+SELECTED = "selected"       # the id of the one that signs; not there: the Apple ID does
+CERT, KEY, PROFILE = "cert.der", "key.der", "profile.mobileprovision"
+OFF = "off"                 # when one was kept, its files in DIR itself: there while the Apple ID signed instead
 
 
 class EnterpriseError(Exception):
@@ -38,6 +42,8 @@ class Enterprise:
         self.info = der.cert_info(cert_der)
         self.name = der.name_value(self.info.subject, "2.5.4.3") or "certificate"
         self.serial = self.info.serial.hex()
+        # The same certificate for the same App ID (a renewed profile) takes the place of the one kept.
+        self.id = hashlib.sha256(cert_der + ("%s.%s" % (self.team, self.app_id)).encode()).hexdigest()[:16]
 
     def one_app(self):
         """A profile for one App ID (not `TEAM.*` or `TEAM.prefix.*`): every
@@ -53,8 +59,8 @@ class Enterprise:
         return min(x for x in (self.expires, self.info.not_after) if x) if self.expires else 0
 
     def json(self):
-        return {"name": self.name, "team": self.team, "team_name": self.team_name, "app_id": self.app_id,
-                "expires": self.until(), "one_app": self.one_app(), "in_use": in_use()}
+        return {"id": self.id, "name": self.name, "team": self.team, "team_name": self.team_name, "app_id": self.app_id,
+                "expires": self.until(), "one_app": self.one_app(), "in_use": self.id == selected()}
 
     def signs_sidestore(self):
         """False when the profile grants no app group SideStore takes as its
@@ -74,45 +80,106 @@ def _path(name):
     return os.path.join(state.path(DIR), name)
 
 
-def in_use():
-    """Whether the kept certificate signs, rather than the Apple ID."""
-    return not os.path.exists(_path(OFF))
-
-
-def use(on):
-    """Signs with the kept certificate, or with the Apple ID while it stays."""
-    if on:
-        try:
-            os.remove(_path(OFF))
-        except FileNotFoundError:
-            pass
-    else:
-        state.write_private(_path(OFF), b"")
-    log("enterprise: %s" % ("in use" if on else "kept; the Apple ID signs"))
-
-
-def load():
-    """The certificate and profile in use, or None (an Apple ID signs)."""
-    return kept() if in_use() else None
-
-
-def kept():
-    """The certificate and profile kept, in use or not, or None."""
+def _read(folder):
+    """The certificate and profile in `folder`, or None."""
     try:
-        with open(_path("cert.der"), "rb") as f:
+        with open(os.path.join(folder, CERT), "rb") as f:
             cert = f.read()
-        with open(_path("key.der"), "rb") as f:
+        with open(os.path.join(folder, KEY), "rb") as f:
             key = crypto.rsa_from_der(f.read())
-        with open(_path("profile.mobileprovision"), "rb") as f:
+        with open(os.path.join(folder, PROFILE), "rb") as f:
             profile = f.read()
         return Enterprise(cert, key, profile)
     except (OSError, ValueError, bundle.BundleError):
         return None
 
 
+def _write(ent):
+    folder = _path(ent.id)
+    new = not os.path.exists(folder)
+    try:
+        state.write_private(os.path.join(folder, CERT), ent.cert_der)
+        state.write_private(os.path.join(folder, KEY), crypto.rsa_to_der(ent.key))
+        state.write_private(os.path.join(folder, PROFILE), ent.profile)
+    except OSError:
+        if new:
+            state.remove_tree(folder)
+        raise
+
+
+def _select(id):
+    if id:
+        state.write_private(_path(SELECTED), id)
+    else:
+        _remove(SELECTED)
+
+
+def _remove(name):
+    try:
+        os.remove(_path(name))
+    except FileNotFoundError:
+        pass
+
+
+def _move_first():
+    """The one certificate kept before there could be several (its files in
+    DIR itself) goes to a folder of its own, signing if it did."""
+    if not any(os.path.exists(_path(n)) for n in (CERT, KEY, PROFILE, OFF)):
+        return
+    on = not os.path.exists(_path(OFF))     # asked first and removed last
+    ent = _read(state.path(DIR))
+    if ent is None and os.path.exists(_path(CERT)):
+        return                              # it can't be read, as before: left as it is
+    try:
+        if ent is not None:
+            _write(ent)
+            if on:
+                _select(ent.id)
+            log("enterprise: %s has a folder of its own now" % ent.name)
+        for name in (CERT, KEY, PROFILE, OFF):
+            _remove(name)
+    except OSError as e:
+        log("enterprise: the certificate stays where it was (%s)" % e)
+
+
+def selected():
+    """The id of the certificate that signs, or "" (the Apple ID)."""
+    try:
+        with open(_path(SELECTED), encoding="utf-8") as f:
+            return f.read().strip()
+    except (OSError, ValueError):
+        return ""
+
+
+def use(id):
+    """Signs with the kept certificate `id`, or with the Apple ID ("")
+    while they all stay."""
+    _select(id)
+    log("enterprise: %s" % ("%s in use" % id if id else "kept; the Apple ID signs"))
+
+
+def kept():
+    """Every certificate kept, with its profile, in use or not."""
+    _move_first()
+    try:
+        names = os.listdir(state.path(DIR))
+    except OSError:
+        return []
+    ents = [e for e in (_read(_path(n)) for n in names if os.path.isdir(_path(n))) if e is not None]
+    return sorted(ents, key=lambda e: (e.name, e.app_id, e.id))
+
+
+def load():
+    """The certificate and profile in use, or None (an Apple ID signs)."""
+    _move_first()
+    id = selected()
+    return next((e for e in kept() if e.id == id), None) if id else None
+
+
 def save(p12_data, password, profile, udid):
     """Checks the .p12 and the profile belong together, aren't expired and
-    cover this iPhone, then keeps them; the Enterprise."""
+    cover this iPhone, then keeps them beside the others and signs with them;
+    the Enterprise."""
     try:
         cert, key = p12.open_p12(p12_data, password)
     except p12.P12Error as e:
@@ -141,16 +208,23 @@ def save(p12_data, password, profile, udid):
         raise EnterpriseError("The profile doesn't include this iPhone.")
     if not ent.team:
         raise EnterpriseError("The profile names no team.")
-    os.makedirs(state.path(DIR), exist_ok=True)
-    state.write_private(_path("cert.der"), cert)
-    state.write_private(_path("key.der"), crypto.rsa_to_der(key))
-    state.write_private(_path("profile.mobileprovision"), profile)
-    use(True)
+    _move_first()
+    _write(ent)
+    use(ent.id)
     log("enterprise: %s (team %s, App ID %s) in use" % (ent.name, ent.team, ent.app_id))
     return ent
 
 
+def remove(id):
+    """Deletes the kept certificate `id`; the Apple ID signs if it did."""
+    if id == selected():
+        _select("")
+    if any(e.id == id for e in kept()):
+        state.remove_tree(_path(id))
+
+
 def forget():
+    """Deletes them all."""
     state.remove_tree(state.path(DIR))
 
 

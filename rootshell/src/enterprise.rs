@@ -3,22 +3,32 @@
 //! .mobileprovision made for it, usually an enterprise (in-house) profile for
 //! every device and every App ID of the team (`TEAM.*`). Nothing is asked of
 //! Apple: the profile gives the team, the entitlements and how long the apps
-//! last, so there's nothing to refresh until it expires. Kept in
-//! ~/.sibootx/enterprise/, readable by siboot X only (a-Shell's
-//! enterprise.py).
+//! last, so there's nothing to refresh until it expires. Any number are kept,
+//! each in a folder of its own in ~/.sibootx/enterprise/, readable by siboot X
+//! only; one of them signs, or the Apple ID (a-Shell's enterprise.py).
 
 use plist::{Dictionary, Value};
 use rsa::pkcs8::{DecodePrivateKey, DecodePublicKey, EncodePrivateKey};
 use rsa::{RsaPrivateKey, RsaPublicKey};
 use serde_json::{json, Value as Json};
+use sha2::{Digest, Sha256};
 
 use crate::{der, logf, state};
 
 const DIR: &str = "enterprise";
-/// There while the Apple ID signs instead.
+/// The id of the one that signs; not there: the Apple ID does.
+const SELECTED: &str = "selected";
+const CERT: &str = "cert.der";
+const KEY: &str = "key.der";
+const PROFILE: &str = "profile.mobileprovision";
+/// When one was kept, its files in DIR itself: there while the Apple ID
+/// signed instead.
 const OFF: &str = "off";
 
 pub struct Enterprise {
+    /// Its folder's name. The same certificate for the same App ID (a renewed
+    /// profile) takes the place of the one kept.
+    pub id: String,
     pub cert_der: Vec<u8>,
     pub key: RsaPrivateKey,
     pub profile: Vec<u8>,
@@ -62,7 +72,8 @@ impl Enterprise {
         let name = der::name_value(info.subject, "2.5.4.3").unwrap_or_else(|| "certificate".into());
         let serial = hex::encode(info.serial);
         let not_after = info.not_after;
-        Ok(Enterprise { cert_der, key, profile, plist, team, team_name, expires, entitlements, app_id, name, serial, not_after })
+        let id = hex::encode(Sha256::new().chain_update(&cert_der).chain_update(format!("{team}.{app_id}")).finalize())[..16].to_string();
+        Ok(Enterprise { id, cert_der, key, profile, plist, team, team_name, expires, entitlements, app_id, name, serial, not_after })
     }
 
     /// A profile for one App ID (not `TEAM.*` or `TEAM.prefix.*`): every app
@@ -83,8 +94,8 @@ impl Enterprise {
     }
 
     pub fn json(&self) -> Json {
-        json!({"name": self.name, "team": self.team, "team_name": self.team_name, "app_id": self.app_id,
-               "expires": self.until(), "one_app": self.one_app(), "in_use": in_use()})
+        json!({"id": self.id, "name": self.name, "team": self.team, "team_name": self.team_name, "app_id": self.app_id,
+               "expires": self.until(), "one_app": self.one_app(), "in_use": self.id == selected()})
     }
 
     /// False when the profile grants no app group SideStore takes as its
@@ -101,37 +112,100 @@ impl Enterprise {
     }
 }
 
-/// Whether the kept certificate signs, rather than the Apple ID.
-fn in_use() -> bool {
-    !path(OFF).exists()
+/// The certificate and profile in `folder`, or None.
+fn read(folder: &std::path::Path) -> Option<Enterprise> {
+    let cert = std::fs::read(folder.join(CERT)).ok()?;
+    let key = RsaPrivateKey::from_pkcs8_der(&std::fs::read(folder.join(KEY)).ok()?).ok()?;
+    let profile = std::fs::read(folder.join(PROFILE)).ok()?;
+    Enterprise::new(cert, key, profile).ok()
 }
 
-/// Signs with the kept certificate, or with the Apple ID while it stays.
-pub fn switch(on: bool) -> Result<(), String> {
-    let done = if on {
-        match std::fs::remove_file(path(OFF)) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
-            _ => Ok(()),
+fn write(ent: &Enterprise) -> Result<(), String> {
+    let folder = path(&ent.id);
+    let new = !folder.exists();
+    let key_der = ent.key.to_pkcs8_der().map_err(|e| e.to_string())?;
+    for (name, data) in [(CERT, &ent.cert_der[..]), (KEY, key_der.as_bytes()), (PROFILE, &ent.profile[..])] {
+        if let Err(e) = state::write_private(&folder.join(name), data) {
+            if new {
+                state::remove_tree(&folder);
+            }
+            return Err(format!("Couldn't keep the certificate ({e})."));
         }
-    } else {
-        state::write_private(&path(OFF), b"").map_err(|e| e.to_string())
+    }
+    Ok(())
+}
+
+fn remove_file(name: &str) -> Result<(), String> {
+    match std::fs::remove_file(path(name)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("Couldn't keep the choice ({e}).")),
+        _ => Ok(()),
+    }
+}
+
+fn select(id: &str) -> Result<(), String> {
+    if id.is_empty() {
+        return remove_file(SELECTED);
+    }
+    state::write_private(&path(SELECTED), id.as_bytes()).map_err(|e| format!("Couldn't keep the choice ({e})."))
+}
+
+/// The one certificate kept before there could be several (its files in DIR
+/// itself) goes to a folder of its own, signing if it did.
+fn move_first() {
+    let old = [CERT, KEY, PROFILE, OFF];
+    if !old.iter().any(|n| path(n).exists()) {
+        return;
+    }
+    let on = !path(OFF).exists();       // asked first and removed last
+    let ent = read(&state::path(DIR));
+    if ent.is_none() && path(CERT).exists() {
+        return;                         // it can't be read, as before: left as it is
+    }
+    let moved = || -> Result<(), String> {
+        if let Some(ent) = &ent {
+            write(ent)?;
+            if on {
+                select(&ent.id)?;
+            }
+            logf!("enterprise: {} has a folder of its own now", ent.name);
+        }
+        old.iter().try_for_each(|n| remove_file(n))
     };
-    done.map_err(|e| format!("Couldn't keep the choice ({e})."))?;
-    logf!("enterprise: {}", if on { "in use" } else { "kept; the Apple ID signs" });
+    if let Err(e) = moved() {
+        logf!("enterprise: the certificate stays where it was ({e})");
+    }
+}
+
+/// The id of the certificate that signs, or "" (the Apple ID).
+fn selected() -> String {
+    std::fs::read_to_string(path(SELECTED)).map(|t| t.trim().to_string()).unwrap_or_default()
+}
+
+/// Signs with the kept certificate `id`, or with the Apple ID ("") while
+/// they all stay.
+pub fn switch(id: &str) -> Result<(), String> {
+    select(id)?;
+    logf!("enterprise: {}", if id.is_empty() { "kept; the Apple ID signs".to_string() } else { format!("{id} in use") });
     Ok(())
 }
 
 /// The certificate and profile in use, or None (an Apple ID signs).
 pub fn load() -> Option<Enterprise> {
-    kept().filter(|_| in_use())
+    move_first();
+    let id = selected();
+    if id.is_empty() {
+        return None;
+    }
+    kept().into_iter().find(|e| e.id == id)
 }
 
-/// The certificate and profile kept, in use or not, or None.
-pub fn kept() -> Option<Enterprise> {
-    let cert = std::fs::read(path("cert.der")).ok()?;
-    let key = RsaPrivateKey::from_pkcs8_der(&std::fs::read(path("key.der")).ok()?).ok()?;
-    let profile = std::fs::read(path("profile.mobileprovision")).ok()?;
-    Enterprise::new(cert, key, profile).ok()
+/// Every certificate kept, with its profile, in use or not.
+pub fn kept() -> Vec<Enterprise> {
+    move_first();
+    let Ok(names) = std::fs::read_dir(state::path(DIR)) else { return Vec::new() };
+    let mut ents: Vec<Enterprise> = names.flatten().map(|n| n.path()).filter(|p| p.is_dir()).filter_map(|p| read(&p)).collect();
+    ents.sort_by(|a, b| (&a.name, &a.app_id, &a.id).cmp(&(&b.name, &b.app_id, &b.id)));
+    ents
 }
 
 /// The certificate in the profile made for `key` (the profile lists the
@@ -145,7 +219,8 @@ fn certificate_for(plist: &Dictionary, key: &RsaPrivateKey) -> Option<Vec<u8>> {
 }
 
 /// Checks the .p12 and the profile belong together, aren't expired and
-/// cover this iPhone, then keeps them; the Enterprise.
+/// cover this iPhone, then keeps them beside the others and signs with them;
+/// the Enterprise.
 pub fn save(p12: &[u8], password: &str, profile: &[u8], udid: &str) -> Result<Enterprise, String> {
     let key = crate::sign::p12::key(p12, password)?;
     let plist = crate::sign::bundle::profile_plist(profile)
@@ -176,16 +251,25 @@ pub fn save(p12: &[u8], password: &str, profile: &[u8], udid: &str) -> Result<En
     if ent.team.is_empty() {
         return Err("The profile names no team.".into());
     }
-    crate::rootshell::files::make_dirs(&state::path(DIR)).map_err(|e| e.to_string())?;
-    let key_der = ent.key.to_pkcs8_der().map_err(|e| e.to_string())?;
-    for (name, data) in [("cert.der", &ent.cert_der[..]), ("key.der", key_der.as_bytes()), ("profile.mobileprovision", profile)] {
-        state::write_private(&path(name), data).map_err(|e| format!("Couldn't keep the certificate ({e})."))?;
-    }
-    switch(true)?;
+    move_first();
+    write(&ent)?;
+    switch(&ent.id)?;
     logf!("enterprise: {} (team {}, App ID {}) in use", ent.name, ent.team, ent.app_id);
     Ok(ent)
 }
 
+/// Deletes the kept certificate `id`; the Apple ID signs if it did.
+pub fn remove(id: &str) -> Result<(), String> {
+    if id == selected() {
+        select("")?;
+    }
+    if kept().iter().any(|e| e.id == id) {
+        state::remove_tree(&path(id));
+    }
+    Ok(())
+}
+
+/// Deletes them all.
 pub fn forget() {
     state::remove_tree(&state::path(DIR));
 }
@@ -235,10 +319,23 @@ mod tests {
                    Some("The profile doesn't include this iPhone."));
         let ent = save(&p12, "pw", &profile(Some("U"), "com.one.app", vec![cert.clone()]), "u").unwrap();
         // The Apple ID signs while the certificate is kept.
-        switch(false).unwrap();
-        assert!(load().is_none() && kept().is_some_and(|e| e.json()["in_use"] == false));
-        switch(true).unwrap();
-        switch(true).unwrap();
+        switch("").unwrap();
+        switch("").unwrap();
+        assert!(load().is_none() && kept().len() == 1 && kept()[0].json()["in_use"] == false);
+        // Kept as when there was only one, its files beside the choice: it gets a folder of its own.
+        for off in [true, false] {
+            let own = path(&ent.id);
+            for name in [CERT, KEY, PROFILE] {
+                std::fs::rename(own.join(name), path(name)).unwrap();
+            }
+            std::fs::remove_dir(&own).unwrap();
+            if off {
+                state::write_private(&path(OFF), b"").unwrap();
+            }
+            assert_eq!(kept().iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), [ent.id.as_str()]);
+            assert_eq!(load().is_none(), off);
+            assert!(!path(OFF).exists() && !path(CERT).exists() && !path(KEY).exists() && !path(PROFILE).exists());
+        }
         // One for another platform, or for the App Store.
         let changed = |change: &dyn Fn(&mut Dictionary)| {
             let mut d = crate::sign::bundle::profile_plist(&profile(None, "*", vec![cert.clone()])).unwrap();
@@ -253,7 +350,7 @@ mod tests {
                    "This provisioning profile isn't for iOS.");
         // SideStore needs its app group.
         let groups = |g: &str| {
-            let mut e = kept().unwrap();
+            let mut e = kept().remove(0);
             e.entitlements.insert("com.apple.security.application-groups".into(), Value::Array(vec![Value::String(g.into())]));
             e.signs_sidestore()
         };
@@ -282,6 +379,20 @@ mod tests {
         let typed = crate::install::Options { app_id: "com.one.mine".into(), ..opts.clone() };
         assert_eq!(crate::install::sign_enterprise(&prefixed, &ipa, None, &typed, &quiet, &quiet2).unwrap().bundle_id, "com.one.mine");
         let _ = std::fs::remove_file(ipa);
+        // Both are kept, one signs; the same certificate and App ID again takes the old one's place.
+        assert_eq!(kept().iter().map(|e| (e.app_id.clone(), e.json()["in_use"] == true)).collect::<Vec<_>>(),
+                   [("com.one.*".to_string(), true), ("com.one.app".to_string(), false)]);
+        switch(&ent.id).unwrap();
+        assert_eq!(load().unwrap().id, ent.id);
+        assert_eq!(save(&p12, "pw", &profile(None, "com.one.*", vec![cert.clone()]), "U").unwrap().id, prefixed.id);
+        assert_eq!((kept().len(), load().unwrap().id), (2, prefixed.id.clone()));
+        // One not in use goes, and the one that signs stays; nothing outside the folder is ever deleted.
+        for id in [ent.id.as_str(), "../enterprise", ""] {
+            remove(id).unwrap();
+        }
+        assert_eq!((kept().len(), load().unwrap().id), (1, prefixed.id.clone()));
+        remove(&prefixed.id).unwrap();
+        assert!(load().is_none() && kept().is_empty());
         forget();
         assert!(load().is_none());
         let _ = std::fs::remove_dir_all(&dir);

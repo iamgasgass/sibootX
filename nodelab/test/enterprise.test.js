@@ -7,6 +7,7 @@ const path = require('path');
 const enterprise = require('../src/enterprise');
 const install = require('../src/install');
 const plist = require('../src/plist');
+const state = require('../src/state');
 const p12 = require('../src/sign/p12');
 
 const UDID = '00008140-TEST';
@@ -89,14 +90,52 @@ test('a prefix profile and a one-app profile', opt, async () => {
 test('the Apple ID signs while the certificate is kept', opt, () => {
   const ent = enterprise.save(p12Data, 'secret', profile(ident.leaf), UDID);
   assert.strictEqual(ent.json().in_use, true);
-  enterprise.use(false);
+  enterprise.use('');
   assert.strictEqual(enterprise.load(), null);
-  assert.strictEqual(enterprise.kept().json().in_use, false);
-  enterprise.use(true);
+  assert.deepStrictEqual(enterprise.kept().map(e => e.json().in_use), [false]);
+  enterprise.use(ent.id);
   assert.strictEqual(enterprise.load().serial, ent.serial);
-  enterprise.use(false);
+  enterprise.use('');
   enterprise.save(p12Data, 'secret', profile(ident.leaf), UDID);
   assert.ok(enterprise.load(), 'one just chosen signs');
+});
+
+test('several certificates are kept, and one signs', opt, () => {
+  const other = h.selfSigned();
+  const first = enterprise.save(p12Data, 'secret', profile(ident.leaf), UDID);
+  const second = enterprise.save(p12.pkcs12(other.leaf, other.key, '', 'T'), '',
+    profile(other.leaf, { TeamIdentifier: ['OTHERTEAM1'], Entitlements: { 'application-identifier': 'OTHERTEAM1.*' } }), UDID);
+  assert.deepStrictEqual(enterprise.kept().map(e => e.id).sort(), [first.id, second.id].sort());
+  assert.strictEqual(enterprise.load().team, 'OTHERTEAM1', 'the one just added signs');
+  enterprise.use(first.id);
+  assert.strictEqual(enterprise.load().id, first.id);
+  assert.strictEqual(enterprise.kept().filter(e => e.json().in_use).length, 1);
+  // A renewed profile for the same App ID takes the old one's place.
+  enterprise.use(second.id);
+  const later = new Date(Date.UTC(2040, 0, 1));
+  assert.strictEqual(enterprise.save(p12Data, 'secret', profile(ident.leaf, { ExpirationDate: later }), UDID).id, first.id);
+  assert.strictEqual(enterprise.kept().length, 2);
+  assert.strictEqual(enterprise.load().plist.ExpirationDate.getTime(), later.getTime());
+  // One not in use goes, and the one that signs stays; nothing outside the folder is ever deleted.
+  for (const id of [second.id, '../enterprise', '']) enterprise.remove(id);
+  assert.deepStrictEqual([enterprise.load().id, enterprise.kept().length], [first.id, 1]);
+  enterprise.remove(first.id);
+  assert.deepStrictEqual([enterprise.load(), enterprise.kept()], [null, []]);
+});
+
+test('the one certificate kept before moves to a folder of its own', opt, () => {
+  for (const off of [false, true]) {
+    const ent = enterprise.save(p12Data, 'secret', profile(ident.leaf), UDID);
+    const top = state.path('enterprise'), own = path.join(top, ent.id);
+    for (const name of fs.readdirSync(own)) fs.renameSync(path.join(own, name), path.join(top, name));
+    fs.rmdirSync(own);
+    fs.rmSync(path.join(top, 'selected'));
+    if (off) state.writePrivate(path.join(top, 'off'), Buffer.alloc(0));
+    assert.deepStrictEqual(enterprise.kept().map(e => e.id), [ent.id]);
+    assert.strictEqual(enterprise.load() === null, off);
+    assert.deepStrictEqual(fs.readdirSync(top).sort(), [ent.id, ...(off ? [] : ['selected'])].sort());
+    enterprise.forget();
+  }
 });
 
 test('SideStore only with its app group', opt, async () => {

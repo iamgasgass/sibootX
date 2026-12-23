@@ -343,7 +343,7 @@ class App {
       mobile: { on: false, connecting: false, note: false },
       account: { email: '', team: '', team_name: '', free: null },
       choice: null, custom: null, custom_source: null, options: {},
-      enterprise: null, self_update: null,
+      enterprise: [], self_update: null,
       run: App.run(catalog.ILOADERX), task: null,
       question: null, next_id: 0, pairing: null, open: null, versions: null, madeira_stable: null,
       apps: null, profiles: null, certs: null, certs_xcode: 0, targets: null, app_ids: null, app_ids_info: null, jit_apps: null, jit_txm: false, lc_apps: null,
@@ -351,8 +351,7 @@ class App {
       catalog: sources.cachedCatalog(), sources: sources.sources(), refreshing: false,
     };
     Object.assign(i.device, App.deviceAtRest());
-    const ent = enterprise.kept();
-    i.enterprise = ent ? ent.json() : null;
+    i.enterprise = enterprise.kept().map(e => e.json());
     const account = gsa.Account.load();
     if (account !== null) i.account.email = account.email;
     const team = savedTeam();
@@ -1737,6 +1736,8 @@ class App {
           moved.push(entry.name);
         } else if (otherTeam(entry, team)) moved.push(entry.name); // signed with a certificate of another team: the same, back again
         let prepared = await sign(entry.ipa, catalog.fromKey(entry.build), opts);
+        // The same team's, under another profile's prefix.
+        if (ent !== null && prepared.bundleId !== entry.bundle_id && !moved.includes(entry.name)) moved.push(entry.name);
         // Opened again after a lost answer, or to be.
         if (this.session !== session) session = this.session || await this.deviceForTool();
         [prepared, opts] = await this.installOrAsk(session, prepared, opts, ent, o => sign(entry.ipa, catalog.fromKey(entry.build), o));
@@ -1951,10 +1952,11 @@ class App {
     const old = e.ipa;
     let opts = install.Options.of(e.options.json());
     // Over itself: its App ID and data stay (with an enterprise certificate, beside the copy another team signed).
-    const moved = sign.enterprise ? e.team !== sign.team : otherTeam(e, sign.team);
+    let moved = sign.enterprise ? e.team !== sign.team : otherTeam(e, sign.team);
     opts.appId = moved ? '' : e.bundle_id;
     let prepared = await sign(dest, catalog.fromKey(e.build), opts);
     [prepared, opts] = await this.installOrAsk(session, prepared, opts, sign.enterprise || null, o2 => sign(dest, catalog.fromKey(e.build), o2));
+    moved = moved || (!!sign.enterprise && prepared.bundleId !== e.bundle_id);
     e.options = opts;
     e.ipa = dest; e.version = prepared.version || v.version; e.source_url = v.url;
     e.origin = e.origin || v.source_url || '';
@@ -2113,10 +2115,11 @@ class App {
     const session = await this.deviceForTool();
     const [sign, team, ent] = await this.signer();
     let opts = install.Options.of(e.options.json());
-    const moved = ent !== null ? e.team !== ent.team : otherTeam(e, team);
+    let moved = ent !== null ? e.team !== ent.team : otherTeam(e, team);
     opts.appId = moved ? '' : e.bundle_id;
     let prepared = await sign(e.ipa, catalog.fromKey(e.build), opts);
     [prepared, opts] = await this.installOrAsk(session, prepared, opts, ent, o => sign(e.ipa, catalog.fromKey(e.build), o));
+    moved = moved || (ent !== null && prepared.bundleId !== e.bundle_id);
     e.options = opts;
     resigned(e, prepared, sign.team);
     try { await this.loadApps(); } catch (err) { this.i.apps = this.i.profiles = null; }
@@ -2233,25 +2236,29 @@ class App {
       if (e instanceof enterprise.EnterpriseError) throw new Failure(e.message);
       throw e;
     }
-    this.i.enterprise = ent.json();
+    this.listEnterprise();
     return `${ent.teamName} signs your apps until ${ent.until() ? day(ent.until()) : 'its profile ends'}.`;
   }
 
-  /** Signs with the kept certificate, or with the Apple ID while the
-   *  certificate stays for later (iLoader X's Signing). */
-  switchEnterprise(on) {
-    const ent = enterprise.kept();
-    if (ent === null) throw new Failure("There's no certificate here: use one first.");
-    if (on && ent.until() && ent.until() < Date.now() / 1000) throw new Failure('The certificate or its profile has expired: use another.');
-    enterprise.use(on);
-    this.i.enterprise = ent.json();
+  listEnterprise() { this.i.enterprise = enterprise.kept().map(e => e.json()); }
+
+  /** Signs with the kept certificate `id`, or with the Apple ID ('') while
+   *  the certificates stay for later (iLoader X's Signing). */
+  switchEnterprise(id) {
+    if (id) {
+      const ent = enterprise.kept().find(e => e.id === id);
+      if (!ent) throw new Failure("That certificate isn't here any more.");
+      if (ent.until() && ent.until() < Date.now() / 1000) throw new Failure('The certificate or its profile has expired: use another.');
+    }
+    enterprise.use(id);
+    this.listEnterprise();
   }
 
-  /** Back to the Apple ID. */
-  stopEnterprise() {
-    enterprise.forget();
-    this.i.enterprise = null;
-    log('enterprise: no longer in use');
+  /** Deletes the kept certificate `id`; the Apple ID signs if it did. */
+  stopEnterprise(id) {
+    enterprise.remove(id);
+    this.listEnterprise();
+    log(`enterprise: ${id} removed`);
   }
 
   async revoke(serial) {

@@ -647,14 +647,14 @@ async fn action(app: &App, r: &Value) -> Value {
             }
         }
         "switch_files" => json!({"ok": true, "files": crate::switch::found()}),
-        "enterprise_use" => match app.switch_enterprise(r["on"].as_bool() == Some(true)) {
+        "enterprise_use" => match app.switch_enterprise(&s(r, "id")) {
             Ok(()) => json!({"ok": true}),
             Err(e) => json!({"ok": false, "message": e}),
         },
-        "enterprise_stop" => {
-            app.stop_enterprise();
-            json!({"ok": true})
-        }
+        "enterprise_stop" => match app.stop_enterprise(&s(r, "id")) {
+            Ok(()) => json!({"ok": true}),
+            Err(e) => json!({"ok": false, "message": e}),
+        },
         "check_self_update" => {
             let app = app.clone();
             rt::spawn(async move { let _ = app.check_self_update().await; });

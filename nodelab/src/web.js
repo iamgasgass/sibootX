@@ -355,8 +355,8 @@ async function action(app, r, web) {
         return task('certs', 'Importing the certificate', x => x.importCertificate(data, password));
       }
       case 'enterprise': return failureOf(() => app.useEnterprise(str(r, 'p12'), str(r, 'password'), str(r, 'profile')));
-      case 'enterprise_use': return failureOf(() => app.switchEnterprise(r.on === true));
-      case 'enterprise_stop': app.stopEnterprise(); return ok;
+      case 'enterprise_use': return failureOf(() => app.switchEnterprise(str(r, 'id')));
+      case 'enterprise_stop': app.stopEnterprise(str(r, 'id')); return ok;
       case 'cache_size': { const [cache, ipas] = app.cacheSizes(); return { ok: true, cache, ipas }; }
       case 'clear_cache': return { ok: true, message: app.clearCache() };
       case 'clear_ipas': return { ok: true, message: app.clearIpas() };

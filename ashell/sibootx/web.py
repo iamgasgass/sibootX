@@ -754,12 +754,12 @@ def action(app, r, web):
                 return {"ok": False, "message": str(e)}
         if a == "enterprise_use":
             try:
-                app.switch_enterprise(r.get("on") is True)
+                app.switch_enterprise(_s(r, "id"))
             except app_mod.Failure as e:
                 return {"ok": False, "message": str(e)}
             return ok
         if a == "enterprise_stop":
-            app.stop_enterprise()
+            app.stop_enterprise(_s(r, "id"))
             return ok
         if a == "cache_size":
             cache, ipas = app.cache_sizes()
