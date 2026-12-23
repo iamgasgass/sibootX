@@ -36,7 +36,7 @@ the first run, as for every siboot X:
    listed? It shows once siboot X is waiting to pair, so turn it on then.
 2. **Loopback:** on Wi-Fi, connect Clash Mi with iLoader X's
    [Loopback.yaml](https://iamgasgass.github.io/iLoaderX/loopback.html#clashmi), or Clash Meta
-   ([Add to Clash Meta](https://iamgasgass.github.io/iLoaderX/loopback.html#clashmeta))
+   with the same Loopback.yaml
    ([how](../ashell/README.md#loopback-clash-meta); Mobile Data Mode too, in both), or turn it on in WireGuard. siboot X shows WireGuard's steps when it's off (Settings ›
    iPhone › **Set up Loopback** too): **Save Loopback.conf** puts the tunnel in Files (On My iPhone ›
    Node.js Lab › root › sibootx); in WireGuard, tap +, then Create from file or archive, and pick
