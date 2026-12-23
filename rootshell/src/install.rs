@@ -729,6 +729,9 @@ fn fewer(own: usize) -> &'static str {
 /// its data kept) is used as it is when the profile covers it.
 pub fn sign_enterprise(ent: &crate::enterprise::Enterprise, ipa_path: &Path, build: Option<Build>, opts: &Options,
                        status: &dyn Fn(String), progress: &dyn Fn(String, u32)) -> Result<Prepared, String> {
+    if ent.expired() {
+        return Err("The certificate or its profile has expired: use another in Settings, or your Apple ID.".into());
+    }
     let team = ent.team.as_str();
     status("Reading the app".into());
     let shown = std::cell::Cell::new(u32::MAX);
@@ -760,6 +763,10 @@ pub fn sign_enterprise(ent: &crate::enterprise::Enterprise, ipa_path: &Path, bui
     let main = ipa.main_app()?;
     let bundles = ipa.bundles()?;
     let special = special_of(&main, &bundles);
+    if special == Some(Special::SideStore) && !ent.signs_sidestore() {
+        return Err("SideStore can't be signed with this certificate: its profile has no \
+                    SideStore app group, and SideStore won't start without one. Sign it with your Apple ID (Settings).".into());
+    }
     let build = build.or_else(|| Build::recognize(&main.id, special == Some(Special::SideStoreLc)));
     // "prefix." for TEAM.prefix.*
     let prefix = if ent.one_app() { "" } else { &ent.app_id[..ent.app_id.len() - 1] };

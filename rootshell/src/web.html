@@ -1840,31 +1840,86 @@ function certsBody() {
 function enterpriseCard() {
   const e = S.enterprise, d = S.device || {};
   if (e) return card(sectionTitle('seal', 'Enterprise certificate'),
-    h('div', {class: 'rows'}, kv('Certificate', e.name), kv('Team', e.team_name + ' (' + e.team + ')'),
+    h('div', {class: 'rows'}, kv('Signing with', e.in_use ? 'This certificate' : 'Your Apple ID'), kv('Certificate', e.name), kv('Team', e.team_name + ' (' + e.team + ')'),
       kv('App ID', e.app_id), kv('Signs until', e.expires ? fmtDate(e.expires) : 'Unknown')),
-    meta(e.one_app ? 'The profile is for one App ID: every app is signed with it, each under its own identifier, side by side.'
+    meta(!e.in_use ? 'Your Apple ID signs. The certificate stays here for when you want it.'
+      : e.one_app ? 'The profile is for one App ID: every app is signed with it, each under its own identifier, side by side.'
                    : 'Installs, refreshes and updates sign with it, without your Apple ID: nothing needs refreshing until it ends.'),
-    h('div', {class: 'btns'}, secondary('Stop using it', () => localPopup({title: 'Stop using it?', ok: 'Stop', danger: true,
-      message: 'siboot X signs with your Apple ID again. Apps signed with this certificate keep working until it ends.',
+    h('div', {class: 'btns'},
+      secondary(e.in_use ? 'Use my Apple ID' : 'Use this certificate', () => act('enterprise_use', {on: !e.in_use}), {disabled: busy()}),
+      secondary('Remove it', () => localPopup({title: 'Remove the certificate?', ok: 'Remove', danger: true,
+      message: 'It’s deleted from here, and siboot X signs with your Apple ID. Apps signed with this certificate keep working until it ends.',
       onok: () => act('enterprise_stop')}), {danger: true, disabled: busy()})));
   return card(sectionTitle('seal', 'Enterprise certificate'),
-    meta('Sign with a certificate of your own and its provisioning profile instead of an Apple ID: no weekly refresh, no App ID limit.'),
+    meta('Sign with a certificate of your own and its provisioning profile instead of an Apple ID: no weekly refresh, no App ID limit. ' +
+         'Choose the .p12, or the .zip both came in.'),
     !d.paired && meta('Pair this iPhone first: the profile has to include it.'),
     h('div', {class: 'btns'}, secondary('Use an enterprise certificate', useEnterprise,
       {icon: 'file', disabled: busy() || !d.paired})));
 }
-/** The .p12, its password, then the .mobileprovision made for it. */
+/** The password a certificate seller's readme names ("Password is x", "P12 password: x"), or ''. */
+function readmePassword(text) {
+  for (const line of text.split(/\r?\n|\r/)) {
+    const m = /^(?:p12\s+|certificate\s+)?password\s*(?:is\b|:|=)\s*(.*)$/i.exec(line.trim());
+    const value = m && m[1].trim().replace(/^(["'`“])(.*?)["'`”]?$/, '$2');
+    if (value) return value;
+  }
+  return '';
+}
+/** The .p12 and the profile in a zip (base64), as certificate sellers send them, and the password its readme names;
+ *  null when it doesn't hold both. macOS's own files and hidden ones are passed over. */
+async function certificateZip(base64) {
+  const b = Uint8Array.from(atob(base64), c => c.charCodeAt(0)), v = new DataView(b.buffer);
+  let end = b.length - 22;
+  while (end >= 0 && v.getUint32(end, true) !== 0x06054b50) end--;
+  if (end < 0) return null;
+  const files = {};
+  let at = v.getUint32(end + 16, true);
+  try {
+    for (let n = v.getUint16(end + 10, true); n > 0 && v.getUint32(at, true) === 0x02014b50; n--) {
+      const name = new TextDecoder().decode(b.subarray(at + 46, at + 46 + v.getUint16(at + 28, true)));
+      const file = name.split('/').pop(), kind = (/\.(p12|pfx|mobileprovision|txt)$/i.exec(file) || [])[1];
+      if (kind && !name.startsWith('__MACOSX/') && !file.startsWith('.') && v.getUint32(at + 24, true) <= 4 << 20) {
+        const key = kind.toLowerCase().replace('pfx', 'p12');
+        files[key] = files[key] || {how: v.getUint16(at + 10, true), size: v.getUint32(at + 20, true), at: v.getUint32(at + 42, true)};
+      }
+      at += 46 + v.getUint16(at + 28, true) + v.getUint16(at + 30, true) + v.getUint16(at + 32, true);
+    }
+    const read = async f => {
+      const from = f.at + 30 + v.getUint16(f.at + 26, true) + v.getUint16(f.at + 28, true);
+      const data = b.subarray(from, from + f.size);
+      if (f.how === 0) return data;
+      const out = new Blob([data]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+      return new Uint8Array(await new Response(out).arrayBuffer());
+    };
+    if (!files.p12 || !files.mobileprovision) return null;
+    const text = async f => btoa((await read(f)).reduce((s, c) => s + String.fromCharCode(c), ''));
+    return {p12: await text(files.p12), profile: await text(files.mobileprovision),
+            password: files.txt ? readmePassword(new TextDecoder().decode(await read(files.txt))) : ''};
+  } catch (e) { return null; }
+}
+/** The .p12, its password, then the .mobileprovision made for it; or the .zip both came in. */
 async function useEnterprise() {
-  const p12 = await pickSmallFile('.p12,.pfx,application/x-pkcs12');
+  const p12 = await pickSmallFile('.p12,.pfx,.zip,application/x-pkcs12,application/zip');
   if (p12 == null) return;
+  let zip = null;
+  if (p12.startsWith('UEsDB')) {      // PK\3\4: a zip
+    zip = await certificateZip(p12);
+    if (!zip) { toast('That zip doesn’t hold both a .p12 and a .mobileprovision.', true); return; }
+    if (zip.password) {
+      const j = await act('enterprise', zip, true);
+      if (j.ok) { if (j.message) toast(j.message); return; }
+      if (!/^Wrong password/.test(j.message || '')) { toast(j.message || 'siboot X isn’t answering.', true); return; }
+    }
+  }
   localPopup({
-    art: 'CertsLogo', title: 'Certificate password', ok: 'Next',
-    message: 'The password of the .p12 (empty if none). Then choose its provisioning profile (.mobileprovision).',
+    art: 'CertsLogo', title: 'Certificate password', ok: zip ? 'Use it' : 'Next',
+    message: 'The password of the .p12 (empty if none).' + (zip ? '' : ' Then choose its provisioning profile (.mobileprovision).'),
     input: {type: 'password', placeholder: 'Password', autocomplete: 'off'},
     onok: async password => {
-      const profile = await pickSmallFile('.mobileprovision,application/x-apple-aspen-mobileprovision');
+      const profile = zip ? zip.profile : await pickSmallFile('.mobileprovision,application/x-apple-aspen-mobileprovision');
       if (profile == null) return;
-      const j = await act('enterprise', {p12, password: password || '', profile});
+      const j = await act('enterprise', {p12: zip ? zip.p12 : p12, password: password || '', profile});
       if (j.ok && j.message) toast(j.message);
     },
   });

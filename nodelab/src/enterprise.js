@@ -16,6 +16,7 @@ const codesign = require('./sign/codesign');
 const p12 = require('./sign/p12');
 
 const DIR = 'enterprise';
+const OFF = 'off'; // there while the Apple ID signs instead
 
 class EnterpriseError extends Error {}
 
@@ -45,13 +46,33 @@ class Enterprise {
   /** When the apps it signs stop opening: the profile's end, or the certificate's when that comes first. */
   until() { return this.expires ? Math.min(...[this.expires, this.info.notAfter].filter(Boolean)) : 0; }
 
-  json() { return { name: this.name, team: this.team, team_name: this.teamName, app_id: this.appId, expires: this.until(), one_app: this.oneApp() }; }
+  json() { return { name: this.name, team: this.team, team_name: this.teamName, app_id: this.appId, expires: this.until(), one_app: this.oneApp(),
+    in_use: inUse() }; }
+
+  /** False when the profile grants no app group SideStore takes as its own: it wouldn't start. */
+  signsSidestore() {
+    const groups = this.entitlements['com.apple.security.application-groups'];
+    return Array.isArray(groups) && groups.some(g => typeof g === 'string' && (g.includes('group.com.SideStore.SideStore') || g.includes('*')));
+  }
 }
 
 const fileOf = name => path.join(state.path(DIR), name);
 
+/** Whether the kept certificate signs, rather than the Apple ID. */
+function inUse() { return !fs.existsSync(fileOf(OFF)); }
+
+/** Signs with the kept certificate, or with the Apple ID while it stays. */
+function use(on) {
+  if (on) fs.rmSync(fileOf(OFF), { force: true });
+  else state.writePrivate(fileOf(OFF), Buffer.alloc(0));
+  log('enterprise: ' + (on ? 'in use' : 'kept; the Apple ID signs'));
+}
+
 /** The certificate and profile in use, or null (an Apple ID signs). */
-function load() {
+function load() { return inUse() ? kept() : null; }
+
+/** The certificate and profile kept, in use or not, or null. */
+function kept() {
   try {
     return new Enterprise(fs.readFileSync(fileOf('cert.der')), crypto.rsaFromDer(fs.readFileSync(fileOf('key.der'))),
       fs.readFileSync(fileOf('profile.mobileprovision')));
@@ -69,16 +90,24 @@ function save(p12Data, password, profile, udid) {
   try { ent = new Enterprise(cert, key, profile); } catch (e) { throw new EnterpriseError(`That isn't a provisioning profile (${e.message}).`); }
   const listed = ent.plist.DeveloperCertificates;
   if (!Array.isArray(listed) || !listed.some(c => Buffer.isBuffer(c) && c.equals(cert))) throw new EnterpriseError("The profile wasn't made for this certificate.");
+  const platforms = ent.plist.Platform;
+  if (Array.isArray(platforms) && platforms.length && !platforms.includes('iOS')) throw new EnterpriseError("This provisioning profile isn't for iOS.");
   const now = Date.now() / 1000;
   if (ent.expires && ent.expires < now) throw new EnterpriseError('The profile has expired.');
   if (ent.info.notAfter && ent.info.notAfter < now) throw new EnterpriseError('The certificate has expired.');
   const devices = ent.plist.ProvisionedDevices;
-  if (ent.plist.ProvisionsAllDevices !== true && !(Array.isArray(devices) && devices.includes(udid))) throw new EnterpriseError("The profile doesn't include this iPhone.");
+  const everywhere = ent.plist.ProvisionsAllDevices === true;
+  if (!everywhere && !Array.isArray(devices)) {
+    throw new EnterpriseError('This is an App Store profile: iOS takes apps signed with it only from ' +
+      'the App Store or TestFlight. Use a development, ad hoc or enterprise profile.');
+  }
+  if (!everywhere && !devices.some(x => typeof x === 'string' && x.toLowerCase() === udid.toLowerCase())) throw new EnterpriseError("The profile doesn't include this iPhone.");
   if (!ent.team) throw new EnterpriseError('The profile names no team.');
   fs.mkdirSync(state.path(DIR), { recursive: true });
   state.writePrivate(fileOf('cert.der'), cert);
   state.writePrivate(fileOf('key.der'), crypto.rsaToDer(key));
   state.writePrivate(fileOf('profile.mobileprovision'), profile);
+  use(true);
   log(`enterprise: ${ent.name} (team ${ent.team}, App ID ${ent.appId}) in use`);
   return ent;
 }
@@ -90,6 +119,7 @@ async function sign(ent, ipaPath, build, opts, status, progress) {
   const catalog = require('./catalog');
   const icons = require('./icons');
   const install = require('./install');
+  if (ent.until() && ent.until() < Date.now() / 1000) throw new install.InstallError('The certificate or its profile has expired: use another in Settings, or your Apple ID.');
   status('Reading the app');
   let shown = -1;
   const ipa = await bundle.Ipa.open(ipaPath, (done, total) => {
@@ -114,6 +144,10 @@ async function sign(ent, ipaPath, build, opts, status, progress) {
   }
   const bundles = ipa.bundles();
   const special = install.specialOf(main, bundles);
+  if (special === install.SIDESTORE && !ent.signsSidestore()) {
+    throw new install.InstallError("SideStore can't be signed with this certificate: its profile has no " +
+      "SideStore app group, and SideStore won't start without one. Sign it with your Apple ID (Settings).");
+  }
   build = build || catalog.recognize(main.id, special === install.SIDESTORE_LC);
   const prefix = ent.oneApp() ? '' : ent.appId.slice(0, -1); // "prefix." for TEAM.prefix.*
   let mainNew;
@@ -153,4 +187,4 @@ async function sign(ent, ipaPath, build, opts, status, progress) {
     sidestoreExecutable: framework ? `${framework.dir}/${framework.executable}` : null, requests: [...packing.requests], watchApps: [...ipa.watchApps] });
 }
 
-module.exports = { DIR, EnterpriseError, Enterprise, load, save, forget, sign };
+module.exports = { DIR, EnterpriseError, Enterprise, inUse, use, load, kept, save, forget, sign };

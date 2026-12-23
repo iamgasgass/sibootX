@@ -351,7 +351,7 @@ class App {
       catalog: sources.cachedCatalog(), sources: sources.sources(), refreshing: false,
     };
     Object.assign(i.device, App.deviceAtRest());
-    const ent = enterprise.load();
+    const ent = enterprise.kept();
     i.enterprise = ent ? ent.json() : null;
     const account = gsa.Account.load();
     if (account !== null) i.account.email = account.email;
@@ -1735,7 +1735,7 @@ class App {
           // Signed by another team (an Apple ID's): iOS refuses it under the same identifier with another
           // application-identifier, so it's installed anew beside that copy (BariStore 1.3.3).
           moved.push(entry.name);
-        }
+        } else if (otherTeam(entry, team)) moved.push(entry.name); // signed with a certificate of another team: the same, back again
         let prepared = await sign(entry.ipa, catalog.fromKey(entry.build), opts);
         // Opened again after a lost answer, or to be.
         if (this.session !== session) session = this.session || await this.deviceForTool();
@@ -1951,7 +1951,7 @@ class App {
     const old = e.ipa;
     let opts = install.Options.of(e.options.json());
     // Over itself: its App ID and data stay (with an enterprise certificate, beside the copy another team signed).
-    const moved = !!sign.enterprise && e.team !== sign.team;
+    const moved = sign.enterprise ? e.team !== sign.team : otherTeam(e, sign.team);
     opts.appId = moved ? '' : e.bundle_id;
     let prepared = await sign(dest, catalog.fromKey(e.build), opts);
     [prepared, opts] = await this.installOrAsk(session, prepared, opts, sign.enterprise || null, o2 => sign(dest, catalog.fromKey(e.build), o2));
@@ -2111,9 +2111,9 @@ class App {
     if (!e) throw new Failure("siboot X didn't install this app.");
     if (!isFile(e.ipa)) throw new Failure('siboot X no longer has this app\'s IPA. The change is kept for its next update.');
     const session = await this.deviceForTool();
-    const [sign, , ent] = await this.signer();
+    const [sign, team, ent] = await this.signer();
     let opts = install.Options.of(e.options.json());
-    const moved = ent !== null && e.team !== ent.team;
+    const moved = ent !== null ? e.team !== ent.team : otherTeam(e, team);
     opts.appId = moved ? '' : e.bundle_id;
     let prepared = await sign(e.ipa, catalog.fromKey(e.build), opts);
     [prepared, opts] = await this.installOrAsk(session, prepared, opts, ent, o => sign(e.ipa, catalog.fromKey(e.build), o));
@@ -2235,6 +2235,16 @@ class App {
     }
     this.i.enterprise = ent.json();
     return `${ent.teamName} signs your apps until ${ent.until() ? day(ent.until()) : 'its profile ends'}.`;
+  }
+
+  /** Signs with the kept certificate, or with the Apple ID while the
+   *  certificate stays for later (iLoader X's Signing). */
+  switchEnterprise(on) {
+    const ent = enterprise.kept();
+    if (ent === null) throw new Failure("There's no certificate here: use one first.");
+    if (on && ent.until() && ent.until() < Date.now() / 1000) throw new Failure('The certificate or its profile has expired: use another.');
+    enterprise.use(on);
+    this.i.enterprise = ent.json();
   }
 
   /** Back to the Apple ID. */
@@ -2464,7 +2474,21 @@ class App {
     const record = flow.loadRecord();
     // A served app's own tunnel goes through Mobile Data Mode too: on mobile
     // data alone, Airplane Mode is asked for again before it opens.
-    return jit.enable(s, () => this.dial(record), bundleId, name, t => this.status(t), chosenScript);
+    try { return await jit.enable(s, () => this.dial(record), bundleId, name, t => this.status(t), chosenScript); } catch (e) {
+      if (e instanceof jit.JitError) await this.jitAllowed(s, bundleId, name);
+      throw e;
+    }
+  }
+
+  /** Says why an app can't have JIT, when it's the app's signing (or it isn't there), in place of debugserver's refusal. */
+  async jitAllowed(s, bundleId, name) {
+    let listed;
+    try { listed = await services.installedApps(s); } catch (e) { log(`jit: the iPhone's apps weren't listed (${words(e)})`); return; }
+    const a = listed.find(x => text(x, 'CFBundleIdentifier') === bundleId);
+    if (!a) throw new Failure(`${name} isn't on this iPhone.`);
+    if (a.Entitlements && typeof a.Entitlements === 'object' && a.Entitlements['get-task-allow'] !== true) {
+      throw new Failure(`${name} can't have JIT: it wasn't signed for development (an ad hoc or enterprise profile doesn't allow it).`);
+    }
   }
 
   /** The iPhone's services for JIT: the developer disk image on it
@@ -2992,6 +3016,10 @@ function forgetMissing(entries, onDevice) {
 // What installd says when it refuses an app for its signature, entitlements, identifiers, profile or extensions,
 // in lower case (BariStore 1.3.4).
 const SIGNING_WORDS = ['verif', 'entitlement', 'identifier', 'profile', 'signature', 'plugin', 'extension', 'appex'];
+
+/** Whether another team signed `entry` (a certificate's, or an Apple ID's): iOS won't have it replaced by `team`'s,
+ * which is installed beside it. */
+function otherTeam(entry, team) { return !!entry.team && entry.team !== team; }
 
 /** Keeps what signing `entry` again gave, in place of the record it had. */
 function resigned(entry, prepared, team) {

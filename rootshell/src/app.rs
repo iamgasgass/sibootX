@@ -2006,6 +2006,8 @@ impl App {
                     // another application-identifier, so it's installed anew beside that copy (BariStore 1.3.3).
                     moved.push(entry.name.clone());
                 }
+            } else if signer.adds_a_copy(&entry) {
+                moved.push(entry.name.clone());     // signed with a certificate of another team: the same, back again
             }
             let build = Build::from_key(&entry.build);
             let result = match self.sign_with(&mut signer, &path, build, &opts).await {
@@ -2476,7 +2478,24 @@ impl App {
         let facts = facts_of(&s);
         let script = jit::choose(name, bundle_id, &jit_requests_of(bundle_id), Some((&facts.0, &facts.1)),
                                  chosen.as_deref());
-        self.start_jit(&s, bundle_id, name, script, &[]).await
+        match self.start_jit(&s, bundle_id, name, script, &[]).await {
+            Err(e) => Err(self.jit_refused(&s, bundle_id, name).await.unwrap_or(e)),
+            started => started,
+        }
+    }
+
+    /// Why an app can't have JIT, when it's the app's signing (or it isn't
+    /// there), in place of debugserver's refusal.
+    async fn jit_refused(&self, s: &Session, bundle_id: &str, name: &str) -> Option<String> {
+        let listed = services::installed_apps(s).await.map_err(|e| logf!("jit: the iPhone's apps weren't listed ({e})")).ok()?;
+        let Some(a) = listed.iter().find(|a| text(a, "CFBundleIdentifier") == bundle_id) else {
+            return Some(format!("{name} isn't on this iPhone."));
+        };
+        let entitlements = a.get("Entitlements").and_then(Value::as_dictionary)?;
+        (entitlements.get("get-task-allow").and_then(Value::as_boolean) != Some(true)).then(|| {
+            format!("{name} can't have JIT: it wasn't signed for development \
+                     (an ad hoc or enterprise profile doesn't allow it).")
+        })
     }
 
     /// The app started under the debugger with `script` and `arguments`. A
@@ -2485,6 +2504,9 @@ impl App {
     /// Airplane Mode is asked for again before it opens.
     async fn start_jit(&self, s: &Session, bundle_id: &str, name: &str, script: &'static str, arguments: &[String])
                        -> Result<String, String> {
+        if script != jit::DETACH && jit::bring_back(s, bundle_id, name, script).await {
+            return Ok(format!("{name} is open again, with JIT still on."));
+        }
         let own = if script != jit::DETACH {
             self.status(format!("Connecting for {name}"));
             let record = flow::load_record().ok_or_else(not_paired)?;
@@ -2781,7 +2803,7 @@ impl App {
         let mut signer = self.signer().await?;
         // Over itself: under the App ID it has, whatever it was installed under; with an enterprise
         // certificate, an app another team signed is installed anew beside it (BariStore 1.3.3).
-        let moved = matches!(&signer, Signer::Enterprise(ent) if e.team != ent.team);
+        let moved = signer.adds_a_copy(&e);
         let mut opts = e.options.clone();
         opts.app_id = if moved { String::new() } else { e.bundle_id.clone() };
         let build = Build::from_key(&e.build);
@@ -3199,6 +3221,12 @@ impl Signer {
         }
     }
 
+    /// Whether another team signed `entry` (a certificate's, or an Apple
+    /// ID's): iOS won't have it replaced by this one's, installed beside it.
+    fn adds_a_copy(&self, entry: &Installed) -> bool {
+        entry.team != self.team() && (matches!(self, Signer::Enterprise(_)) || !entry.team.is_empty())
+    }
+
     /// The certificate it signs with, as a .p12, and its password (for
     /// LiveContainer).
     fn p12(&self) -> Result<(Vec<u8>, String), String> {
@@ -3316,6 +3344,18 @@ impl App {
         Ok(format!("{} signs your apps until {until}.", ent.team_name))
     }
 
+    /// Signs with the kept certificate, or with the Apple ID while the
+    /// certificate stays for later (iLoader X's Signing).
+    pub fn switch_enterprise(&self, on: bool) -> Result<(), String> {
+        let ent = crate::enterprise::kept().ok_or("There's no certificate here: use one first.")?;
+        if on && ent.expired() {
+            return Err("The certificate or its profile has expired: use another.".into());
+        }
+        crate::enterprise::switch(on)?;
+        lock(&self.inner).enterprise = Some(ent.json());
+        Ok(())
+    }
+
     /// Back to the Apple ID: apps signed with the enterprise certificate keep
     /// working until it ends, and are signed with the Apple ID at their next
     /// refresh.
@@ -3416,7 +3456,7 @@ impl App {
         let old = e.ipa.clone();
         let dest = catalog::keep_custom(&part, &e.original_id, &v.version);
         // Over itself: its App ID and data stay (with an enterprise certificate, beside the copy another team signed).
-        let moved = matches!(&*signer, Signer::Enterprise(ent) if e.team != ent.team);
+        let moved = signer.adds_a_copy(&e);
         let mut opts = e.options.clone();
         opts.app_id = if moved { String::new() } else { e.bundle_id.clone() };
         let build = Build::from_key(&e.build);
@@ -3620,7 +3660,7 @@ fn fresh_inner() -> Inner {
     }
     i.catalog = sources::cached_catalog(); CATALOG_REV.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     i.sources = sources::sources();
-    i.enterprise = crate::enterprise::load().map(|e| e.json());
+    i.enterprise = crate::enterprise::kept().map(|e| e.json());
     i.run.steps = steps_for(Build::ILoaderX);
     i
 }

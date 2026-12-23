@@ -752,6 +752,12 @@ def action(app, r, web):
                 return {"ok": True, "message": app.use_enterprise(_s(r, "p12"), _s(r, "password"), _s(r, "profile"))}
             except app_mod.Failure as e:
                 return {"ok": False, "message": str(e)}
+        if a == "enterprise_use":
+            try:
+                app.switch_enterprise(r.get("on") is True)
+            except app_mod.Failure as e:
+                return {"ok": False, "message": str(e)}
+            return ok
         if a == "enterprise_stop":
             app.stop_enterprise()
             return ok

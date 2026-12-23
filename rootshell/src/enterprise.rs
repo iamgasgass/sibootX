@@ -15,6 +15,8 @@ use serde_json::{json, Value as Json};
 use crate::{der, logf, state};
 
 const DIR: &str = "enterprise";
+/// There while the Apple ID signs instead.
+const OFF: &str = "off";
 
 pub struct Enterprise {
     pub cert_der: Vec<u8>,
@@ -82,12 +84,50 @@ impl Enterprise {
 
     pub fn json(&self) -> Json {
         json!({"name": self.name, "team": self.team, "team_name": self.team_name, "app_id": self.app_id,
-               "expires": self.until(), "one_app": self.one_app()})
+               "expires": self.until(), "one_app": self.one_app(), "in_use": in_use()})
     }
+
+    /// False when the profile grants no app group SideStore takes as its
+    /// own: it wouldn't start ("App Group Container Inaccessible").
+    pub fn signs_sidestore(&self) -> bool {
+        self.entitlements.get("com.apple.security.application-groups").and_then(Value::as_array)
+            .is_some_and(|l| l.iter().filter_map(Value::as_string)
+                .any(|g| g.contains("group.com.SideStore.SideStore") || g.contains('*')))
+    }
+
+    /// Whether the certificate or its profile has run out.
+    pub fn expired(&self) -> bool {
+        self.until() > 0 && self.until() < crate::install::now()
+    }
+}
+
+/// Whether the kept certificate signs, rather than the Apple ID.
+fn in_use() -> bool {
+    !path(OFF).exists()
+}
+
+/// Signs with the kept certificate, or with the Apple ID while it stays.
+pub fn switch(on: bool) -> Result<(), String> {
+    let done = if on {
+        match std::fs::remove_file(path(OFF)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+            _ => Ok(()),
+        }
+    } else {
+        state::write_private(&path(OFF), b"").map_err(|e| e.to_string())
+    };
+    done.map_err(|e| format!("Couldn't keep the choice ({e})."))?;
+    logf!("enterprise: {}", if on { "in use" } else { "kept; the Apple ID signs" });
+    Ok(())
 }
 
 /// The certificate and profile in use, or None (an Apple ID signs).
 pub fn load() -> Option<Enterprise> {
+    kept().filter(|_| in_use())
+}
+
+/// The certificate and profile kept, in use or not, or None.
+pub fn kept() -> Option<Enterprise> {
     let cert = std::fs::read(path("cert.der")).ok()?;
     let key = RsaPrivateKey::from_pkcs8_der(&std::fs::read(path("key.der")).ok()?).ok()?;
     let profile = std::fs::read(path("profile.mobileprovision")).ok()?;
@@ -112,6 +152,10 @@ pub fn save(p12: &[u8], password: &str, profile: &[u8], udid: &str) -> Result<En
         .map_err(|e| format!("That isn't a provisioning profile ({e})."))?;
     let cert = certificate_for(&plist, &key).ok_or("The profile wasn't made for this certificate.")?;
     let ent = Enterprise::new(cert, key, profile.to_vec()).map_err(|e| format!("That isn't a provisioning profile ({e})."))?;
+    let platforms = ent.plist.get("Platform").and_then(Value::as_array);
+    if platforms.is_some_and(|l| !l.is_empty() && !l.iter().any(|p| p.as_string() == Some("iOS"))) {
+        return Err("This provisioning profile isn't for iOS.".into());
+    }
     let now = crate::install::now();
     if ent.expires != 0 && ent.expires < now {
         return Err("The profile has expired.".into());
@@ -120,8 +164,12 @@ pub fn save(p12: &[u8], password: &str, profile: &[u8], udid: &str) -> Result<En
         return Err("The certificate has expired.".into());
     }
     let all = ent.plist.get("ProvisionsAllDevices").and_then(Value::as_boolean) == Some(true);
-    let listed = ent.plist.get("ProvisionedDevices").and_then(Value::as_array)
-        .is_some_and(|d| d.iter().any(|x| x.as_string() == Some(udid)));
+    let devices = ent.plist.get("ProvisionedDevices").and_then(Value::as_array);
+    if !all && devices.is_none() {
+        return Err("This is an App Store profile: iOS takes apps signed with it only from \
+                    the App Store or TestFlight. Use a development, ad hoc or enterprise profile.".into());
+    }
+    let listed = devices.is_some_and(|d| d.iter().filter_map(Value::as_string).any(|x| x.eq_ignore_ascii_case(udid)));
     if !all && !listed {
         return Err("The profile doesn't include this iPhone.".into());
     }
@@ -133,6 +181,7 @@ pub fn save(p12: &[u8], password: &str, profile: &[u8], udid: &str) -> Result<En
     for (name, data) in [("cert.der", &ent.cert_der[..]), ("key.der", key_der.as_bytes()), ("profile.mobileprovision", profile)] {
         state::write_private(&path(name), data).map_err(|e| format!("Couldn't keep the certificate ({e})."))?;
     }
+    switch(true)?;
     logf!("enterprise: {} (team {}, App ID {}) in use", ent.name, ent.team, ent.app_id);
     Ok(ent)
 }
@@ -184,7 +233,31 @@ mod tests {
                    Some("The profile wasn't made for this certificate."));
         assert_eq!(save(&p12, "pw", &profile(Some("OTHER"), "*", vec![cert.clone()]), "U").err().as_deref(),
                    Some("The profile doesn't include this iPhone."));
-        let ent = save(&p12, "pw", &profile(Some("U"), "com.one.app", vec![cert.clone()]), "U").unwrap();
+        let ent = save(&p12, "pw", &profile(Some("U"), "com.one.app", vec![cert.clone()]), "u").unwrap();
+        // The Apple ID signs while the certificate is kept.
+        switch(false).unwrap();
+        assert!(load().is_none() && kept().is_some_and(|e| e.json()["in_use"] == false));
+        switch(true).unwrap();
+        switch(true).unwrap();
+        // One for another platform, or for the App Store.
+        let changed = |change: &dyn Fn(&mut Dictionary)| {
+            let mut d = crate::sign::bundle::profile_plist(&profile(None, "*", vec![cert.clone()])).unwrap();
+            change(&mut d);
+            let mut xml = b"\x30\x80junk".to_vec();
+            plist::to_writer_xml(&mut xml, &Value::Dictionary(d)).unwrap();
+            xml.extend_from_slice(b"\x00\x00");
+            save(&p12, "pw", &xml, "U").err().unwrap()
+        };
+        assert!(changed(&|d| { d.remove("ProvisionsAllDevices"); }).starts_with("This is an App Store profile"));
+        assert_eq!(changed(&|d| { d.insert("Platform".into(), Value::Array(vec![Value::String("OSX".into())])); }),
+                   "This provisioning profile isn't for iOS.");
+        // SideStore needs its app group.
+        let groups = |g: &str| {
+            let mut e = kept().unwrap();
+            e.entitlements.insert("com.apple.security.application-groups".into(), Value::Array(vec![Value::String(g.into())]));
+            e.signs_sidestore()
+        };
+        assert!(!ent.signs_sidestore() && !groups("group.com.other") && groups("group.com.SideStore.SideStore.T1"));
         assert!(ent.one_app() && ent.team == "T1" && ent.team_name == "Team One");
         let back = load().unwrap();
         assert_eq!((back.app_id.as_str(), back.serial.as_str()), ("com.one.app", ent.serial.as_str()));

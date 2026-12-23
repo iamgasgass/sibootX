@@ -2331,6 +2331,8 @@ class Enterprise(unittest.TestCase):
         cases = [("wrong", enterprise_profile(self.cert), "Wrong password"),
                  ("secret", enterprise_profile(other.leaf), "wasn't made for this certificate"),
                  ("secret", enterprise_profile(self.cert, ExpirationDate=datetime.datetime(2020, 1, 1)), "expired"),
+                 ("secret", enterprise_profile(self.cert, ProvisionsAllDevices=False), "App Store profile"),
+                 ("secret", enterprise_profile(self.cert, Platform=["OSX"]), "isn't for iOS"),
                  ("secret", enterprise_profile(self.cert, ProvisionsAllDevices=False, ProvisionedDevices=["other"]),
                   "doesn't include this iPhone"),
                  ("secret", b"not a profile", "isn't a provisioning profile")]
@@ -2354,6 +2356,10 @@ class Enterprise(unittest.TestCase):
     def test_every_app_signed_with_the_profile(self):
         from sibootx import enterprise
         ent = enterprise.save(self.p12, "secret", enterprise_profile(self.cert), self.UDID)
+        self.assertFalse(ent.signs_sidestore())
+        for groups, signs in (["group.com.other"], False), (["group.com.SideStore.SideStore.T"], True), (["group.*"], True):
+            ent.entitlements["com.apple.security.application-groups"] = groups
+            self.assertIs(ent.signs_sidestore(), signs, groups)
         again = enterprise.load()
         self.assertEqual((again.team, again.app_id, again.serial, again.one_app()), ("ENTTEAM123", "*", ent.serial, False))
         prepared, out = self.sign(again, Install.APP_WITH_WIDGET)
@@ -2445,9 +2451,37 @@ class EnterpriseTools(unittest.TestCase):
         t = self.task(siboot, "apps", lambda a: a.sign_again("com.example.slow.ENTTEAM123"))
         self.assertEqual((t["error"], t["result"]), ("", "Slow is signed again."))
         self.assertEqual(signed[-1], "com.example.slow.ENTTEAM123")
+        # The Apple ID again, the certificate kept for later.
+        siboot.switch_enterprise(False)
+        self.assertIsNone(enterprise.load())
+        self.assertEqual(enterprise.kept().serial, ent.serial)
+        self.assertIs(siboot.snapshot()["enterprise"]["in_use"], False)
+        self.assertIs(app_mod.App().snapshot()["enterprise"]["in_use"], False, "kept over a start")
+        siboot.switch_enterprise(True)
+        self.assertEqual(enterprise.load().serial, ent.serial)
         siboot.stop_enterprise()
         self.assertIsNone(enterprise.load())
         self.assertIsNone(siboot.snapshot()["enterprise"])
+        with self.assertRaises(app_mod.Failure):
+            siboot.switch_enterprise(True)
+
+    def test_whose_copy_stays(self):
+        e = install.Installed(bundle_id="com.x.ENTTEAM123", name="X", team="ENTTEAM123")
+        self.assertTrue(app_mod.other_team(e, "TEAM123456"))
+        self.assertFalse(app_mod.other_team(e, "ENTTEAM123"))
+        e.team = ""
+        self.assertFalse(app_mod.other_team(e, "TEAM123456"), "not known")
+
+    def test_an_app_that_cant_have_jit_says_why(self):
+        listed = [{"CFBundleIdentifier": "a.adhoc", "Entitlements": {"get-task-allow": False}},
+                  {"CFBundleIdentifier": "a.dev", "Entitlements": {"get-task-allow": True}}]
+        self.patch(app_mod.services, "installed_apps", lambda s: listed)
+        siboot = app_mod.App()
+        for bundle_id, words in (("a.adhoc", "wasn't signed for development"), ("a.gone", "isn't on this iPhone")):
+            with self.assertRaises(app_mod.Failure) as e:
+                siboot.jit_allowed(None, bundle_id, "App")
+            self.assertIn(words, str(e.exception))
+        siboot.jit_allowed(None, "a.dev", "App")        # debugserver's own words stand
 
 
 class MoreOfBariStore(unittest.TestCase):

@@ -15,6 +15,7 @@ from .log import line as log
 from .sign import bundle, codesign, p12
 
 DIR = "enterprise"
+OFF = "off"         # there while the Apple ID signs instead
 
 
 class EnterpriseError(Exception):
@@ -53,7 +54,14 @@ class Enterprise:
 
     def json(self):
         return {"name": self.name, "team": self.team, "team_name": self.team_name, "app_id": self.app_id,
-                "expires": self.until(), "one_app": self.one_app()}
+                "expires": self.until(), "one_app": self.one_app(), "in_use": in_use()}
+
+    def signs_sidestore(self):
+        """False when the profile grants no app group SideStore takes as its
+        own: it wouldn't start ("App Group Container Inaccessible")."""
+        groups = self.entitlements.get("com.apple.security.application-groups")
+        return isinstance(groups, list) and any(isinstance(g, str) and ("group.com.SideStore.SideStore" in g or "*" in g)
+                                                for g in groups)
 
 
 def _unix(v):
@@ -66,8 +74,30 @@ def _path(name):
     return os.path.join(state.path(DIR), name)
 
 
+def in_use():
+    """Whether the kept certificate signs, rather than the Apple ID."""
+    return not os.path.exists(_path(OFF))
+
+
+def use(on):
+    """Signs with the kept certificate, or with the Apple ID while it stays."""
+    if on:
+        try:
+            os.remove(_path(OFF))
+        except FileNotFoundError:
+            pass
+    else:
+        state.write_private(_path(OFF), b"")
+    log("enterprise: %s" % ("in use" if on else "kept; the Apple ID signs"))
+
+
 def load():
     """The certificate and profile in use, or None (an Apple ID signs)."""
+    return kept() if in_use() else None
+
+
+def kept():
+    """The certificate and profile kept, in use or not, or None."""
     try:
         with open(_path("cert.der"), "rb") as f:
             cert = f.read()
@@ -94,13 +124,20 @@ def save(p12_data, password, profile, udid):
     listed = ent.plist.get("DeveloperCertificates")
     if not isinstance(listed, list) or not any(bytes(c) == cert for c in listed if isinstance(c, (bytes, bytearray))):
         raise EnterpriseError("The profile wasn't made for this certificate.")
+    platforms = ent.plist.get("Platform")
+    if isinstance(platforms, list) and platforms and "iOS" not in platforms:
+        raise EnterpriseError("This provisioning profile isn't for iOS.")
     now = time.time()
     if ent.expires and ent.expires < now:
         raise EnterpriseError("The profile has expired.")
     if ent.info.not_after and ent.info.not_after < now:
         raise EnterpriseError("The certificate has expired.")
     devices = ent.plist.get("ProvisionedDevices")
-    if ent.plist.get("ProvisionsAllDevices") is not True and not (isinstance(devices, list) and udid in devices):
+    everywhere = ent.plist.get("ProvisionsAllDevices") is True
+    if not everywhere and not isinstance(devices, list):
+        raise EnterpriseError("This is an App Store profile: iOS takes apps signed with it only from "
+                              "the App Store or TestFlight. Use a development, ad hoc or enterprise profile.")
+    if not everywhere and udid.lower() not in [d.lower() for d in devices if isinstance(d, str)]:
         raise EnterpriseError("The profile doesn't include this iPhone.")
     if not ent.team:
         raise EnterpriseError("The profile names no team.")
@@ -108,6 +145,7 @@ def save(p12_data, password, profile, udid):
     state.write_private(_path("cert.der"), cert)
     state.write_private(_path("key.der"), crypto.rsa_to_der(key))
     state.write_private(_path("profile.mobileprovision"), profile)
+    use(True)
     log("enterprise: %s (team %s, App ID %s) in use" % (ent.name, ent.team, ent.app_id))
     return ent
 
@@ -127,6 +165,8 @@ def sign(ent, ipa_path, build, opts, status, progress):
     ID, so each install replaced the last). `opts.app_id` (typed, or an app's own when it's signed again over
     itself, its data kept) is used as it is when the profile covers it."""
     from . import catalog, icons, install
+    if 0 < ent.until() < time.time():
+        raise install.InstallError("The certificate or its profile has expired: use another in Settings, or your Apple ID.")
     status("Reading the app")
     shown = [-1]
 
@@ -159,6 +199,9 @@ def sign(ent, ipa_path, build, opts, status, progress):
             raise install.InstallError("That picture can't be an icon (%s): choose a PNG or JPEG." % e)
     bundles = ipa.bundles()
     special = install.special_of(main, bundles)
+    if special == install.SIDESTORE and not ent.signs_sidestore():
+        raise install.InstallError("SideStore can't be signed with this certificate: its profile has no "
+                                   "SideStore app group, and SideStore won't start without one. Sign it with your Apple ID (Settings).")
     build = build or catalog.recognize(main.id, special == install.SIDESTORE_LC)
     prefix = "" if ent.one_app() else ent.app_id[:-1]       # "prefix." for TEAM.prefix.*
     if opts.app_id:

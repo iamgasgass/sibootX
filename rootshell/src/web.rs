@@ -647,6 +647,10 @@ async fn action(app: &App, r: &Value) -> Value {
             }
         }
         "switch_files" => json!({"ok": true, "files": crate::switch::found()}),
+        "enterprise_use" => match app.switch_enterprise(r["on"].as_bool() == Some(true)) {
+            Ok(()) => json!({"ok": true}),
+            Err(e) => json!({"ok": false, "message": e}),
+        },
         "enterprise_stop" => {
             app.stop_enterprise();
             json!({"ok": true})

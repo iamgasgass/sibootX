@@ -690,9 +690,10 @@ impl AppService {
     /// Launches the app, stopped at its first instruction when `stopped`
     /// (apps served through brk must not run before the debugger is there),
     /// with `arguments` (LiveContainer's `-selected FOLDER`: the app it
-    /// runs); returns its pid.
-    async fn launch(&mut self, bundle_id: &str, stopped: bool, arguments: &[String]) -> Result<u64, String> {
-        let input = launch_input(bundle_id, stopped, arguments)?;
+    /// runs); returns its pid. One that runs already is ended first, or only
+    /// brought to the front when not `restart`.
+    async fn launch(&mut self, bundle_id: &str, stopped: bool, arguments: &[String], restart: bool) -> Result<u64, String> {
+        let input = launch_input(bundle_id, stopped, arguments, restart)?;
         let output = self.invoke("com.apple.coredevice.feature.launchapplication", input, "launch").await?;
         output.get("processToken").and_then(Value::as_dictionary).and_then(|t| t.get("processIdentifier"))
             .and_then(Value::as_unsigned_integer).ok_or_else(|| "the launch answer has no process id".into())
@@ -709,7 +710,7 @@ impl AppService {
 
 /// What CoreDevice's launchapplication is asked: the app, and the options
 /// devicectl gives it (`arguments` among them).
-fn launch_input(bundle_id: &str, stopped: bool, arguments: &[String]) -> Result<Xpc, String> {
+fn launch_input(bundle_id: &str, stopped: bool, arguments: &[String], restart: bool) -> Result<Xpc, String> {
     let mut empty_plist = Vec::new();
     plist::to_writer_xml(&mut empty_plist, &Value::Dictionary(Dictionary::new())).map_err(|e| e.to_string())?;
     Ok(d(vec![
@@ -719,7 +720,7 @@ fn launch_input(bundle_id: &str, stopped: bool, arguments: &[String]) -> Result<
             ("environmentVariables", d(vec![])),
             ("standardIOUsesPseudoterminals", Xpc::Bool(true)),
             ("startStopped", Xpc::Bool(stopped)),
-            ("terminateExisting", Xpc::Bool(true)),
+            ("terminateExisting", Xpc::Bool(restart)),
             ("user", d(vec![("active", Xpc::Bool(true))])),
             ("platformSpecificOptions", Xpc::Data(empty_plist)),
         ])),
@@ -1227,6 +1228,41 @@ async fn serve(gdb: &mut Gdb, script: &str) -> Result<Served, String> {
 
 static SERVING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// The apps attached now: (bundle id, pid, script).
+static SERVED: std::sync::Mutex<Vec<(String, u64, &'static str)>> = std::sync::Mutex::new(Vec::new());
+
+/// Notes `bundle_id` attached as `pid`, in place of the pid it had.
+fn attached(bundle_id: &str, pid: u64, script: &'static str) {
+    let mut list = SERVED.lock().unwrap_or_else(|e| e.into_inner());
+    list.retain(|(id, ..)| id != bundle_id);
+    list.push((bundle_id.into(), pid, script));
+}
+
+/// An app siboot X serves already, with this script, is only brought to the
+/// front (iLoader X's Enable JIT): started again it would lose what it was
+/// doing. Whether that's the one; LiveContainer isn't, as it's started for
+/// the app inside it.
+pub async fn bring_back(session: &Session, bundle_id: &str, name: &str, script: &'static str) -> bool {
+    let pid = SERVED.lock().unwrap_or_else(|e| e.into_inner()).iter()
+        .find(|(id, _, s)| id == bundle_id && *s == script).map(|(_, pid, _)| *pid);
+    let Some(pid) = pid.filter(|_| !is_live_container(bundle_id)) else { return false };
+    let opened = async { AppService::open(session).await?.launch(bundle_id, false, &[], false).await }.await;
+    match opened {
+        Ok(now) if now == pid => {
+            logf!("jit: {name} is served already; brought to the front");
+            true
+        }
+        Ok(_) => {
+            logf!("jit: {name} had quit; starting it again");
+            false
+        }
+        Err(e) => {
+            logf!("jit: {name} wasn't brought back ({e}); starting it again");
+            false
+        }
+    }
+}
+
 /// How many apps siboot X serves now (`sibootx openjit` waits for them
 /// before it ends).
 pub fn serving() -> usize {
@@ -1309,6 +1345,7 @@ async fn serve_on(own: std::sync::Arc<Session>, mut gdb: Gdb, script: &'static s
                         relaunches += 1;
                         gdb = next;
                         main.set(found.pid);
+                        attached(&bundle_id, found.pid, script);
                         process = Some(found);
                         spare = Gdb::open(&own).await.ok();
                     }
@@ -1333,6 +1370,9 @@ async fn serve_on(own: std::sync::Arc<Session>, mut gdb: Gdb, script: &'static s
                 break;
             }
         }
+    }
+    if follow {
+        SERVED.lock().unwrap_or_else(|e| e.into_inner()).retain(|(id, pid, _)| *id != bundle_id || *pid != main.get());
     }
     if let Some(w) = watcher {
         w.abort();
@@ -1443,7 +1483,7 @@ pub async fn enable(session: &Session, own: Option<std::sync::Arc<Session>>, bun
     progress(format!("Starting {name}"));
     // An app that is only attached and detached starts running: one started
     // stopped stayed frozen after the detach (owner: JITProbe hung).
-    let pid = AppService::open(on).await?.launch(bundle_id, served, arguments).await?;
+    let pid = AppService::open(on).await?.launch(bundle_id, served, arguments, true).await?;
     logf!("jit: {bundle_id} launched as pid {pid}");
     progress("Attaching the debugger".into());
     let mut gdb = Gdb::open(on).await?;
@@ -1457,6 +1497,7 @@ pub async fn enable(session: &Session, own: Option<std::sync::Arc<Session>>, bun
         }
         Some(own) => {
             SERVING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            attached(bundle_id, pid, script);
             crate::rt::spawn(serve_on(own, gdb, script, name.to_string(), bundle_id.to_string(), pid, true));
             Ok(format!("{name} started with JIT. Keep {} open in the background.", crate::rootshell::HOST))
         }
@@ -1562,9 +1603,20 @@ mod tests {
                 .iter().map(|v| v.as_string().unwrap().to_string()).collect::<Vec<_>>(),
             _ => panic!("not a dictionary"),
         };
-        let lc = launch_input("com.kdt.livecontainer", true, &["-selected".into(), "Emu.app".into()]).unwrap();
+        let lc = launch_input("com.kdt.livecontainer", true, &["-selected".into(), "Emu.app".into()], true).unwrap();
         assert_eq!(args(lc), ["-selected", "Emu.app"]);
-        assert!(args(launch_input("com.example.app", false, &[]).unwrap()).is_empty());
+        assert!(args(launch_input("com.example.app", false, &[], true).unwrap()).is_empty());
+        // One served already is brought to the front, not started again.
+        let restarts = |restart| {
+            let x = format!("{:?}", launch_input("com.example.app", false, &[], restart).unwrap());
+            x.contains("\"terminateExisting\", Bool(true)")
+        };
+        assert!(restarts(true) && !restarts(false));
+        attached("a.b", 9, UNIVERSAL_JS);
+        attached("a.b", 10, UNIVERSAL_JS);
+        let mut list = SERVED.lock().unwrap();
+        assert_eq!(list.iter().filter(|(id, ..)| id == "a.b").map(|(_, pid, _)| *pid).collect::<Vec<_>>(), [10]);
+        list.clear();
     }
 
     #[test]

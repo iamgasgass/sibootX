@@ -366,7 +366,7 @@ class App:
             "catalog": sources.cached_catalog(), "sources": sources.sources(), "refreshing": False,
         }
         i["device"].update(self._device_at_rest())
-        ent = enterprise.load()
+        ent = enterprise.kept()
         i["enterprise"] = ent.json() if ent else None
         account = gsa.Account.load()
         if account is not None:
@@ -1900,6 +1900,8 @@ class App:
                     # Signed by another team (an Apple ID's): iOS refuses it under the same identifier with
                     # another application-identifier, so it's installed anew beside that copy (BariStore 1.3.3).
                     moved.append(entry.name)
+                elif other_team(entry, team):
+                    moved.append(entry.name)        # signed with a certificate of another team: the same, back again
                 prepared = sign(entry.ipa, catalog.from_key(entry.build), opts)
                 if self.session is not session:         # opened again after a lost answer, or to be
                     session = self.session or self.device_for_tool()
@@ -2136,7 +2138,7 @@ class App:
         old = e.ipa
         opts = install.Options.of(e.options.json())
         # Over itself: its App ID and data stay (with an enterprise certificate, beside the copy another team signed).
-        moved = getattr(sign, "enterprise", None) is not None and e.team != sign.team
+        moved = e.team != sign.team if getattr(sign, "enterprise", None) is not None else other_team(e, sign.team)
         opts.app_id = "" if moved else e.bundle_id
         prepared = sign(dest, catalog.from_key(e.build), opts)
         prepared, opts = self.install_or_ask(session, prepared, opts, getattr(sign, "enterprise", None),
@@ -2326,7 +2328,7 @@ class App:
         opts = install.Options.of(e.options.json())
         # Over itself: under the App ID it has, whatever it was installed under; with an enterprise
         # certificate, an app another team signed is installed anew beside it (BariStore 1.3.3).
-        moved = ent is not None and e.team != ent.team
+        moved = e.team != ent.team if ent is not None else other_team(e, team)
         opts.app_id = "" if moved else e.bundle_id
         prepared = sign(e.ipa, catalog.from_key(e.build), opts)
         prepared, opts = self.install_or_ask(session, prepared, opts, ent,
@@ -2493,6 +2495,18 @@ class App:
             self.i["enterprise"] = ent.json()
         until = day(ent.until()) if ent.until() else "its profile ends"
         return "%s signs your apps until %s." % (ent.team_name, until)
+
+    def switch_enterprise(self, on):
+        """Signs with the kept certificate, or with the Apple ID while the
+        certificate stays for later (iLoader X's Signing)."""
+        ent = enterprise.kept()
+        if ent is None:
+            raise Failure("There's no certificate here: use one first.")
+        if on and 0 < ent.until() < time.time():
+            raise Failure("The certificate or its profile has expired: use another.")
+        enterprise.use(on)
+        with self.lock:
+            self.i["enterprise"] = ent.json()
 
     def stop_enterprise(self):
         """Back to the Apple ID: apps signed with the enterprise certificate
@@ -2759,7 +2773,27 @@ class App:
         record = flow.load_record()
         # A served app's own tunnel goes through Mobile Data Mode too: on mobile
         # data alone, Airplane Mode is asked for again before it opens.
-        return jit.enable(s, lambda: self._dial(record), bundle_id, name, self.status, script)
+        try:
+            return jit.enable(s, lambda: self._dial(record), bundle_id, name, self.status, script)
+        except jit.JitError:
+            self.jit_allowed(s, bundle_id, name)
+            raise
+
+    def jit_allowed(self, s, bundle_id, name):
+        """Says why an app can't have JIT, when it's the app's signing (or it
+        isn't there), in place of debugserver's refusal."""
+        try:
+            listed = services.installed_apps(s)
+        except Exception as e:
+            log("jit: the iPhone's apps weren't listed (%s)" % e)
+            return
+        a = next((a for a in listed if _text(a, "CFBundleIdentifier") == bundle_id), None)
+        if a is None:
+            raise Failure("%s isn't on this iPhone." % name)
+        entitlements = a.get("Entitlements")
+        if isinstance(entitlements, dict) and entitlements.get("get-task-allow") is not True:
+            raise Failure("%s can't have JIT: it wasn't signed for development (an ad"
+                          " hoc or enterprise profile doesn't allow it)." % name)
 
     def jit_device(self):
         """The iPhone's services for JIT: the developer disk image on it
@@ -3347,6 +3381,12 @@ def forget_missing(entries, on_device):
 # What installd says when it refuses an app for its signature, entitlements, identifiers, profile or extensions
 # (ApplicationVerificationFailed, MismatchedApplicationIdentifierEntitlement, …), in lower case (BariStore 1.3.4).
 SIGNING_WORDS = ("verif", "entitlement", "identifier", "profile", "signature", "plugin", "extension", "appex")
+
+
+def other_team(entry, team):
+    """Whether another team signed `entry` (a certificate's, or an Apple ID's):
+    iOS won't have it replaced by `team`'s, which is installed beside it."""
+    return bool(entry.team) and entry.team != team
 
 
 def resigned(entry, prepared, team):

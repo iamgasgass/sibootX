@@ -604,15 +604,16 @@ class AppService:
             raise JitError("the device refused the %s: %r" % (what, _d(reply, "CoreDevice.error")))
         return output
 
-    def launch(self, bundle_id, stopped, arguments=()):
+    def launch(self, bundle_id, stopped, arguments=(), restart=True):
         """Launches the app, stopped at its first instruction when `stopped`
         (apps served through brk must not run before the debugger is there),
         with `arguments` (LiveContainer's `-selected FOLDER`: the app it
-        runs); its pid."""
+        runs); its pid. One that runs already is ended first, or only
+        brought to the front when not `restart`."""
         output = self.invoke("com.apple.coredevice.feature.launchapplication", {
             "applicationSpecifier": {"bundleIdentifier": {"_0": bundle_id}},
             "options": {"arguments": list(arguments), "environmentVariables": {}, "standardIOUsesPseudoterminals": True,
-                        "startStopped": stopped, "terminateExisting": True, "user": {"active": True},
+                        "startStopped": stopped, "terminateExisting": restart, "user": {"active": True},
                         "platformSpecificOptions": plistlib.dumps({}, fmt=plistlib.FMT_XML)},
             "standardIOIdentifiers": {}}, "launch")
         pid = _d(output, "processToken", "processIdentifier")
@@ -649,11 +650,11 @@ def process_name(path):
     return path.rstrip("/").rsplit("/", 1)[-1]
 
 
-def launch(session, bundle_id, stopped, arguments=()):
+def launch(session, bundle_id, stopped, arguments=(), restart=True):
     """Launches the app on a connection of its own, with `arguments`; its pid."""
     apps = AppService(session)
     try:
-        return apps.launch(bundle_id, stopped, arguments)
+        return apps.launch(bundle_id, stopped, arguments, restart)
     finally:
         apps.close()
 
@@ -1093,6 +1094,26 @@ def serving():
         return list(_serving)
 
 
+_served = {}        # the apps attached now: bundle id -> (pid, script)
+
+
+def _bring_back(session, bundle_id, name, script):
+    """An app siboot X serves already, with this script, is only brought to
+    the front (iLoader X's Enable JIT): started again it would lose what it
+    was doing. Whether that's the one; LiveContainer isn't, as it's started
+    for the app inside it."""
+    pid, serves = _served.get(bundle_id, (None, None))
+    if pid is None or serves != script or is_live_container(bundle_id):
+        return False
+    try:
+        same = launch(session, bundle_id, False, restart=False) == pid
+    except Exception as e:
+        log("jit: %s wasn't brought back (%s); starting it again" % (name, e))
+        return False
+    log("jit: %s %s" % (name, "is served already; brought to the front" if same else "had quit; starting it again"))
+    return same
+
+
 def _serve_on(own, gdb, script, name, bundle_id, pid, follow, owns=True):
     """Serves on the app's own tunnel (`own`), with what StikDebug keeps for a
     debug session: the device's heartbeat answered, and a-Shell kept running
@@ -1114,6 +1135,7 @@ def _serve_on(own, gdb, script, name, bundle_id, pid, follow, owns=True):
     apps = process = spare = None
     watching = threading.Event()
     windows = []
+    main = [pid]
     try:
         if follow:
             try:
@@ -1126,7 +1148,6 @@ def _serve_on(own, gdb, script, name, bundle_id, pid, follow, owns=True):
                     spare = open_gdb(own)
                 except Exception as e:
                     log("jit: no spare debugger connection (%s)" % e)
-        main = [pid]
         if follow and is_live_container(bundle_id):
             threading.Thread(target=_watch_multitask, args=(own, main, name, bundle_id, watching, windows),
                              daemon=True, name="multitask").start()
@@ -1142,6 +1163,7 @@ def _serve_on(own, gdb, script, name, bundle_id, pid, follow, owns=True):
                 gdb.conn.close()
                 gdb, process = found
                 main[0] = process[0]
+                _served[bundle_id] = (process[0], script)
                 try:
                     spare = open_gdb(own)
                 except Exception:
@@ -1156,6 +1178,8 @@ def _serve_on(own, gdb, script, name, bundle_id, pid, follow, owns=True):
         # app runs on with what it was given.
         log("jit: serving %s ended: %s" % (name, e))
     finally:
+        if follow and _served.get(bundle_id, (None,))[0] == main[0]:
+            del _served[bundle_id]
         watching.set()
         for t in list(windows):
             t.join()
@@ -1271,6 +1295,8 @@ def enable(session, open_own, bundle_id, name, progress, script, arguments=()):
     runs (owner, 1.2.4-alpha.2: "JIT aktifleştirilsin yeter")."""
     log("jit: %s with %s" % (bundle_id, script))
     served = script != DETACH
+    if served and _bring_back(session, bundle_id, name, script):
+        return "%s is open again, with JIT still on." % name
     own = None
     if served:
         progress("Connecting for %s" % name)
@@ -1298,6 +1324,7 @@ def enable(session, open_own, bundle_id, name, progress, script, arguments=()):
                              name="jit-%s" % bundle_id)
         with _serving_lock:
             _serving.append(t)
+        _served[bundle_id] = (pid, script)
         t.start()
         handed = True
     finally:

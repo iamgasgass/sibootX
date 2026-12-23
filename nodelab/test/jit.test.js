@@ -126,6 +126,26 @@ test('served in the background on its own tunnel', async () => {
   assert.deepStrictEqual(closed, ['conn', 'own', 'conn', 'own']);
 });
 
+test('an app served already is only brought to the front', async () => {
+  const asked = [], real = jit.AppService.open;
+  let pid = 9;
+  const code = { 0x200: BRK(0xF00D) };
+  jit.AppService.open = async () => ({ close() {}, processes: async () => [], launch: async (id, stopped, args, restart) => { asked.push([id, stopped, restart]); return pid; } });
+  try {
+    const gdb = new FakeGdb([stop(0x200, { x16: 0 })], code);
+    jit.served.set('a.b', [9, jit.UNIVERSAL_JS]);
+    const say = () => {}, own = () => assert.fail('a second tunnel');
+    assert.strictEqual(await jit.enable(null, own, 'a.b', 'App', say, jit.UNIVERSAL_JS), 'App is open again, with JIT still on.');
+    assert.deepStrictEqual(asked, [['a.b', false, false]]);
+    pid = 10; // it had quit
+    await assert.rejects(jit.enable(null, async () => { throw new Error('dialled'); }, 'a.b', 'App', say, jit.UNIVERSAL_JS), /dialled/);
+    await assert.rejects(jit.enable(null, async () => { throw new Error('dialled'); }, 'a.b', 'App', say, jit.LEGACY_JS), /dialled/);
+    assert.strictEqual(asked.length, 2);
+    await jit.serveOn({ close() {}, connect: async () => { throw new Error('none'); } }, gdb, jit.UNIVERSAL_JS, 'App', 'a.b', 9, true);
+    assert.ok(!jit.served.has('a.b'));
+  } finally { jit.AppService.open = real; jit.served.clear(); }
+});
+
 test('output comes before the stop', async () => {
   const gdb = new FakeGdb(['O48656c6c6f0a', stop(0x500, { x16: 0 })], { 0x500: BRK(0xF00D) });
   assert.strictEqual(await jit.serve(gdb, jit.UNIVERSAL_JS), 'detached');

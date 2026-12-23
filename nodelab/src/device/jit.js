@@ -566,12 +566,13 @@ class AppService {
   }
 
   /** Launches the app, stopped at its first instruction when `stopped`, with
-   *  `args` (LiveContainer's `-selected FOLDER`: the app it runs); its pid. */
-  async launch(bundleId, stopped, args = []) {
+   *  `args` (LiveContainer's `-selected FOLDER`: the app it runs); its pid. One
+   *  that runs already is ended first, or only brought to the front when not `restart`. */
+  async launch(bundleId, stopped, args = [], restart = true) {
     const output = await this.invoke('com.apple.coredevice.feature.launchapplication', {
       applicationSpecifier: { bundleIdentifier: { _0: bundleId } },
       options: { arguments: [...args], environmentVariables: {}, standardIOUsesPseudoterminals: true,
-        startStopped: stopped, terminateExisting: true, user: { active: true },
+        startStopped: stopped, terminateExisting: restart, user: { active: true },
         platformSpecificOptions: plist.dumpsXml({}) },
       standardIOIdentifiers: {} }, 'launch');
     const pid = d(output, 'processToken', 'processIdentifier');
@@ -609,9 +610,9 @@ function parseProcesses(output) {
 function processName(p) { const s = p.replace(/\/+$/, ''); return s.slice(s.lastIndexOf('/') + 1); }
 
 /** Launches the app on a connection of its own, with `args`; its pid. */
-async function launch(session, bundleId, stopped, args = []) {
+async function launch(session, bundleId, stopped, args = [], restart = true) {
   const apps = await AppService.open(session);
-  try { return await apps.launch(bundleId, stopped, args); } finally { apps.close(); }
+  try { return await apps.launch(bundleId, stopped, args, restart); } finally { apps.close(); }
 }
 
 // --- debugserver -----------------------------------------------------------------
@@ -982,6 +983,24 @@ function track(p) {
   return p;
 }
 
+const served = new Map(); // the apps attached now: bundle id -> [pid, script]
+
+/** An app siboot X serves already, with this script, is only brought to the
+ * front (iLoader X's Enable JIT): started again it would lose what it was
+ * doing. Whether that's the one; LiveContainer isn't, as it's started for the
+ * app inside it. */
+async function bringBack(session, bundleId, name, script) {
+  const [pid, serves] = served.get(bundleId) || [];
+  if (pid === undefined || serves !== script || isLiveContainer(bundleId)) return false;
+  let same;
+  try { same = await launch(session, bundleId, false, [], false) === pid; } catch (e) {
+    log('jit: ' + name + " wasn't brought back (" + e.message + '); starting it again');
+    return false;
+  }
+  log('jit: ' + name + ' ' + (same ? 'is served already; brought to the front' : 'had quit; starting it again'));
+  return same;
+}
+
 async function heartbeatOn(own, done) {
   try { await services.heartbeat(own, done); } catch (e) {
     log('jit: the debugger heartbeat ended (' + e.message + '); the debugger stays attached without it while the ' +
@@ -1003,6 +1022,7 @@ async function serveOn(own, gdb, script, name, bundleId, pid, follow, owns = tru
   let apps = null, proc = null, spare = null, watcher = Promise.resolve();
   const watching = new Event();
   const windows = [];
+  const main = [pid];
   try {
     if (follow) {
       try {
@@ -1015,7 +1035,6 @@ async function serveOn(own, gdb, script, name, bundleId, pid, follow, owns = tru
         try { spare = await openGdb(own); } catch (e) { log('jit: no spare debugger connection (' + e.message + ')'); }
       }
     }
-    const main = [pid];
     if (follow && isLiveContainer(bundleId)) watcher = watchMultitask(own, main, name, bundleId, watching, windows);
     let relaunches = 0;
     for (;;) {
@@ -1028,6 +1047,7 @@ async function serveOn(own, gdb, script, name, bundleId, pid, follow, owns = tru
         gdb.close();
         [gdb, proc] = found;
         main[0] = proc[0];
+        served.set(bundleId, [proc[0], script]);
         try { spare = await openGdb(own); } catch (e) { spare = null; }
         continue;
       }
@@ -1039,6 +1059,7 @@ async function serveOn(own, gdb, script, name, bundleId, pid, follow, owns = tru
     // The tunnel went (Node suspended, the device locked and slept): the app runs on with what it was given.
     log('jit: serving ' + name + ' ended: ' + e.message);
   } finally {
+    if (follow && (served.get(bundleId) || [])[0] === main[0]) served.delete(bundleId);
     watching.set();
     await watcher.catch(() => {});
     await Promise.allSettled(windows);
@@ -1140,24 +1161,26 @@ async function serveWindow(own, pid, name, bundleId) {
  * own tunnel (`openOwn()`); the task ends once the app runs. */
 async function enable(session, openOwn, bundleId, name, progress, script, args = []) {
   log('jit: ' + bundleId + ' with ' + script);
-  const served = script !== DETACH;
+  const serves = script !== DETACH;
+  if (serves && await bringBack(session, bundleId, name, script)) return name + ' is open again, with JIT still on.';
   let own = null, gdb = null, handed = false;
-  if (served) {
+  if (serves) {
     progress('Connecting for ' + name);
     own = await openOwn();
   }
   try {
     progress('Starting ' + name);
     // An app that is only attached and detached starts running: one started stopped stayed frozen after the detach.
-    const pid = await launch(own || session, bundleId, served, args);
+    const pid = await launch(own || session, bundleId, serves, args);
     log('jit: ' + bundleId + ' launched as pid ' + pid);
     progress('Attaching the debugger');
     gdb = await openGdb(own || session);
     await attach(gdb, pid, timing.ATTACH_RETRY);
-    if (!served) {
+    if (!serves) {
       try { await gdb.command('D'); } catch (e) { /* detached or gone either way */ }
       return name + ' started with JIT.';
     }
+    served.set(bundleId, [pid, script]);
     track(serveOn(own, gdb, script, name, bundleId, pid, true));
     handed = true;
   } finally {
@@ -1177,4 +1200,4 @@ module.exports = { DDI_PATH, PERSONALIZED_PATH, CRYPTEX_DDI, PERSONALIZED_DDI, P
   exitStatus, register, threadOf, leHex, prepareRegion, copyMemory, DETACH, UNIVERSAL_JS, LEGACY_JS, GEODE_JS,
   MACIOS_JS, SCRIPTS, ASSIGNED, UNIVERSAL_BRK, LEGACY_BRK, SCRIPT_BRK, COPY_BRK, LET_GO_BRK, RELAUNCH_STATUS,
   LARGEST_RELAUNCHES, LARGEST_REGION, LEGACY_REFUSED, FOREVER, timing, plain, hasTxm, choose, isLiveContainer, appFolder,
-  isMultitaskWindow, serve, serveOn, followRelaunch, servingNow, track, enable };
+  isMultitaskWindow, serve, serveOn, followRelaunch, servingNow, served, track, enable };

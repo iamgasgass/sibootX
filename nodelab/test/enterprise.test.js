@@ -44,6 +44,8 @@ test('refused: wrong password, another certificate, expired, another iPhone, no 
   const cases = [['wrong', profile(ident.leaf), 'Wrong password'], ['secret', profile(other.leaf), "wasn't made for this certificate"],
     ['secret', profile(ident.leaf, { ExpirationDate: new Date(Date.UTC(2020, 0, 1)) }), 'expired'],
     ['secret', profile(ident.leaf, { ProvisionsAllDevices: false, ProvisionedDevices: ['other'] }), "doesn't include this iPhone"],
+    ['secret', profile(ident.leaf, { ProvisionsAllDevices: false }), 'App Store profile'],
+    ['secret', profile(ident.leaf, { Platform: ['OSX'] }), "isn't for iOS"],
     ['secret', Buffer.from('not a profile'), "isn't a provisioning profile"]];
   for (const [password, prof, words] of cases) {
     assert.throws(() => enterprise.save(p12Data, password, prof, UDID), e => e instanceof enterprise.EnterpriseError && e.message.includes(words), words);
@@ -83,3 +85,68 @@ test('a prefix profile and a one-app profile', opt, async () => {
   ({ prepared } = await sign(ent, new install.Options(false, true, '', 'com.example.emu.ENTTEAM123')));
   assert.strictEqual(prepared.bundleId, 'com.example.emu.ENTTEAM123');
 });
+
+test('the Apple ID signs while the certificate is kept', opt, () => {
+  const ent = enterprise.save(p12Data, 'secret', profile(ident.leaf), UDID);
+  assert.strictEqual(ent.json().in_use, true);
+  enterprise.use(false);
+  assert.strictEqual(enterprise.load(), null);
+  assert.strictEqual(enterprise.kept().json().in_use, false);
+  enterprise.use(true);
+  assert.strictEqual(enterprise.load().serial, ent.serial);
+  enterprise.use(false);
+  enterprise.save(p12Data, 'secret', profile(ident.leaf), UDID);
+  assert.ok(enterprise.load(), 'one just chosen signs');
+});
+
+test('SideStore only with its app group', opt, async () => {
+  const make = async groups => {
+    const ent = enterprise.save(p12Data, 'secret', profile(ident.leaf, { Entitlements: { 'application-identifier': 'ENTTEAM123.*',
+      ...(groups ? { 'com.apple.security.application-groups': groups } : {}) } }), UDID);
+    const src = await h.makeIpa(path.join(h.scratch('ent'), 'ss.ipa'), [
+      ['Payload/SideStore.app/Info.plist', h.info('com.SideStore.SideStore', 'SideStore'), 0o644],
+      ['Payload/SideStore.app/SideStore', h.macho(0x8000), 0o755]]);
+    return enterprise.sign(ent, src, null, new install.Options(), () => {}, () => {});
+  };
+  await assert.rejects(make(null), /has no SideStore app group/);
+  await assert.rejects(make(['group.com.other']), /has no SideStore app group/);
+  assert.strictEqual((await make(['group.com.SideStore.SideStore.ENTTEAM123'])).originalId, 'com.SideStore.SideStore');
+});
+
+// The page's reader, the same in the three builds.
+const zlib = require('zlib');
+const vm = require('vm');
+const fs = require('fs');
+function zipOf(files) {
+  const u16 = v => { const b = Buffer.alloc(2); b.writeUInt16LE(v); return b; }, u32 = v => { const b = Buffer.alloc(4); b.writeUInt32LE(v); return b; };
+  const locals = [], central = [];
+  let at = 0;
+  for (const [name, data, how] of files) {
+    const n = Buffer.from(name), body = how ? zlib.deflateRawSync(data) : data;
+    const same = [u16(20), u16(0), u16(how), u16(0), u16(0x21), u32(0), u32(body.length), u32(data.length), u16(n.length)];
+    const local = Buffer.concat([u32(0x04034b50), ...same, u16(3), n, Buffer.from('xyz'), body]);
+    central.push(Buffer.concat([u32(0x02014b50), u16(0x314), ...same, u16(0), u16(0), u16(0), u16(0), u32(0), u32(at), n]));
+    locals.push(local);
+    at += local.length;
+  }
+  const dir = Buffer.concat(central);
+  return Buffer.concat([...locals, dir, u32(0x06054b50), u16(0), u16(0), u16(files.length), u16(files.length), u32(dir.length), u32(at), u16(0)]);
+}
+for (const build of ['ashell/sibootx', 'nodelab/src', 'rootshell/src']) {
+  test('a certificate zip, read by the page: ' + build, async () => {
+    const page = fs.readFileSync(path.join(__dirname, '..', '..', build, 'web.html'), 'utf8');
+    const code = page.slice(page.indexOf("/** The password a certificate seller's readme"), page.indexOf('/** The .p12, its password, then the .mobileprovision'));
+    const { read, readme } = vm.runInNewContext(code + '; ({ read: certificateZip, readme: readmePassword })',
+      { atob, btoa, TextDecoder, Blob, Response, DecompressionStream, Uint8Array, DataView });
+    const big = Buffer.alloc(9000, 'profile'), p = Buffer.from([0, 255, 128, 7]);
+    const zip = zipOf([['__MACOSX/A/._A.p12', Buffer.from('junk'), 0], ['A/A.mobileprovision', big, 8], ['A/A.P12', p, 0],
+      ['readme.txt', Buffer.from('Hi\r\nPassword is secret 1\r\n'), 8]]);
+    const got = await read(zip.toString('base64'));
+    assert.ok(Buffer.from(got.p12, 'base64').equals(p));
+    assert.ok(Buffer.from(got.profile, 'base64').equals(big));
+    assert.strictEqual(got.password, 'secret 1');
+    assert.strictEqual(await read(zipOf([['A.p12', p, 0]]).toString('base64')), null);
+    assert.strictEqual(await read(zip.subarray(0, 300).toString('base64')), null);
+    assert.deepStrictEqual(['P12 password: "abc 123"', 'password = x', 'Import the .p12 (its password is above)'].map(t => readme(t)), ['abc 123', 'x', '']);
+  });
+}

@@ -182,6 +182,39 @@ class Serve(unittest.TestCase):
         self.assertNotIn("P20=%s;thread:1a;" % jit.le_hex(0x404), sent)
         self.assertIn("P20=%s;thread:1a;" % jit.le_hex(0x504), sent)
 
+    def test_an_app_served_already_is_only_brought_back(self):
+        asked, answer = [], [9]
+
+        class Apps:
+            def __init__(self, session): pass
+            def close(self): pass
+            def launch(self, bundle_id, stopped, arguments=(), restart=True):
+                asked.append((bundle_id, stopped, restart))
+                return answer[0]
+        was = jit.AppService
+        jit.AppService = Apps
+        self.addCleanup(setattr, jit, "AppService", was)
+        self.addCleanup(jit._served.clear)
+        jit._served["a.b"] = (9, jit.UNIVERSAL_JS)
+        jit._served["com.kdt.livecontainer.T"] = (9, jit.UNIVERSAL_JS)
+        own = lambda: self.fail("a second tunnel")
+        said = jit.enable(None, own, "a.b", "App", lambda t: None, jit.UNIVERSAL_JS)
+        self.assertEqual(said, "App is open again, with JIT still on.")
+        self.assertEqual(asked, [("a.b", False, False)])
+        # Another script, LiveContainer (started for the app inside it) and an app not served: started anew.
+        for bundle_id, script in (("a.b", jit.LEGACY_JS), ("com.kdt.livecontainer.T", jit.UNIVERSAL_JS), ("x", jit.UNIVERSAL_JS)):
+            self.assertFalse(jit._bring_back(None, bundle_id, "App", script))
+        self.assertEqual(len(asked), 1)
+        answer[0] = 10      # it had quit: another pid
+        self.assertFalse(jit._bring_back(None, "a.b", "App", jit.UNIVERSAL_JS))
+
+    def test_served_until_it_ends(self):
+        own = type("Own", (), {"close": lambda self: None,
+                               "connect": lambda self, names: (_ for _ in ()).throw(OSError("nothing here"))})()
+        jit._served["a.b"] = (9, jit.UNIVERSAL_JS)
+        jit._serve_on(own, FakeGdb([stop(0x200, x16=0)], {0x200: BRK(0xF00D)}), jit.UNIVERSAL_JS, "App", "a.b", 9, True)
+        self.assertNotIn("a.b", jit._served)
+
     def test_served_on_its_own_thread(self):
         # JIT's task ends once the app runs: its requests are answered on a thread of its own, on a tunnel of its
         # own, that ends with the app's detach (the heartbeat and the silent audio with it).
