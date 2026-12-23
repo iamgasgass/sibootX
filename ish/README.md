@@ -65,7 +65,7 @@ app siboot X serves gets has Airplane Mode turned on first too. A task that ends
 can go off. The header says "On mobile data", and Settings has a Mobile Data Mode row.
 
 It needs a loopback that keeps running in Airplane Mode: Clash Mi with Loopback.yaml, Clash Meta
-with LoopbackMETA.yaml (since 1.9.2; [how](#loopback-clash-mi-clash-meta-or-wireguard)), another mihomo app
+with the same Loopback.yaml (since 1.9.2; [how](#loopback-clash-mi-clash-meta-or-wireguard)), another mihomo app
 that hands 10.7.0.1 back, or LocalDevVPN where it's still installed. WireGuard stops there, so through WireGuard it isn't offered: on mobile data
 alone, siboot X says to join Wi-Fi. Pairing with Settings needs Wi-Fi once (a pairing file doesn't); a
 tool's list read as its page opens, and `sibootx refresh` or `sibootx openjit` with no page to answer
@@ -104,9 +104,10 @@ All three work in iSH since 1.6.1 ([what's new](#whats-new-in-161)):
 - **Clash Mi**: add the Loopback profile from
   [iamgasgass.github.io/iLoaderX/loopback.html](https://iamgasgass.github.io/iLoaderX/loopback.html#clashmi)
   (**Add to Clash Mi**) and **Connect** it. It needs nothing of siboot X's running.
-- **Clash Meta**: in [Clash Meta](https://apps.apple.com/app/id6809623222), add iLoader X's
-  [`LoopbackMETA.yaml`](https://iamgasgass.github.io/iLoaderX/LoopbackMETA.yaml) as a profile (that link, or the
-  file downloaded and imported; **Add to Clash Mi** is for Clash Mi only) and connect it. It needs nothing of
+- **Clash Meta**: in [Clash Meta](https://apps.apple.com/app/id6809623222), add the same
+  [`Loopback.yaml`](https://iamgasgass.github.io/iLoaderX/Loopback.yaml) as a profile (that link, or the
+  file downloaded and imported; **Add to Clash Mi** opens Clash Mi only,
+  [Clash Meta's steps](https://iamgasgass.github.io/iLoaderX/loopback.html#clashmeta)) and connect it. It needs nothing of
   siboot X's running either. It takes every route through its own tunnel (198.18.0.1), not only 10.7.x.x, with
   no proxy; Mobile Data Mode works through it since 1.9.2 ([how](#whats-new-in-192)), and earlier versions
   work with it on Wi-Fi.
@@ -194,7 +195,7 @@ for Mobile Data Mode:
 
 - **Mobile Data Mode through a full-tunnel VPN.** Some mihomo (Clash Meta) apps send every route through
   their own tunnel (198.18.0.1), whatever the profile says, and still hand 10.7.0.1 back
-  ([Clash Meta](#loopback-clash-mi-clash-meta-or-wireguard), with LoopbackMETA.yaml). The address iOS
+  ([Clash Meta](#loopback-clash-mi-clash-meta-or-wireguard), with Loopback.yaml). The address iOS
   sends from is then the same on every network, so siboot X goes by the pairing port, which iOS refuses on
   mobile data and takes in Airplane Mode, in milliseconds; where no known port answers, by whether the
   internet does (captive.apple.com, and 1.1.1.1, which needs no DNS). What you answer about that address holds
@@ -707,7 +708,7 @@ Needs iOS 27 or later, Wi-Fi (once paired, mobile data too, with Clash Mi or Cla
    then Restart).
 2. **Loopback:** on Wi-Fi, Connect it in Clash Mi
    ([Add to Clash Mi](https://iamgasgass.github.io/iLoaderX/loopback.html#clashmi)) or in Clash Meta
-   ([LoopbackMETA.yaml](https://iamgasgass.github.io/iLoaderX/LoopbackMETA.yaml)), or turn it on in
+   ([the same Loopback.yaml](https://iamgasgass.github.io/iLoaderX/loopback.html#clashmeta)), or turn it on in
    WireGuard. siboot X shows WireGuard's way when it's off (Settings › iPhone › **Set up Loopback**
    too). LocalDevVPN, taken down from the App Store, still works where it's installed.
 3. **Location for iSH: Always.** iSH asks the first time siboot X starts; or

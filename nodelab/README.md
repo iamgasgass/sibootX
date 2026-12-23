@@ -36,7 +36,7 @@ the first run, as for every siboot X:
    listed? It shows once siboot X is waiting to pair, so turn it on then.
 2. **Loopback:** on Wi-Fi, connect Clash Mi with iLoader X's
    [Loopback.yaml](https://iamgasgass.github.io/iLoaderX/loopback.html#clashmi), or Clash Meta
-   with [LoopbackMETA.yaml](https://iamgasgass.github.io/iLoaderX/LoopbackMETA.yaml)
+   with the same Loopback.yaml
    ([how](../ashell/README.md#loopback-clash-meta); Mobile Data Mode too, in both), or turn it on in WireGuard. siboot X shows WireGuard's steps when it's off (Settings ›
    iPhone › **Set up Loopback** too): **Save Loopback.conf** puts the tunnel in Files (On My iPhone ›
    Node.js Lab › root › sibootx); in WireGuard, tap +, then Create from file or archive, and pick
@@ -140,7 +140,7 @@ As siboot X 2.10.2 for a-Shell ([details](../ashell/README.md#whats-new-in-2102)
 
 - **Mobile Data Mode through a full-tunnel VPN.** Some mihomo (Clash Meta) apps send every route through
   their own tunnel (198.18.0.1), whatever the profile says, and still hand 10.7.0.1 back
-  ([Clash Meta](../ashell/README.md#loopback-clash-meta), with LoopbackMETA.yaml). Their tunnel
+  ([Clash Meta](../ashell/README.md#loopback-clash-meta), with Loopback.yaml). Their tunnel
   takes every connection by itself, in Airplane Mode too, so there siboot X asks captive.apple.com and needs
   an answer.
 - **Mobile Data Mode waits for the pairing port.** Just after Airplane Mode comes on, iOS still refuses it
