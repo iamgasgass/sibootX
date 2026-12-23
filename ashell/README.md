@@ -200,9 +200,11 @@ Everything BariStore 1.3.2 has for a store that fits siboot X's tabs:
   Shortcuts automation); **Reset siboot X**; a task iOS stopped half-way is
   told on the next start.
 - **Enterprise certificate** (Settings): a `.p12` and the provisioning
-  profile made for it sign every app instead of the Apple ID, checked first
-  (password, made for that certificate, not expired, this iPhone). Nothing
-  needs refreshing until the profile ends. With a profile for one App ID,
+  profile made for it, or the `.zip` both came in, sign every app instead of
+  the Apple ID, checked first (password, made for that certificate, not
+  expired, this iPhone). Since 2.10.2 any number are kept, and one signs, or
+  the Apple ID ([above](#whats-new-in-2102)). Nothing needs refreshing until
+  the profile ends. With a profile for one App ID,
   every app (its extensions too) is signed with that App ID, each under an
   identifier of its own, so apps stay side by side, as Feather and zsign
   sign. An app the Apple ID signed is installed anew beside its old copy
@@ -270,6 +272,49 @@ uses, and LiveContainer2/3 copies from it).
 - An answer goes to the question that asked for it and no further: the password
   is never sent back to the page, and the log never holds an email, a password,
   a code or the page's key.
+
+## What's new in 2.10.2
+
+- **Mobile Data Mode through a full-tunnel VPN.** Some mihomo (Clash Meta) apps send every route through
+  their own tunnel (198.18.0.1), whatever Loopback.yaml says, and still hand 10.7.0.1 back. Their tunnel
+  takes every connection by itself, in Airplane Mode too, so a connection that opens no longer counts as the
+  internet there: siboot X asks captive.apple.com and needs an answer.
+- **Mobile Data Mode waits for the pairing port.** Just after Airplane Mode comes on, iOS still refuses it
+  for a moment, and siboot X took that first refusal as final and searched every other port. The known ports
+  (lockdownd's too) are now tried again every 0.3 s for up to 6 s before any search, and every second during
+  one. If mobile data comes back meanwhile, siboot X asks for Airplane Mode again.
+- **Your own certificates, as many as you like.** Settings › Enterprise certificate keeps any number of them,
+  each with its provisioning profile. The one in use signs installs, refreshes and updates; the others stay
+  for later. **Add another certificate**, **Use this certificate**, **Use my Apple ID** (the certificates
+  stay), **Remove it**. The last one added signs; removing the one in use gives signing back to the Apple
+  ID; the same certificate added with a renewed profile takes the old one's place. A certificate kept by
+  an earlier version stays, in use or not.
+- **The .zip a certificate came in** is taken whole, with the password its readme names; if that one doesn't
+  open the .p12, siboot X asks.
+- **What iOS wouldn't install is refused first, saying why**: an App Store profile, one for another
+  platform, an expired profile or certificate, and SideStore under a profile without its app group (it
+  wouldn't start).
+- **A second copy is said.** iOS won't take an app over one signed by another team, or under another
+  profile's identifier: siboot X installs the new one beside it and says "Delete the old copy of …", going
+  back to the Apple ID too.
+- **JIT:** an app siboot X serves already is brought to the front, not started again. One that can't have JIT
+  for its signing (an ad hoc or enterprise profile) says so, instead of debugserver's refusal.
+- **Fixes from BariStore and SideInstaller:**
+  - an install whose answer was lost isn't a failure: siboot X opens the tunnel again and asks the iPhone
+    whether the app is there, without sending it twice, and clears its copy from the staging folder;
+  - iOS's keepalive probes and repeated segments are answered, so an iPhone checking on a silent connection
+    (while it installs a big app, above all) doesn't close it;
+  - a saved sign-in goes through the other anisette servers of its library when its own is down, keeps the
+    device details it was made with, and gets a new token when Apple refuses the one it has;
+  - a download cut short is an error, not a file;
+  - each file of JIT's developer disk image is checked against its manifest, so one cut short is downloaded
+    again;
+  - signing: every extension gets an identifier of its own, background tasks are allowed under the old and
+    the new bundle ID, Java classes, object files and dSYMs aren't signed as code, and a zip's UTF-8 names
+    and missing file modes are read right.
+
+Tests: every a-Shell test file passes, the new ones included (`tests/test_fixes.py`, several certificates,
+Mobile Data Mode through a full-tunnel VPN and the port that opens late).
 
 ## What's new in 2.10.1
 
@@ -631,10 +676,12 @@ image is on, instead of opening another. siboot X's own JIT for the apps it serv
 opens a second tunnel: in Mobile Data Mode that one has Airplane Mode turned on first too. A task that
 ends in Airplane Mode says it can go off. A refused dial on mobile data no longer searches the other
 ports (the saved one, mDNS, then all of them, which took up to 90 seconds): it says to turn on
-Airplane Mode. The header says "On mobile data", and Settings has a Mobile Data Mode row.
+Airplane Mode. In Airplane Mode the known ports are tried for up to 6 seconds before any search, as iOS
+takes a moment to open them (since 2.10.2). The header says "On mobile data", and Settings has a Mobile Data Mode row.
 
 It needs a loopback that keeps running in Airplane Mode: Clash Mi with Loopback.yaml
-([how](#loopback-clash-mi)), or LocalDevVPN where it's still installed. WireGuard stops there, so
+([how](#loopback-clash-mi)), or LocalDevVPN where it's still installed. Another mihomo (Clash Meta) app
+does too when it hands 10.7.0.1 back, even one that takes every route (since 2.10.2). WireGuard stops there, so
 through WireGuard it isn't offered (since 2.8.0): on mobile data alone, siboot X says to join Wi-Fi.
 
 What it doesn't cover: pairing (siboot X shows itself to Settings at the Wi-Fi address, so pairing

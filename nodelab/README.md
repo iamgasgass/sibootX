@@ -1,6 +1,6 @@
 # siboot X for Node.js Lab
 
-siboot X 2.10.1 (`2.10.1-nodelab.1`) for [Node.js Lab](https://apps.apple.com/app/id1550710789),
+siboot X 2.10.2 (`2.10.2-nodelab.1`) for [Node.js Lab](https://apps.apple.com/app/id1550710789),
 free on the App Store: siboot X for a-Shell ([`../ashell`](../ashell#readme)) written again in
 JavaScript for Node.js Lab's Node 18, module for module, with the same page (iLoader X's tabs) in
 Node.js Lab's browser. Nothing from npm: one file, `sibootx.js`, and Node's own modules.
@@ -9,7 +9,7 @@ It does what the a-Shell build does, with the same words on its page: pairing, i
 LiveContainer + SideStore, Madeira, AltStore or any IPA, My Apps and its refresh, App IDs, JIT (an app
 inside LiveContainer too, in one tap: Tools › JIT › In LiveContainer, or `node sibootx.js openjit lc APP`;
 [how](../ashell/README.md#whats-new-in-290)),
-certificates (SideStore's, imported, enterprise; Xcode's left out of the list, as Apple won't let them be
+certificates (SideStore's, imported, enterprise, as many as you like; Xcode's left out of the list, as Apple won't let them be
 revoked: [why](../ashell/README.md#whats-new-in-291)), sources, install options, anisette servers,
 switching from BariStore, storage, Reset, the report for GitHub, siboot 2.2.0's Mobile Data Mode
 (beta: on mobile data alone, the tunnel opened in Airplane Mode and kept; [how](../ashell/README.md#mobile-data-mode-beta)),
@@ -102,7 +102,9 @@ the same from Node.js Lab's terminal.
   that are up and running (libuv), and iOS shows `pdp_ip0` up but not running, so mobile data
   usually isn't listed at all: then, with no Wi-Fi (no `en` interface with an IPv4 address),
   siboot X tries a connection to gsa.apple.com, the sign-in's first host. It opens on mobile data,
-  not in Airplane Mode (the loopback carries only its own 10.7.0.x addresses). Where `pdp_ip0` is
+  not in Airplane Mode (the loopback carries only its own 10.7.0.x addresses). Through a VPN that takes
+  every route, which opens it in Airplane Mode too, it asks captive.apple.com for an answer instead (since
+  2.10.2). Where `pdp_ip0` is
   listed, its addresses tell it, as in a-Shell. `node sibootx.js refresh` and `openjit` with no
   siboot X running don't offer it (no page to answer on). Through WireGuard, which stops in Airplane
   Mode, it isn't offered at all: on mobile data alone, siboot X says to join Wi-Fi. Clash Mi keeps
@@ -128,6 +130,52 @@ As in a-Shell: siboot X's page is served on the iPhone's loopback (127.0.0.1) un
 128-bit key, and every request's host and origin are checked. Without the key, the address answers
 only with the way to the page, and only for 10 minutes after siboot X starts (or `app.js` is run
 again) and until the page is opened. Port 80 answers only with the way to siboot X's port.
+
+## Several certificates and steadier Mobile Data Mode (2.10.2-nodelab.1)
+
+As siboot X 2.10.2 for a-Shell ([details](../ashell/README.md#whats-new-in-2102)):
+
+- **Mobile Data Mode through a full-tunnel VPN.** Some mihomo (Clash Meta) apps send every route through
+  their own tunnel (198.18.0.1), whatever Loopback.yaml says, and still hand 10.7.0.1 back. Their tunnel
+  takes every connection by itself, in Airplane Mode too, so there siboot X asks captive.apple.com and needs
+  an answer.
+- **Mobile Data Mode waits for the pairing port.** Just after Airplane Mode comes on, iOS still refuses it
+  for a moment: the known ports (lockdownd's too) are tried again every 0.3 s for up to 6 s before any
+  search, and every second during one. If mobile data comes back meanwhile, siboot X asks for Airplane Mode
+  again.
+- **The right words on mobile data alone:** when lockdownd refused the tunnel there, siboot X gave a generic
+  error (a missing `await`).
+- **Your own certificates, as many as you like.** Settings › Enterprise certificate keeps any number of them,
+  each with its provisioning profile. The one in use signs installs, refreshes and updates; the others stay
+  for later. **Add another certificate**, **Use this certificate**, **Use my Apple ID** (the certificates
+  stay), **Remove it**. The last one added signs; removing the one in use gives signing back to the Apple
+  ID; the same certificate added with a renewed profile takes the old one's place. A certificate kept by
+  an earlier version stays, in use or not.
+- **The .zip a certificate came in** is taken whole, with the password its readme names; if that one doesn't
+  open the .p12, siboot X asks.
+- **What iOS wouldn't install is refused first, saying why**: an App Store profile, one for another
+  platform, an expired profile or certificate, and SideStore under a profile without its app group (it
+  wouldn't start).
+- **A second copy is said.** iOS won't take an app over one signed by another team, or under another
+  profile's identifier: siboot X installs the new one beside it and says "Delete the old copy of …", going
+  back to the Apple ID too.
+- **JIT:** an app siboot X serves already is brought to the front, not started again. One that can't have JIT
+  for its signing (an ad hoc or enterprise profile) says so, instead of debugserver's refusal.
+- **Fixes from BariStore and SideInstaller:**
+  - an install whose answer was lost isn't a failure: siboot X opens the tunnel again and asks the iPhone
+    whether the app is there, without sending it twice, and clears its copy from the staging folder;
+  - iOS's keepalive probes and repeated segments are answered, so an iPhone checking on a silent connection
+    (while it installs a big app, above all) doesn't close it;
+  - a saved sign-in goes through the other anisette servers of its library when its own is down, keeps the
+    device details it was made with, and gets a new token when Apple refuses the one it has;
+  - each file of JIT's developer disk image is checked against its manifest, so one cut short is downloaded
+    again;
+  - signing: every extension gets an identifier of its own, background tasks are allowed under the old and
+    the new bundle ID, Java classes, object files and dSYMs aren't signed as code, and a zip's UTF-8 names
+    and missing file modes are read right.
+
+Tests: 273 with `node --test`, all passing, the new ones included (`test/fixes.test.js`, several
+certificates, Mobile Data Mode through a full-tunnel VPN and the port that opens late).
 
 ## Quick refresh and steadier Devices (2.10.1-nodelab.1)
 

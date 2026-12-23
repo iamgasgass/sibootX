@@ -198,7 +198,8 @@ sockets and TLS (Network.framework). The lockdown route for an imported
 pairing file (siboot 2.4.0, `src/device/lockdown.rs`) does its own TLS with
 rustls, as siboot X for iSH does: lockdownd starts TLS mid-connection with
 the file's host certificate. `bin/sibootx.wasm` isn't rebuilt with it, as
-this build is discontinued. Such a program gets one thread, no `poll`,
+this build is discontinued, nor with what came to the source later for iSH
+1.9.2 ([what's new](../ish/README.md#whats-new-in-192)). Such a program gets one thread, no `poll`,
 no processes, and blocks in every socket call; answers come back through one
 64 KB slot. The Linux siboot X (tokio, reqwest, idevice, isideload) can't run
 there, so this one is BariStore's way of running in rootshell, with BariStore's

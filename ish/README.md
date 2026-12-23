@@ -15,7 +15,9 @@
 > ([below](#whats-new-in-181)), 1.9.0 installs on other iPhones on the same Wi-Fi, found by themselves,
 > and connects on iOS 17 to 26 with a pairing file made on a computer (siboot 2.4.0)
 > ([below](#whats-new-in-190)), 1.9.1 renews apps' profiles alone when it can (Quick refresh), has Full
-> screen as a Home Screen web app and keeps the other iPhones steadier ([below](#whats-new-in-191)), and
+> screen as a Home Screen web app and keeps the other iPhones steadier ([below](#whats-new-in-191)), 1.9.2
+> keeps several certificates of your own and has Mobile Data Mode through Clash Meta apps that take every
+> route, quicker and after a restart too ([below](#whats-new-in-192)), and it
 > keeps the iPhone through an install (a tunnel that goes is opened again and the upload goes on where it
 > stopped), with iLoader X 1.6's JIT ([below](#whats-new-in-140)).
 
@@ -62,8 +64,8 @@ tunnel is kept. JIT asks RSD for debugserver through it once the disk image is o
 app siboot X serves gets has Airplane Mode turned on first too. A task that ends in Airplane Mode says it
 can go off. The header says "On mobile data", and Settings has a Mobile Data Mode row.
 
-It needs a loopback that keeps running in Airplane Mode: Clash Mi with Loopback.yaml, or LocalDevVPN
-where it's still installed. WireGuard stops there, so through WireGuard it isn't offered: on mobile data
+It needs a loopback that keeps running in Airplane Mode: Clash Mi with Loopback.yaml, another mihomo
+(Clash Meta) app that hands 10.7.0.1 back, or LocalDevVPN where it's still installed. WireGuard stops there, so through WireGuard it isn't offered: on mobile data
 alone, siboot X says to join Wi-Fi. Pairing with Settings needs Wi-Fi once (a pairing file doesn't); a
 tool's list read as its page opens, and `sibootx refresh` or `sibootx openjit` with no page to answer
 on, never ask.
@@ -79,6 +81,9 @@ the internet ([`src/netlinks.rs`](../rootshell/src/netlinks.rs)):
   carriers don't hand out.
 - **Mobile data**: an address in 100.64.0.0/10 (carriers' shared space), or IPv6 with no IPv4 (an
   IPv6-only carrier). Then it offers Mobile Data Mode before the dial, as a-Shell does.
+- **A VPN that takes every route** (the same address toward the internet and toward 10.7.0.1; since
+  1.9.2): the address says nothing, so siboot X goes by the pairing port, refused on mobile data and taken
+  in Airplane Mode, then by whether the internet answers ([how](#whats-new-in-192)).
 - **Anything else** (10.x.x.x, a public address): it can't tell, so it dials as usual. When the saved
   pairing port and 49152 both refuse, which on mobile data alone they always do, it stops there and
   asks, saying why: **Try Mobile Data Mode**, or **This iPhone Is on Wi-Fi**, which searches the other
@@ -174,6 +179,57 @@ that version, siboot X says so at start, answers DNS meanwhile, and resolves
 its own lookups through the servers the iPhone had
 ([`src/pairing/dnssd.rs`](../rootshell/src/pairing/dnssd.rs)). Set it back
 anyway: Settings › Wi-Fi › ⓘ › Configure DNS › **Automatic**.
+
+## What's new in 1.9.2
+
+As siboot X 2.10.2 for a-Shell ([details](../ashell/README.md#whats-new-in-2102)), with what iSH needed of its own
+for Mobile Data Mode:
+
+- **Mobile Data Mode through a full-tunnel VPN.** Some mihomo (Clash Meta) apps send every route through
+  their own tunnel (198.18.0.1), whatever Loopback.yaml says, and still hand 10.7.0.1 back. The address iOS
+  sends from is then the same on every network, so siboot X goes by the pairing port, which iOS refuses on
+  mobile data and takes in Airplane Mode, in milliseconds; where no known port answers, by whether the
+  internet does (captive.apple.com, and 1.1.1.1, which needs no DNS). What you answer about that address holds
+  for that action only, and isn't kept in `~/.sibootx/wifi-addresses`.
+- **Without the waits:** what was just found holds for the next step, and the internet's return shows at
+  once.
+- **"On mobile data" in the header** through such a VPN too, as soon as siboot X opens. It's only shown:
+  nothing is decided by it.
+- **The pairing port in Airplane Mode:** the known ports (49152 and lockdownd's too) are tried every 0.3 s
+  for 6 s, as iOS takes a moment to open them. Then, new here, siboot X searches the others, so after the
+  iPhone restarts and its pairing service moves it's found without Wi-Fi (since 1.7.4 it waited 20 s and
+  gave up). If mobile data comes back, siboot X asks for Airplane Mode again.
+- **Your own certificates, as many as you like.** Settings › Enterprise certificate keeps any number of them,
+  each with its provisioning profile. The one in use signs installs, refreshes and updates; the others stay
+  for later. **Add another certificate**, **Use this certificate**, **Use my Apple ID** (the certificates
+  stay), **Remove it**. The last one added signs; removing the one in use gives signing back to the Apple
+  ID; the same certificate added with a renewed profile takes the old one's place. A certificate kept by
+  an earlier version stays, in use or not.
+- **The .zip a certificate came in** is taken whole, with the password its readme names; if that one doesn't
+  open the .p12, siboot X asks.
+- **What iOS wouldn't install is refused first, saying why**: an App Store profile, one for another
+  platform, an expired profile or certificate, and SideStore under a profile without its app group (it
+  wouldn't start).
+- **A second copy is said.** iOS won't take an app over one signed by another team, or under another
+  profile's identifier: siboot X installs the new one beside it and says "Delete the old copy of …", going
+  back to the Apple ID too.
+- **JIT:** an app siboot X serves already is brought to the front, not started again. One that can't have JIT
+  for its signing (an ad hoc or enterprise profile) says so, instead of debugserver's refusal.
+- **Fixes from BariStore and SideInstaller:**
+  - an install whose answer was lost isn't a failure: siboot X opens the tunnel again and asks the iPhone
+    whether the app is there, without sending it twice, and clears its copy from the staging folder;
+  - iOS's keepalive probes and repeated segments are answered, so an iPhone checking on a silent connection
+    (while it installs a big app, above all) doesn't close it;
+  - a saved sign-in goes through the other anisette servers of its library when its own is down, keeps the
+    device details it was made with, and gets a new token when Apple refuses the one it has;
+  - each file of JIT's developer disk image is checked against its manifest, so one cut short is downloaded
+    again;
+  - signing: every extension gets an identifier of its own, background tasks are allowed under the old and
+    the new bundle ID, Java classes, object files and dSYMs aren't signed as code, and a zip's UTF-8 names
+    and missing file modes are read right.
+
+Tests: `cargo test --features ish` passes, the new ones included (several certificates, the full-tunnel
+VPN, an install whose answer is lost, the keepalive probe).
 
 ## What's new in 1.9.1
 
@@ -615,7 +671,8 @@ Everything [siboot X for a-Shell](../ashell#readme) 2.3.0 took from BariStore 1.
   behind), and **Give it the certificate** for its JIT-less mode. iSH can't open other apps: the
   page opens LiveContainer's link, and Safari asks first.
 - **Enterprise certificate** (Settings): a .p12 and its provisioning profile sign every install,
-  refresh and update instead of the Apple ID.
+  refresh and update instead of the Apple ID. Since 1.9.2 any number are kept, and one signs, or the
+  Apple ID ([above](#whats-new-in-192)).
 - **Import a certificate** (.p12) another signer uses, so neither revokes the other's.
 - **Switching from another version?** (Settings): the switch file another siboot X or BariStore
   (Options › Switch to a-Shell) made, with its password: pairing, Apple ID, certificate, apps and
