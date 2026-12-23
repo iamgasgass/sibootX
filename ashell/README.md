@@ -659,9 +659,9 @@ one VPN at a time: Clash Mi, Clash Meta or WireGuard's Loopback, not two of them
 
 [Clash Meta](https://apps.apple.com/app/id6809623222) (mihomo, on the App Store) hands connections back by
 itself too, with the same profile as Clash Mi,
-[`Loopback.yaml`](https://iamgasgass.github.io/iLoaderX/Loopback.yaml): in Clash Meta, add
-`https://iamgasgass.github.io/iLoaderX/Loopback.yaml` as a profile, or download the file and import it
-(**Add to Clash Mi** opens Clash Mi only; [Clash Meta's steps](https://iamgasgass.github.io/iLoaderX/loopback.html#clashmeta)), then choose it and connect. mihomo's `loopback-address` hands every
+[`Loopback.yaml`](https://iamgasgass.github.io/iLoaderX/Loopback.yaml): in Clash Meta, open **Profiles**, tap **+** and add
+`https://iamgasgass.github.io/iLoaderX/Loopback.yaml`, or download the file and add it there
+(**Add to Clash Mi** opens Clash Mi only; [Clash Meta's steps](https://iamgasgass.github.io/iLoaderX/loopback.html#clashmeta)), then activate it and, on **Home**, turn on **TUN**. mihomo's `loopback-address` hands every
 TCP connection for 10.7.0.1 back to the iPhone, as in Clash Mi, and siboot X needn't stay open for it. Clash
 Meta builds the VPN from its own TUN settings: every route goes through its tunnel (198.18.0.1), not only
 10.7.x.x, and everything else then goes out directly, with no proxy. Mobile Data Mode works through it since
