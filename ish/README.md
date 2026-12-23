@@ -105,8 +105,8 @@ All three work in iSH since 1.6.1 ([what's new](#whats-new-in-161)):
   [iamgasgass.github.io/iLoaderX/loopback.html](https://iamgasgass.github.io/iLoaderX/loopback.html#clashmi)
   (**Add to Clash Mi**) and **Connect** it. It needs nothing of siboot X's running.
 - **Clash Meta**: add the same profile to [Clash Meta](https://apps.apple.com/app/id6809623222) from
-  [the same page](https://iamgasgass.github.io/iLoaderX/loopback.html#clashmeta) (**Add to Clash Meta**, which copies
-  the profile's link too: if Loopback isn't in **Profiles** then, tap **+** there and paste it), then activate it and, on **Home**, turn on **TUN**. It needs nothing of
+  [the same page](https://iamgasgass.github.io/iLoaderX/loopback.html#clashmeta) (**Add to Clash Meta** copies
+  its link; in Clash Meta, **Profiles** › **+**, paste it under **Subscription URL**, name it Loopback and tap **Import**), then activate it and, on **Home**, turn on **TUN**. It needs nothing of
   siboot X's running either. It takes every route through its own tunnel (198.18.0.1), not only 10.7.x.x, with
   no proxy; Mobile Data Mode works through it since 1.9.2 ([how](#whats-new-in-192)), and earlier versions
   work with it on Wi-Fi.
