@@ -14,8 +14,9 @@ revoked: [why](../ashell/README.md#whats-new-in-291)), sources, install options,
 switching from BariStore, storage, Reset, the report for GitHub, siboot 2.2.0's Mobile Data Mode
 (beta: on mobile data alone, the tunnel opened in Airplane Mode and kept; [how](../ashell/README.md#mobile-data-mode-beta)),
 and siboot 2.3.0's Loopback through WireGuard (siboot X is the WireGuard server at 127.0.0.1:51820;
-[how](../ashell/README.md#loopback-wireguard)), or Loopback in Clash Mi, Mobile Data Mode included
-([how](../ashell/README.md#loopback-clash-mi)), other iPhones on the same Wi-Fi in Tools › Devices,
+[how](../ashell/README.md#loopback-wireguard)), or Loopback in Clash Mi
+([how](../ashell/README.md#loopback-clash-mi)) or Clash Meta
+([how](../ashell/README.md#loopback-clash-meta)), Mobile Data Mode included, other iPhones on the same Wi-Fi in Tools › Devices,
 the Info.plist install options, Tools › Profiles, Import pairing file (as in iSH) and
 `node sibootx.js install IPA [--lc]`
 ([how](../ashell/README.md#whats-new-in-2100)), and siboot 2.4.0's Import pairing file for
@@ -26,15 +27,17 @@ install (the pairing file and the certificate) is in the [main README](../README
 
 ## How to use it
 
-Needs Node.js Lab and [Clash Mi](https://apps.apple.com/app/id6744321968) or
+Needs Node.js Lab and [Clash Mi](https://apps.apple.com/app/id6744321968),
+[Clash Meta](https://apps.apple.com/app/id6809623222) or
 [WireGuard](https://apps.apple.com/app/id1441195209) from the App Store. Before
 the first run, as for every siboot X:
 
 1. **Developer Mode: On** (Settings › Privacy & Security › Developer Mode, then Restart). Not
    listed? It shows once siboot X is waiting to pair, so turn it on then.
 2. **Loopback:** on Wi-Fi, connect Clash Mi with iLoader X's
-   [Loopback.yaml](https://iamgasgass.github.io/iLoaderX/loopback.html#clashmi) (Mobile Data Mode
-   too), or turn it on in WireGuard. siboot X shows WireGuard's steps when it's off (Settings ›
+   [Loopback.yaml](https://iamgasgass.github.io/iLoaderX/loopback.html#clashmi), or Clash Meta
+   with [LoopbackMETA.yaml](https://iamgasgass.github.io/iLoaderX/LoopbackMETA.yaml)
+   ([how](../ashell/README.md#loopback-clash-meta); Mobile Data Mode too, in both), or turn it on in WireGuard. siboot X shows WireGuard's steps when it's off (Settings ›
    iPhone › **Set up Loopback** too): **Save Loopback.conf** puts the tunnel in Files (On My iPhone ›
    Node.js Lab › root › sibootx); in WireGuard, tap +, then Create from file or archive, and pick
    it. LocalDevVPN, taken down from the App Store, still works where it's installed.
@@ -107,8 +110,8 @@ the same from Node.js Lab's terminal.
   2.10.2). Where `pdp_ip0` is
   listed, its addresses tell it, as in a-Shell. `node sibootx.js refresh` and `openjit` with no
   siboot X running don't offer it (no page to answer on). Through WireGuard, which stops in Airplane
-  Mode, it isn't offered at all: on mobile data alone, siboot X says to join Wi-Fi. Clash Mi keeps
-  going in Airplane Mode, so through it Mobile Data Mode is offered.
+  Mode, it isn't offered at all: on mobile data alone, siboot X says to join Wi-Fi. Clash Mi and
+  Clash Meta (since 2.10.2) keep going in Airplane Mode, so through them Mobile Data Mode is offered.
 
 | Command, in Node.js Lab's terminal | |
 |---|---|
@@ -136,7 +139,8 @@ again) and until the page is opened. Port 80 answers only with the way to siboot
 As siboot X 2.10.2 for a-Shell ([details](../ashell/README.md#whats-new-in-2102)):
 
 - **Mobile Data Mode through a full-tunnel VPN.** Some mihomo (Clash Meta) apps send every route through
-  their own tunnel (198.18.0.1), whatever Loopback.yaml says, and still hand 10.7.0.1 back. Their tunnel
+  their own tunnel (198.18.0.1), whatever the profile says, and still hand 10.7.0.1 back
+  ([Clash Meta](../ashell/README.md#loopback-clash-meta), with LoopbackMETA.yaml). Their tunnel
   takes every connection by itself, in Airplane Mode too, so there siboot X asks captive.apple.com and needs
   an answer.
 - **Mobile Data Mode waits for the pairing port.** Just after Airplane Mode comes on, iOS still refuses it
