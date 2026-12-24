@@ -256,11 +256,12 @@ async function action(app, r, web) {
         return task('pairing', 'Writing the pairing', x => x.writePairing(only));
       }
       case 'export_pairing': return { ok: true, file: app.exportPairing() };
+      case 'import_direct':       // Direct Connection's own, for a Lockdown file
       case 'import_pairing': {
         // Tools › Pairing › Import pairing file (as siboot X for iSH); not while an install or a tool works on the
         // pairing it replaces.
         if (app.busy()) return { ok: false, message: appMod.BUSY };
-        const [, said] = app.importPairing(r.data, typeof r.name === 'string' ? r.name : '');
+        const [, said] = app.importPairing(r.data, typeof r.name === 'string' ? r.name : '', a === 'import_direct');
         return { ok: true, message: said };
       }
       case 'check_direct': return task('pairing', 'Checking Direct Connection', x => x.checkDirect());

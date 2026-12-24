@@ -551,8 +551,12 @@ async fn action(app: &App, r: &Value) -> Value {
             Err(e) => json!({"ok": false, "message": e}),
         },
         // Not while siboot X works with the pairing it would replace.
-        "import_pairing" if app.busy() => json!({"ok": false, "message": "siboot X is busy. Try again when it’s done."}),
+        "import_pairing" | "import_direct" if app.busy() => json!({"ok": false, "message": "siboot X is busy. Try again when it’s done."}),
         "import_pairing" => match app.import_pairing(&s(r, "data"), &s(r, "name")) {
+            Ok((_, said)) => json!({"ok": true, "message": said}),
+            Err(e) => json!({"ok": false, "message": e}),
+        },
+        "import_direct" => match app.import_lockdown(&s(r, "data"), &s(r, "name")) {
             Ok((_, said)) => json!({"ok": true, "message": said}),
             Err(e) => json!({"ok": false, "message": e}),
         },

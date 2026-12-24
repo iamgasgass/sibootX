@@ -612,12 +612,13 @@ def action(app, r, web):
             return task("pairing", "Writing the pairing", lambda x: x.write_pairing(only))
         if a == "export_pairing":
             return {"ok": True, "file": app.export_pairing()}
-        if a == "import_pairing":
+        if a in ("import_pairing", "import_direct"):
             # Tools › Pairing › Import pairing file (as siboot X for iSH); not while an install or a tool works on
             # the pairing it replaces.
             if app.busy():
                 return {"ok": False, "message": app_mod.BUSY}
-            _, said = app.import_pairing(r.get("data"), _s(r, "name"))
+            # import_direct: Direct Connection's own, for a Lockdown file.
+            _, said = app.import_pairing(r.get("data"), _s(r, "name"), for_direct=a == "import_direct")
             return {"ok": True, "message": said}
         if a == "check_direct":
             return task("pairing", "Checking Direct Connection", lambda x: x.check_direct())

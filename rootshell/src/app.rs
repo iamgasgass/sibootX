@@ -2334,6 +2334,11 @@ impl App {
     /// › Devices) is reached over Wi-Fi by RemotePairing only: its file needs
     /// that record, kept as its pairing.plist.
     pub fn import_pairing(&self, data_b64: &str, name: &str) -> Result<(PairingRecord, String), String> {
+        self.import_file(data_b64, name, false)
+    }
+
+    /// `import_pairing`; `for_direct`: Direct Connection's own (import_lockdown).
+    fn import_file(&self, data_b64: &str, name: &str, for_direct: bool) -> Result<(PairingRecord, String), String> {
         use base64::Engine;
         // As the page picks it: 1 MB at most; line breaks a copy added don't count.
         let data: String = data_b64.chars().filter(|c| !c.is_ascii_whitespace()).collect();
@@ -2349,6 +2354,15 @@ impl App {
             return Err(imported::not_a_pairing_file(&filename));
         }
         let other = session::remote();
+        if for_direct {
+            if other.is_some() {
+                return Err(direct::THIS_IPHONE.into());
+            }
+            if !k.lockdown {
+                logf!("direct: {filename} holds no lockdown record");
+                return Err(direct::not_lockdown(&filename));
+            }
+        }
         let mut direct_too = false;
         let record = match &other {
             Some(_) => {
@@ -2361,11 +2375,13 @@ impl App {
                 record
             }
             None => {
-                direct_too = keep_for_direct(&bytes, &filename, &k)?;
-                if direct_too && !k.remote && crate::ios::version().is_some() && !flow::lockdown_works() {
+                direct_too = keep_for_direct(&bytes, &filename, &k, for_direct)?;
+                let refused = !k.remote && crate::ios::version().is_some() && !flow::lockdown_works();
+                if direct_too && (for_direct || refused) {
                     if let Some(now) = flow::load_record_for("").filter(|r| r.host.is_some()) {
-                        // iOS refuses this file through Loopback: the pairing in use stays, for Loopback and the apps.
-                        logf!("pairing: imported {filename} ({} bytes, lockdown record), for Direct Connection alone", bytes.len());
+                        // Picked for Direct Connection, or refused by iOS through Loopback: the pairing in use
+                        // stays, for Loopback and the apps.
+                        logf!("pairing: imported {filename} ({} bytes, {}), for Direct Connection alone", bytes.len(), k.records());
                         if let Ok(mut s) = self.session.try_lock() {
                             *s = None;
                         }

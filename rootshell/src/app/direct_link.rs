@@ -6,6 +6,8 @@ use super::*;
 use crate::device::direct;
 use crate::pairing::imported::Kind;
 
+const NO_DIRECT: &str = "This build has no Direct Connection.";
+
 impl App {
     /// Whether Direct Connection may be used at all now: for this iPhone
     /// alone, not turned off.
@@ -149,10 +151,10 @@ impl App {
     /// the Lockdown file, closed again.
     pub async fn check_direct(&self) -> Result<String, String> {
         if !direct::SUPPORTED {
-            return Err("This build has no Direct Connection.".into());
+            return Err(NO_DIRECT.into());
         }
         if session::remote().is_some() {
-            return Err("Direct Connection is for this iPhone: another one is reached over Wi-Fi.".into());
+            return Err(direct::THIS_IPHONE.into());
         }
         let Some(record) = direct::record() else {
             let mut said = Vec::new();
@@ -171,6 +173,16 @@ impl App {
         self.status("Opening Direct Connection");
         let s = self.dial_direct(&record).await?;
         Ok(direct::works(record.imported.as_deref().unwrap_or_default(), &s.direct))
+    }
+
+    /// Tools › Pairing › Direct Connection › Import Lockdown pairing file: the
+    /// file must hold a lockdown record, and the pairing in use stays whatever
+    /// the iOS; without one, the file is this iPhone's pairing too.
+    pub fn import_lockdown(&self, data_b64: &str, name: &str) -> Result<(PairingRecord, String), String> {
+        if !direct::SUPPORTED {
+            return Err(NO_DIRECT.into());
+        }
+        self.import_file(data_b64, name, true)
     }
 
     /// Tools › Pairing › Remove Lockdown file: Direct Connection has no file
@@ -203,13 +215,13 @@ impl App {
 
 /// Keeps an imported file's lockdown record for Direct Connection; whether it
 /// did. One that can't be used is refused, unless the file holds a
-/// RemotePairing record too.
-pub(super) fn keep_for_direct(data: &[u8], name: &str, k: &Kind) -> Result<bool, String> {
+/// RemotePairing record too and it isn't `needed`.
+pub(super) fn keep_for_direct(data: &[u8], name: &str, k: &Kind, needed: bool) -> Result<bool, String> {
     match direct::keep(data, name) {
         Ok(kept) => Ok(kept),
         Err(direct::KeepError::Unusable(e)) => {
             logf!("direct: the lockdown record of {name} can't be used ({e})");
-            if k.remote { Ok(false) } else { Err(format!("{name} can't be used: {e}. Save it again with idevice_pair.")) }
+            if k.remote && !needed { Ok(false) } else { Err(format!("{name} can't be used: {e}. Save it again with idevice_pair.")) }
         }
         Err(direct::KeepError::Disk(e)) => Err(format!("The pairing file couldn't be saved: {e}")),
     }
@@ -338,6 +350,43 @@ mod tests {
         assert!(!direct::record().unwrap().lockdown.unwrap().contains_key("private_key"));
         rt::block_on(app.forget_direct());
         assert!(direct::record().is_none() && imported::name().as_deref() == Some("both.plist"));
+    }
+
+    /// Import Lockdown pairing file: a lockdown record or nothing, and the
+    /// pairing in use stays, whatever the iOS.
+    #[test]
+    fn its_own_import() {
+        let Some(c) = certs() else { return };
+        let home = Home::new();
+        let own = home.own_pairing();
+        let app = App::new();
+        assert_eq!(app.import_lockdown(&b64(&remote_file()), "rp.plist").err(), Some(direct::not_lockdown("rp.plist")));
+        assert!(app.import_lockdown(&b64(&Dictionary::new()), "x.plist").err().unwrap().contains("isn't a pairing file"));
+        assert!(direct::record().is_none());
+        let mut both = lockdown_file(&c);
+        both.extend(remote_file());
+        for ios in ["18.5", "27.0"] {
+            std::env::set_var("SIBOOTX_IOS", ios);
+            for d in [&lockdown_file(&c), &both] {
+                let (_, said) = app.import_lockdown(&b64(d), "lock.plist").unwrap();
+                assert!(said.contains("for Direct Connection"), "{said}");
+                assert_eq!(main_id(), own, "the pairing in use stays");
+                assert_eq!(direct::record().unwrap().imported.as_deref(), Some("lock.plist"));
+                direct::clear();
+            }
+        }
+        // Keys that can't be used: refused, with a RemotePairing record beside them too.
+        both.insert("HostPrivateKey".into(), Value::Data(b"nope".to_vec()));
+        assert!(app.import_lockdown(&b64(&both), "bad.plist").err().unwrap().contains("bad.plist can't be used"));
+        assert_eq!(main_id(), own);
+        crate::devices::tests::paired("00008110-OTHER", "192.168.1.9", "ID-O", "Other");
+        devices::select("00008110-OTHER").unwrap();
+        assert_eq!(app.import_lockdown(&b64(&lockdown_file(&c)), "lock.plist").err().as_deref(), Some(direct::THIS_IPHONE));
+        crate::devices::tests::clean();
+        // Without a pairing, it's this iPhone's pairing too.
+        flow::forget();
+        app.import_lockdown(&b64(&lockdown_file(&c)), "lock.plist").unwrap();
+        assert_eq!((imported::name().as_deref(), direct::record().is_some()), (Some("lock.plist"), true));
     }
 
     #[test]

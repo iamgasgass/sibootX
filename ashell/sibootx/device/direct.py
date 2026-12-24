@@ -48,6 +48,10 @@ UNKNOWN_FILE = ("This iPhone doesn't know the Lockdown file %s: it's for another
 LOCKED = "This iPhone is locked. Unlock it, then try again."
 NOT_OPENED = "This iPhone answered at its own address, but the connection didn't open (%s)."
 WORKS = "Direct Connection works with the Lockdown file %s: siboot X reached this iPhone without a VPN, at %s."
+NOT_LOCKDOWN = ("%s is a remote pairing file, and Direct Connection takes a Lockdown one: on a computer, open "
+                "idevice_pair, choose “Lockdown”, click “Create”, then “Save to file…”. Import pairing file takes this one, "
+                "for Loopback.")
+THIS_IPHONE = "Direct Connection is for this iPhone: another one is reached over Wi-Fi."
 NEEDS_FILE = ("This iPhone answers without a VPN. Now it needs a Lockdown pairing file: on a computer, open "
               "idevice_pair, choose “Lockdown”, click “Create”, then “Save to file…”, and import that file here.")
 

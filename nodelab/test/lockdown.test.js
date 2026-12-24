@@ -710,6 +710,34 @@ directTest('the Lockdown file is kept next to the pairing in use', { k: null }, 
   assert.deepStrictEqual([direct.record(), flow.loadRecord('').imported], [null, 'both.plist']);
 });
 
+directTest('its own import', { k: null }, async ({ siboot, own }) => {
+  const act = (d, name = 'lock.plist') => web.action(siboot, { action: 'import_direct', name, data: b64(asFile(d)) }, null);
+  assert.deepStrictEqual(await act(remoteKeys(), 'rp.plist'), { ok: false, message: direct.notLockdown('rp.plist') });
+  assert.match((await act({ a: 1 }, 'x.plist')).message, /isn't a pairing file/);
+  assert.strictEqual(direct.record(), null);
+  for (const v of ['18.5', '27.0']) {
+    await withIosAsync(v, async () => {
+      for (const d of [KEYS.record(), Object.assign(KEYS.record(), remoteKeys())]) {
+        const j = await act(d);
+        assert.ok(j.ok && /for Direct Connection/.test(j.message), j.message);
+        assert.strictEqual(flow.loadRecord('').host.identifier, own.identifier, 'the pairing in use stays');
+        assert.deepStrictEqual([direct.record().imported, direct.record().host], ['lock.plist', null]);
+        direct.clear();
+      }
+    });
+  }
+  // Keys that can't be used: refused, with a RemotePairing record beside them too.
+  assert.match((await act(Object.assign(KEYS.record(), { HostPrivateKey: Buffer.from('nope') }, remoteKeys()))).message, /can't be used/);
+  assert.strictEqual(flow.loadRecord('').host.identifier, own.identifier);
+  const remote = session.remote;
+  session.remote = () => ({ udid: OTHER, name: 'Other', ip: '192.168.1.9' });
+  try { assert.strictEqual((await act(KEYS.record())).message, direct.THIS_IPHONE); } finally { session.remote = remote; }
+  // Without a pairing, it's this iPhone's pairing too.
+  flow.forget();
+  assert.ok((await act(KEYS.record())).ok);
+  assert.deepStrictEqual([flow.loadRecord('').imported, direct.record().imported], ['lock.plist', 'lock.plist']);
+});
+
 directTest('the only pairing is both, until a remote pairing file comes', { k: null, own: false }, async ({ siboot }) => {
   assert.match(pick(siboot)[1], /without a VPN/);
   assert.deepStrictEqual([flow.loadRecord('').imported, siboot.snapshot().direct.alone], ['lock.plist', true]);

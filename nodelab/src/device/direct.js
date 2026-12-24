@@ -50,6 +50,9 @@ const unknownFile = name => `This iPhone doesn't know the Lockdown file ${name}:
   "erased or its computers' trust reset since. Make a new one on a computer and import it.";
 const LOCKED = 'This iPhone is locked. Unlock it, then try again.';
 const works = (name, host) => `Direct Connection works with the Lockdown file ${name}: siboot X reached this iPhone without a VPN, at ${host}.`;
+const notLockdown = name => `${name} is a remote pairing file, and Direct Connection takes a Lockdown one: on a computer, open ` +
+  'idevice_pair, choose “Lockdown”, click “Create”, then “Save to file…”. Import pairing file takes this one, for Loopback.';
+const THIS_IPHONE = 'Direct Connection is for this iPhone: another one is reached over Wi-Fi.';
 const NEEDS_FILE = 'This iPhone answers without a VPN. Now it needs a Lockdown pairing file: on a computer, open ' +
   'idevice_pair, choose “Lockdown”, click “Create”, then “Save to file…”, and import that file here.';
 
@@ -197,5 +200,5 @@ const isLocked = text => /passwordprotected|devicelocked/i.test(text);
 /** Why it didn't open, for the user. */
 const advice = text => (isLocked(text) ? LOCKED : `This iPhone answered at its own address, but the connection didn't open (${text}).`);
 
-module.exports = { HOLD, NO_ADDRESS, LOCKED, NEEDS_FILE, noAnswer, unknownFile, works, mapped, dial, hostsAmong, mocked, hosts,
+module.exports = { HOLD, NO_ADDRESS, LOCKED, NEEDS_FILE, THIS_IPHONE, notLockdown, noAnswer, unknownFile, works, mapped, dial, hostsAmong, mocked, hosts,
   port, look, keep, keepImported, clear, isRefused, refuse, record, enabled, holdOff, goAhead, held, isLocked, advice };

@@ -52,6 +52,13 @@ pub const NEEDS_FILE: &str = "This iPhone answers without a VPN. Now it needs a 
                               idevice_pair, choose “Lockdown”, click “Create”, then “Save to file…”, and import that \
                               file here.";
 
+pub const THIS_IPHONE: &str = "Direct Connection is for this iPhone: another one is reached over Wi-Fi.";
+
+pub fn not_lockdown(name: &str) -> String {
+    format!("{name} is a remote pairing file, and Direct Connection takes a Lockdown one: on a computer, open idevice_pair, \
+             choose “Lockdown”, click “Create”, then “Save to file…”. Import pairing file takes this one, for Loopback.")
+}
+
 pub fn no_answer(why: &str) -> String {
     format!("This iPhone doesn't answer at its own address ({why}).")
 }

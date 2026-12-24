@@ -196,7 +196,7 @@ anyway: Settings › Wi-Fi › ⓘ › Configure DNS › **Automatic**.
 As siboot X 2.11.0 for a-Shell ([details](../ashell/README.md#direct-connection-no-vpn)): with a **Lockdown** pairing
 file made on a computer (idevice_pair › Lockdown), siboot X reaches this iPhone without Loopback, on Wi-Fi or with
 Personal Hotspot on. It goes first, and Loopback is used when it isn't available. Tools › Pairing ›
-**Direct Connection** checks it, says why it isn't available, turns it off and removes its file.
+**Direct Connection** imports the file (**Import Lockdown pairing file**, since 1.10.1), checks it, says why it isn't available, turns it off and removes its file.
 
 What iSH needed of its own:
 

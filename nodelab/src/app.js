@@ -759,7 +759,7 @@ class App {
   /** Tools › Pairing › Direct Connection › Check: a tunnel of its own with
    *  the Lockdown file, closed again. */
   async checkDirect() {
-    if (sessionMod.remote() !== null) throw new Failure('Direct Connection is for this iPhone: another one is reached over Wi-Fi.');
+    if (sessionMod.remote() !== null) throw new Failure(direct.THIS_IPHONE);
     const record = direct.record();
     if (record === null) {
       const at = direct.hosts();
@@ -2543,7 +2543,9 @@ class App {
    *  idevice_pair, jitterbugpair, LL Pair, SideStore, StikDebug, siboot X in iSH), kept as it came. Another iPhone
    *  (Tools › Devices) is reached over Wi-Fi by RemotePairing only: its file needs that record, kept as its
    *  pairing.plist. */
-  importPairing(dataB64, name = '') {
+  /** `forDirect` (Direct Connection's own Import Lockdown pairing file): it must hold a lockdown record, and the
+   *  pairing in use stays whatever the iOS; without one, the file is this iPhone's pairing too. */
+  importPairing(dataB64, name = '', forDirect = false) {
     if (typeof dataB64 !== 'string' || dataB64.length > PAIRING_FILE_B64 + 16) throw new Failure("That file couldn't be read.");
     const compact = dataB64.replace(/\s+/g, '');
     if (!/^[A-Za-z0-9+/]*={0,2}$/.test(compact) || compact.length % 4 !== 0) throw new Failure("That file couldn't be read.");
@@ -2556,6 +2558,13 @@ class App {
     }
     const other = sessionMod.remote();
     let record, directToo = false;
+    if (forDirect) {
+      if (other !== null) throw new Failure(direct.THIS_IPHONE);
+      if (!k.lockdown) {
+        log(`direct: ${filename} holds no lockdown record`);
+        throw new Failure(direct.notLockdown(filename));
+      }
+    }
     if (other !== null) {
       if (!k.remote) throw new Failure(LOCKDOWN_THIS_IPHONE.replace('%s', filename));
       record = identity.PairingRecord.fromBytes(raw);
@@ -2564,12 +2573,13 @@ class App {
         throw new Failure("The pairing file couldn't be saved: " + e.message);
       }
     } else {
-      directToo = this.keepForDirect(raw, filename, k);
-      if (directToo && !k.remote && !flow.lockdownWorks()) {
+      directToo = this.keepForDirect(raw, filename, k, forDirect);
+      if (directToo && (forDirect || (!k.remote && !flow.lockdownWorks()))) {
         const now = flow.loadRecord('');
         if (now !== null && now.host) {
-          // iOS refuses this file through Loopback: the pairing in use stays, for Loopback and the apps.
-          log(`pairing: imported ${filename} (${raw.length} bytes, lockdown record), for Direct Connection alone`);
+          // Picked for Direct Connection, or refused by iOS through Loopback: the pairing in use stays, for
+          // Loopback and the apps.
+          log(`pairing: imported ${filename} (${raw.length} bytes, ${k.records()}), for Direct Connection alone`);
           this.dropKeptSession();
           this.noteDirect(null);
           return [now, `Imported ${filename} for Direct Connection: siboot X reaches this iPhone without a VPN with it, ` +
@@ -2609,13 +2619,13 @@ class App {
 
   /** Keeps an imported file's lockdown record for Direct Connection. One that
    *  can't be used is refused, unless the file holds a RemotePairing record
-   *  too. */
-  keepForDirect(raw, filename, k) {
+   *  too and it isn't `needed`. */
+  keepForDirect(raw, filename, k, needed = false) {
     try { return direct.keep(raw, filename); } catch (e) {
       if (e.code) throw new Failure("The pairing file couldn't be saved: " + e.message);
       if (!(e instanceof lockdown.LockdownError)) throw e;
       log(`direct: the lockdown record of ${filename} can't be used (${e.message})`);
-      if (!k.remote) throw new Failure(`${filename} can't be used: ${e.message}. Save it again with idevice_pair.`);
+      if (needed || !k.remote) throw new Failure(`${filename} can't be used: ${e.message}. Save it again with idevice_pair.`);
       return false;
     }
   }

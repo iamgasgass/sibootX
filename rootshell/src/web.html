@@ -890,16 +890,17 @@ function pickPairingFile(done) {
 
 /** Import pairing file, as iLoader X has it: a pairing file a computer made, picked in Files and sent whole (a
  *  few KB, in base64). Below iOS 27, which can't pair with itself, the way to pair; from 27 on, optional. A label
- *  around the file input, as the IPA picker: no `accept`, which would grey out .mobiledevicepairing files. */
+ *  around the file input, as the IPA picker: no `accept`, which would grey out .mobiledevicepairing files.
+ *  `direct`: Direct Connection's own, which takes a Lockdown file and leaves the pairing in use as it is. */
 function importPairingButton(o = {}) {
   const label = o.label || 'Import pairing file';
   if (busy() || ui.importing) return button(label, null, Object.assign({icon: 'file', disabled: true}, o));
-  const file = h('input', {type: 'file', onchange: e => { importPairing(e.target.files[0]); e.target.value = ''; }});
+  const file = h('input', {type: 'file', onchange: e => { importPairing(e.target.files[0], o.direct); e.target.value = ''; }});
   return h('label', {class: 'btn pick ' + (o.primary ? 'primary' : 'secondary') + (o.small ? ' small' : ''),
-                     'data-k': 'import-pairing'}, file, icon('file'), h('span', null, label));
+                     'data-k': o.direct ? 'import-direct' : 'import-pairing'}, file, icon('file'), h('span', null, label));
 }
 
-function importPairing(file) {
+function importPairing(file, direct) {
   if (!file) return;
   if (busy()) return toast('siboot X is busy.', true);
   if (file.size > 1 << 20) return toast(file.name + ' isn’t a pairing file.', true);
@@ -907,9 +908,12 @@ function importPairing(file) {
   render();
   const reader = new FileReader();
   reader.onload = async () => {
-    const j = await act('import_pairing', {name: file.name, data: String(reader.result).split(',')[1] || ''});
+    const j = await act(direct ? 'import_direct' : 'import_pairing', {name: file.name, data: String(reader.result).split(',')[1] || ''});
     ui.importing = false;
-    if (j.ok) toast(j.message);
+    if (j.ok) {
+      toast(j.message);
+      act('check', null, true);      // whether this iPhone answers without a VPN now
+    }
     render();
   };
   reader.onerror = () => { ui.importing = false; toast('Couldn’t read ' + file.name + '.', true); render(); };
@@ -1992,6 +1996,8 @@ function askSideStore() {
   location.href = 'sidestore://certificate?callback_template=' + enc(back);
 }
 
+const IDEVICE_PAIR = 'https://github.com/jkcoxson/idevice_pair/releases/latest';
+
 /** Direct Connection (device/direct.rs): this iPhone reached at its own address, without a VPN. */
 function directCard() {
   if (!S.direct || selectedOther()) return null;
@@ -1999,14 +2005,22 @@ function directCard() {
   const state = !D.file ? 'Needs a Lockdown file' : !D.on ? 'Off' : d.direct ? 'Answers at ' + d.direct
     : D.held ? 'Didn’t open; tried again in a few minutes' : d.direct === '' ? 'Not available now' : 'Not checked';
   return card(sectionTitle('wifi', 'Direct Connection'),
-    meta('Reaches this iPhone without a VPN, on Wi-Fi or with Personal Hotspot on. It takes a Lockdown pairing file, which ' +
-         'only a computer makes: in idevice_pair choose “Lockdown”, click “Create”, then “Save to file…”, and import it above. ' +
-         'Loopback is used when it isn’t available.'),
+    meta('Reaches this iPhone without a VPN, on Wi-Fi, or on mobile data with Personal Hotspot on and Wi-Fi left on. It takes ' +
+         'a Lockdown pairing file, made once on a computer. Loopback is used when it isn’t available.'),
+    !D.file && steps([
+      'Connect this iPhone to a computer with a cable and tap Trust. In Finder, iTunes or Apple Devices, turn on “Show this ' +
+        'iPhone when on Wi-Fi” and click Apply.',
+      'Open idevice_pair on the computer, select this iPhone, choose “Lockdown”, click “Create”, then “Save to file…”. A ' +
+        'pairing file exported from iLoader works too.',
+      'Send the file to this iPhone, then import it here.' + (d.paired ? ' The pairing siboot X uses now stays.' : '')]),
     h('div', {class: 'rows'}, kv('State', state), kv('Lockdown file', D.file),
       toggleRow('direct_connection', 'Use Direct Connection', 'Tried first, before Loopback.', D.on,
         v => { saveSetting({direct_connection: v}); })),
     D.on && d.direct === '' && d.direct_why && meta(d.direct_why),
-    h('div', {class: 'btns'}, secondary('Check Direct Connection', () => act('check_direct'), {disabled: busy()}),
+    h('div', {class: 'btns'},
+      importPairingButton({direct: true, primary: !D.file, label: D.file ? 'Replace Lockdown pairing file' : 'Import Lockdown pairing file'}),
+      !D.file && secondary('Get idevice_pair', () => runGuideAction(IDEVICE_PAIR), {icon: 'out'}),
+      secondary('Check Direct Connection', () => act('check_direct'), {disabled: busy()}),
       D.file && secondary('Remove Lockdown file', () => localPopup({title: 'Remove the Lockdown file?', ok: 'Remove', danger: true,
         message: D.alone ? 'It’s the pairing siboot X uses: this iPhone has to be paired again.' : 'siboot X goes through Loopback until another one is imported.',
         onok: () => act('forget_direct')}), {danger: true, disabled: busy()})));

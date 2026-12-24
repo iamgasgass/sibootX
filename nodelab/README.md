@@ -1,6 +1,6 @@
 # siboot X for Node.js Lab
 
-siboot X 2.11.0 (`2.11.0-nodelab.1`) for [Node.js Lab](https://apps.apple.com/app/id1550710789),
+siboot X 2.11.1 (`2.11.1-nodelab.1`) for [Node.js Lab](https://apps.apple.com/app/id1550710789),
 free on the App Store: siboot X for a-Shell ([`../ashell`](../ashell#readme)) written again in
 JavaScript for Node.js Lab's Node 18, module for module, with the same page (iLoader X's tabs) in
 Node.js Lab's browser. Nothing from npm: one file, `sibootx.js`, and Node's own modules.
@@ -139,7 +139,7 @@ again) and until the page is opened. Port 80 answers only with the way to siboot
 As siboot X 2.11.0 for a-Shell ([details](../ashell/README.md#direct-connection-no-vpn)): with a **Lockdown** pairing
 file made on a computer (idevice_pair › Lockdown), siboot X reaches this iPhone without Loopback, on Wi-Fi or with
 Personal Hotspot on. It goes first, and Loopback is used when it isn't available. Tools › Pairing ›
-**Direct Connection** checks it, says why it isn't available, turns it off and removes its file.
+**Direct Connection** imports the file (**Import Lockdown pairing file**, since 2.11.1), checks it, says why it isn't available, turns it off and removes its file.
 
 One difference: Node can't bind a socket to the loopback interface, as a-Shell and iLoader X do, so here the
 connection goes to `::ffff:` and the iPhone's address without that (`src/device/direct.js`). iOS let such a

@@ -275,6 +275,14 @@ uses, and LiveContainer2/3 copies from it).
   is never sent back to the page, and the log never holds an email, a password,
   a code or the page's key.
 
+## What's new in 2.11.1
+
+- **Import Lockdown pairing file**, a button of Direct Connection's own (Tools › Pairing), with the steps to make
+  the file and a link to idevice_pair. It takes a file with a lockdown record only, and says so of a remote
+  pairing file; the pairing siboot X uses stays, on every iOS. Without a pairing yet, the file is this iPhone's
+  pairing too. **Replace Lockdown pairing file** puts another in its place.
+- After an import siboot X looks at once whether the iPhone answers without a VPN.
+
 ## What's new in 2.11.0
 
 ### Direct Connection: no VPN
@@ -285,7 +293,8 @@ Loopback is used when it isn't available, and stays the way for everyone without
 
 - **It needs a Lockdown pairing file**, made once on a computer: in
   [idevice_pair](https://github.com/jkcoxson/idevice_pair) choose **Lockdown**, **Create**, **Save to file…**, then
-  Tools › Pairing › **Import pairing file**. iOS lets no app make one by itself, and the pairing made in
+  Tools › Pairing › **Import Lockdown pairing file**. In Finder, iTunes or Apple Devices, **Show this iPhone when
+  on Wi-Fi** must be on. iOS lets no app make one by itself, and the pairing made in
   Settings (Pair with siboot X) and remote pairing files don't open it.
 - **The pairing siboot X already has stays**, from iOS 26.4 on: the Lockdown file is kept beside it, for Direct
   Connection alone. Loopback and the apps siboot X hands a pairing to go on with the other one.

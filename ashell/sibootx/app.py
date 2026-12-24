@@ -822,7 +822,7 @@ class App:
         """Tools › Pairing › Direct Connection › Check: a tunnel of its own
         with the Lockdown file, closed again."""
         if session_mod.remote() is not None:
-            raise Failure("Direct Connection is for this iPhone: another one is reached over Wi-Fi.")
+            raise Failure(direct.THIS_IPHONE)
         record = direct.record()
         if record is None:
             at = direct.hosts()
@@ -2792,7 +2792,7 @@ class App:
     # A pairing file's size at most (imported.MOST, as the page picks it), in base64.
     PAIRING_FILE_B64 = 4 * (imported.MOST + 2) // 3
 
-    def import_pairing(self, data_b64, name=""):
+    def import_pairing(self, data_b64, name="", for_direct=False):
         """A pairing file picked in Files (the page sends it whole, in base64,
         with its name), as iLoader X's Import pairing file and siboot X for
         iSH: the pairing siboot X connects with from now on to the iPhone in
@@ -2802,7 +2802,11 @@ class App:
         or both (pairing/imported.py: idevice_pair, jitterbugpair, LL Pair,
         SideStore, StikDebug, siboot X in iSH), kept as it came. Another
         iPhone (Tools › Devices) is reached over Wi-Fi by RemotePairing only:
-        its file needs that record, kept as its pairing.plist."""
+        its file needs that record, kept as its pairing.plist.
+
+        `for_direct` (Direct Connection's own Import Lockdown pairing file):
+        it must hold a lockdown record, and the pairing in use stays whatever
+        the iOS; without one, the file is this iPhone's pairing too."""
         if not isinstance(data_b64, str) or len(data_b64) > self.PAIRING_FILE_B64 + 16:
             raise Failure("That file couldn't be read.")
         try:
@@ -2815,6 +2819,12 @@ class App:
             log("pairing: %s isn't a pairing file (%d bytes)" % (filename, len(raw)))
             raise Failure(imported.NOT_A_PAIRING_FILE % filename)
         other = session_mod.remote()
+        if for_direct:
+            if other is not None:
+                raise Failure(direct.THIS_IPHONE)
+            if not k.lockdown:
+                log("direct: %s holds no lockdown record" % filename)
+                raise Failure(direct.NOT_LOCKDOWN % filename)
         if other is not None:
             if not k.remote:
                 raise Failure(LOCKDOWN_THIS_IPHONE % filename)
@@ -2826,13 +2836,14 @@ class App:
             except OSError as e:
                 raise Failure("The pairing file couldn't be saved: %s" % e)
         else:
-            direct_too = self._keep_for_direct(raw, filename, k)
-            if direct_too and not k.remote and not flow.lockdown_works():
+            direct_too = self._keep_for_direct(raw, filename, k, for_direct)
+            if direct_too and (for_direct or (not k.remote and not flow.lockdown_works())):
                 now = flow.load_record("")
                 if now is not None and now.host is not None:
-                    # iOS refuses this file through Loopback: the pairing in use stays, for Loopback and the apps.
-                    log("pairing: imported %s (%d bytes, lockdown record), for Direct Connection alone" % (
-                        filename, len(raw)))
+                    # Picked for Direct Connection, or refused by iOS through Loopback: the pairing in use stays,
+                    # for Loopback and the apps.
+                    log("pairing: imported %s (%d bytes, %s), for Direct Connection alone" % (
+                        filename, len(raw), k.records()))
                     self._drop_kept_session()
                     self.note_direct(None)
                     return now, ("Imported %s for Direct Connection: siboot X reaches this iPhone without a VPN with "
@@ -2875,15 +2886,15 @@ class App:
             said += " Direct Connection keeps its Lockdown file, %s." % direct.record().imported
         return record, said
 
-    def _keep_for_direct(self, raw, filename, k):
+    def _keep_for_direct(self, raw, filename, k, needed=False):
         """Keeps an imported file's lockdown record for Direct Connection.
         One that can't be used is refused, unless the file holds a
-        RemotePairing record too."""
+        RemotePairing record too and it isn't `needed`."""
         try:
             return direct.keep(raw, filename)
         except lockdown.LockdownError as e:
             log("direct: the lockdown record of %s can't be used (%s)" % (filename, e))
-            if not k.remote:
+            if needed or not k.remote:
                 raise Failure("%s can't be used: %s. Save it again with idevice_pair." % (filename, e))
         except OSError as e:
             raise Failure("The pairing file couldn't be saved: %s" % e)

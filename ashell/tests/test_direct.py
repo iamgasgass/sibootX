@@ -15,7 +15,7 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import helpers  # noqa: E402,F401  (a scratch SIBOOTX_HOME)
-from sibootx import app as app_mod, state  # noqa: E402
+from sibootx import app as app_mod, state, web  # noqa: E402
 from sibootx.device import direct, lockdown, services, session  # noqa: E402
 from sibootx.pairing import flow, identity, netinfo  # noqa: E402
 from test_import import KEYS, Keys, MockLockdownd, as_file, first_packet, remote_keys  # noqa: E402
@@ -195,6 +195,34 @@ class Record(Base):
         self.app.forget_direct()
         self.assertIsNone(direct.record())
         self.assertEqual(flow.load_record("").imported, "both.plist")
+
+    def test_its_own_import(self):
+        """Import Lockdown pairing file: a lockdown record or nothing, and the pairing in use stays, whatever the iOS."""
+        act = lambda d, name="lock.plist": web.action(self.app, {"action": "import_direct", "name": name, "data": b64(d)}, None)
+        host = self.own_pairing()
+        j = act(remote_keys()[1], "rp.plist")
+        self.assertEqual(j, {"ok": False, "message": direct.NOT_LOCKDOWN % "rp.plist"})
+        self.assertIn("isn't a pairing file", act({"a": 1}, "x.plist")["message"])
+        self.assertIsNone(direct.record())
+        for ios in ("18.5", "27.0"):
+            with mock.patch.dict(os.environ, SIBOOTX_IOS=ios):
+                for d in (KEYS.record(), dict(KEYS.record(), **remote_keys()[1])):
+                    j = act(d)
+                    self.assertTrue(j["ok"], j)
+                    self.assertIn("for Direct Connection", j["message"])
+                    self.assertEqual(flow.load_record("").host.identifier, host.identifier, "the pairing in use stays")
+                    self.assertEqual((direct.record().imported, direct.record().host), ("lock.plist", None))
+                    direct.clear()
+        # Keys that can't be used: refused, with a RemotePairing record beside them too.
+        bad = dict(KEYS.record(), HostPrivateKey=b"nope", **remote_keys()[1])
+        self.assertIn("can't be used", act(bad)["message"])
+        self.assertEqual(flow.load_record("").host.identifier, host.identifier)
+        with mock.patch.object(session, "remote", lambda: {"udid": "X", "name": "Other", "ip": "192.168.1.9"}):
+            self.assertEqual(act(KEYS.record())["message"], direct.THIS_IPHONE)
+        # Without a pairing, it's this iPhone's pairing too.
+        flow.forget()
+        self.assertTrue(act(KEYS.record())["ok"])
+        self.assertEqual((flow.load_record("").imported, direct.record().imported), ("lock.plist", "lock.plist"))
 
     def test_forgetting_the_pairing_forgets_it(self):
         self.import_file(KEYS.record())
