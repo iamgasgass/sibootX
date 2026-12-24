@@ -275,6 +275,37 @@ uses, and LiveContainer2/3 copies from it).
   is never sent back to the page, and the log never holds an email, a password,
   a code or the page's key.
 
+## What's new in 2.11.0
+
+### Direct Connection: no VPN
+
+siboot X reaches this iPhone **without Loopback**, on Wi-Fi or with Personal Hotspot on (mobile data alone:
+turn Personal Hotspot on, with Wi-Fi left on), as iLoader X's Direct Connection does. It goes first;
+Loopback is used when it isn't available, and stays the way for everyone without a Lockdown file.
+
+- **It needs a Lockdown pairing file**, made once on a computer: in
+  [idevice_pair](https://github.com/jkcoxson/idevice_pair) choose **Lockdown**, **Create**, **Save to file…**, then
+  Tools › Pairing › **Import pairing file**. iOS lets no app make one by itself, and the pairing made in
+  Settings (Pair with siboot X) and remote pairing files don't open it.
+- **The pairing siboot X already has stays**, from iOS 26.4 on: the Lockdown file is kept beside it, for Direct
+  Connection alone. Loopback and the apps siboot X hands a pairing to go on with the other one.
+- **Tools › Pairing › Direct Connection** says whether it's available and why not, checks it (**Check Direct
+  Connection** opens a tunnel and closes it), turns it off, and removes its file. `sibootx doctor` has a
+  `direct` line for each address.
+- **How.** lockdownd (port 62078) is dialled at the iPhone's own address, from an IPv6 socket bound to the
+  loopback interface, with the address written in IPv6 (`::ffff:192.168.1.5`): iOS refuses a plain
+  connection to one's own address, and lockdownd hangs up on Loopback's since iOS 26.4. Then lockdownd's
+  session with the file's certificate, its heartbeat and CoreDeviceProxy, every port dialled the same
+  way (`device/direct.py`).
+- **When it doesn't open** although the iPhone answers, siboot X goes through Loopback for 5 minutes at that
+  address, so no action waits for it twice; a file this iPhone doesn't know isn't tried again until it's imported again.
+- With a Lockdown file as the only pairing on iOS 26.4 or later, siboot X says what's missing instead of asking for
+  Loopback, which couldn't help.
+- **Reset siboot X** forgets an imported pairing file too: it used to stay.
+
+Tried on Linux only: against a stand-in lockdownd, the sockets on a machine with IPv6. iLoader X's own Direct
+Connection, whose socket this is, installs on an iPhone15,2 on iOS 27.0.1; siboot X's hasn't run on an iPhone yet.
+
 ## What's new in 2.10.2
 
 - **Mobile Data Mode through a full-tunnel VPN.** Some mihomo (Clash Meta) apps send every route through
@@ -886,6 +917,11 @@ cd ashell && python3 -c "import sys; sys.path.insert(0, '.'); from sibootx impor
 
 ## What's been tested
 
+- **siboot X 2.11.0, Direct Connection** (24 December 2026), on Linux: `tests/test_direct.py`, with a stand-in
+  lockdownd (TLS, heartbeat, CoreDeviceProxy) at the address SIBOOTX_DIRECT names: Wi-Fi's and the hotspot's
+  addresses picked among the others, the tunnel opened with every port dialled the same, a file kept beside the
+  pairing in use, one the iPhone doesn't know, a locked iPhone, a tunnel that doesn't open, nobody
+  answering, turned off, another iPhone selected. The IPv6 socket on a machine with IPv6. Not run on an iPhone yet.
 - **siboot X 2.10.0, quicker answers** (17 December 2026): with strace, three requests to the page made
   three writes with TCP_NODELAY on, where they made six before. New tests: a tunnel that opens too late
   is closed, and the ticker doesn't tick while no connection is open. 321 tests, one file at a time;

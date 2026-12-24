@@ -1040,7 +1040,7 @@ function render() {
     fill('top', targetSig(), topBar);
     fill('header', J([S.device, S.run.running, (S.devices || {}).target]), installHeader);
     fill('app', J([S.choice, S.builds, S.custom, S.run.running, taskFor('install'), taskFor('lc'), ui.picker, ui.upload, busy()]), appCard);
-    fill('req', J([S.device.vpn, S.device.via, S.device.paired, S.self_pair, S.lockdown_works, S.this_ios, S.loopback, S.run.running, busy(), ui.importing, (S.devices || {}).target]), requirement);
+    fill('req', J([S.direct, S.device.direct, S.device.direct_why, S.device.vpn, S.device.via, S.device.paired, S.self_pair, S.lockdown_works, S.this_ios, S.loopback, S.run.running, busy(), ui.importing, (S.devices || {}).target]), requirement);
     fill('surface', J([S.run, S.choice, S.custom, busy(), !!ui.upload, S.builds, ui.runPopup]), surface);
     fill('options', J([ui.options, ui.appIdMode, S.options, S.choice, S.custom, S.app_ids, S.account.team, S.run.running, busy()]), installOptions);
     fill('advanced', J([ui.advanced, S.choice, S.versions, S.builds, S.run.running]), advanced);
@@ -1069,7 +1069,7 @@ function render() {
     fill('header', tool.id, () => brand(tool.art, tool.title));
     fill('body', J([S.task, S.run.running, S.device, S.account, S[dataOf(tool.id)], S.installed, S.sources,
                     S.suggested, S.catalog, S.updates, S.refreshing, ui.appId, [...ui.caps], S.discovered, ui.devTab,
-                    (S.devices || {}).target, S.self_pair, S.lockdown_works, S.this_ios, ui.importing]), TOOL_BODIES[tool.id]);
+                    (S.devices || {}).target, S.self_pair, S.lockdown_works, S.this_ios, S.direct, S.settings, ui.importing]), TOOL_BODIES[tool.id]);
   }
   const dirty = jobs.filter(([el, sig]) => el._sig !== sig);
   if (dirty.length) {
@@ -1228,7 +1228,8 @@ function installHeader() {
     else dot = dotLine(name + ' · over Wi-Fi', 'muted');
     return brand('SibootLogo', 'siboot X', dot);
   }
-  if (d.vpn === true && d.mobile) dot = dotLine('On mobile data', 'warning');
+  if (d.direct) dot = dotLine((d.paired && d.name ? d.name + (d.ios ? ' · iOS ' + d.ios : '') + ' · ' : '') + 'Direct Connection', 'positive');
+  else if (d.vpn === true && d.mobile) dot = dotLine('On mobile data', 'warning');
   else if (d.vpn === true) dot = dotLine(d.paired && d.name ? d.name + (d.ios ? ' · iOS ' + d.ios : '') : S.loopback ? 'Loopback on' : 'Tunnel connected', 'positive');
   else if (d.vpn === false) dot = dotLine(S.loopback ? 'Loopback off' : 'Tunnel off', 'negative');
   else dot = dotLine(d.paired ? 'Paired with ' + (d.name || 'this iPhone') : 'Not paired yet', 'muted');
@@ -1328,6 +1329,15 @@ function requirement() {
     h('div', {class: 'strong'}, 'Import a pairing file'),
     meta('iOS ' + S.this_ios + ' can’t pair with itself, so siboot X connects with a pairing file made on a computer. ' + pairingFileHelp()),
     h('div', {class: 'btns'}, importPairingButton({small: true})))));
+  // Without a VPN: nothing to turn on. Where only Direct Connection could work, Loopback wouldn't help.
+  if (S.device.direct) return pairing || null;
+  const why = S.direct && S.direct.on && S.direct.file && S.device.direct_why;
+  if (why && S.direct.alone) {
+    return [pairing, card(h('div', {class: 'req'}, icon('wifi', 'negative'), h('div', {class: 'text'},
+      h('div', {class: 'strong'}, 'Direct Connection isn’t available'), meta(why),
+      h('div', {class: 'btns'}, secondary('Check again', () => act(S.direct.held ? 'check_direct' : 'check'), {small: true, icon: 'refresh', disabled: busy()}),
+        secondary('Pairing', () => go('tools/pairing'), {small: true, icon: 'link'})))))].filter(Boolean);
+  }
   if (S.device.vpn !== false) return pairing || null;
   const again = h('button', {class: 'linkish', type: 'button', onclick: () => act('check', null, true)}, icon('refresh'), 'Check again');
   const loopback = !S.loopback
@@ -1337,6 +1347,7 @@ function requirement() {
         h('div', {class: 'strong'}, 'Turn on Loopback'),
         meta(S.loopback.server === 'taken' ? 'Another app holds WireGuard’s port: swipe SideStore and iLoader X away.'
                                            : 'siboot X reaches this iPhone through Loopback, a VPN in WireGuard.'),
+        why && meta('Direct Connection, which needs no VPN, isn’t available now. ' + why),
         h('button', {class: 'linkish', type: 'button', onclick: () => localPopup({loopback: true})}, icon('link'), 'Set up Loopback'),
         again)));
   return [pairing, loopback].filter(Boolean);
@@ -1981,6 +1992,26 @@ function askSideStore() {
   location.href = 'sidestore://certificate?callback_template=' + enc(back);
 }
 
+/** Direct Connection (device/direct.rs): this iPhone reached at its own address, without a VPN. */
+function directCard() {
+  if (!S.direct || selectedOther()) return null;
+  const D = Object.assign({}, S.direct, {on: (S.settings || {}).direct_connection !== false}), d = S.device;
+  const state = !D.file ? 'Needs a Lockdown file' : !D.on ? 'Off' : d.direct ? 'Answers at ' + d.direct
+    : D.held ? 'Didn’t open; tried again in a few minutes' : d.direct === '' ? 'Not available now' : 'Not checked';
+  return card(sectionTitle('wifi', 'Direct Connection'),
+    meta('Reaches this iPhone without a VPN, on Wi-Fi or with Personal Hotspot on. It takes a Lockdown pairing file, which ' +
+         'only a computer makes: in idevice_pair choose “Lockdown”, click “Create”, then “Save to file…”, and import it above. ' +
+         'Loopback is used when it isn’t available.'),
+    h('div', {class: 'rows'}, kv('State', state), kv('Lockdown file', D.file),
+      toggleRow('direct_connection', 'Use Direct Connection', 'Tried first, before Loopback.', D.on,
+        v => { saveSetting({direct_connection: v}); })),
+    D.on && d.direct === '' && d.direct_why && meta(d.direct_why),
+    h('div', {class: 'btns'}, secondary('Check Direct Connection', () => act('check_direct'), {disabled: busy()}),
+      D.file && secondary('Remove Lockdown file', () => localPopup({title: 'Remove the Lockdown file?', ok: 'Remove', danger: true,
+        message: D.alone ? 'It’s the pairing siboot X uses: this iPhone has to be paired again.' : 'siboot X goes through Loopback until another one is imported.',
+        onok: () => act('forget_direct')}), {danger: true, disabled: busy()})));
+}
+
 function pairingBody() {
   // Another iPhone pairs with Settings as ever; this one below iOS 27 takes a pairing file only.
   const d = S.device, t = S.targets, other = selectedOther(), own = S.self_pair || !!other;
@@ -1998,6 +2029,7 @@ function pairingBody() {
           if (j.ok && j.file) offerFile(j.file);
         }, {icon: 'share'})),
       !own && meta(pairingFileHelp())),
+    directCard(),
     card(sectionTitle('share', 'Apps'),
       meta('Apps like SideStore and StikDebug need the pairing file.'),
       t == null ? h('div', {class: 'btns'}, secondary('Find apps', () => act('targets'), {disabled: busy() || !d.paired}))
@@ -2060,7 +2092,7 @@ function devicesBody() {
       seg, taskBox('devices'),
       card(sectionTitle('phone', t.name || live.name || 'This iPhone', inUse(!target)),
         t.paired ? h('div', {class: 'rows'}, kv('Model', t.model || live.model), kv('iOS', live.ios),
-                     kv('UDID', t.udid || live.udid), kv('Reached', 'Through Loopback'))
+                     kv('UDID', t.udid || live.udid), kv('Reached', S.device.direct ? 'Direct Connection, without a VPN' : 'Through Loopback'))
                  : meta('Not paired yet: siboot X pairs it the first time you install.'),
         h('div', {class: 'btns'},
           target ? primary('Use this iPhone', () => act('select_device', {udid: ''}), {icon: 'phone', disabled: busy()})
@@ -2407,7 +2439,7 @@ function settingsBody() {
       h('div', {class: 'rows'},
         kv('Paired', d.paired ? d.name || d.imported || 'Yes' : 'No'),
         selectedOther() ? kv('Reached', d.vpn == null ? 'Over Wi-Fi · not checked' : d.vpn ? 'Over Wi-Fi' : 'Not on this Wi-Fi') :
-        S.loopback ? kv('Loopback', d.vpn == null ? 'Not checked' : d.vpn ? 'On' : 'Off')
+        S.loopback ? [d.direct && kv('Direct Connection', 'Answers at ' + d.direct), kv('Loopback', d.vpn == null ? 'Not checked' : d.vpn ? 'On' : 'Off')]
                    : kv('LocalDevVPN', d.vpn == null ? 'Not checked' : d.vpn ? 'Connected' : 'Off'),
         S.mobile && (d.mobile || S.mobile.on) && kv('Mobile Data Mode', S.mobile.on ? 'On (beta)' : 'Offered when you start something'),
         kv('Developer Mode', d.devmode == null ? 'Not checked' : d.devmode ? 'On' : 'Off')),

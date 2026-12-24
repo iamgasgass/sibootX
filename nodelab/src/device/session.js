@@ -32,6 +32,7 @@ const devices = require('../devices');
 const { line: log } = require('../log');
 const mdns = require('../pairing/mdns');
 const netinfo = require('../pairing/netinfo');
+const direct = require('./direct');
 const lockdown = require('./lockdown');
 const rppairing = require('./rppairing');
 const tlsPsk = require('./tls_psk');
@@ -114,9 +115,10 @@ function overrideEndpoint() {
 
 /** Where lockdownd answers, for the lockdown route (a pairing file with a
  *  lockdown record): Tunnel takes it in place of the RemotePairing service's
- *  [host, port]. */
+ *  [host, port]. `direct`: `host` is this iPhone's own address, dialled as
+ *  direct.js does. */
 class LockdownAt {
-  constructor(host, port) { this.host = host; this.port = port; }
+  constructor(host, port, direct = false) { this.host = host; this.port = port; this.direct = direct; }
 }
 
 /** lockdownd through the loopback, 10.7.0.1:62078 (its port is fixed);
@@ -863,21 +865,22 @@ class Tunnel {
     try {
       for (const begun = Date.now(); ;) {
         try {
-          [stream, this.heartbeat] = await lockdown.coreDeviceProxy(where.host, where.port, record.lockdown);
+          [stream, this.heartbeat] = await lockdown.coreDeviceProxy(where.host, where.port, record.lockdown,
+            ...(where.direct ? [direct.dial] : []));
           break;
         } catch (e) {
           // As the pairing port: refused until iOS has reopened it in Airplane Mode.
-          if (!(e instanceof lockdown.Refused) || Date.now() - begun >= AIRPLANE_SETTLE || !(await netinfo.links()).offline) throw e;
+          if (!(e instanceof lockdown.Refused) || where.direct || Date.now() - begun >= AIRPLANE_SETTLE || !(await netinfo.links()).offline) throw e;
           await sleep(AIRPLANE_KNOCK);
         }
       }
     } catch (e) {
       if (e instanceof lockdown.NotPaired) { log('device: ' + e.message); throw new NotPaired(); }
-      if (e instanceof lockdown.HungUp) { log('device: ' + e.message); throw new LockdownClosed(LOCKDOWN_CLOSED); }
+      if (e instanceof lockdown.HungUp) { log('device: ' + e.message); throw where.direct ? new OpenError(e.message) : new LockdownClosed(LOCKDOWN_CLOSED); }
       if (e instanceof lockdown.Refused) {
         log('device: ' + e.message);
         const links = await netinfo.links();
-        if (links.mobileOnly) {
+        if (links.mobileOnly && !where.direct) {
           log('device: on mobile data, not Wi-Fi (' + links.summary() + ')');
           throw new RefusedOnMobileData(REFUSED_ON_MOBILE_DATA.replace('%s', where.host).replace('%d', where.port));
         }
@@ -1030,6 +1033,8 @@ class Session {
     // On the lockdown route lockdownd's heartbeat is answered already, and
     // another (JIT's, over RSD) would end it (startDebugHeartbeat).
     s.onLockdown = s.tunnel.route === 'lockdown';
+    // This iPhone's own address when it opened there, without a VPN (direct.js).
+    s.direct = where instanceof LockdownAt && where.direct ? where.host : '';
     try { await s.discover(); } catch (e) { s.close(); throw e; }
     const udid = s.properties.UniqueDeviceID;
     s.udid = typeof udid === 'string' && udid ? udid : record.peer.udid;

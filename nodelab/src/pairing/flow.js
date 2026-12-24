@@ -82,13 +82,16 @@ function routes(record) {
  *  iPhone, in place of the one before (its own too); its imported.Kind.
  *  Throws Error when it isn't a pairing file. */
 function importFile(data, name) {
+  require('../device/direct').keepImported();
   const k = imported.save(data, name);
   try { fs.unlinkSync(recordPath('')); } catch (e) { /* none */ }
   return k;
 }
 
-/** No pairing left for this iPhone: siboot X's own and an imported file. */
+/** No pairing left for this iPhone: siboot X's own, an imported file and
+ *  Direct Connection's. */
 function forget() {
+  require('../device/direct').clear();
   for (const f of [recordPath(''), state.path('device-port')]) { try { fs.unlinkSync(f); } catch (e) { /* none */ } }
   imported.clear();
 }
@@ -143,8 +146,12 @@ async function run(onEvent, cancelled = null, options = {}) {
       record.ip = ann.peerIp;
       const kept = options.where ? options.where(record, record.ip) : recordPath();
       state.writePrivate(kept, record.toXml());
-      // This iPhone paired with itself: that replaces a file imported before.
-      if (require('path').resolve(kept) === require('path').resolve(recordPath(''))) imported.clear();
+      if (require('path').resolve(kept) === require('path').resolve(recordPath(''))) {
+        // This iPhone paired with itself: that replaces a file imported before
+        // (its lockdown record stays, for Direct Connection).
+        require('../device/direct').keepImported();
+        imported.clear();
+      }
       onEvent('paired', record.peer.name);
       return record;
     }

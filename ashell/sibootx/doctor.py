@@ -14,7 +14,7 @@ import urllib.parse
 
 from . import VERSION, ashell, install, sources, state
 from .apple import anisette, gsa
-from .device import services, session
+from .device import direct, services, session
 from .pairing import flow, netinfo
 
 
@@ -56,7 +56,21 @@ def report(app, checks):
     add("Wi-Fi", "%s on %s" % (wifi.get("addr"), wifi.get("iface")) if wifi else "not joined")
     add("LocalDevVPN", "%s" % (info.get("vpn") or {}).get("addr", "no tunnel seen"))
     why = session.route()
+    reached = why is None
     add("connection", "Wi-Fi and LocalDevVPN" if why is None else why)
+    lockdown = direct.record()
+    if lockdown is None:
+        add("direct", "no Lockdown file")
+    elif not direct.enabled():
+        add("direct", "off (Lockdown file %s)" % lockdown.imported)
+    else:
+        for host in direct.hosts() or [""]:
+            said = direct.look(host) if host else "no Wi-Fi or Personal Hotspot address"
+            add("direct", "%s: %s" % (host, "answers" if said is None else said) if host else said)
+            if said is None:
+                reached = True      # without the loopback
+        if direct.held():
+            add("direct", "left out for now: %s" % direct.held())
     add("device port", "%s" % (session._saved_port() or "%d (none saved)" % session.PAIRING_PORT))
     if checks and why is None:
         try:
@@ -66,10 +80,11 @@ def report(app, checks):
     record = flow.load_record()
     if record:
         add("pairing", "yes, %s (%s), udid %s" % (record.peer.name, record.peer.model, short(record.peer.udid, 8)))
-        if checks and why is None:
+        if checks and reached:
             try:
                 s = app.device()
-                add("tunnel", "ok, %d services, Developer Mode %s" % (len(s.services), services.developer_mode(s)))
+                add("tunnel", "ok%s, %d services, Developer Mode %s" % (
+                    " at %s, without a VPN" % s.direct if s.direct else "", len(s.services), services.developer_mode(s)))
                 add("iOS", s.properties.get("OSVersion", "?"))
             except Exception as e:
                 add("tunnel", "FAILED: %s" % e)

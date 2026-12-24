@@ -472,6 +472,9 @@ async fn open_routes(record: &PairingRecord, progress: &dyn Fn(u32), stop: bool,
             Ok(s) => return Ok(s),
             Err(e @ (OpenError::NoVpn(_) | OpenError::MaybeMobile | OpenError::RefusedOnMobileData(_))) => return Err(e),
             Err(e) => {
+                if *way == flow::Route::Lockdown && matches!(e, OpenError::NotPaired) {
+                    crate::device::direct::refuse(record); // lockdownd wouldn't take it without a VPN either
+                }
                 if let Some(next) = ways.get(at + 1) {
                     logf!("device: the {way} route didn't open ({e}); trying {next}");
                 }

@@ -20,7 +20,8 @@
 //   this route (jit.js).
 // * From iOS 26.4 on, lockdownd hangs up at the first request on a
 //   connection that comes through a loopback VPN, however good the pairing:
-//   HungUp. A RemotePairing file is what works there.
+//   HungUp. A RemotePairing file is what works there, or this route at the
+//   iPhone's own address, without a VPN (direct.js).
 //
 // Node's own TLS (OpenSSL) speaks lockdownd's: client certificate and key
 // from the record, every cipher at security level 0 (older tools signed
@@ -97,9 +98,9 @@ async function startTls(conn, ctx, what) {
 class Conn {
   constructor(conn) { this.conn = conn; }
 
-  static async dial(host, port, ms = 10000) {
+  static async dial(host, port, ms = 10000, connect = sock.connect) {
     try {
-      return new Conn(await sock.connect(host, port, ms));
+      return new Conn(await connect(host, port, ms));
     } catch (e) {
       if (e.code === 'ECONNREFUSED' || e.code === 'ECONNRESET') throw new Refused(host + ':' + port + ' refused the connection');
       if (e.code === 'ETIMEDOUT') throw new TimeoutError(host + ':' + port + ' did not answer');
@@ -134,13 +135,16 @@ class Conn {
 const closedEarly = e => e instanceof sock.ConnError && ['EOF', 'ECONNRESET', 'EPIPE'].includes(e.code);
 
 /** A lockdown session with a pairing file's lockdown record (`record`, a
- *  dictionary). */
+ *  dictionary). `connect` makes its connections, and its services', in
+ *  sock.connect's place (direct.dial). */
 class Client {
-  constructor(conn, host, record, ctx) { this.conn = conn; this.host = host; this.record = record; this.ctx = ctx; }
+  constructor(conn, host, record, ctx, connect = sock.connect) {
+    this.conn = conn; this.host = host; this.record = record; this.ctx = ctx; this.connect = connect;
+  }
 
-  static async open(host, port, record) {
+  static async open(host, port, record, connect = sock.connect) {
     const ctx = context(record);
-    const conn = await Conn.dial(host, port);
+    const conn = await Conn.dial(host, port, 10000, connect);
     try {
       let kind;
       try { kind = await conn.request({ Label: LABEL, Request: 'QueryType' }); } catch (e) {
@@ -166,7 +170,7 @@ class Client {
       if (e instanceof LockdownError || e instanceof TimeoutError) throw e;
       throw new LockdownError('lockdownd: ' + (e.message || e.name));
     }
-    return new Client(conn, host, record, ctx);
+    return new Client(conn, host, record, ctx, connect);
   }
 
   /** [port, in TLS] for the service `name`. */
@@ -185,7 +189,7 @@ class Client {
   /** [sock.Conn, in TLS] for the service `name`, connected; the caller starts TLS. */
   async dialService(name, ms = 15000) {
     const [port, inTls] = await this.startService(name);
-    try { return [await sock.connect(this.host, port, ms), inTls]; } catch (e) {
+    try { return [await this.connect(this.host, port, ms), inTls]; } catch (e) {
       throw new LockdownError(name + ' on port ' + port + ': ' + e.message);
     }
   }
@@ -311,8 +315,8 @@ function release(beat) {
 /** [stream, heartbeat]: CoreDeviceProxy's stream, in TLS when lockdownd says
  *  so, and the heartbeat it is open under (release it once the tunnel
  *  closes). Throws LockdownError (NotPaired, HungUp, Refused among them). */
-async function coreDeviceProxy(host, port, record) {
-  const client = await Client.open(host, port, record);
+async function coreDeviceProxy(host, port, record, connect = sock.connect) {
+  const client = await Client.open(host, port, record, connect);
   try {
     const beat = await acquire(client);
     try {

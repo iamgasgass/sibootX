@@ -14,13 +14,15 @@ use tokio::sync::{oneshot, Mutex as AsyncMutex};
 
 use crate::apple::{anisette, gsa, portal};
 use crate::catalog::{self, Build, Channel, Release};
-use crate::device::{jit, services, session::{self, OpenError, Session}};
+use crate::device::{direct, jit, services, session::{self, OpenError, Session}};
 use crate::handoff::{self, SignIn};
 use crate::install::{self, Installed};
 use crate::pairing::{flow, imported, record::PairingRecord};
 use crate::{devices, lcapps, logf, rt, sources, state};
 
+mod direct_link;
 mod mobile;
+use direct_link::{direct_view, keep_for_direct};
 use mobile::Need;
 
 /// iLoader X's eight steps, as its Install tab names them.
@@ -198,6 +200,11 @@ pub struct DeviceInfo {
     pub mobile: Option<bool>,
     /// The pairing file's name when siboot X connects with one imported.
     pub imported: String,
+    /// Direct Connection (device/direct.rs): this iPhone's address when
+    /// lockdownd answers there without a VPN, "" when it doesn't
+    /// (`direct_why`: why), None before it was looked at.
+    pub direct: Option<String>,
+    pub direct_why: String,
 }
 
 #[derive(Clone, Default, Serialize)]
@@ -337,11 +344,33 @@ fn imported_refused(name: &str) -> String {
 
 const IMPORT_STEPS: [&str; 4] = [
     "On a computer, open idevice_pair with this iPhone plugged in and unlocked.",
+    #[cfg(not(feature = "ish"))]
     "Choose “Remote pairing” (iOS 26.4 and later need it; “Lockdown” works below), click “Create”, then “Save to \
      file…”. A jitterbugpair or StikDebug pairing file works below iOS 26.4 too.",
+    #[cfg(feature = "ish")]
+    "Choose “Remote pairing” (what Loopback needs from iOS 26.4 on) or “Lockdown” (Direct Connection, without a VPN; \
+     Loopback too below iOS 26.4), click “Create”, then “Save to file…”. A jitterbugpair file is a Lockdown one.",
     "Put the file in Files on this iPhone (AirDrop, iCloud Drive).",
     "In siboot X, open Tools › Pairing and tap Import pairing file.",
 ];
+
+/// When only Direct Connection could reach this iPhone (`record_alone`).
+fn direct_guide() -> Guide {
+    Guide { title: "Connect without a VPN".into(), action: Some(("Open Tools › Pairing".into(), "#tools/pairing".into())),
+            steps: vec!["Join Wi-Fi, or turn on Personal Hotspot with Wi-Fi left on.".into(), "Keep this iPhone unlocked.".into(),
+                        "In Tools › Pairing, tap Check Direct Connection: it says what's missing.".into()] }
+}
+
+/// Whether `record` goes nowhere through Loopback: a lockdown record alone,
+/// from iOS 26.4 on. Not where iOS can't be told: Loopback is tried then.
+fn closed_to_loopback(record: &PairingRecord) -> bool {
+    record.host.is_none() && crate::ios::version().is_some() && !flow::lockdown_works()
+}
+
+/// Whether only Direct Connection opens with this iPhone's pairing.
+fn record_alone() -> bool {
+    session::remote().is_none() && direct::enabled() && flow::load_record().is_some_and(|r| closed_to_loopback(&r))
+}
 
 fn import_guide() -> Guide {
     Guide { title: "Import a pairing file".into(), steps: IMPORT_STEPS.iter().map(|s| s.to_string()).collect(),
@@ -481,6 +510,8 @@ impl App {
         out["self_pair"] = json!(flow::can_self_pair());
         out["lockdown_works"] = json!(flow::lockdown_works());
         out["this_ios"] = json!(crate::ios::text());
+        // iSH's: the page has no Direct Connection without it.
+        out["direct"] = direct_view();
         out
     }
 
@@ -526,7 +557,12 @@ impl App {
                        ..Default::default() }
         } else {
             Question { kind: "guide".into(), title: "Turn on Loopback".into(), button: "Continue".into(), loopback: true,
-                       message: LOOPBACK_WHY.into(),
+                       message: match &lock(&self.inner).device {
+                           d if d.direct.as_deref() == Some("") && !d.direct_why.is_empty() => {
+                               format!("Direct Connection isn't available now. {} {LOOPBACK_WHY}", d.direct_why)
+                           }
+                           _ => LOOPBACK_WHY.into(),
+                       },
                        steps: LOOPBACK_STEPS.iter().map(|s| s.to_string()).collect(),
                        notes: LOOPBACK_NOTES.iter().map(|s| s.to_string()).collect(), ..Default::default() }
         };
@@ -680,6 +716,14 @@ impl App {
         }
         let app = self.clone();
         rt::spawn(async move {
+            if !app.look_direct().await.is_empty() {
+                // Loopback isn't needed now: only whether it's on, without a word in the log.
+                let up = session::vpn_up(1, false).await;
+                let mut i = lock(&app.inner);
+                i.device.vpn = Some(up);
+                i.device.mobile = Some(false);
+                return;
+            }
             let mut route = session::route_selected(false).await;
             if route.is_ok() && session::remote().is_none() && session::override_endpoint().is_none()
                 && crate::netlinks::seems_mobile().await {
@@ -711,8 +755,15 @@ impl App {
     }
 
     /// A live session (reused while it answers), or why there's none. On
-    /// mobile data alone, a new one asks for Mobile Data Mode first.
+    /// mobile data alone, a new one asks for Mobile Data Mode first. Direct
+    /// Connection goes before all that.
     async fn device(&self) -> Result<Arc<Session>, OpenError> {
+        self.device_by(false).await.map(|s| s.expect("a session, unless it's Direct Connection's alone"))
+    }
+
+    /// `device`; `direct_only`: None when Direct Connection doesn't open,
+    /// rather than going through Loopback.
+    async fn device_by(&self, direct_only: bool) -> Result<Option<Arc<Session>>, OpenError> {
         let mut guard = self.session.lock().await;
         let kept = guard.is_some();
         if let Some(s) = guard.as_ref() {
@@ -720,7 +771,7 @@ impl App {
             // took away may never answer.
             if let Ok(Ok(dm)) = rt::time::timeout(Duration::from_secs(10), services::developer_mode(s)).await {
                 lock(&self.inner).device.devmode = dm;
-                return Ok(s.clone());
+                return Ok(Some(s.clone()));
             }
             logf!("device: the kept tunnel doesn't answer; opening a new one");
             *guard = None;
@@ -730,9 +781,13 @@ impl App {
         // every dynamic port): the install or task shows how far, unbounded; the tunnel then has 45 s
         // (BariStore 1.3.3). Through Mobile Data Mode on mobile data alone (`dial`).
         let me = self.clone();
-        let s = Arc::new(self.dial(&record, kept, &move |pct| {
-            me.progress(format!("{} ({pct}%).", session::SEARCHING), pct);
-        }).await?);
+        let s = Arc::new(match self.open_direct(&record).await? {
+            Some(s) => s,
+            None if direct_only => return Ok(None),
+            None => self.dial(&record, kept, &move |pct| {
+                me.progress(format!("{} ({pct}%).", session::SEARCHING), pct);
+            }).await?,
+        });
         let values = services::device_values(&s).await.unwrap_or_default();
         let dm = services::developer_mode(&s).await.ok().flatten();
         {
@@ -759,7 +814,7 @@ impl App {
             }
         }
         *guard = Some(s.clone());
-        Ok(s)
+        Ok(Some(s))
     }
 
     /// Uploads and installs `prepared`, through a lost connection too. The
@@ -1492,10 +1547,16 @@ impl App {
         // Loopback isn't on, the IPA is got first (step 5, early), then
         // Loopback is asked for.
         self.set_step("network", StepState::Active);
-        self.status("Checking Wi-Fi and Loopback");
+        self.status(if direct::SUPPORTED { "Checking the connection" } else { "Checking Wi-Fi and Loopback" });
         let mut asked = false;
         let mut early: Option<(std::path::PathBuf, Option<Release>)> = None;
-        loop {
+        // Without a VPN first (Direct Connection): Loopback isn't asked for when it opens.
+        let direct_up = match self.direct_opens().await {
+            Ok(up) => up,
+            Err(OpenError::NotPaired) => true, // another pairing file is asked for at step 2
+            Err(e) => return Err((e.to_string(), Some(direct_guide()))),
+        };
+        while !direct_up {
             match self.check_route().await {
                 // On mobile data alone, step 3 asks whether to use Mobile Data Mode.
                 Ok(()) | Err(session::MOBILE_DATA) => break,
@@ -1586,6 +1647,7 @@ impl App {
                     self.set_step("connect", StepState::Pending);
                 }
                 Some(Err(OpenError::LockdownClosed)) => return Err((session::LOCKDOWN_CLOSED.into(), Some(import_guide()))),
+                Some(Err(OpenError::Failed(why))) if record_alone() => return Err((why, Some(direct_guide()))),
                 Some(Err(OpenError::NoVpn(why) | OpenError::RefusedOnMobileData(why))) => return Err(fail(why)),
                 Some(Err(e)) => return Err(fail(match session::remote() {
                     Some(other) => format!("Couldn't reach {} ({e}). Keep both iPhones on the same Wi-Fi and try again.",
@@ -2287,6 +2349,7 @@ impl App {
             return Err(imported::not_a_pairing_file(&filename));
         }
         let other = session::remote();
+        let mut direct_too = false;
         let record = match &other {
             Some(_) => {
                 if !k.remote {
@@ -2298,6 +2361,20 @@ impl App {
                 record
             }
             None => {
+                direct_too = keep_for_direct(&bytes, &filename, &k)?;
+                if direct_too && !k.remote && crate::ios::version().is_some() && !flow::lockdown_works() {
+                    if let Some(now) = flow::load_record_for("").filter(|r| r.host.is_some()) {
+                        // iOS refuses this file through Loopback: the pairing in use stays, for Loopback and the apps.
+                        logf!("pairing: imported {filename} ({} bytes, lockdown record), for Direct Connection alone", bytes.len());
+                        if let Ok(mut s) = self.session.try_lock() {
+                            *s = None;
+                        }
+                        self.note_direct(None, "");
+                        return Ok((now, format!("Imported {filename} for Direct Connection: siboot X reaches this iPhone without \
+                                                 a VPN with it, on Wi-Fi or Personal Hotspot. The pairing it had stays, for \
+                                                 Loopback and for your apps.")));
+                    }
+                }
                 flow::import_file(&bytes, &filename)?;
                 flow::load_record_for("").ok_or_else(|| imported::not_a_pairing_file(&filename))?
             }
@@ -2333,8 +2410,18 @@ impl App {
                                if record.peer.name.is_empty() { String::new() } else { format!(" ({})", record.peer.name) });
         if other.is_none() && !k.remote && crate::ios::version().is_some() && !flow::lockdown_works() {
             // Nothing stops the import: the connection says it again, with the way out.
-            said += &format!(" It holds only a lockdown record, which iOS {} refuses through Loopback: make a remote \
-                              pairing file instead (idevice_pair › Remote pairing).", crate::ios::text());
+            said += &if direct_too {
+                format!(" It holds only a lockdown record, which iOS {} refuses through Loopback: it works without a VPN, \
+                         through Direct Connection. For Loopback, and for apps like SideStore, import a remote pairing file \
+                         too (idevice_pair › Remote pairing).", crate::ios::text())
+            } else {
+                format!(" It holds only a lockdown record, which iOS {} refuses through Loopback: make a remote \
+                         pairing file instead (idevice_pair › Remote pairing).", crate::ios::text())
+            };
+        } else if other.is_none() && direct_too {
+            said += " Its lockdown record opens Direct Connection, without a VPN.";
+        } else if let Some(kept) = direct::record().filter(|_| other.is_none()) {
+            said += &format!(" Direct Connection keeps its Lockdown file, {}.", kept.imported.unwrap_or_default());
         }
         Ok((record, said))
     }
@@ -2948,7 +3035,7 @@ impl App {
         for name in RESET {
             let _ = std::fs::remove_file(state::path(name));
         }
-        let _ = std::fs::remove_file(flow::record_path_for(""));
+        flow::forget(); // a file imported for it too, and Direct Connection's
         // Other iPhones too (Tools › Devices): their pairings, lists and the selection.
         for name in [devices::TARGET, devices::REGISTRY] {
             let _ = std::fs::remove_file(state::path(name));
@@ -4467,7 +4554,14 @@ mod tests {
         crate::devices::tests::clean();
         flow::forget();
         std::env::set_var("SIBOOTX_IOS", "18.5");
-        let file = base64::engine::general_purpose::STANDARD.encode(plist_xml(&lockdown_dict(Some("00008101-MINE"))));
+        let mut mine = lockdown_dict(Some("00008101-MINE"));
+        if let Some(c) = crate::device::lockdown::tests::certs() {
+            mine.extend(crate::device::lockdown::tests::record(&c, "HOST-1")); // Direct Connection keeps no file it can't use
+        } else {
+            std::env::remove_var("SIBOOTX_IOS");
+            return;
+        }
+        let file = base64::engine::general_purpose::STANDARD.encode(plist_xml(&mine));
         assert!(!flow::can_self_pair() && flow::lockdown_works());
         assert_eq!(not_paired(), needs_pairing_file());
         crate::rt::block_on(async {

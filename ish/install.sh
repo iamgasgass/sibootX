@@ -13,22 +13,24 @@
 set -eu
 
 # Where ish/bin/sibootx-i586 comes from (REPO, BRANCH: sibootx update reads
-# them too), tried in order: GitHub, then the same file through jsDelivr's
+# them too), tried in order: GitHub (the xtools branch too, where
+# a new build is tried out), then the same file through jsDelivr's
 # CDNs. Whichever answers, the copy has to match SHA256, so a mirror can't
 # change what runs. SIBOOTX_BASE replaces the list (one URL, or several).
 REPO=iamgasgass/sibootX
 BRANCH=main
 # The version bin/sibootx-i586 is (My Apps › Updates compares its own with it).
-VERSION=1.9.2
+VERSION=1.10.0
 SOURCES="https://raw.githubusercontent.com/$REPO/$BRANCH/ish
+https://raw.githubusercontent.com/$REPO/xtools/ish
 https://fastly.jsdelivr.net/gh/$REPO@$BRANCH/ish
 https://gcore.jsdelivr.net/gh/$REPO@$BRANCH/ish
 https://cdn.jsdelivr.net/gh/$REPO@$BRANCH/ish"
 SOURCES="${SIBOOTX_BASE:-$SOURCES}"
 # Of bin/sibootx-i586, updated with it: a download that doesn't match (an
 # error page, a cut-off transfer, a stale mirror) is never run.
-SHA256=e6b1e9bd1b1d1b157b4834d1f65de2498e91dcec4f4c183f3fafe07278e08b6a
-SIZE=7847420
+SHA256=93161f5b390e07c2e6311192b4508d2b55e73b35a13a51828351a0b9cec3924d
+SIZE=7929436
 
 DIR="$HOME/.sibootx/bin"
 BIN="$DIR/sibootx-i586"

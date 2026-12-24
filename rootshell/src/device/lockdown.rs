@@ -435,20 +435,31 @@ pub struct Client {
     config: Arc<ClientConfig>,
 }
 
+/// Whether lockdownd is what listens at `host`:`port`: it says so to anyone.
+pub async fn query_type(host: &str, port: u16) -> Result<(), LockdownError> {
+    let mut conn = Conn::dial(host, port).await?;
+    ask_type(&mut conn, host, port).await
+}
+
+async fn ask_type(conn: &mut Conn, host: &str, port: u16) -> Result<(), LockdownError> {
+    let kind = match conn.request(&dict(&[("Label", Value::String(LABEL.into())),
+                                          ("Request", Value::String("QueryType".into()))])).await {
+        Ok(k) => k,
+        Err(e) if hung_up(&e) => return Err(LockdownError::HungUp(format!("lockdownd hung up at the first request ({e})"))),
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => return Err(LockdownError::Silent("lockdownd didn't answer".into())),
+        Err(e) => return Err(other(format!("lockdownd: {e}"))),
+    };
+    if text(&kind, "Type") != Some("com.apple.mobile.lockdown") {
+        return Err(other(format!("{host}:{port} isn't lockdownd ({:?})", kind.get("Type"))));
+    }
+    Ok(())
+}
+
 impl Client {
     pub async fn open(host: &str, port: u16, record: &Dictionary) -> Result<Client, LockdownError> {
         let config = config(record)?;
         let mut conn = Conn::dial(host, port).await?;
-        let kind = match conn.request(&dict(&[("Label", Value::String(LABEL.into())),
-                                              ("Request", Value::String("QueryType".into()))])).await {
-            Ok(k) => k,
-            Err(e) if hung_up(&e) => return Err(LockdownError::HungUp(format!("lockdownd hung up at the first request ({e})"))),
-            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => return Err(LockdownError::Silent("lockdownd didn't answer".into())),
-            Err(e) => return Err(other(format!("lockdownd: {e}"))),
-        };
-        if text(&kind, "Type") != Some("com.apple.mobile.lockdown") {
-            return Err(other(format!("{host}:{port} isn't lockdownd ({:?})", kind.get("Type"))));
-        }
+        ask_type(&mut conn, host, port).await?;
         let mut start = dict(&[("Label", Value::String(LABEL.into())), ("Request", Value::String("StartSession".into()))]);
         for k in ["HostID", "SystemBUID"] {
             if let Some(v) = record.get(k) {

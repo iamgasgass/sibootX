@@ -556,6 +556,12 @@ async fn action(app: &App, r: &Value) -> Value {
             Ok((_, said)) => json!({"ok": true, "message": said}),
             Err(e) => json!({"ok": false, "message": e}),
         },
+        "check_direct" => reply(app.spawn_task("pairing", "Checking Direct Connection", |app| async move { app.check_direct().await })),
+        "forget_direct" if app.busy() => json!({"ok": false, "message": "siboot X is busy. Try again when it’s done."}),
+        "forget_direct" => {
+            app.forget_direct().await;
+            json!({"ok": true})
+        }
         "pair_again" => reply(app.spawn_task("pairing", "Pairing", |app| async move { app.pair_again().await })),
         "app_ids" => reply(app.spawn_task("entitlements", "Reading the App IDs", |app| async move { app.load_app_ids().await })),
         "capabilities" => {
@@ -696,7 +702,14 @@ async fn action(app: &App, r: &Value) -> Value {
                                  move |app| async move { app.import_certificate(&data, &password).await }))
         }
         "settings" => {
+            use crate::device::direct;
+            let before = direct::enabled();
             crate::state::save_settings(r.get("settings").unwrap_or(&Value::Null));
+            if direct::enabled() != before {
+                logf!("direct: turned {}", if before { "off" } else { "on" });
+                direct::go_ahead();
+                app.check_network();
+            }
             json!({"ok": true})
         }
         "cache_size" => {

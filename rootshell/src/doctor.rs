@@ -6,6 +6,8 @@
 use std::fmt::Write;
 use std::time::Duration;
 
+#[cfg(feature = "ish")]
+use crate::device::direct;
 use crate::{apple, device::{services, session}, install, pairing::flow, rt, state};
 
 fn short(s: &str, keep: usize) -> String {
@@ -38,7 +40,27 @@ pub async fn report(checks: bool) -> String {
     let port = std::fs::read_to_string(state::path("device-port")).ok().map(|p| p.trim().to_string())
         .filter(|p| !p.is_empty());
     add!("device port", port.unwrap_or_else(|| format!("{} (none saved)", session::PAIRING_PORT)));
-    let vpn = route.is_ok();
+    #[allow(unused_mut)] // iSH's alone
+    let mut vpn = route.is_ok();
+    #[cfg(feature = "ish")]
+    match direct::record() {
+        None => add!("direct", "no Lockdown file".into()),
+        Some(r) if !direct::enabled() => add!("direct", format!("off (Lockdown file {})", r.imported.unwrap_or_default())),
+        Some(_) => {
+            let at = direct::hosts();
+            if at.is_empty() {
+                add!("direct", "no Wi-Fi or Personal Hotspot address".into());
+            }
+            for host in at {
+                let said = direct::look(&host).await;
+                vpn |= said.is_ok(); // without the loopback
+                add!("direct", format!("{host}: {}", said.err().unwrap_or_else(|| "answers".into())));
+            }
+            if let Some(why) = direct::held() {
+                add!("direct", format!("left out for now: {why}"));
+            }
+        }
+    }
     if checks && vpn {
         add!("pairing svc", match session::searching() {
             Some(pct) => format!("searching the dynamic ports ({pct}%)"),

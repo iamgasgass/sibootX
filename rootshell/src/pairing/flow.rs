@@ -14,6 +14,7 @@ use tokio::sync::mpsc;
 use super::host::{self, PairError, PairableHost};
 use super::imported;
 use super::record::{HostIdentity, PairingRecord};
+use crate::device::direct;
 use crate::net::TcpListener;
 use crate::rootshell::osc;
 use crate::{logf, mdns, rt, state};
@@ -135,13 +136,16 @@ pub fn routes(record: &PairingRecord) -> Vec<Route> {
 /// this iPhone, in place of the one before (its own too); its Kind. The
 /// page's message when it isn't a pairing file.
 pub fn import_file(data: &[u8], name: &str) -> Result<imported::Kind, String> {
+    direct::keep_imported();
     let k = imported::save(data, name)?;
     let _ = std::fs::remove_file(record_path_for(""));
     Ok(k)
 }
 
-/// No pairing left for this iPhone: siboot X's own and an imported file.
+/// No pairing left for this iPhone: siboot X's own, an imported file and
+/// Direct Connection's.
 pub fn forget() {
+    direct::clear();
     let _ = std::fs::remove_file(record_path_for(""));
     let _ = std::fs::remove_file(state::path("device-port"));
     imported::clear();
@@ -252,7 +256,9 @@ pub async fn run_with(events: mpsc::UnboundedSender<Event>, target: Option<[u8; 
                 state::write_private(&kept, &record.to_xml())
                     .map_err(|e| format!("paired, but the record could not be saved: {e}"))?;
                 if kept == record_path_for("") {
-                    // This iPhone paired with itself: that replaces a file imported before.
+                    // This iPhone paired with itself: that replaces a file imported before
+                    // (its lockdown record stays, for Direct Connection).
+                    direct::keep_imported();
                     imported::clear();
                 }
                 logf!("pair: paired with {} ({})", record.peer.name, record.peer.model);

@@ -42,7 +42,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from . import app as app_mod
 from . import ashell, catalog, fullscreen, state, switch
 from .apple import anisette
-from .device import wireguard
+from .device import direct, wireguard
 from .log import line as log
 
 CSP = ("default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; "
@@ -525,6 +525,10 @@ def action(app, r, web):
             after = state.settings()
             if after["full_screen"] != before["full_screen"]:
                 return {"ok": True, "own": web.full_screen(after["full_screen"], after["theme"])}
+            if after["direct_connection"] != before["direct_connection"]:
+                log("direct: turned %s" % ("on" if after["direct_connection"] else "off"))
+                direct.go_ahead()
+                app.check_network()
             if after["theme"] != before["theme"]:
                 fullscreen.view().look(after["theme"])
             return ok
@@ -615,6 +619,13 @@ def action(app, r, web):
                 return {"ok": False, "message": app_mod.BUSY}
             _, said = app.import_pairing(r.get("data"), _s(r, "name"))
             return {"ok": True, "message": said}
+        if a == "check_direct":
+            return task("pairing", "Checking Direct Connection", lambda x: x.check_direct())
+        if a == "forget_direct":
+            if app.busy():
+                return {"ok": False, "message": app_mod.BUSY}
+            app.forget_direct()
+            return ok
         if a == "pair_again":
             return task("pairing", "Pairing", lambda x: x.pair_again())
         if a == "app_ids":

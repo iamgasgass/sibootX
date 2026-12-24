@@ -56,6 +56,9 @@ pub struct Session {
     /// heartbeat is answered already, and another (JIT's, over RSD) would end
     /// it (iLoader X's startDebugHeartbeat).
     pub on_lockdown: bool,
+    /// This iPhone's own address when it opened there, without a VPN
+    /// (direct.rs); "" otherwise.
+    pub direct: String,
     stack: Stack,
     rsd_port: u16,
     pub services: BTreeMap<String, u16>,
@@ -888,11 +891,13 @@ impl Writing {
 }
 
 /// Which way a tunnel opens: the RemotePairing service at (host, port), as
-/// `endpoint` found it; or lockdownd at (host, port), `lockdown_endpoint`.
+/// `endpoint` found it; lockdownd at (host, port), `lockdown_endpoint`; or
+/// lockdownd at this iPhone's own address, without a VPN (direct.rs).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Where {
     RemotePairing(String, u16),
     Lockdown(String, u16),
+    Direct(String, u16),
 }
 
 /// The iPhone refused the light TLS suite once: both are offered since.
@@ -907,11 +912,14 @@ impl Tunnel {
     pub async fn open_where(record: &PairingRecord, at: &Where) -> Result<Tunnel, OpenError> {
         match at {
             Where::RemotePairing(host, port) => Tunnel::open_at(record, host, *port).await,
-            Where::Lockdown(host, port) => Tunnel::open_lockdown(record, host, *port).await,
+            Where::Lockdown(host, port) => Tunnel::open_lockdown(record, host, *port, false).await,
+            Where::Direct(host, port) => Tunnel::open_lockdown(record, &super::direct::mapped(host), *port, true).await,
         }
     }
 
-    async fn open_lockdown(record: &PairingRecord, host: &str, port: u16) -> Result<Tunnel, OpenError> {
+    /// `direct`: at this iPhone's own address, where what fails says nothing
+    /// of the loopback or of mobile data.
+    async fn open_lockdown(record: &PairingRecord, host: &str, port: u16, direct: bool) -> Result<Tunnel, OpenError> {
         let Some(lock) = &record.lockdown else {
             return Err(OpenError::Failed("this pairing has no lockdown record".into()));
         };
@@ -919,7 +927,7 @@ impl Tunnel {
         let started = std::time::Instant::now();
         let opened = loop {
             match lockdown::core_device_proxy(host, port, lock).await {
-                Err(lockdown::LockdownError::Refused(_)) if started.elapsed() < AIRPLANE_SETTLE
+                Err(lockdown::LockdownError::Refused(_)) if !direct && started.elapsed() < AIRPLANE_SETTLE
                     && crate::netlinks::links_recent(JUST_NOW).await.offline() => rt::time::sleep(AIRPLANE_KNOCK).await,
                 opened => break opened,
             }
@@ -929,6 +937,11 @@ impl Tunnel {
             Err(lockdown::LockdownError::NotPaired(why)) => {
                 logf!("device: {why}");
                 return Err(OpenError::NotPaired);
+            }
+            Err(e) if direct => {
+                let why = super::direct::plain(&e.to_string());
+                logf!("device: {why}");
+                return Err(OpenError::Failed(why));
             }
             Err(lockdown::LockdownError::HungUp(why)) => {
                 logf!("device: {why}");
@@ -1095,14 +1108,21 @@ impl Session {
 
     /// A session by either route (`Where`).
     pub async fn open_where(record: &PairingRecord, at: &Where) -> Result<Session, OpenError> {
-        let on_lockdown = matches!(at, Where::Lockdown(..));
+        let on_lockdown = matches!(at, Where::Lockdown(..) | Where::Direct(..));
+        let direct = match at { Where::Direct(host, _) => host.clone(), _ => String::new() };
         let Tunnel { keep, stack, rsd_port, .. } = Tunnel::open_where(record, at).await?;
+        #[cfg(test)]
+        if !direct.is_empty() {
+            // The stand-in lockdownd has no RSD behind its tunnel.
+            return Ok(Session { _keep: std::sync::Arc::new(keep), on_lockdown, direct, stack, rsd_port, services: BTreeMap::new(),
+                                properties: plist::Dictionary::new(), udid: record.peer.udid.clone() });
+        }
         let rsd = stack.connect(rsd_port).await.map_err(|e| OpenError::Failed(format!("RSD: {e}")))?;
         let (services, properties) = xpc::rsd_handshake(rsd, host_uuid()).await.map_err(OpenError::Failed)?;
         let udid = properties.get("UniqueDeviceID").and_then(plist::Value::as_string)
             .unwrap_or(&record.peer.udid).to_string();
         logf!("device: RSD lists {} services", services.len());
-        Ok(Session { _keep: std::sync::Arc::new(keep), on_lockdown, stack, rsd_port, services, properties, udid })
+        Ok(Session { _keep: std::sync::Arc::new(keep), on_lockdown, direct, stack, rsd_port, services, properties, udid })
     }
 
     /// RSD asked again through this session's tunnel: once the developer
@@ -1113,7 +1133,8 @@ impl Session {
         let rsd = self.stack.connect(self.rsd_port).await.map_err(|e| OpenError::Failed(format!("RSD: {e}")))?;
         let (services, properties) = xpc::rsd_handshake(rsd, host_uuid()).await.map_err(OpenError::Failed)?;
         logf!("device: RSD asked again lists {} services", services.len());
-        Ok(Session { _keep: self._keep.clone(), on_lockdown: self.on_lockdown, stack: self.stack.clone(),
+        Ok(Session { _keep: self._keep.clone(), on_lockdown: self.on_lockdown, direct: self.direct.clone(),
+                     stack: self.stack.clone(),
                      rsd_port: self.rsd_port, services, properties, udid: self.udid.clone() })
     }
 

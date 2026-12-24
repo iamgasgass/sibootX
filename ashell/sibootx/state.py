@@ -93,7 +93,7 @@ def read_text(name, default=""):
 # full_screen: the page in a view of its own over a-Shell, without a-Shell's bar (BariStore 1.5's own view).
 DEFAULTS = {"theme": "system", "oled": False, "increased_memory": True, "remove_extensions": False,
             "main_profile": True, "anisette": "", "anisette_servers": [], "jit_scripts": {},
-            "quick_refresh": True, "full_screen": False}
+            "quick_refresh": True, "full_screen": False, "direct_connection": True}
 
 _settings_lock = threading.Lock()
 

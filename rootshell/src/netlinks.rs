@@ -154,6 +154,52 @@ fn route_source(to: SocketAddr) -> Option<IpAddr> {
     Some(u.local_addr().ok()?.ip())
 }
 
+/// Personal Hotspot's address, this iPhone being the hotspot.
+const HOTSPOT: Ipv4Addr = Ipv4Addr::new(172, 20, 10, 1);
+
+/// This iPhone's own IPv4 addresses, for Direct Connection (device/direct.rs):
+/// Wi-Fi's, then Personal Hotspot's, then one that doesn't say what it is
+/// (10.x: a company's Wi-Fi, or mobile data). iSH shows no interface list, so
+/// they're the addresses iOS sends from: toward mDNS's group and the
+/// internet, and, where another VPN takes those, toward the usual home
+/// networks. A program can bind only an address the iPhone has.
+#[cfg(feature = "ish")]
+pub fn own_hosts() -> Vec<Ipv4Addr> {
+    let mut found = Vec::new();
+    for to in [[224, 0, 0, 251], [1, 1, 1, 1], [192, 168, 1, 1], [192, 168, 0, 1], [172, 16, 0, 1], [10, 0, 0, 1], [172, 20, 10, 2]] {
+        if let Some(IpAddr::V4(a)) = source((Ipv4Addr::from(to), 5353).into()) {
+            found.push(a);
+        }
+    }
+    if UdpSocket::bind((HOTSPOT, 0)).is_ok() {
+        found.push(HOTSPOT);
+    }
+    hosts_among(&found)
+}
+
+#[cfg(not(feature = "ish"))]
+pub fn own_hosts() -> Vec<Ipv4Addr> {
+    Vec::new()
+}
+
+#[cfg_attr(not(feature = "ish"), allow(dead_code))]
+fn hosts_among(found: &[Ipv4Addr]) -> Vec<Ipv4Addr> {
+    let rank = |a: &Ipv4Addr| match guess(Some(*a), None) {
+        _ if *a == HOTSPOT => Some(1),
+        Some(true) => Some(0),
+        None => Some(2),
+        Some(false) => None, // mobile data's
+    };
+    let mut out: Vec<Ipv4Addr> = Vec::new();
+    for a in found {
+        if !tunnel_or_local(IpAddr::V4(*a)) && !tunnel_range(IpAddr::V4(*a)) && rank(a).is_some() && !out.contains(a) {
+            out.push(*a);
+        }
+    }
+    out.sort_by_key(|a| rank(a)); // stable
+    out
+}
+
 /// What an address says, by itself.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub fn guess(v4: Option<Ipv4Addr>, v6: Option<Ipv6Addr>) -> Option<bool> {
@@ -489,6 +535,17 @@ pub fn fake_tunnel(answers: Option<bool>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Direct Connection's addresses: Wi-Fi's, the hotspot's, then one that
+    /// says nothing; never mobile data's or a loopback's.
+    #[test]
+    fn own_addresses_for_direct_connection() {
+        let _home = crate::state::test_home();
+        let v = |s: &str| -> Vec<Ipv4Addr> { s.split_whitespace().map(|a| a.parse().unwrap()).collect() };
+        assert_eq!(hosts_among(&v("10.44.3.2 172.20.10.1 192.168.1.161 192.168.1.161 100.70.1.2 10.7.0.10 198.18.0.1 169.254.3.3")),
+                   v("192.168.1.161 172.20.10.1 10.44.3.2"));
+        assert_eq!(hosts_among(&v("100.70.1.2")), v(""));
+    }
 
     #[test]
     fn addresses_say_what_they_can() {

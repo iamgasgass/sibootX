@@ -17,7 +17,8 @@
 > ([below](#whats-new-in-190)), 1.9.1 renews apps' profiles alone when it can (Quick refresh), has Full
 > screen as a Home Screen web app and keeps the other iPhones steadier ([below](#whats-new-in-191)), 1.9.2
 > keeps several certificates of your own and has Mobile Data Mode through Clash Meta apps that take every
-> route, quicker and after a restart too ([below](#whats-new-in-192)), and it
+> route, quicker and after a restart too ([below](#whats-new-in-192)), 1.10.0 reaches the iPhone without a
+> VPN with a Lockdown pairing file ([below](#whats-new-in-1100)), and it
 > keeps the iPhone through an install (a tunnel that goes is opened again and the upload goes on where it
 > stopped), with iLoader X 1.6's JIT ([below](#whats-new-in-140)).
 
@@ -187,6 +188,29 @@ that version, siboot X says so at start, answers DNS meanwhile, and resolves
 its own lookups through the servers the iPhone had
 ([`src/pairing/dnssd.rs`](../rootshell/src/pairing/dnssd.rs)). Set it back
 anyway: Settings › Wi-Fi › ⓘ › Configure DNS › **Automatic**.
+
+## What's new in 1.10.0
+
+### Direct Connection: no VPN
+
+As siboot X 2.11.0 for a-Shell ([details](../ashell/README.md#direct-connection-no-vpn)): with a **Lockdown** pairing
+file made on a computer (idevice_pair › Lockdown), siboot X reaches this iPhone without Loopback, on Wi-Fi or with
+Personal Hotspot on. It goes first, and Loopback is used when it isn't available. Tools › Pairing ›
+**Direct Connection** checks it, says why it isn't available, turns it off and removes its file.
+
+What iSH needed of its own:
+
+- **The iPhone's address.** iSH shows no interface list: siboot X takes the addresses iOS sends from, and tries to
+  bind Personal Hotspot's (172.20.10.1), which works only while it's on.
+- **The socket.** iSH can't bind it to the loopback interface, as a-Shell and iLoader X do, so the connection
+  goes to `::ffff:` and the iPhone's address without that (`rootshell/src/device/direct.rs`). iOS let such a
+  connection reach other ports of the same iPhone; whether lockdownd's takes it hasn't been seen on an iPhone yet.
+- Where siboot X doesn't know the iPhone's iOS yet, a Lockdown file is tried through Loopback too, as before.
+
+**Reset siboot X** forgets an imported pairing file too: it used to stay.
+
+Tests: `cargo test --features ish` and `cargo test` pass, with a stand-in lockdownd; the IPv6 connection on a
+Linux machine with IPv6. Not run in iSH on an iPhone yet.
 
 ## What's new in 1.9.2
 

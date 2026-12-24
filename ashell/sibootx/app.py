@@ -21,7 +21,7 @@ from . import VERSION, ashell, catalog, devices, enterprise, handoff, held, inst
     state, \
     switch
 from .apple import anisette, gsa, portal as portal_mod
-from .device import jit, services, session as session_mod, tcp, tls_psk, xpc
+from .device import direct, jit, lockdown, services, session as session_mod, tcp, tls_psk, xpc
 from .log import line as log
 from .pairing import flow, identity, imported, netinfo
 from .sign import bundle, p12
@@ -40,8 +40,8 @@ IMPORTED_REFUSED = ("This iPhone doesn't take the pairing file you imported (%s)
                     "one was erased or its computers' trust reset since. Make a new one on a computer and import it.")
 IMPORT_STEPS = [
     "On a computer, open idevice_pair with this iPhone plugged in and unlocked.",
-    "Choose “Remote pairing” (iOS 26.4 and later need it; “Lockdown” works below), click “Create”, then "
-    "“Save to file…”. A jitterbugpair or StikDebug pairing file works below iOS 26.4 too.",
+    "Choose “Remote pairing” (what Loopback needs from iOS 26.4 on) or “Lockdown” (Direct Connection, without a "
+    "VPN; Loopback too below iOS 26.4), click “Create”, then “Save to file…”. A jitterbugpair file is a Lockdown one.",
     "Put the file in Files on this iPhone (AirDrop, iCloud Drive).",
     "In siboot X, open Tools › Pairing and tap Import pairing file."]
 IMPORT_GUIDE = {"title": "Import a pairing file", "action": ["Open Tools › Pairing", "#tools/pairing"],
@@ -56,6 +56,22 @@ PAIRING_NEEDS_WIFI = ("Pairing needs Wi-Fi: siboot X shows itself to Settings ov
                       "after that, Mobile Data Mode (beta) works on mobile data.")
 # Under the Turn on Loopback popup while nothing answers.
 WAITING_LOOPBACK = "Waiting for Loopback…"
+
+
+# When only Direct Connection could reach this iPhone (a lockdown record alone, iOS 26.4 on).
+DIRECT_GUIDE = {"title": "Connect without a VPN", "action": ["Open Tools › Pairing", "#tools/pairing"], "steps": [
+    "Join Wi-Fi, or turn on Personal Hotspot with Wi-Fi left on.", "Keep this iPhone unlocked.",
+    "In Tools › Pairing, tap Check Direct Connection: it says what's missing."]}
+
+
+def record_alone():
+    """Whether this iPhone's pairing goes nowhere through Loopback: a
+    lockdown record alone, from iOS 26.4 on (only Direct Connection opens
+    with it)."""
+    if session_mod.remote() is not None or flow.lockdown_works() or not direct.enabled():
+        return False
+    record = flow.load_record()
+    return record is not None and record.host is None
 
 
 def route_guide(why):
@@ -88,9 +104,11 @@ class Cancelled(Failure):
 
 def unpaired_device():
     """What the page knows of the iPhone before a pairing. `imported`: the
-    pairing file's name when siboot X connects with one imported."""
+    pairing file's name when siboot X connects with one imported. `direct`:
+    this iPhone's address when lockdownd answers there without a VPN
+    (device/direct.py), "" when it doesn't (`direct_why`: why), None before it was looked at."""
     return {"paired": False, "name": "", "udid": "", "model": "", "ios": "", "devmode": None, "vpn": None,
-            "via": None, "mobile": None, "imported": ""}
+            "via": None, "mobile": None, "imported": "", "direct": None, "direct_why": ""}
 
 
 def not_paired():
@@ -419,6 +437,7 @@ class App:
         downloads = [{"file": os.path.basename(p), "name": k.get("name") or catalog.NAMES[k["build"]],
                       "channel": k.get("channel"),
                       "version": k.get("version"), "size": k.get("size")} for p, k in catalog.all_kept()]
+        direct_view = self.direct_view()
         with self.lock:
             i = self.i
             choice = i["choice"] or {"build": catalog.ILOADERX, "channel": catalog.STABLE, "version": None}
@@ -448,7 +467,7 @@ class App:
                 "anisette_added": anisette.added(), "enterprise": i["enterprise"],
                 "self_update": i["self_update"], "mobile": dict(i["mobile"]), "loopback": loopback.info(),
                 "self_pair": flow.can_self_pair(), "lockdown_works": flow.lockdown_works(),
-                "this_ios": ashell.ios_text(),
+                "this_ios": ashell.ios_text(), "direct": direct_view,
             }
 
     # ------------------------------------------------------------ popups
@@ -678,7 +697,158 @@ class App:
         if self.busy():
             return
 
-        threading.Thread(target=lambda: self.note_route(session_mod.route()), daemon=True, name="route").start()
+        def check():
+            if not self.look_direct():
+                self.note_route(session_mod.route())
+                return
+            # Loopback isn't needed now: only whether it's on, without a word in the log.
+            up = session_mod.vpn_up(tries=1, quiet=True)
+            with self.lock:
+                self.i["device"].update(vpn=up, via=session_mod.loopback_kind() if up else None, mobile=False)
+
+        threading.Thread(target=check, daemon=True, name="route").start()
+
+    # ----------------------------------------------------- Direct Connection
+
+    def direct_usable(self):
+        """Whether Direct Connection goes first: for this iPhone alone, not
+        turned off, with a lockdown record, and not left out because it just
+        didn't open (direct.held)."""
+        if session_mod.remote() is not None or (session_mod.override_endpoint() and not direct.mocked()):
+            return False
+        return direct.enabled() and direct.record() is not None and not direct.held()
+
+    def note_direct(self, host, why=""):
+        with self.lock:
+            changed = (self.i["device"].get("direct") or "") != (host or "")
+            self.i["device"].update(direct=host, direct_why=why)
+        return changed
+
+    def look_direct(self):
+        """This iPhone's address where lockdownd answers without a VPN, for
+        the page's header and Install tab; "" when it doesn't."""
+        if not self.direct_usable():
+            there = session_mod.remote() is None and direct.enabled() and direct.record() is not None
+            self.note_direct("" if there else None, direct.held() if there else "")
+            return ""
+        at, host, silent = direct.hosts(), "", ""
+        for h in at:
+            why = direct.look(h)
+            if why is None:
+                host = h
+                break
+            silent = silent or why
+        if self.note_direct(host, "" if host else direct.NO_ANSWER % silent if at else direct.NO_ADDRESS):
+            log("direct: this iPhone answers at %s, without a VPN" % host if host
+                else "direct: this iPhone doesn't answer at its own address any more")
+        return host
+
+    def _open_direct(self, main=None):
+        """A session through Direct Connection, or None when it isn't there
+        or doesn't open and Loopback may. `main`: the pairing Loopback would
+        go with: one that holds a lockdown record alone goes nowhere through
+        Loopback from iOS 26.4 on, so why Direct Connection didn't open is
+        raised then."""
+        if session_mod.remote() is not None or (session_mod.override_endpoint() and not direct.mocked()) or \
+                not direct.enabled():
+            return None
+        alone = main is not None and main.host is None and not flow.lockdown_works()
+        record = direct.record()
+        if record is None:
+            if alone and direct.is_refused(main):
+                raise session_mod.NotPaired()
+            return None
+        why = "" if alone else direct.held()       # left out for a while only where Loopback can go instead
+        if not why:
+            s, why = self._dial_direct(record)
+            if s is not None:
+                return s
+        if alone:
+            if direct.record() is None:
+                raise session_mod.NotPaired()
+            raise session_mod.OpenError(why)
+        return None
+
+    def _dial_direct(self, record):
+        """(session, "") at the first of this iPhone's addresses that opens
+        one, or (None, why none did)."""
+        at = direct.hosts()
+        if not at:
+            log("direct: no Wi-Fi or Personal Hotspot address")
+            self.note_direct("", direct.NO_ADDRESS)
+            return None, direct.NO_ADDRESS
+        silent = failed = ""
+        for host in at:
+            why = direct.look(host)
+            if why is not None:
+                log("direct: %s: %s" % (host, why))
+                silent = silent or why
+                continue
+            try:
+                s = _bounded(lambda: session_mod.Session(record, session_mod.LockdownAt(host, direct.port(), True)),
+                             45, session_mod.NO_ANSWER)
+            except session_mod.NotPaired:
+                # Another of its addresses would say the same.
+                log("direct: this iPhone doesn't know the lockdown record of %s; it isn't tried again" % record.imported)
+                direct.refuse(record)
+                why = direct.UNKNOWN_FILE % record.imported
+                self.note_direct("", why)
+                return None, why
+            except session_mod.OpenError as e:
+                log("direct: %s answered, but the tunnel didn't open (%s)" % (host, e))
+                failed = failed or str(e)
+                continue
+            log("direct: tunnel open at %s with the lockdown record of %s, without a VPN" % (host, record.imported))
+            direct.go_ahead()
+            self.note_direct(host)
+            return s, ""
+        why = direct.advice(failed) if failed else direct.NO_ANSWER % silent
+        self.note_direct("", why)
+        if failed and not direct.is_locked(failed):
+            direct.hold_off(at, why)
+            log("direct: left out for %d min at these addresses; Loopback is used meanwhile" % (direct.HOLD // 60))
+        return None, why
+
+    def direct_opens(self):
+        """An install's first step: whether this iPhone is reached without a
+        VPN (its session is kept), so nothing asks for Loopback. Raises why
+        not when Loopback couldn't either."""
+        if session_mod.remote() is not None or flow.load_record() is None or \
+                (direct.record() is None and not record_alone()):
+            return False
+        return self.device(direct_only=True) is not None
+
+    def check_direct(self):
+        """Tools › Pairing › Direct Connection › Check: a tunnel of its own
+        with the Lockdown file, closed again."""
+        if session_mod.remote() is not None:
+            raise Failure("Direct Connection is for this iPhone: another one is reached over Wi-Fi.")
+        record = direct.record()
+        if record is None:
+            at = direct.hosts()
+            if not at:
+                raise Failure(direct.NO_ADDRESS)
+            said = [direct.look(h) for h in at]
+            for h, why in zip(at, said):
+                log("direct: check: %s %s" % (h, "answers" if why is None else why))
+            raise Failure(direct.NEEDS_FILE if None in said else direct.NO_ANSWER % said[0])
+        direct.go_ahead()
+        self.status("Opening Direct Connection")
+        s, why = self._dial_direct(record)
+        if s is None:
+            raise Failure(why)
+        host = s.direct
+        s.close()
+        return direct.WORKS % (record.imported, host)
+
+    def direct_view(self):
+        """Direct Connection as the page shows it. `alone`: the pairing in
+        use goes nowhere through Loopback (a lockdown record, iOS 26.4 on)."""
+        record = direct.record()
+        main = flow.load_record("")
+        return {"on": direct.enabled(), "file": record.imported if record else "",
+                "held": bool(record) and bool(direct.held()),
+                "alone": main is not None and main.host is None and not flow.lockdown_works()}
 
     def note_route(self, why):
         """What a route check found, for the header and Tools: whether the
@@ -727,7 +897,10 @@ class App:
             why = session_mod.not_up_why()
             return WAITING_LOOPBACK if why == session_mod.NO_VPN else why
 
-        self.hold(dict(kind="loopback", title="Turn on Loopback"), poll, cancelled)
+        with self.lock:
+            why = self.i["device"]["direct_why"] if self.i["device"]["direct"] == "" else ""
+        self.hold(dict(kind="loopback", title="Turn on Loopback",
+                       message="Direct Connection isn't available now. %s" % why if why else ""), poll, cancelled)
 
     def ensure_loopback(self):
         """Before a new tunnel, in what the user started: the Turn on
@@ -740,11 +913,13 @@ class App:
             return
         self.wait_for_loopback(self.mobile.action().cancelled)
 
-    def device(self, wait=True):
+    def device(self, wait=True, direct_only=False):
         """A live session (reused while it answers), or why there's none.
         `wait` False: while the iPhone's pairing service is being looked for,
         says how far rather than waiting (BariStore 1.3.3's). On mobile data
-        alone, a new one asks for Mobile Data Mode first (siboot 2.2.0)."""
+        alone, a new one asks for Mobile Data Mode first (siboot 2.2.0).
+        Direct Connection goes before all that; `direct_only`: None when it
+        doesn't open, rather than going through Loopback."""
         while not self.session_lock.acquire(timeout=0.5):
             pct = session_mod.searching()
             if not wait and pct is not None:
@@ -766,7 +941,11 @@ class App:
             record = flow.load_record()
             if record is None:
                 raise NotPairedYet(not_paired())
-            s = self._dial(record, wait, kept)
+            s = self._open_direct(record)
+            if s is None:
+                if direct_only:
+                    return None
+                s = self._dial(record, wait, kept)
             try:
                 values = services.device_values(s)
             except Exception:
@@ -858,6 +1037,8 @@ class App:
             except session_mod.NoRoute:
                 raise
             except session_mod.OpenError as e:
+                if way == flow.LOCKDOWN and isinstance(e, session_mod.NotPaired):
+                    direct.refuse(record)       # lockdownd wouldn't take it without a VPN either
                 if other is not None and not session_mod.override_endpoint():
                     # What answered at the address kept for another iPhone may
                     # be another device now (the Wi-Fi gave the address to it):
@@ -959,7 +1140,7 @@ class App:
             raise Cancelled("Pairing cancelled.")
         if not other:
             self.pairing_network()
-            if route:
+            if route and not self.look_direct():
                 self.check_route()
 
         def on_event(kind, value):
@@ -1503,9 +1684,16 @@ class App:
         # Loopback isn't on, the IPA is got first (step 5, early), then
         # Loopback is asked for.
         self.set_step("network", ACTIVE)
-        self.status("Checking Wi-Fi and Loopback")
+        self.status("Checking the connection")
         asked, early = False, None
-        while True:
+        # Without a VPN first (Direct Connection): Loopback isn't asked for when it opens.
+        try:
+            direct_up = self.direct_opens()
+        except session_mod.NotPaired:
+            direct_up = True            # another pairing file is asked for at step 2
+        except session_mod.OpenError as e:
+            raise Failure(str(e), DIRECT_GUIDE)
+        while not direct_up:
             why = self.note_route(session_mod.route())
             # On mobile data alone, step 3 asks whether to use Mobile Data Mode.
             if why is None or why == session_mod.MOBILE_DATA:
@@ -1583,6 +1771,8 @@ class App:
                 raise Failure(str(last), IMPORT_GUIDE)
             if isinstance(last, session_mod.NoRoute):
                 raise Failure(str(last))
+            if record_alone():
+                raise Failure(str(last), DIRECT_GUIDE)
             other = session_mod.remote()
             if other is not None:
                 raise Failure("Couldn't reach %s (%s). Keep both iPhones on the same Wi-Fi and try again." % (
@@ -2636,6 +2826,18 @@ class App:
             except OSError as e:
                 raise Failure("The pairing file couldn't be saved: %s" % e)
         else:
+            direct_too = self._keep_for_direct(raw, filename, k)
+            if direct_too and not k.remote and not flow.lockdown_works():
+                now = flow.load_record("")
+                if now is not None and now.host is not None:
+                    # iOS refuses this file through Loopback: the pairing in use stays, for Loopback and the apps.
+                    log("pairing: imported %s (%d bytes, lockdown record), for Direct Connection alone" % (
+                        filename, len(raw)))
+                    self._drop_kept_session()
+                    self.note_direct(None)
+                    return now, ("Imported %s for Direct Connection: siboot X reaches this iPhone without a VPN with "
+                                 "it, on Wi-Fi or Personal Hotspot. The pairing it had stays, for Loopback and for "
+                                 "your apps." % filename)
             try:
                 flow.import_file(raw, filename)
             except ValueError as e:
@@ -2650,15 +2852,7 @@ class App:
         log("pairing: imported %s (%d bytes, %s record%s%s)%s" % (
             filename, len(raw), k.records(), "s" if k.remote and k.lockdown else "",
             ", UDID %s" % k.udid if k.udid else "", " for %s" % other["udid"] if other else ""))
-        # The connection made with the pairing it replaces goes; one in use
-        # (a task) is left to end, as in iSH.
-        if self.session_lock.acquire(blocking=False):
-            try:
-                if self.session is not None:
-                    self.session.close()
-                self.session = None
-            finally:
-                self.session_lock.release()
+        self._drop_kept_session()
         udid = record.peer.udid or k.udid
         with self.lock:
             d = self.i["device"]
@@ -2672,9 +2866,39 @@ class App:
             filename, " (%s)" % record.peer.name if record.peer.name else "")
         if other is None and not k.remote and ashell.ios_version() is not None and not flow.lockdown_works():
             # Nothing stops the import: the connection says it again, with the way out.
-            said += (" It holds only a lockdown record, which iOS %s refuses through Loopback: make a remote "
-                     "pairing file instead (idevice_pair › Remote pairing)." % ashell.ios_text())
+            said += (" It holds only a lockdown record, which iOS %s refuses through Loopback: it works without a VPN, "
+                     "through Direct Connection. For Loopback, and for apps like SideStore, import a remote pairing "
+                     "file too (idevice_pair › Remote pairing)." % ashell.ios_text())
+        elif other is None and direct_too:
+            said += " Its lockdown record opens Direct Connection, without a VPN."
+        elif other is None and direct.record() is not None:
+            said += " Direct Connection keeps its Lockdown file, %s." % direct.record().imported
         return record, said
+
+    def _keep_for_direct(self, raw, filename, k):
+        """Keeps an imported file's lockdown record for Direct Connection.
+        One that can't be used is refused, unless the file holds a
+        RemotePairing record too."""
+        try:
+            return direct.keep(raw, filename)
+        except lockdown.LockdownError as e:
+            log("direct: the lockdown record of %s can't be used (%s)" % (filename, e))
+            if not k.remote:
+                raise Failure("%s can't be used: %s. Save it again with idevice_pair." % (filename, e))
+        except OSError as e:
+            raise Failure("The pairing file couldn't be saved: %s" % e)
+        return False
+
+    def _drop_kept_session(self):
+        """The connection made with the pairing that was replaced goes; one in
+        use (a task) is left to end, as in iSH."""
+        if self.session_lock.acquire(blocking=False):
+            try:
+                if self.session is not None:
+                    self.session.close()
+                self.session = None
+            finally:
+                self.session_lock.release()
 
     def load_app_ids(self):
         """The team's App IDs, for Tools › Entitlements and My Apps › App IDs
@@ -3029,10 +3253,7 @@ class App:
                 os.remove(state.path(name))
             except OSError:
                 pass
-        try:
-            os.remove(flow.record_path(""))
-        except OSError:
-            pass
+        flow.forget()       # a file imported for it too, and Direct Connection's
         # Other iPhones too (Tools › Devices): their pairings, lists and the selection.
         for name in (devices.TARGET, devices.REGISTRY):
             try:
@@ -3149,6 +3370,27 @@ class App:
             pass
         with self.lock:
             self.i["account"].update(team="", team_name="", free=None)
+
+    def forget_direct(self):
+        """Tools › Pairing › Remove Lockdown file: Direct Connection has no
+        file until another one is imported. The pairing in use stays, unless
+        that file is all there is of it."""
+        main = flow.load_record("")
+        if main is not None and main.host is None:
+            if session_mod.remote() is None:
+                self.forget_pairing()
+            else:
+                flow.forget()
+            return
+        direct.clear()
+        if main is not None and main.lockdown is not None:
+            direct.refuse(main)         # the imported file holds one too
+        with self.session_lock:
+            if self.session is not None and self.session.direct:
+                self.session.close()
+                self.session = None
+        self.note_direct(None)
+        log("direct: its Lockdown file is removed")
 
     def forget_pairing(self):
         self.drop_session()

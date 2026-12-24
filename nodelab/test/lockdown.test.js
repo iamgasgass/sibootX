@@ -24,6 +24,7 @@ const web = require('../src/web');
 const flow = require('../src/pairing/flow');
 const identity = require('../src/pairing/identity');
 const imported = require('../src/pairing/imported');
+const direct = require('../src/device/direct');
 const lockdown = require('../src/device/lockdown');
 const session = require('../src/device/session');
 const jit = require('../src/device/jit');
@@ -427,7 +428,8 @@ test('import from the page below iOS 27', needsOpenssl, async () => {
     siboot.ask = async () => ({ import: b64(asFile(KEYS.record())), name: 'jb.mobiledevicepairing' });
     assert.strictEqual((await siboot.pairNow()).imported, 'jb.mobiledevicepairing');
     const reply = await web.action(siboot, { action: 'import_pairing', name: 'two.plist', data: b64(asFile(KEYS.record())) }, null);
-    assert.deepStrictEqual(reply, { ok: true, message: 'Imported two.plist. siboot X connects with it from now on.' });
+    assert.deepStrictEqual(reply, { ok: true, message: 'Imported two.plist. siboot X connects with it from now on. Its lockdown record opens ' +
+      'Direct Connection, without a VPN.' });
   });
   await withIosAsync('26.4', async () => {
     const [, said] = siboot.importPairing(b64(asFile(KEYS.record())), 'old.plist');
@@ -630,4 +632,208 @@ test('the personalized image, mounted through the image mounter', async () => {
     services.ServiceConn.open = open;
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// --- Direct Connection: this iPhone's own address, without a VPN (device/direct.js) ----------
+
+const IPV6 = Object.values(os.networkInterfaces()).some(l => l.some(a => a.family === 'IPv6' || a.family === 6));
+// A machine without IPv6: the app's tests go on over IPv4; the socket's own is skipped.
+if (!IPV6) direct.dial = (h, port, ms) => require('../src/sock').connect(h, port, ms);
+
+const iface = (name, ...addrs) => ({ name, flags: [], inet: addrs.map(addr => ({ addr, peer: null, mask: null })), inet6: [] });
+
+test('Direct Connection: Wi-Fi, then Personal Hotspot, and nothing else', () => {
+  const all = [iface('lo0', '127.0.0.1'), iface('pdp_ip0', '10.44.3.2'), iface('bridge100', '172.20.10.1'),
+    iface('en0', '192.168.1.161'), iface('en4', '169.254.7.7'), iface('awdl0', '192.168.77.1'), iface('utun4', '10.7.0.10')];
+  assert.deepStrictEqual(direct.hostsAmong(all), ['192.168.1.161', '172.20.10.1']);
+  assert.deepStrictEqual(direct.hostsAmong(all.filter(i => i.name !== 'en0')), ['172.20.10.1']);
+  assert.strictEqual(direct.mapped('192.168.1.5'), '::ffff:192.168.1.5');
+});
+
+test('Direct Connection: IPv4 written in IPv6', { skip: IPV6 ? false : 'no IPv6 on this machine' }, async () => {
+  let from;
+  const s = net.createServer(c => { from = [c.remoteFamily, c.remoteAddress]; c.destroy(); });
+  await new Promise(r => s.listen(0, '127.0.0.1', r));
+  const c = await direct.dial('127.0.0.1', s.address().port, 2000);
+  assert.deepStrictEqual([c.socket.remoteFamily, c.socket.remoteAddress], ['IPv6', '::ffff:127.0.0.1']);
+  await c.readSome(1, 2000);
+  assert.deepStrictEqual(from, ['IPv4', '127.0.0.1'], 'it goes out as IPv4');
+  c.close(); s.close();
+});
+
+/** An app on iOS 27.0 with a stand-in lockdownd at this iPhone's own address (`k`: the keys it knows, null: none),
+ *  this iPhone's own pairing (`own`), and `opened`: the tunnels that went through Loopback instead. */
+function directTest(name, { k = KEYS, own = true } = {}, f) {
+  test('Direct Connection: ' + name, needsOpenssl, () => withIosAsync('27.0', async () => {
+    const siboot = fresh();
+    const d = k ? await new MockLockdownd(k).listen() : null;
+    if (d) process.env.SIBOOTX_DIRECT = '127.0.0.1:' + d.port;
+    const was = [session.Session.prototype.discover, services.deviceValues, services.developerMode, session.route, session.vpnUp];
+    session.Session.prototype.discover = async function () { this.services = {}; this.properties = {}; };
+    services.deviceValues = async () => ({});
+    services.developerMode = async () => true;
+    session.route = session.vpnUp = async () => { throw new Error("Loopback isn't asked for"); };
+    const opened = [];
+    siboot.dial = async record => { opened.push(record); return { udid: 'U', properties: {}, services: {}, direct: '', close() {} }; };
+    let host_ = null;
+    if (own) {
+      const r = new identity.PairingRecord(identity.HostIdentity.generate(), new identity.Peer(UDID, 'ID', 'Mine', 'iPhone13,2'));
+      state.writePrivate(flow.recordPath(''), r.toXml());
+      host_ = r.host;
+    }
+    try { await f({ siboot, d, opened, own: host_ }); } finally {
+      await siboot.dropSession();
+      [session.Session.prototype.discover, services.deviceValues, services.developerMode, session.route, session.vpnUp] = was;
+      delete process.env.SIBOOTX_DIRECT;
+      state.saveSettings({ direct_connection: true });
+      if (d) d.stop();
+      clean();
+    }
+  }));
+}
+const pick = (siboot, d = KEYS.record(), name = 'lock.plist') => siboot.importPairing(b64(asFile(d)), name);
+
+directTest('the Lockdown file is kept next to the pairing in use', { k: null }, async ({ siboot, own }) => {
+  const [record, said] = pick(siboot);
+  assert.match(said, /for Direct Connection/);
+  assert.strictEqual(record.host.identifier, own.identifier);
+  assert.strictEqual(flow.loadRecord('').host.identifier, own.identifier, 'the pairing in use stays');
+  assert.deepStrictEqual([direct.record().imported, direct.record().lockdown.HostID, direct.record().host], ['lock.plist', KEYS.hostId, null]);
+  assert.deepStrictEqual(siboot.snapshot().direct, { on: true, file: 'lock.plist', held: false, alone: false });
+  await siboot.forgetDirect();
+  assert.strictEqual(direct.record(), null);
+  assert.strictEqual(flow.loadRecord('').host.identifier, own.identifier);
+  // An imported file that holds both: its lockdown record isn't used any more.
+  pick(siboot, Object.assign(KEYS.record(), remoteKeys()), 'both.plist');
+  assert.strictEqual(direct.record().imported, 'both.plist');
+  await siboot.forgetDirect();
+  assert.deepStrictEqual([direct.record(), flow.loadRecord('').imported], [null, 'both.plist']);
+});
+
+directTest('the only pairing is both, until a remote pairing file comes', { k: null, own: false }, async ({ siboot }) => {
+  assert.match(pick(siboot)[1], /without a VPN/);
+  assert.deepStrictEqual([flow.loadRecord('').imported, siboot.snapshot().direct.alone], ['lock.plist', true]);
+  assert.match(pick(siboot, remoteKeys(), 'rp.plist')[1], /keeps its Lockdown file, lock\.plist/);
+  assert.deepStrictEqual([flow.loadRecord('').imported, direct.record().imported, siboot.snapshot().direct.alone],
+    ['rp.plist', 'lock.plist', false]);
+  // A file imported before there was a Direct Connection is kept when it's replaced.
+  flow.forget();
+  assert.strictEqual(direct.record(), null);
+  flow.importFile(asFile(KEYS.record()), 'old.plist');
+  flow.importFile(asFile(remoteKeys()), 'rp.plist');
+  assert.strictEqual(direct.record().imported, 'old.plist');
+  assert.throws(() => pick(siboot, Object.assign(KEYS.record(), { HostPrivateKey: Buffer.from('nope') })), /can't be used/);
+});
+
+directTest('the tunnel, every port dialled the same', {}, async ({ siboot, d, opened, own }) => {
+  pick(siboot);
+  const real = direct.dial, dialled = [];
+  direct.dial = (h, port, ms) => { dialled.push(port); return real(h, port, ms); };
+  let s;
+  try { s = await siboot.device(); } finally { direct.dial = real; }
+  assert.deepStrictEqual([s.direct, s.onLockdown, opened.length], ['127.0.0.1', true, 0]);
+  assert.deepStrictEqual(d.started, [lockdown.HEARTBEAT, lockdown.CORE_DEVICE_PROXY]);
+  assert.strictEqual(dialled.length, 4, 'the look, lockdownd, the heartbeat and CoreDeviceProxy');
+  assert.ok(await firstPacket(s.tunnel, d));
+  assert.deepStrictEqual(d.errors, []);
+  assert.strictEqual(siboot.snapshotDevice().direct, '127.0.0.1');
+  assert.strictEqual(flow.loadRecord('').host.identifier, own.identifier, 'what apps are given');
+  assert.strictEqual(await siboot.device(), s, 'kept');
+  assert.strictEqual(await siboot.directOpens(), true);
+  assert.strictEqual(await siboot.checkDirect(), direct.works('lock.plist', '127.0.0.1'));
+});
+
+directTest('the check without a file, and for another iPhone', {}, async ({ siboot }) => {
+  await assert.rejects(siboot.checkDirect(), e => e.message === direct.NEEDS_FILE);
+  pick(siboot);
+  const remote = session.remote;
+  session.remote = () => ({ udid: OTHER, name: 'Other', ip: '192.168.1.9' });
+  try {
+    assert.strictEqual(await siboot.openDirect(null), null);
+    assert.strictEqual(await siboot.lookDirect(), '');
+    assert.strictEqual(siboot.snapshotDevice().direct, null);
+    await assert.rejects(siboot.checkDirect(), appMod.Failure);
+  } finally { session.remote = remote; }
+});
+
+directTest("one that doesn't open is left out for a while", {}, async ({ siboot, opened }) => {
+  pick(siboot);
+  const real = session.Session.open;
+  let calls = 0;
+  session.Session.open = async () => { calls += 1; throw new session.OpenError('lockdown: no CoreDeviceProxy'); };
+  try {
+    await siboot.device();
+    await siboot.dropSession();
+    await siboot.device();
+  } finally { session.Session.open = real; }
+  assert.deepStrictEqual([calls, opened.length], [1, 2], 'Loopback both times, tried once');
+  assert.match(direct.held(), /no CoreDeviceProxy/);
+  assert.match(siboot.snapshotDevice().direct_why, /no CoreDeviceProxy/);
+  assert.strictEqual(siboot.snapshot().direct.held, true);
+  // Time or another network ends it, and a check that opens it.
+  assert.strictEqual(direct.held(Date.now() + direct.HOLD), '');
+  const hosts = direct.hosts;
+  direct.hosts = () => ['172.20.10.1'];
+  try { assert.strictEqual(direct.held(), ''); } finally { direct.hosts = hosts; }
+  assert.match(await siboot.checkDirect(), /works with the Lockdown file/);
+  await siboot.dropSession();
+  assert.strictEqual((await siboot.device()).direct, '127.0.0.1');
+});
+
+directTest("a locked iPhone isn't the file's fault", {}, async ({ siboot, opened }) => {
+  pick(siboot);
+  const real = session.Session.open;
+  session.Session.open = async () => { throw new session.OpenError('lockdown: lockdownd refused the session: PasswordProtected'); };
+  try { await siboot.device(); } finally { session.Session.open = real; }
+  assert.deepStrictEqual([direct.held(), siboot.snapshotDevice().direct_why, opened.length], ['', direct.LOCKED, 1]);
+});
+
+directTest("a file this iPhone doesn't know", { k: HAVE_OPENSSL ? keys() : null }, async ({ siboot, opened }) => {
+  pick(siboot);
+  await siboot.device();
+  assert.deepStrictEqual([opened.length, direct.record()], [1, null], 'not tried again');
+  assert.match(siboot.snapshotDevice().direct_why, /doesn't know the Lockdown file lock\.plist/);
+  pick(siboot);
+  assert.ok(direct.record(), "unless it's picked again");
+});
+
+directTest('alone, it says why rather than ask for Loopback', { k: HAVE_OPENSSL ? keys() : null, own: false }, async ({ siboot, opened }) => {
+  pick(siboot);
+  const hosts = direct.hosts;
+  direct.hosts = () => [];
+  try { await assert.rejects(siboot.device(), e => e instanceof session.OpenError && e.message === direct.NO_ADDRESS); } finally { direct.hosts = hosts; }
+  await assert.rejects(siboot.device(), session.NotPaired);
+  await assert.rejects(siboot.directOpens(), session.NotPaired);
+  assert.strictEqual(opened.length, 0);
+});
+
+directTest('alone, it is tried every time', { own: false }, async ({ siboot }) => {
+  pick(siboot);
+  const real = session.Session.open;
+  session.Session.open = async () => { throw new session.OpenError('lockdown: no CoreDeviceProxy'); };
+  try { await assert.rejects(siboot.device(), session.OpenError); } finally { session.Session.open = real; }
+  assert.ok(direct.held());
+  assert.strictEqual((await siboot.device()).direct, '127.0.0.1', 'nothing else could open: no wait');
+});
+
+directTest('turned off, or nobody answers', {}, async ({ siboot, d, opened }) => {
+  pick(siboot);
+  state.saveSettings({ direct_connection: false });
+  await siboot.device();
+  await siboot.dropSession();
+  assert.strictEqual(d.started.length, 0);
+  state.saveSettings({ direct_connection: true });
+  d.stop();
+  assert.strictEqual(await siboot.directOpens(), false);
+  await siboot.device();
+  assert.deepStrictEqual([opened.length, direct.held()], [2, ''], 'looked for again the next time');
+});
+
+directTest('the header check asks nothing of Loopback', {}, async ({ siboot }) => {
+  pick(siboot);
+  const asked = [];
+  session.vpnUp = async (tries, quiet) => { asked.push([tries, quiet]); return false; };
+  siboot.checkNetwork();
+  for (let i = 0; i < 100 && siboot.i.device.vpn === null; i++) await new Promise(r => setTimeout(r, 20));
+  assert.deepStrictEqual([siboot.i.device.direct, siboot.i.device.vpn, asked], ['127.0.0.1', false, [[1, true]]]);
 });

@@ -19,7 +19,8 @@ pymobiledevice3's TLS settings.
 * From iOS 26.4 on, lockdownd hangs up at the first request on a connection
   that comes through a loopback VPN, however good the pairing (SideInstaller's
   NOTES.md, "iOS 26.4+: lockdownd hangs up on loopback connections"):
-  HungUp. A RemotePairing file is what works there."""
+  HungUp. A RemotePairing file is what works there, or this route at the
+  iPhone's own address, without a VPN (direct.py)."""
 
 import os
 import plistlib
@@ -108,9 +109,9 @@ class Conn:
         self.sock = sock
 
     @classmethod
-    def dial(cls, host, port, timeout=10):
+    def dial(cls, host, port, timeout=10, connect=None):
         try:
-            s = socket.create_connection((host, port), timeout=timeout)
+            s = (connect or socket.create_connection)((host, port), timeout=timeout)
         except (ConnectionRefusedError, ConnectionResetError) as e:
             raise Refused("%s:%d refused the connection" % (host, port)) from e
         s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -166,15 +167,17 @@ class Conn:
 
 class Client:
     """A lockdown session with a pairing file's lockdown record (`record`, a
-    dictionary)."""
+    dictionary). `connect` makes its connections, and its services', in
+    socket.create_connection's place (direct.dial)."""
 
-    def __init__(self, conn, host, record, ctx):
+    def __init__(self, conn, host, record, ctx, connect=None):
         self.conn, self.host, self.record, self.ctx = conn, host, record, ctx
+        self.connect = connect or socket.create_connection
 
     @classmethod
-    def open(cls, host, port, record):
+    def open(cls, host, port, record, connect=None):
         ctx = context(record)
-        conn = Conn.dial(host, port)
+        conn = Conn.dial(host, port, connect=connect)
         try:
             try:
                 kind = conn.request({"Label": LABEL, "Request": "QueryType"})
@@ -202,7 +205,7 @@ class Client:
         except BaseException:
             conn.close()
             raise
-        return cls(conn, host, record, ctx)
+        return cls(conn, host, record, ctx, connect)
 
     def start_service(self, name):
         """(port, in TLS) for the service `name`."""
@@ -222,7 +225,7 @@ class Client:
         starts TLS."""
         port, tls = self.start_service(name)
         try:
-            sock = socket.create_connection((self.host, port), timeout=timeout)
+            sock = self.connect((self.host, port), timeout=timeout)
         except OSError as e:
             raise LockdownError("%s on port %d: %s" % (name, port, e)) from e
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -422,11 +425,11 @@ def release(beat):
     beat.stop()
 
 
-def core_device_proxy(host, port, record):
+def core_device_proxy(host, port, record, connect=None):
     """(stream, heartbeat): CoreDeviceProxy's stream, in TLS when lockdownd
     says so, and the heartbeat it is open under (release it once the tunnel
     closes). Raises LockdownError (NotPaired, HungUp, Refused among them)."""
-    client = Client.open(host, port, record)
+    client = Client.open(host, port, record, connect)
     try:
         beat = acquire(client)
         try:

@@ -94,6 +94,8 @@ def import_file(data, name):
     """Makes a pairing file from Files the pairing siboot X connects with to
     this iPhone, in place of the one before (its own too); its
     imported.Kind. Raises ValueError when it isn't a pairing file."""
+    from ..device import direct
+    direct.keep_imported()
     k = imported.save(data, name)
     try:
         os.remove(record_path(""))
@@ -103,7 +105,10 @@ def import_file(data, name):
 
 
 def forget():
-    """No pairing left for this iPhone: siboot X's own and an imported file."""
+    """No pairing left for this iPhone: siboot X's own, an imported file and
+    Direct Connection's."""
+    from ..device import direct
+    direct.clear()
     for f in (record_path(""), state.path("device-port")):
         try:
             os.remove(f)
@@ -167,7 +172,10 @@ def run(on_event, cancelled=None, target=None, where=None, other=False):
             kept = where(record, record.ip) if where else record_path()
             state.write_private(kept, record.to_xml())
             if os.path.abspath(kept) == os.path.abspath(record_path("")):
-                # This iPhone paired with itself: that replaces a file imported before.
+                # This iPhone paired with itself: that replaces a file imported before
+                # (its lockdown record stays, for Direct Connection).
+                from ..device import direct
+                direct.keep_imported()
                 imported.clear()
             on_event("paired", record.peer.name)
             return record

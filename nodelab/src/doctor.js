@@ -13,6 +13,7 @@ const sources = require('./sources');
 const state = require('./state');
 const anisette = require('./apple/anisette');
 const gsa = require('./apple/gsa');
+const direct = require('./device/direct');
 const services = require('./device/services');
 const session = require('./device/session');
 const flow = require('./pairing/flow');
@@ -48,7 +49,21 @@ async function report(app, checks) {
   add('Wi-Fi', wifi ? `${wifi.addr} on ${wifi.iface}` : 'not joined');
   add('LocalDevVPN', info.vpn ? info.vpn.addr : 'no tunnel seen');
   const why = await session.route();
+  let reached = why === null;
   add('connection', why === null ? 'Wi-Fi and LocalDevVPN' : why);
+  const lock = direct.record();
+  if (lock === null) add('direct', 'no Lockdown file');
+  else if (!direct.enabled()) add('direct', `off (Lockdown file ${lock.imported})`);
+  else {
+    const at = direct.hosts();
+    if (!at.length) add('direct', 'no Wi-Fi or Personal Hotspot address');
+    for (const h of at) {
+      const said = await direct.look(h);
+      add('direct', `${h}: ${said === null ? 'answers' : said}`);
+      if (said === null) reached = true;      // without the loopback
+    }
+    if (direct.held()) add('direct', 'left out for now: ' + direct.held());
+  }
   add('device port', String(session.savedPort() || `${session.PAIRING_PORT} (none saved)`));
   if (checks && why === null) {
     try { const e = await session.endpoint(() => {}, false); add('pairing svc', Array.isArray(e) ? `${e[0]}:${e[1]}` : String(e)); } catch (e) { add('pairing svc', e.message); }
@@ -56,10 +71,10 @@ async function report(app, checks) {
   const record = flow.loadRecord();
   if (record) {
     add('pairing', `yes, ${record.peer.name} (${record.peer.model}), udid ${short(record.peer.udid, 8)}`);
-    if (checks && why === null && app) {
+    if (checks && reached && app) {
       try {
         const s = await app.device();
-        add('tunnel', `ok, ${Object.keys(s.services).length} services, Developer Mode ${await services.developerMode(s)}`);
+        add('tunnel', `ok${s.direct ? ` at ${s.direct}, without a VPN` : ''}, ${Object.keys(s.services).length} services, Developer Mode ${await services.developerMode(s)}`);
         add('iOS', String(s.properties.OSVersion || '?'));
       } catch (e) { add('tunnel', 'FAILED: ' + e.message); }
     }

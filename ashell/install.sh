@@ -15,17 +15,18 @@
 # script: its input is this pipe's end then (or the terminal), and it needs
 # none (its page does everything). Where raw.githubusercontent.com is blocked,
 # the same file comes from jsDelivr; every copy is checked against SHA256 by
-# the Python below, before anything in it runs. SIBOOTX_NO_START=1 installs
+# the Python below, before anything in it runs (a build tried out on the
+# xtools branch is found there). SIBOOTX_NO_START=1 installs
 # without starting it.
 #
 # a-Shell and a-Shell mini name themselves in TERM_PROGRAM, as siboot X reads it
 # (sibootx/ashell.py). Pasted anywhere else (Open Minis, a computer), the line
 # installs nothing and says where siboot X runs (as BariStore 1.3.0's does).
-SHA256=a81d98d5e04be9a6a09a2779bba66ec4d7b10d92a6593f8b3218d51801e6ed03
-VERSION=2.10.2
+SHA256=d71e2264ccf5e7022a83a41869dffa256400c92a7468150c628560581d2deec3
+VERSION=2.11.0
 BRANCH=main
 FILE=ashell/bin/sibootx.zip
-BASES="${SIBOOTX_BASE:-https://raw.githubusercontent.com/iamgasgass/sibootX/$BRANCH https://cdn.jsdelivr.net/gh/iamgasgass/sibootX@$BRANCH https://fastly.jsdelivr.net/gh/iamgasgass/sibootX@$BRANCH https://gcore.jsdelivr.net/gh/iamgasgass/sibootX@$BRANCH}"
+BASES="${SIBOOTX_BASE:-https://raw.githubusercontent.com/iamgasgass/sibootX/$BRANCH https://raw.githubusercontent.com/iamgasgass/sibootX/xtools https://cdn.jsdelivr.net/gh/iamgasgass/sibootX@$BRANCH https://fastly.jsdelivr.net/gh/iamgasgass/sibootX@$BRANCH https://gcore.jsdelivr.net/gh/iamgasgass/sibootX@$BRANCH}"
 
 DOCS="$HOME/Documents"
 WORK="$DOCS/.sibootx/install"

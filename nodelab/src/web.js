@@ -36,6 +36,7 @@ const appMod = require('./app');
 const host = require('./host');
 const catalog = require('./catalog');
 const resources = require('./resources');
+const direct = require('./device/direct');
 const state = require('./state');
 const switchMod = require('./switch');
 const { line: log } = require('./log');
@@ -189,10 +190,17 @@ async function action(app, r, web) {
   };
   try {
     switch (a) {
-      case 'settings':
+      case 'settings': {
         // Options: the theme, the black background and the install defaults (BariStore's).
+        const before = state.settings().direct_connection;
         state.saveSettings(r.settings && typeof r.settings === 'object' && !Array.isArray(r.settings) ? r.settings : {});
+        if (state.settings().direct_connection !== before) {
+          log('direct: turned ' + (before ? 'off' : 'on'));
+          direct.goAhead();
+          app.checkNetwork();
+        }
         return ok;
+      }
       case 'choose':
         app.chooseBuild(catalog.fromKey(str(r, 'build')) || catalog.ILOADERX, str(r, 'channel') === catalog.NIGHTLY ? catalog.NIGHTLY : catalog.STABLE);
         return ok;
@@ -255,6 +263,11 @@ async function action(app, r, web) {
         const [, said] = app.importPairing(r.data, typeof r.name === 'string' ? r.name : '');
         return { ok: true, message: said };
       }
+      case 'check_direct': return task('pairing', 'Checking Direct Connection', x => x.checkDirect());
+      case 'forget_direct':
+        if (app.busy()) return { ok: false, message: appMod.BUSY };
+        await app.forgetDirect();
+        return ok;
       case 'pair_again': return task('pairing', 'Pairing', x => x.pairAgain());
       case 'app_ids': return task('entitlements', 'Reading the App IDs', x => x.loadAppIds());
       case 'capabilities': {

@@ -32,7 +32,9 @@ const switchMod = require('./switch');
 const anisette = require('./apple/anisette');
 const gsa = require('./apple/gsa');
 const portalMod = require('./apple/portal');
+const direct = require('./device/direct');
 const jit = require('./device/jit');
+const lockdown = require('./device/lockdown');
 const services = require('./device/services');
 const sessionMod = require('./device/session');
 const tcp = require('./device/tcp');
@@ -64,8 +66,8 @@ const IMPORTED_REFUSED = "This iPhone doesn't take the pairing file you imported
   "one was erased or its computers' trust reset since. Make a new one on a computer and import it.";
 const IMPORT_STEPS = [
   'On a computer, open idevice_pair with this iPhone plugged in and unlocked.',
-  'Choose “Remote pairing” (iOS 26.4 and later need it; “Lockdown” works below), click “Create”, then ' +
-  '“Save to file…”. A jitterbugpair or StikDebug pairing file works below iOS 26.4 too.',
+  'Choose “Remote pairing” (what Loopback needs from iOS 26.4 on) or “Lockdown” (Direct Connection, without a ' +
+  'VPN; Loopback too below iOS 26.4), click “Create”, then “Save to file…”. A jitterbugpair file is a Lockdown one.',
   'Put the file in Files on this iPhone (AirDrop, iCloud Drive).',
   'In siboot X, open Tools › Pairing and tap Import pairing file.'];
 const IMPORT_GUIDE = { title: 'Import a pairing file', action: ['Open Tools › Pairing', '#tools/pairing'], steps: IMPORT_STEPS };
@@ -78,6 +80,19 @@ const PAIRING_NEEDS_WIFI = 'Pairing needs Wi-Fi: siboot X shows itself to Settin
   'after that, Mobile Data Mode (beta) works on mobile data.';
 // Under the Turn on Loopback popup while nothing answers.
 const WAITING_LOOPBACK = 'Waiting for Loopback…';
+
+// When only Direct Connection could reach this iPhone (a lockdown record alone, iOS 26.4 on).
+const DIRECT_GUIDE = { title: 'Connect without a VPN', action: ['Open Tools › Pairing', '#tools/pairing'], steps: [
+  'Join Wi-Fi, or turn on Personal Hotspot with Wi-Fi left on.', 'Keep this iPhone unlocked.',
+  "In Tools › Pairing, tap Check Direct Connection: it says what's missing."] };
+
+/** Whether this iPhone's pairing goes nowhere through Loopback: a lockdown
+ *  record alone, from iOS 26.4 on (only Direct Connection opens with it). */
+function recordAlone() {
+  if (sessionMod.remote() !== null || flow.lockdownWorks() || !direct.enabled()) return false;
+  const record = flow.loadRecord();
+  return record !== null && !record.host;
+}
 
 /** An install's guide for a route check that failed (session.route). */
 function routeGuide(why) {
@@ -100,10 +115,13 @@ function routeGuide(why) {
 /** A task's end, in words for the page, with iLoader X's guide for it when
  *  there's one ({title, steps, action: [label, what] or null}). */
 /** What the page knows of the iPhone before a pairing. `imported`: the
- *  pairing file's name when siboot X connects with one imported. */
+ *  pairing file's name when siboot X connects with one imported. `direct`:
+ *  this iPhone's address when lockdownd answers there without a VPN
+ *  (device/direct.js), "" when it doesn't (`direct_why`: why), null before it
+ *  was looked at. */
 function unpairedDevice() {
   return { paired: false, name: '', udid: '', model: '', ios: '', devmode: null, vpn: null, via: null, mobile: null,
-    imported: '' };
+    imported: '', direct: null, direct_why: '' };
 }
 
 /** Why there's no device yet: not paired, or (this iPhone below iOS 27, which
@@ -423,7 +441,7 @@ class App {
       anisette_added: anisette.added(),
       enterprise: i.enterprise, self_update: i.self_update, keep_awake: require('./awake').held(),
       mobile: { ...i.mobile }, loopback: loopback.info(),
-      self_pair: flow.canSelfPair(), lockdown_works: flow.lockdownWorks(), this_ios: host.iosText(),
+      direct: this.directView(), self_pair: flow.canSelfPair(), lockdown_works: flow.lockdownWorks(), this_ios: host.iosText(),
     };
   }
 
@@ -614,7 +632,177 @@ class App {
    *  unless an install or a task is using them. */
   checkNetwork() {
     if (this.busy()) return;
-    sessionMod.route().then(why => this.noteRoute(why), () => {});
+    (async () => {
+      if (!await this.lookDirect()) { this.noteRoute(await sessionMod.route()); return; }
+      // Loopback isn't needed now: only whether it's on, without a word in the log.
+      const up = await sessionMod.vpnUp(1, true);
+      Object.assign(this.i.device, { vpn: up, via: up ? sessionMod.loopbackKind() : null, mobile: false });
+    })().catch(() => {});
+  }
+
+  // ----------------------------------------------------- Direct Connection
+
+  /** Whether Direct Connection may be used at all now: for this iPhone alone, not turned off. */
+  static directAllowed() {
+    return sessionMod.remote() === null && (!sessionMod.overrideEndpoint() || direct.mocked()) && direct.enabled();
+  }
+
+  noteDirect(at, why = '') {
+    const changed = (this.i.device.direct || '') !== (at || '');
+    Object.assign(this.i.device, { direct: at, direct_why: why });
+    return changed;
+  }
+
+  /** This iPhone's address where lockdownd answers without a VPN, for the
+   *  page's header and Install tab; "" when it doesn't. */
+  async lookDirect() {
+    if (!App.directAllowed() || direct.record() === null) { this.noteDirect(null); return ''; }
+    if (direct.held()) { this.noteDirect('', direct.held()); return ''; }
+    const at = direct.hosts();
+    let found = '', silent = '';
+    for (const h of at) {
+      const why = await direct.look(h);
+      if (why === null) { found = h; break; }
+      silent = silent || why;
+    }
+    if (this.noteDirect(found, found ? '' : at.length ? direct.noAnswer(silent) : direct.NO_ADDRESS)) {
+      log(found ? `direct: this iPhone answers at ${found}, without a VPN`
+        : "direct: this iPhone doesn't answer at its own address any more");
+    }
+    return found;
+  }
+
+  /** A session through Direct Connection, or null when it isn't there or
+   *  doesn't open and Loopback may. `main`: the pairing Loopback would go
+   *  with: one that holds a lockdown record alone goes nowhere through
+   *  Loopback from iOS 26.4 on, so why Direct Connection didn't open is
+   *  thrown then. */
+  async openDirect(main = null) {
+    if (!App.directAllowed()) return null;
+    const alone = main !== null && !main.host && !flow.lockdownWorks();
+    const record = direct.record();
+    if (record === null) {
+      if (alone && direct.isRefused(main)) throw new sessionMod.NotPaired();
+      return null;
+    }
+    let why = alone ? '' : direct.held();       // left out for a while only where Loopback can go instead
+    if (!why) {
+      let s;
+      [s, why] = await this.dialDirect(record);
+      if (s) return s;
+    }
+    if (alone) {
+      if (direct.record() === null) throw new sessionMod.NotPaired();
+      throw new sessionMod.OpenError(why);
+    }
+    return null;
+  }
+
+  /** [session, ''] at the first of this iPhone's addresses that opens one, or
+   *  [null, why none did]. */
+  async dialDirect(record) {
+    const at = direct.hosts();
+    if (!at.length) {
+      log('direct: no Wi-Fi or Personal Hotspot address');
+      this.noteDirect('', direct.NO_ADDRESS);
+      return [null, direct.NO_ADDRESS];
+    }
+    let silent = '', failed = '';
+    for (const h of at) {
+      const said = await direct.look(h);
+      this.checkCancel();
+      if (said !== null) {
+        log(`direct: ${h}: ${said}`);
+        silent = silent || said;
+        continue;
+      }
+      let s;
+      try {
+        s = await bounded(() => sessionMod.Session.open(record, new sessionMod.LockdownAt(h, direct.port(), true)), 45,
+          sessionMod.NO_ANSWER);
+      } catch (e) {
+        if (e instanceof sessionMod.NotPaired) {
+          // Another of its addresses would say the same.
+          log(`direct: this iPhone doesn't know the lockdown record of ${record.imported}; it isn't tried again`);
+          direct.refuse(record);
+          const why = direct.unknownFile(record.imported);
+          this.noteDirect('', why);
+          return [null, why];
+        }
+        if (!(e instanceof sessionMod.OpenError)) throw e;
+        log(`direct: ${h} answered, but the tunnel didn't open (${e.message})`);
+        failed = failed || e.message;
+        continue;
+      }
+      log(`direct: tunnel open at ${h} with the lockdown record of ${record.imported}, without a VPN`);
+      direct.goAhead();
+      this.noteDirect(h);
+      return [s, ''];
+    }
+    const why = failed ? direct.advice(failed) : direct.noAnswer(silent);
+    this.noteDirect('', why);
+    if (failed && !direct.isLocked(failed)) {
+      direct.holdOff(at, why);
+      log(`direct: left out for ${direct.HOLD / 60000} min at these addresses; Loopback is used meanwhile`);
+    }
+    return [null, why];
+  }
+
+  /** An install's first step: whether this iPhone is reached without a VPN
+   *  (its session is kept), so nothing asks for Loopback. Throws why not when
+   *  Loopback couldn't either. */
+  async directOpens() {
+    if (sessionMod.remote() !== null || flow.loadRecord() === null || (direct.record() === null && !recordAlone())) return false;
+    return await this.device(true, true) !== null;
+  }
+
+  /** Tools › Pairing › Direct Connection › Check: a tunnel of its own with
+   *  the Lockdown file, closed again. */
+  async checkDirect() {
+    if (sessionMod.remote() !== null) throw new Failure('Direct Connection is for this iPhone: another one is reached over Wi-Fi.');
+    const record = direct.record();
+    if (record === null) {
+      const at = direct.hosts();
+      if (!at.length) throw new Failure(direct.NO_ADDRESS);
+      const said = [];
+      for (const h of at) {
+        said.push(await direct.look(h));
+        log(`direct: check: ${h} ${said[said.length - 1] === null ? 'answers' : said[said.length - 1]}`);
+      }
+      throw new Failure(said.includes(null) ? direct.NEEDS_FILE : direct.noAnswer(said[0]));
+    }
+    direct.goAhead();
+    this.status('Opening Direct Connection');
+    const [s, why] = await this.dialDirect(record);
+    if (!s) throw new Failure(why);
+    s.close();
+    return direct.works(record.imported, s.direct);
+  }
+
+  /** Direct Connection as the page shows it. `alone`: the pairing in use goes
+   *  nowhere through Loopback (a lockdown record, iOS 26.4 on). */
+  directView() {
+    const record = direct.record(), main = flow.loadRecord('');
+    return { on: direct.enabled(), file: record ? record.imported : '', held: record !== null && direct.held() !== '',
+      alone: main !== null && !main.host && !flow.lockdownWorks() };
+  }
+
+  /** Tools › Pairing › Remove Lockdown file: Direct Connection has no file
+   *  until another one is imported. The pairing in use stays, unless that
+   *  file is all there is of it. */
+  async forgetDirect() {
+    const main = flow.loadRecord('');
+    if (main !== null && !main.host) {
+      if (sessionMod.remote() === null) await this.forgetPairing(); else flow.forget();
+      return;
+    }
+    direct.clear();
+    if (main !== null && main.lockdown) direct.refuse(main);        // the imported file holds one too
+    await this.sessionLock.run(async () => {
+      if (this.session !== null && this.session.direct) { this.session.close(); this.session = null; }
+    });
+    this.noteDirect(null);
+    log('direct: its Lockdown file is removed');
   }
 
   /** What a route check found, for the header and Tools: whether the
@@ -662,7 +850,9 @@ class App {
       const why = sessionMod.notUpWhy();
       return why === sessionMod.NO_VPN ? WAITING_LOOPBACK : why;
     };
-    await this.hold({ kind: 'loopback', title: 'Turn on Loopback' }, poll, cancelled);
+    const d = this.i.device, off = d.direct === '' ? d.direct_why : '';
+    await this.hold({ kind: 'loopback', title: 'Turn on Loopback',
+      message: off ? "Direct Connection isn't available now. " + off : '' }, poll, cancelled);
   }
 
   /** Before a new tunnel, in what the user started: the Turn on Loopback
@@ -677,8 +867,10 @@ class App {
   /** A live session (reused while it answers), or why there's none. `wait`
    *  false: while the iPhone's pairing service is being looked for, says how
    *  far rather than waiting (BariStore 1.3.3's). On mobile data alone, a new
-   *  one asks for Mobile Data Mode first (siboot 2.2.0). */
-  async device(wait = true) {
+   *  one asks for Mobile Data Mode first (siboot 2.2.0). Direct Connection
+   *  goes before all that; `directOnly`: null when it doesn't open, rather
+   *  than going through Loopback. */
+  async device(wait = true, directOnly = false) {
     if (!wait && this.sessionLock.locked) {
       const pct = sessionMod.searching();
       if (pct !== null) throw new sessionMod.Searching(sessionMod.SEARCHING.replace('%d%%', pct + '%'));
@@ -699,7 +891,11 @@ class App {
       }
       const record = flow.loadRecord();
       if (record === null) throw new NotPairedYet(notPaired());
-      s = await this.dial(record, wait, kept);
+      s = await this.openDirect(record);
+      if (s === null) {
+        if (directOnly) return null;
+        s = await this.dial(record, wait, kept);
+      }
       let values = {}, dm = null;
       try { values = await services.deviceValues(s); } catch (e) { values = {}; }
       try { dm = await services.developerMode(s); } catch (e) { dm = null; }
@@ -782,6 +978,8 @@ class App {
       } catch (e0) {
         let e = e0;
         if (e instanceof sessionMod.NoRoute || !(e instanceof sessionMod.OpenError)) throw e;
+        // lockdownd wouldn't take it without a VPN either.
+        if (ways[at] === flow.LOCKDOWN && e instanceof sessionMod.NotPaired) direct.refuse(record);
         if (other !== null && !sessionMod.overrideEndpoint()) {
           // What answered at the address kept for another iPhone may be
           // another device now (the Wi-Fi gave the address to it): the iPhone
@@ -882,7 +1080,7 @@ class App {
     if (!go) throw new Cancelled('Pairing cancelled.');
     if (!other) {
       await this.pairingNetwork();
-      if (route) await this.checkRoute();
+      if (route && !await this.lookDirect()) await this.checkRoute();
     }
     const release = require('./awake').hold();
     const onEvent = (kind, value) => {
@@ -1369,9 +1567,15 @@ class App {
     // VPN, and iOS runs one VPN at a time: while Loopback isn't on, the IPA is
     // got first (step 5, early), then Loopback is asked for.
     this.setStep('network', ACTIVE);
-    this.status('Checking Wi-Fi and Loopback');
-    let asked = false, early = null;
-    for (;;) {
+    this.status('Checking the connection');
+    let asked = false, early = null, directUp;
+    // Without a VPN first (Direct Connection): Loopback isn't asked for when it opens.
+    try { directUp = await this.directOpens(); } catch (e) {
+      if (!(e instanceof sessionMod.OpenError)) throw e;
+      if (!(e instanceof sessionMod.NotPaired)) throw new Failure(e.message, DIRECT_GUIDE);
+      directUp = true;            // another pairing file is asked for at step 2
+    }
+    while (!directUp) {
       const why = this.noteRoute(await sessionMod.route());
       // On mobile data alone, step 3 asks whether to use Mobile Data Mode.
       if (why === null || why === sessionMod.MOBILE_DATA) break;
@@ -1440,6 +1644,7 @@ class App {
       }
       if (last instanceof sessionMod.LockdownClosed) throw new Failure(last.message, IMPORT_GUIDE);
       if (last instanceof sessionMod.NoRoute) throw new Failure(last.message);
+      if (recordAlone()) throw new Failure(last.message, DIRECT_GUIDE);
       const other = sessionMod.remote();
       if (other !== null) {
         throw new Failure(`Couldn't reach ${sessionMod.remoteName(other)} (${last.message}). Keep both iPhones on the same Wi-Fi and try again.`);
@@ -2350,7 +2555,7 @@ class App {
       throw new Failure(imported.NOT_A_PAIRING_FILE.replace('%s', filename));
     }
     const other = sessionMod.remote();
-    let record;
+    let record, directToo = false;
     if (other !== null) {
       if (!k.remote) throw new Failure(LOCKDOWN_THIS_IPHONE.replace('%s', filename));
       record = identity.PairingRecord.fromBytes(raw);
@@ -2359,6 +2564,18 @@ class App {
         throw new Failure("The pairing file couldn't be saved: " + e.message);
       }
     } else {
+      directToo = this.keepForDirect(raw, filename, k);
+      if (directToo && !k.remote && !flow.lockdownWorks()) {
+        const now = flow.loadRecord('');
+        if (now !== null && now.host) {
+          // iOS refuses this file through Loopback: the pairing in use stays, for Loopback and the apps.
+          log(`pairing: imported ${filename} (${raw.length} bytes, lockdown record), for Direct Connection alone`);
+          this.dropKeptSession();
+          this.noteDirect(null);
+          return [now, `Imported ${filename} for Direct Connection: siboot X reaches this iPhone without a VPN with it, ` +
+            'on Wi-Fi or Personal Hotspot. The pairing it had stays, for Loopback and for your apps.'];
+        }
+      }
       try { flow.importFile(raw, filename); } catch (e) {
         throw new Failure(e.code ? "The pairing file couldn't be saved: " + e.message : e.message);
       }
@@ -2369,11 +2586,7 @@ class App {
     // refuses).
     log(`pairing: imported ${filename} (${raw.length} bytes, ${k.records()} record${k.remote && k.lockdown ? 's' : ''}` +
       `${k.udid ? ', UDID ' + k.udid : ''})${other ? ' for ' + other.udid : ''}`);
-    // The connection made with the pairing it replaces goes; one in use (a task) is left to end, as in iSH.
-    if (!this.sessionLock.locked) {
-      if (this.session !== null) this.session.close();
-      this.session = null;
-    }
+    this.dropKeptSession();
     const udid = record.peer.udid || k.udid;
     // Another iPhone's file: what's read of it comes with the next connection.
     if (this.i.device.udid !== udid) Object.assign(this.i.device, { ios: '', devmode: null });
@@ -2383,10 +2596,35 @@ class App {
     let said = `Imported ${filename}${record.peer.name ? ' (' + record.peer.name + ')' : ''}. siboot X connects with it from now on.`;
     if (other === null && !k.remote && host.iosVersion() !== null && !flow.lockdownWorks()) {
       // Nothing stops the import: the connection says it again, with the way out.
-      said += ` It holds only a lockdown record, which iOS ${host.iosText()} refuses through Loopback: make a remote ` +
-        'pairing file instead (idevice_pair › Remote pairing).';
+      said += ` It holds only a lockdown record, which iOS ${host.iosText()} refuses through Loopback: it works without a ` +
+        'VPN, through Direct Connection. For Loopback, and for apps like SideStore, import a remote pairing file too ' +
+        '(idevice_pair › Remote pairing).';
+    } else if (other === null && directToo) {
+      said += ' Its lockdown record opens Direct Connection, without a VPN.';
+    } else if (other === null && direct.record() !== null) {
+      said += ` Direct Connection keeps its Lockdown file, ${direct.record().imported}.`;
     }
     return [record, said];
+  }
+
+  /** Keeps an imported file's lockdown record for Direct Connection. One that
+   *  can't be used is refused, unless the file holds a RemotePairing record
+   *  too. */
+  keepForDirect(raw, filename, k) {
+    try { return direct.keep(raw, filename); } catch (e) {
+      if (e.code) throw new Failure("The pairing file couldn't be saved: " + e.message);
+      if (!(e instanceof lockdown.LockdownError)) throw e;
+      log(`direct: the lockdown record of ${filename} can't be used (${e.message})`);
+      if (!k.remote) throw new Failure(`${filename} can't be used: ${e.message}. Save it again with idevice_pair.`);
+      return false;
+    }
+  }
+
+  /** The connection made with the pairing that was replaced goes; one in use (a task) is left to end, as in iSH. */
+  dropKeptSession() {
+    if (this.sessionLock.locked) return;
+    if (this.session !== null) this.session.close();
+    this.session = null;
   }
 
   /** The team's App IDs, for Tools › Entitlements and My Apps › App IDs. */
@@ -2688,7 +2926,7 @@ class App {
     for (const name of ['account.plist', 'team', 'pairing.plist', 'installed.json', 'catalog.json', 'sources.json',
       'settings.json', 'signing-key.der', 'signing-key.previous.der', 'anisette-server', 'anisette-choice', 'host-uuid',
       'device-port', 'welcomed', 'live.json', 'task-running', 'signed.ipa', 'host.plist', lcapps.SAVED]) remove(state.path(name));
-    remove(flow.recordPath(''));
+    flow.forget();      // a file imported for it too, and Direct Connection's
     // Other iPhones too (Tools › Devices): their pairings, lists and the selection.
     for (const name of [devices.TARGET, devices.REGISTRY]) remove(state.path(name));
     state.removeTree(state.path(devices.DIR));

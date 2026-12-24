@@ -2,6 +2,7 @@
 //! userspace IPv6/TCP stack inside it, RemoteServiceDiscovery and services.
 
 pub mod jit;
+pub mod direct;
 pub mod lockdown;
 pub mod rppairing;
 pub mod services;

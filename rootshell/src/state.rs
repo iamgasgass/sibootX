@@ -66,7 +66,9 @@ pub fn defaults() -> serde_json::Value {
     serde_json::json!({"theme": "system", "oled": false, "increased_memory": true, "remove_extensions": false, "main_profile": true,
                        "anisette": "", "anisette_servers": [], "jit_scripts": {},
                        // A refresh renews profiles only where it can (AltStore's, SideStore's, BariStore 1.5.3's).
-                       "quick_refresh": true})
+                       "quick_refresh": true,
+                       // This iPhone reached without a VPN first (device/direct.rs, iSH).
+                       "direct_connection": true})
 }
 
 static SETTINGS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

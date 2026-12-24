@@ -37,7 +37,7 @@ import uuid
 from .. import devices, state
 from ..log import line as log
 from ..pairing import mdns, netinfo
-from . import lockdown, rppairing, tls_psk, wireguard, xpc
+from . import direct, lockdown, rppairing, tls_psk, wireguard, xpc
 from .tcp import Reassembler, Stack, TcpError
 
 LOOPBACK = "10.7.0.1"
@@ -126,7 +126,8 @@ def override_endpoint():
 # Where lockdownd answers, for the lockdown route (a pairing file with a
 # lockdown record): `Tunnel` takes it in place of the RemotePairing
 # service's (host, port).
-LockdownAt = collections.namedtuple("LockdownAt", "host port")
+# `direct`: `host` is this iPhone's own address, dialled as direct.py does.
+LockdownAt = collections.namedtuple("LockdownAt", "host port direct", defaults=(False,))
 
 
 def lockdown_endpoint():
@@ -963,11 +964,12 @@ class Tunnel:
         try:
             while True:
                 try:
-                    stream, self.heartbeat = lockdown.core_device_proxy(where.host, where.port, record.lockdown)
+                    stream, self.heartbeat = lockdown.core_device_proxy(
+                        where.host, where.port, record.lockdown, *([direct.dial] if where.direct else []))
                     break
                 except lockdown.Refused:
                     # As the pairing port: refused until iOS has reopened it in Airplane Mode.
-                    if time.monotonic() - started >= AIRPLANE_SETTLE or not netinfo.links().offline:
+                    if where.direct or time.monotonic() - started >= AIRPLANE_SETTLE or not netinfo.links().offline:
                         raise
                     time.sleep(AIRPLANE_KNOCK)
         except lockdown.NotPaired as e:
@@ -975,11 +977,13 @@ class Tunnel:
             raise NotPaired()
         except lockdown.HungUp as e:
             log("device: %s" % e)
+            if where.direct:
+                raise OpenError("%s" % e)
             raise LockdownClosed(LOCKDOWN_CLOSED)
         except lockdown.Refused as e:
             log("device: %s" % e)
             links = netinfo.links()
-            if links.mobile_only:
+            if links.mobile_only and not where.direct:
                 log("device: on mobile data, not Wi-Fi (%s)" % links.summary())
                 raise RefusedOnMobileData(REFUSED_ON_MOBILE_DATA % (where.host, where.port))
             raise OpenError(LOCKDOWN_REFUSED % e)
@@ -1131,6 +1135,8 @@ class Session:
         # another (JIT's, over RSD) would end it (SideInstaller's
         # startDebugHeartbeat).
         self.on_lockdown = self.tunnel.route == "lockdown"
+        # This iPhone's own address when it opened there, without a VPN (direct.py).
+        self.direct = where.host if isinstance(where, LockdownAt) and where.direct else ""
         try:
             self.discover()
         except OpenError:
