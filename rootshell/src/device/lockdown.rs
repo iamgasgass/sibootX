@@ -204,6 +204,8 @@ fn closed() -> std::io::Error {
 /// are taken and sent under the sending side's lock.
 pub struct Tls {
     conn: Mutex<ClientConnection>,
+    /// What came and isn't read yet. rustls keeps 16 KB of it at most, and takes nothing more while it holds that.
+    plain: Mutex<Vec<u8>>,
     out: AsyncMutex<OwnedWriteHalf>,
 }
 
@@ -228,14 +230,32 @@ impl Tls {
         Ok(())
     }
 
-    /// Gives TLS what came; Err when it's not TLS lockdownd sent.
-    fn feed(&self, mut data: &[u8]) -> std::io::Result<()> {
+    /// Gives TLS what came, all of it, and keeps what it decrypts (`plain`);
+    /// Err when it's not TLS lockdownd sent. Whether TLS has something of its
+    /// own to send for it: the writer's data, if any, is the writer's to send,
+    /// so a reader never waits for one the iPhone isn't reading from yet.
+    fn feed(&self, mut data: &[u8]) -> std::io::Result<bool> {
         let mut c = self.lock();
+        let writing = c.wants_write();
         while !data.is_empty() {
-            c.read_tls(&mut data)?;
-            c.process_new_packets().map_err(tls_error)?;
+            if c.read_tls(&mut data)? == 0 {
+                break; // after TLS's goodbye nothing more is taken
+            }
+            let came = c.process_new_packets().map_err(tls_error)?.plaintext_bytes_to_read();
+            if came > 0 {
+                let mut plain = self.plain.lock().unwrap_or_else(|e| e.into_inner());
+                let had = plain.len();
+                plain.resize(had + came, 0);
+                c.reader().read_exact(&mut plain[had..])?;
+            }
         }
-        Ok(())
+        Ok(!writing && c.wants_write())
+    }
+
+    /// What came since the last time, if anything did.
+    fn taken(&self) -> Option<Vec<u8>> {
+        let mut plain = self.plain.lock().unwrap_or_else(|e| e.into_inner());
+        (!plain.is_empty()).then(|| std::mem::take(&mut *plain))
     }
 }
 
@@ -265,24 +285,23 @@ impl Reader {
                 Ok(buf)
             }
             Reader::Tls(tls, sock) => loop {
-                {
-                    let mut c = tls.lock();
-                    let mut plain = Vec::new();
-                    match c.reader().read_to_end(&mut plain) {
-                        Ok(_) if plain.is_empty() => return Err(closed()),
-                        Ok(_) => return Ok(plain),
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && !plain.is_empty() => return Ok(plain),
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Err(closed()),
-                        Err(e) => return Err(e),
-                    }
+                if let Some(plain) = tls.taken() {
+                    return Ok(plain);
+                }
+                // Nothing left to read: TLS said goodbye (Ok(0)), or more is to come.
+                match tls.lock().reader().read(&mut [0u8; 1]) {
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Ok(_) => return Err(closed()),
+                    Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Err(closed()),
+                    Err(e) => return Err(e),
                 }
                 let n = sock.read(&mut buf).await?;
                 if n == 0 {
                     return Err(closed());
                 }
-                tls.feed(&buf[..n])?;
-                tls.flush().await?;
+                if tls.feed(&buf[..n])? {
+                    tls.flush().await?;
+                }
             },
         }
     }
@@ -293,8 +312,14 @@ impl Writer {
         match self {
             Writer::Plain(sock) => sock.write_all(data).await,
             Writer::Tls(tls) => {
-                tls.lock().writer().write_all(data)?;
-                tls.flush().await
+                // rustls keeps 64 KB of what goes: what it doesn't take now goes once what it has is sent.
+                let mut data = data;
+                while !data.is_empty() {
+                    let n = tls.lock().writer().write(data)?;
+                    data = &data[n..];
+                    tls.flush().await?;
+                }
+                Ok(())
             }
         }
     }
@@ -309,7 +334,7 @@ pub async fn handshake(mut sock: OwnedReadHalf, out: OwnedWriteHalf, config: Arc
                        -> std::io::Result<(Reader, Writer)> {
     let name = ServerName::IpAddress(std::net::Ipv4Addr::new(10, 7, 0, 1).into());
     let tls = Arc::new(Tls { conn: Mutex::new(ClientConnection::new(config, name).map_err(tls_error)?),
-                             out: AsyncMutex::new(out) });
+                             plain: Mutex::new(Vec::new()), out: AsyncMutex::new(out) });
     let mut buf = vec![0u8; 16 * 1024];
     let done = async {
         loop {
@@ -920,8 +945,12 @@ pub mod tests {
         assert!(matches!(config(&r), Err(LockdownError::Other(_))));
     }
 
+    /// The tests that count the heartbeats (`beating`), one at a time.
+    static HEARTBEATS: Mutex<()> = Mutex::new(());
+
     #[test]
     fn a_session_the_heartbeat_and_core_device_proxy() {
+        let _one = HEARTBEATS.lock().unwrap_or_else(|e| e.into_inner());
         let Some(c) = certs() else { return };
         let (port, seen) = start(&c, Behaviour { host_id: "HOST-1".into(), cdtunnel: Some(cdtunnel_answer()), ..Default::default() });
         let rec = record(&c, "HOST-1");
@@ -952,6 +981,42 @@ pub mod tests {
         assert_eq!(s.proxies, 2);
         assert!(s.client_certs >= 3, "the host certificate presented: session, heartbeat, proxy");
         assert_eq!(&s.requests[..3], &["QueryType", "StartSession", format!("StartService {HEARTBEAT}").as_str()]);
+    }
+
+    /// Whatever the size: rustls keeps 16 KB of what came and 64 KB of what
+    /// goes, and the iPhone's list of services and an app's upload are more.
+    #[test]
+    fn more_than_tls_keeps_at_once() {
+        let _one = HEARTBEATS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(c) = certs() else { return };
+        let (port, _) = start(&c, Behaviour { host_id: "HOST-3".into(), cdtunnel: Some(cdtunnel_answer()), ..Default::default() });
+        let rec = record(&c, "HOST-3");
+        let sent: Vec<u8> = (0..3_000_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+        let want = sent.clone();
+        rt::block_on(async move {
+            let (mut r, mut w, beat) = core_device_proxy("127.0.0.1", port, &rec).await.unwrap();
+            w.write(b"CDTunnel\x00\x02{}").await.unwrap();
+            let mut got = Vec::new();
+            while got.len() < 10 || got.len() < 10 + u16::from_be_bytes([got[8], got[9]]) as usize {
+                got.extend(r.read().await.unwrap());
+            }
+            // As the tunnel does: written in batches while it reads.
+            let writing = rt::spawn(async move {
+                for batch in sent.chunks(256 * 1024 + 15_999) {
+                    w.write(batch).await?;
+                }
+                Ok::<_, std::io::Error>(w)
+            });
+            let mut back = Vec::new();
+            while back.len() < want.len() {
+                // Time for the answers to pile up, as in iSH.
+                rt::time::sleep(Duration::from_millis(5)).await;
+                back.extend(rt::time::timeout(Duration::from_secs(20), r.read()).await.expect("stalled").unwrap());
+            }
+            assert!(back == want, "the same bytes back");
+            drop(writing);
+            release(beat);
+        });
     }
 
     #[test]

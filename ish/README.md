@@ -189,6 +189,15 @@ its own lookups through the servers the iPhone had
 ([`src/pairing/dnssd.rs`](../rootshell/src/pairing/dnssd.rs)). Set it back
 anyway: Settings › Wi-Fi › ⓘ › Configure DNS › **Automatic**.
 
+## What's new in 1.10.2
+
+- **Direct Connection opens in iSH.** The iPhone answered, then the connection closed with “received plaintext
+  buffer full”: siboot X kept handing TLS what came without taking out what it had decrypted, and TLS holds 16 KB.
+  The iPhone's list of services is more than that.
+- **Sending through a Lockdown pairing file no longer stops at 64 KB**, TLS's limit on what waits to go, which an
+  app's upload is past at once. A tunnel that stops sending now says so in the log.
+- Both were in the Lockdown route through Loopback too (iOS 26.3 and earlier).
+
 ## What's new in 1.10.0
 
 ### Direct Connection: no VPN

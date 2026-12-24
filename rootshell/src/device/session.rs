@@ -1055,7 +1055,7 @@ impl Tunnel {
         logf!("device: tunnel {client} -> {server}, RSD port {rsd_port}, MTU {mtu}");
 
         let (stack, mut outgoing) = Stack::start(client, server, mtu);
-        let inbound = stack.clone();
+        let (inbound, sending) = (stack.clone(), stack.clone());
         rt::spawn(async move {
             let mut assembler = Reassembler::default();
             for p in assembler.push(&rest) {
@@ -1085,7 +1085,9 @@ impl Tunnel {
                         Err(_) => break,
                     }
                 }
-                if writer.write(&batch).await.is_err() {
+                if let Err(e) = writer.write(&batch).await {
+                    logf!("device: the tunnel stopped sending: {e}");
+                    sending.link_down(format!("the tunnel closed: {e}"));
                     return;
                 }
             }

@@ -165,7 +165,7 @@ keeps Node.js Lab running meanwhile. Later, run `app.js` again; About › **Chec
 newest build. It's the a-Shell version written again in JavaScript, with the same page and tools.
 Details: [nodelab/README.md](nodelab#readme).
 
-The iSH version (1.10.1), the a-Shell version (2.11.1) and the Node.js Lab version (2.11.1) all have BariStore 1.3.3's extras: themes (OLED black included), your own
+The iSH version (1.10.2), the a-Shell version (2.11.1) and the Node.js Lab version (2.11.1) all have BariStore 1.3.3's extras: themes (OLED black included), your own
 anisette servers, install options (extensions, Increased Memory Limit, your own icon, App ID,
 LiveContainer copies), an app's own options and Sign again, updates from sources, Install to
 LiveContainer, a certificate imported from Files, enterprise certificates instead of the Apple ID,
@@ -212,7 +212,7 @@ a-Shell and iSH add **Full screen** (Settings › Appearance: a-Shell shows the 
 iSH as a Home Screen web app; Node.js Lab's page lives in its own browser, so it has none), and all three
 a steadier **Tools › Devices** ([how](ashell/README.md#whats-new-in-2101)).
 
-The a-Shell version (2.11.1), the Node.js Lab version (2.11.1) and the iSH version (1.10.1) keep **any number of
+The a-Shell version (2.11.1), the Node.js Lab version (2.11.1) and the iSH version (1.10.2) keep **any number of
 certificates of your own** (Settings › Enterprise certificate): a .p12 and its profile, or the .zip they came
 in; one signs, or your Apple ID, and an app that can't go over its old copy is installed beside it, with the
 old one named to delete. **Mobile Data Mode** also works through mihomo (Clash Meta) apps that take every route
@@ -387,7 +387,7 @@ and keep and run nothing that doesn't match.
 
 | Path | What's in it |
 | :-- | :-- |
-| `ish/` | siboot X 1.10.1 for iSH: the Rust source in `rootshell/` built as a 32-bit x86 Linux program (`bin/sibootx-i586`), and its `install.sh` |
+| `ish/` | siboot X 1.10.2 for iSH: the Rust source in `rootshell/` built as a 32-bit x86 Linux program (`bin/sibootx-i586`), and its `install.sh` |
 | `ashell/` | siboot X 2.11.1 for a-Shell and a-Shell mini (recommended): a Python package (`sibootx/`), built into `bin/sibootx.zip` by `build.py`, its page, tests and `install.sh` |
 | `nodelab/` | siboot X 2.11.1 for Node.js Lab: the a-Shell version written again in JavaScript (`src/`), built into one file, `bin/sibootx.js` (its SHA-256 in `bin/latest.json`), by `build.js`, its page, tests, and `bin/app.js`, the file kept in Node.js Lab that downloads and starts it |
 | `rootshell/` | siboot X's Rust source (the iSH build's too); for rootshell a WebAssembly program (`bin/sibootx.wasm`), discontinued there |
