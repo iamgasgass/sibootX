@@ -17,6 +17,7 @@ const direct = require('./device/direct');
 const services = require('./device/services');
 const session = require('./device/session');
 const flow = require('./pairing/flow');
+const { scrub } = require('./log');
 const netinfo = require('./pairing/netinfo');
 
 const short = (s, keep) => (s.length <= keep ? s : s.slice(0, keep) + '…');
@@ -87,7 +88,7 @@ async function report(app, checks) {
   add('anisette', chosen || 'Auto');
   if (checks) {
     const route = gsa.savedRoute();
-    const servers = chosen ? [chosen] : anisette.candidates(route ? route[0] : null);
+    const servers = chosen ? [chosen] : anisette.candidates(route ? route[0] : null, anisette.failing());
     const reached = await Promise.all(servers.map(s => reach(s + '/v3/client_info')));
     servers.forEach((s, i) => add('anisette', pad(s, 32) + ' ' + reached[i]));
     for (const claim of anisette.CLAIMS) add('sign-in', `as ${pad(claim, 12)} ${await gsa.probe(servers[0], claim)}`);
@@ -97,7 +98,7 @@ async function report(app, checks) {
   add('installed', `${entries.length} app(s)`);
   for (const e of entries) out.push(`  ${e.name} ${e.version} (${Math.floor(Math.max(e.expires - Math.floor(Date.now() / 1000), 0) / 3600)} h left)`);
   out.push('--- last log lines ---');
-  out.push(...state.readText('sibootx.log').split('\n').filter(Boolean).slice(-200));
+  out.push(...scrub(state.readText('sibootx.log')).split('\n').filter(Boolean).slice(-200));
   return out.join('\n');
 }
 
@@ -110,6 +111,12 @@ const PASTE = 'Paste the report siboot X copied here.';
 function environment() {
   return [`siboot X ${VERSION} (Node.js Lab)`, `${host.appName()} · Node ${process.version}`, `${os.platform()} ${os.arch()}`]
     .map(x => x.trim()).filter(Boolean).join(' · ');
+}
+
+/** The log's first line: siboot X's version, the device and its iOS (SideInstaller 2.7.0). */
+function deviceLine() {
+  const ios = host.iosText();
+  return environment() + (ios ? ` · iOS ${ios}` : '');
 }
 
 /** What an issue must not show: the Apple ID, its owner's name and its team's, the device's name. */
@@ -141,8 +148,10 @@ function wordChar(c) {
     && !(code >= 0xff00 && code <= 0xff0f) && !(code >= 0x1f000 && code <= 0x1faff) && code !== 0xd7 && code !== 0xf7;
 }
 
-/** `words` taken out where they stand as words ("Dev" stays in "Developer"). */
+/** `words` taken out where they stand as words ("Dev" stays in "Developer"), and what no log line shows
+ *  (log.js's scrub). */
 function redact(text, words) {
+  text = scrub(text);
   for (const w of words) {
     if (!w) continue;
     let out = '', from = 0, at;
@@ -181,4 +190,4 @@ async function issue(app, kind, title, text, logs, words = null) {
   return [url(body(cut)), `${title}\n\n${body(log)}`, cut.length !== log.length];
 }
 
-module.exports = { short, reach, report, ISSUES, URL_LIMIT, PASTE, environment, privateWords, redact, quote, issue };
+module.exports = { short, reach, report, ISSUES, URL_LIMIT, PASTE, environment, deviceLine, privateWords, redact, quote, issue };

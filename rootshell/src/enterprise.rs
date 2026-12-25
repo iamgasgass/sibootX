@@ -371,13 +371,13 @@ mod tests {
         let opts = crate::install::Options { increased_memory: true, ..Default::default() };
         let quiet = |_: String| {};
         let quiet2 = |_: String, _: u32| {};
-        let p = crate::install::sign_enterprise(&back, &ipa, None, &opts, &quiet, &quiet2).unwrap();
+        let p = crate::install::sign_enterprise(&back, &ipa, None, &opts, "", &quiet, &quiet2).unwrap();
         assert_eq!((p.bundle_id.as_str(), p.original_id.as_str(), p.cert_serial.as_str()), ("com.demo.T1", "com.demo", ent.serial.as_str()));
         let prefixed = save(&p12, "pw", &profile(None, "com.one.*", vec![cert.clone()]), "U").unwrap();
-        let p = crate::install::sign_enterprise(&prefixed, &ipa, None, &opts, &quiet, &quiet2).unwrap();
+        let p = crate::install::sign_enterprise(&prefixed, &ipa, None, &opts, "", &quiet, &quiet2).unwrap();
         assert_eq!(p.bundle_id, "com.one.com.demo.T1");
         let typed = crate::install::Options { app_id: "com.one.mine".into(), ..opts.clone() };
-        assert_eq!(crate::install::sign_enterprise(&prefixed, &ipa, None, &typed, &quiet, &quiet2).unwrap().bundle_id, "com.one.mine");
+        assert_eq!(crate::install::sign_enterprise(&prefixed, &ipa, None, &typed, "", &quiet, &quiet2).unwrap().bundle_id, "com.one.mine");
         let _ = std::fs::remove_file(ipa);
         // Both are kept, one signs; the same certificate and App ID again takes the old one's place.
         assert_eq!(kept().iter().map(|e| (e.app_id.clone(), e.json()["in_use"] == true)).collect::<Vec<_>>(),

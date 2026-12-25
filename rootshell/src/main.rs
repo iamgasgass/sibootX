@@ -769,6 +769,8 @@ async fn open() -> i32 {
         say(&style(DIM, if serving { "  (siboot X answers DNS meanwhile)" } else { "  (no DNS until you do)" }));
         say("");
     }
+    let _ = pairing::imported::name(); // an imported pairing file's name stays out of the log
+    logf!("{}", doctor::device_line());
     logf!("siboot X {} starting on port {} in {}", env!("CARGO_PKG_VERSION"), running.port, rootshell::HOST);
     open_page(&running.url());
     say("");

@@ -18,7 +18,8 @@
 > screen as a Home Screen web app and keeps the other iPhones steadier ([below](#whats-new-in-191)), 1.9.2
 > keeps several certificates of your own and has Mobile Data Mode through Clash Meta apps that take every
 > route, quicker and after a restart too ([below](#whats-new-in-192)), 1.10.0 reaches the iPhone without a
-> VPN with a Lockdown pairing file ([below](#whats-new-in-1100)), and it
+> VPN with a Lockdown pairing file ([below](#whats-new-in-1100)), 1.11.0 has SideInstaller 2.7.0's changes
+> ([below](#whats-new-in-1110)), and it
 > keeps the iPhone through an install (a tunnel that goes is opened again and the upload goes on where it
 > stopped), with iLoader X 1.6's JIT ([below](#whats-new-in-140)).
 
@@ -188,6 +189,39 @@ that version, siboot X says so at start, answers DNS meanwhile, and resolves
 its own lookups through the servers the iPhone had
 ([`src/pairing/dnssd.rs`](../rootshell/src/pairing/dnssd.rs)). Set it back
 anyway: Settings › Wi-Fi › ⓘ › Configure DNS › **Automatic**.
+
+## What's new in 1.11.0
+
+[SideInstaller 2.7.0](https://github.com/FrizzleM/SideInstaller)'s changes, where siboot X has the same thing:
+
+- **Sign-in gets past error -29004** (“possible environment mismatch”). Since December 2026 Apple refuses about half
+  of all new anisette identities, whatever the Apple ID and the password. siboot X makes another one and tries
+  again, up to six times on each of two servers, and says in plain words when none was taken.
+- **Anisette servers in a new order.** Auto starts with iLoader's servers, then SideStore's and StikStore's, then
+  jkcoxson's, which run a newer macOS library now and no longer share their identities with the others, then lillq's
+  pool (offline since December) and the Windows one. A server that failed goes after the others of its library for
+  12 hours.
+- **When Apple can't be reached** the sign-in stops after two servers and says so, instead of trying them all.
+- **Colors.** Settings › Colors has a main and a secondary color: nine presets, a hex code or the color picker.
+- **Direct Connection first, Loopback the backup.** Where a Lockdown file is set up and the iPhone doesn't answer,
+  siboot X suggests the other network (Wi-Fi or Personal Hotspot) first, and goes on by itself once the iPhone
+  answers. Settings › **Backup connection** has Loopback's state, its check and its setup.
+- **Pause to switch VPNs** (Settings › Backup connection, off by default), for where Apple is only reached through a
+  VPN of yours: an install stops before the sign-in for you to turn it on, then asks for Loopback again before
+  installing.
+- **A connection lost while signing** is waited for before the app goes over, instead of ending the install, and one
+  to Apple is told apart from Apple's refusals.
+- **Pairing takes five wrong codes**, and says that the code is the one siboot X shows, not the iPhone's passcode.
+- **An app that needs a newer iOS** is stopped before it's signed. Sources offer as an update the newest version this
+  iPhone runs, and the others say “Needs iOS …”.
+- **Links in an IPA that could lead out of the app** are left out of it.
+- **The log** starts with siboot X's version, where it runs and the iOS, and never holds an imported pairing file's
+  name, or the user, query and fragment of a link.
+- Clearer words for an Apple Account whose owner is too young for Apple's developer services, and for the limit of three
+  apps. Tools › JIT has a search from eight apps on.
+
+Pairing still needs a Wi-Fi with IPv4: iSH shows no interface list, so siboot X can't tell a Wi-Fi with IPv6 alone from
+mobile data.
 
 ## What's new in 1.10.2
 

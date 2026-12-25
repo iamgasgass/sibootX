@@ -747,8 +747,8 @@ describe('Tools', { skip: !ident && 'openssl is needed for a certificate' }, () 
   test("the anisette list is iLoader X's, and Auto keeps to a library", () => {
     assert.strictEqual(anisette.LIST.length, 24);
     assert.deepStrictEqual(anisette.LIST[0], ['SideStore', 'https://ani.sidestore.io']);
-    assert.deepStrictEqual(anisette.LIST[23], ['iLoader 2 (Mac ADI)', 'https://ani2.iloader.app']);
-    assert.strictEqual(anisette.SERVERS[0], 'https://anisette.lillq.me');
+    assert.deepStrictEqual(anisette.LIST[23], ['lillq', 'https://anisette.lillq.me']);
+    assert.strictEqual(anisette.SERVERS[0], 'https://ani.iloader.app');
     assert.strictEqual(anisette.SERVERS[anisette.SERVERS.length - 1], 'https://win.ani.sidestore.io');
     assert.strictEqual(anisette.SERVERS.length, 9);
     for (const u of ['https://ani.sidestore.io', 'http://5.249.163.88:6969', 'https://own.example']) {
@@ -756,14 +756,14 @@ describe('Tools', { skip: !ident && 'openssl is needed for a certificate' }, () 
       assert.ok(!anisette.SERVERS.includes(u));
     }
     const c = anisette.candidates('https://ani.iloader.app');
-    assert.deepStrictEqual(c.slice(0, 3), ['https://ani.iloader.app', 'https://new.ani.sidestore.io', 'https://mac-ani.jkcoxson.com']);
+    assert.deepStrictEqual(c.slice(0, 3), ['https://ani.iloader.app', 'https://new.ani.sidestore.io', 'https://ani3.stikstore.app']);
     assert.strictEqual(c.indexOf('https://anisette.lillq.me'), 7);
     assert.deepStrictEqual([...c].sort(), [...anisette.SERVERS].sort());
     assert.deepStrictEqual(anisette.candidates(null), anisette.SERVERS);
-    assert.deepStrictEqual(anisette.candidates('https://own.example').slice(0, 2), ['https://own.example', 'https://anisette.lillq.me']);
+    assert.deepStrictEqual(anisette.candidates('https://own.example').slice(0, 2), ['https://own.example', 'https://ani.iloader.app']);
     assert.deepStrictEqual(anisette.sameLibrary('https://anisette.lillq.me'), ['https://anisette.lillq.me']);
     const mac = anisette.sameLibrary('https://ani2.stikstore.app');
-    assert.strictEqual(mac.length, 7);
+    assert.strictEqual(mac.length, 5);
     assert.ok(mac.every(u => anisette.library(u) === anisette.MAC));
     assert.deepStrictEqual(anisette.sameLibrary('https://win.ani.sidestore.io'), ['https://win.ani.sidestore.io']);
   });

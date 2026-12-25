@@ -84,6 +84,36 @@ function applyInfo(ipa, opts, status = null) {
 /** The identifier the app gets: its own with the team after it. */
 const newIdentifier = (original, team) => (original.endsWith('.' + team) ? original : `${original}.${team}`);
 
+const THREE_APPS = "A free Apple Account can have 3 sideloaded apps at once. Delete one, then try again. An expired app that isn't "
+  + 'on the Home Screen still counts: look in Tools › Sideloaded apps, the App Library and Settings › General › iPhone Storage.';
+
+/** "16.4.1" as [16, 4, 1], without the zeros at its end; [] for anything else. */
+function numbers(version) {
+  const parts = String(version || '').trim().split('.');
+  if (!parts.every(p => /^[0-9]+$/.test(p))) return [];
+  const out = parts.map(Number);
+  while (out.length > 1 && out[out.length - 1] === 0) out.pop();
+  return out;
+}
+
+/** Whether an app whose oldest iOS is `minimum` runs on `ios`; yes when either can't be told. */
+function runsOn(minimum, ios) {
+  const need = numbers(minimum), have = numbers(ios);
+  if (!need.length || !have.length) return true;
+  for (let i = 0; i < Math.max(need.length, have.length); i++) {
+    if ((have[i] || 0) !== (need[i] || 0)) return (have[i] || 0) > (need[i] || 0);
+  }
+  return true;
+}
+
+/** Stops an app that needs a newer iOS before it's signed: iOS would refuse it only at the end. */
+function checkIos(main, ios) {
+  const need = main.info.MinimumOSVersion;
+  if (typeof need === 'string' && !runsOn(need, ios)) {
+    throw new InstallError(`${main.name} needs iOS ${need} or later, and this iPhone has iOS ${ios}.`);
+  }
+}
+
 /** An identifier typed for a custom App ID: letters, digits, '-' and '.', with the team appended. */
 function customIdentifier(typed, team) {
   const i = typed.trim();
@@ -243,7 +273,7 @@ const soonest = (a, b) => (a && b ? Math.min(a, b) : a || b);
 
 /** Signs the IPA at `ipaPath` for this iPhone, with the user's `opts`. `record`
  * is the pairing, which AltStore 2.3 takes sealed in its bundle. */
-async function sign(ctx, sh, ipaPath, build, record, opts = null) {
+async function sign(ctx, sh, ipaPath, build, record, opts = null, ios = '') {
   opts = opts || new Options();
   const team = ctx.team.id;
   ctx.status('Reading the app');
@@ -260,6 +290,7 @@ async function sign(ctx, sh, ipaPath, build, record, opts = null) {
   if (opts.removeExtensions) log(`install: ${ipa.dropExtensions()} extension files left out`);
   applyInfo(ipa, opts, t => ctx.status(t));
   const main = ipa.mainApp();
+  checkIos(main, ios);
   const bundles = ipa.bundles();
   if (ipa.watchApps.length) log(`install: ${main.name}'s Apple Watch app left out (${ipa.watchApps.join(', ')})`);
   if (ipa.leftovers) log(`install: ${ipa.leftovers} file(s) macOS added to the IPA left out (__MACOSX, ._ files)`);
@@ -451,7 +482,7 @@ async function install(session, prepared, status) {
     if (e instanceof services.InstallUnconfirmed) throw new Unconfirmed(e.message);
     const m = String(e.message).toLowerCase();
     if (m.includes('maximum number of installed apps') || m.includes('maximum number of apps for free')) {
-      throw new InstallError('A free Apple Account can have 3 apps at once. Delete one, then try again.');
+      throw new InstallError(THREE_APPS);
     }
     if (m.includes('applicationverificationfailed')) throw new InstallError(`iOS refused the app's signature (${e.message}). Try again.`);
     throw new InstallError(`iOS wouldn't install the app (${e.message}).`);
@@ -645,7 +676,7 @@ async function installQuick(session, plans, fetched, status) {
 }
 
 module.exports = { INCREASED_MEMORY, INCREASED_MEMORY_ENTITLEMENT, OFF, REQUIRED, PREFERRED, SIDESTORE, SIDESTORE_LC, LIVECONTAINER,
-  ALTSTORE, STIKSTORE, STORES, KEEP_IT, LIVECONTAINER_COPIES, InstallError, Options, applyInfo, customIdentifier, specialOf, Shared, Context,
+  ALTSTORE, STIKSTORE, STORES, KEEP_IT, LIVECONTAINER_COPIES, InstallError, Options, applyInfo, runsOn, checkIos, THREE_APPS, customIdentifier, specialOf, Shared, Context,
   date, leftOut, certificate, shared, Prepared, newIdentifier, identifiers, landed, Unconfirmed, appIdName, fewer, INTERMEDIATES, ROOTS, chain, sealPairing,
   appIdCost, sign, signedPath, install, FIELDS, Installed, installed, remember, save, now, APP_GROUPS, QUICK_AT_ONCE,
   ANOTHER_CERTIFICATE, APP_ID_EXPIRED, NO_NEW_PROFILE, Quick, wantedBy, quickPlans, fetchQuick, installQuick };

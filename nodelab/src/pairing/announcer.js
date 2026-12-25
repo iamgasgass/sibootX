@@ -88,17 +88,17 @@ class Announcer {
     fs.mkdirSync(this.dir, { recursive: true });
     await this.sweep();
     const n = await this.netNow();
-    if (!n.ip) return this.fail('no Wi-Fi IPv4 address: join Wi-Fi');
+    if (!n.ip && !n.v6Alone.length) return this.fail('no Wi-Fi address: join Wi-Fi');
     this.ways = await this.openWays(n);
     if (!this.ways.length) return this.fail('no way to announce on this network');
     this.identity = identity.HostIdentity.generate();
     this.listener = await listen(null, c => this.connection(c));
     this.watchListener();
     this.label = 'sibootx-' + this.identity.identifier.toLowerCase().replace(/-/g, '').slice(0, 8) + '.local';
-    this.announcement(n.ip, this.listener.address().port);
+    this.announcement(n, this.listener.address().port);
     this.started = this.fastSince = nowSec();
     this.log('announcing “' + this.name + '” on port ' + this.ann.port + ' through ' + this.ways.map(w => w.id).join(', ') +
-      '; A ' + n.ip + ', TTL ' + this.ttl + ' s');
+      '; A ' + (n.ip || n.v6Alone.join(', ')) + ', TTL ' + this.ttl + ' s');
     this.set('announcing');
     this.timers.push(setInterval(() => this.tick(), 200));
     let last = nowSec();
@@ -125,7 +125,7 @@ class Announcer {
 
   async openWays(n) {
     const opened = [];
-    for (const id of this.wayIds) {
+    for (const id of [...new Set([...this.wayIds, ...(n.v6Alone.length ? [ways.V6_GLOBAL] : [])])]) {
       const w = new ways.Way(n, id);
       try { await w.open(); opened.push(w); } catch (e) {
         this.log('way ' + id + ' not used: ' + (e.noDestination ? e.message : ways.errText(e)));
@@ -134,8 +134,9 @@ class Announcer {
     return opened;
   }
 
-  announcement(ip, port) {
-    this.ann = new mdns.Announcement(SERVICE, this.identity.identifier, this.label, [ip], port, this.identity.txt(this.name));
+  announcement(n, port) {
+    this.ann = new mdns.Announcement(SERVICE, this.identity.identifier, this.label, n.ip ? [n.ip] : [], port,
+      this.identity.txt(this.name), n.v6Alone);
     this.remember();
   }
 
@@ -194,9 +195,10 @@ class Announcer {
    * while it's free, announced every second again. false when it can't be yet. */
   async reopen() {
     const n = await this.netNow();
-    const fresh = n.ip ? await this.openWays(n) : [];
+    const there = n.ip || n.v6Alone.length;
+    const fresh = there ? await this.openWays(n) : [];
     if (!fresh.length) {
-      this.log("can't announce again yet: " + (n.ip ? 'no way opens' : 'no Wi-Fi IPv4 address'));
+      this.log("can't announce again yet: " + (there ? 'no way opens' : 'no Wi-Fi address'));
       return false;
     }
     for (const w of this.ways) w.close();
@@ -211,9 +213,9 @@ class Announcer {
       this.listener = old;
       return false;
     }
-    this.announcement(n.ip, this.listener.address().port);
+    this.announcement(n, this.listener.address().port);
     this.fastSince = nowSec();
-    this.log('announcing again on port ' + this.ann.port + ' through ' + this.ways.map(w => w.id).join(', ') + '; A ' + n.ip);
+    this.log('announcing again on port ' + this.ann.port + ' through ' + this.ways.map(w => w.id).join(', ') + '; A ' + (n.ip || n.v6Alone.join(', ')));
     return true;
   }
 
@@ -287,7 +289,7 @@ class Announcer {
     const a = this.ann;
     try {
       fs.writeFileSync(this.live(), JSON.stringify({ service: a.service, instance: a.instance, host: a.host,
-        addresses: a.addresses, port: a.port, txt: a.txt, ways: this.ways.map(w => w.id) }));
+        addresses: a.addresses, addresses6: a.addresses6, port: a.port, txt: a.txt, ways: this.ways.map(w => w.id) }));
     } catch (e) { /* not fatal */ }
   }
 
@@ -298,7 +300,8 @@ class Announcer {
     let r;
     try { r = JSON.parse(fs.readFileSync(this.live(), 'utf8')); } catch (e) { return; }
     try {
-      const a = new mdns.Announcement(r.service, r.instance, r.host, r.addresses, r.port, r.txt.map(kv => [kv[0], kv[1]]));
+      const a = new mdns.Announcement(r.service, r.instance, r.host, r.addresses, r.port, r.txt.map(kv => [kv[0], kv[1]]),
+        r.addresses6 || []);
       const n = await this.netNow();
       // Every address of the subnet only when that run announced to them.
       for (const id of new Set([...(r.ways || []), ...Object.keys(ways.WAYS).filter(w => w !== ways.OTHER)])) {

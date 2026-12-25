@@ -7,6 +7,7 @@ see (exports) goes to ~/Documents/sibootx."""
 
 import json
 import os
+import re
 import threading
 
 
@@ -91,9 +92,12 @@ def read_text(name, default=""):
 # main_profile: Use main profile, one App ID for an app and its extensions (BariStore 1.3.4, issues 26-28).
 # quick_refresh: a refresh renews profiles only where it can (AltStore's, SideStore's, BariStore 1.5.3's);
 # full_screen: the page in a view of its own over a-Shell, without a-Shell's bar (BariStore 1.5's own view).
+# pause_vpn: an install through the backup connection waits before the sign-in and before installing, for a VPN Apple
+# is only reached through; color, color2: the page's main and secondary color, six hex digits ("" = garnet).
 DEFAULTS = {"theme": "system", "oled": False, "increased_memory": True, "remove_extensions": False,
             "main_profile": True, "anisette": "", "anisette_servers": [], "jit_scripts": {},
-            "quick_refresh": True, "full_screen": False, "direct_connection": True}
+            "quick_refresh": True, "full_screen": False, "direct_connection": True, "pause_vpn": False,
+            "color": "", "color2": ""}
 
 _settings_lock = threading.Lock()
 
@@ -115,6 +119,9 @@ def settings():
         pass
     if s["theme"] not in ("system", "light", "dark"):
         s["theme"] = "system"
+    for k in ("color", "color2"):
+        if not re.fullmatch(r"[0-9A-Fa-f]{6}", s[k]):
+            s[k] = ""
     return s
 
 

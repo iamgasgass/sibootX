@@ -14,6 +14,7 @@ import urllib.parse
 
 from . import VERSION, ashell, install, sources, state
 from .apple import anisette, gsa
+from .log import scrub
 from .device import direct, services, session
 from .pairing import flow, netinfo
 
@@ -99,7 +100,7 @@ def report(app, checks):
     add("anisette", chosen or "Auto")
     if checks:
         route = gsa.saved_route()
-        servers = [chosen] if chosen else anisette.candidates(route[0] if route else None)
+        servers = [chosen] if chosen else anisette.candidates(route[0] if route else None, anisette.failing())
         for server in servers:
             add("anisette", "%-32s %s" % (server, reach(server + "/v3/client_info")))
         # A made-up account through the first (or the chosen) server: tells
@@ -112,7 +113,7 @@ def report(app, checks):
     for e in entries:
         out.append("  %s %s (%d h left)" % (e.name, e.version, max(e.expires - int(time.time()), 0) // 3600))
     out.append("--- last log lines ---")
-    out += state.read_text("sibootx.log").splitlines()[-200:]
+    out += scrub(state.read_text("sibootx.log")).splitlines()[-200:]
     return "\n".join(out)
 
 
@@ -128,6 +129,12 @@ def environment():
     """siboot X, the app it runs in and the device, in one line."""
     shell = "%s %s" % (ashell.app_name(), os.environ.get("APPVERSION", "")) if ashell.is_ashell() else platform.system()
     return " · ".join(x.strip() for x in ("siboot X %s (a-Shell)" % VERSION, shell, platform.machine()) if x.strip())
+
+
+def device_line():
+    """The log's first line: siboot X's version, the iPhone's model and its iOS (SideInstaller 2.7.0)."""
+    ios = ashell.ios_text()
+    return environment() + (" · iOS %s" % ios if ios else "")
 
 
 def private_words():
@@ -150,7 +157,8 @@ def private_words():
 
 def redact(text, words):
     """`words` taken out where they stand as words ("Dev" stays in
-    "Developer")."""
+    "Developer"), and what no log line shows (log.scrub)."""
+    text = scrub(text)
     for w in words:
         text = re.sub(r"(?<!\w)%s(?!\w)" % re.escape(w), "[hidden]", text)
     return text

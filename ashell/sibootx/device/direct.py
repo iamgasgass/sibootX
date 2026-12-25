@@ -28,7 +28,7 @@ import threading
 import time
 
 from .. import state
-from ..log import line as log
+from ..log import hide, line as log
 from ..pairing import identity, imported, netinfo
 from . import lockdown
 
@@ -57,6 +57,14 @@ NEEDS_FILE = ("This iPhone answers without a VPN. Now it needs a Lockdown pairin
 
 
 # --- the socket -----------------------------------------------------------------------
+
+
+def _name():
+    """The Lockdown file's name, which stays out of the log."""
+    name = state.read_text("direct-name").strip() or "pairing file"
+    hide(name)
+    return name
+
 
 def mapped(host):
     """`host` as an IPv6 socket takes it: 192.168.1.5 is ::ffff:192.168.1.5."""
@@ -174,6 +182,7 @@ def keep(data, name):
         return False
     lockdown.context(imported.parse(data))
     state.write_private(_path(), data)
+    hide(name)
     state.write_private(state.path("direct-name"), os.path.basename(name or "").strip() or "pairing file")
     _remove("direct-refused")       # picked by the user: tried again, whatever was said before
     go_ahead()
@@ -226,7 +235,7 @@ def record():
         kept = identity.PairingRecord(
             None, identity.Peer(udid=k.udid),
             lockdown={key: v for key, v in imported.parse(data).items() if key not in identity.REMOTE_KEYS},
-            imported=state.read_text("direct-name").strip() or "pairing file", raw=data)
+            imported=_name(), raw=data)
         if not is_refused(kept):
             return kept
     r = imported.load_record()

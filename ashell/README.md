@@ -275,6 +275,37 @@ uses, and LiveContainer2/3 copies from it).
   is never sent back to the page, and the log never holds an email, a password,
   a code or the page's key.
 
+## What's new in 2.12.0
+
+[SideInstaller 2.7.0](https://github.com/FrizzleM/SideInstaller)'s changes, where siboot X has the same thing:
+
+- **Sign-in gets past error -29004** (“possible environment mismatch”). Since December 2026 Apple refuses about half
+  of all new anisette identities, whatever the Apple ID and the password. siboot X makes another one and tries
+  again, up to six times on each of two servers, and says in plain words when none was taken.
+- **Anisette servers in a new order.** Auto starts with iLoader's servers, then SideStore's and StikStore's, then
+  jkcoxson's, which run a newer macOS library now and no longer share their identities with the others, then lillq's
+  pool (offline since December) and the Windows one. A server that failed goes after the others of its library for
+  12 hours.
+- **When Apple can't be reached** the sign-in stops after two servers and says so, instead of trying them all.
+- **Colors.** Settings › Colors has a main and a secondary color: nine presets, a hex code or the color picker.
+- **Direct Connection first, Loopback the backup.** Where a Lockdown file is set up and the iPhone doesn't answer,
+  siboot X suggests the other network (Wi-Fi or Personal Hotspot) first, and goes on by itself once the iPhone
+  answers. Settings › **Backup connection** has Loopback's state, its check and its setup.
+- **Pause to switch VPNs** (Settings › Backup connection, off by default), for where Apple is only reached through a
+  VPN of yours: an install stops before the sign-in for you to turn it on, then asks for Loopback again before
+  installing.
+- **A connection lost while signing** is waited for before the app goes over, instead of ending the install, and one
+  to Apple is told apart from Apple's refusals.
+- **Pairing takes five wrong codes**, and says that the code is the one siboot X shows, not the iPhone's passcode.
+- **Wi-Fi with IPv6 alone.** Pairing in Settings is announced and answered there too.
+- **An app that needs a newer iOS** is stopped before it's signed. Sources offer as an update the newest version this
+  iPhone runs, and the others say “Needs iOS …”.
+- **Links in an IPA that could lead out of the app** are left out of it.
+- **The log** starts with siboot X's version, where it runs and the iOS, and never holds an imported pairing file's
+  name, or the user, query and fragment of a link.
+- Clearer words for an Apple Account whose owner is too young for Apple's developer services, and for the limit of three
+  apps. Tools › JIT has a search from eight apps on.
+
 ## What's new in 2.11.1
 
 - **Import Lockdown pairing file**, a button of Direct Connection's own (Tools › Pairing), with the steps to make
@@ -853,7 +884,7 @@ Developer Mode page has, so siboot X sends them every second while it waits,
 with a new host identity for each pairing, and withdraws them afterwards. The
 code is made when Settings asks for it and shown on the page and in the
 Picture in Picture (a-Shell can't post a notification); a mistyped code means
-a new one at the next try, three tries in all.
+a new one at the next try, five tries in all.
 
 Closing the Picture in Picture lets iOS stop a-Shell, and Settings then has
 nothing to show: "Pair with siboot X" doesn't appear, or a tap on it goes
@@ -926,11 +957,15 @@ cd ashell && python3 -c "import sys; sys.path.insert(0, '.'); from sibootx impor
 
 ## What's been tested
 
+- **siboot X 2.12.0** (25 December 2026), on Linux: every test, with `tests/test_sideinstaller27.py` for what's new
+  (-29004 with a stand-in for Apple, the servers' order, the log, links in an IPA, the iOS an app needs, a Wi-Fi with
+  IPv6 alone, the VPN switch, a connection lost and back), and the page in Chromium. Not run on an iPhone yet.
 - **siboot X 2.11.0, Direct Connection** (24 December 2026), on Linux: `tests/test_direct.py`, with a stand-in
   lockdownd (TLS, heartbeat, CoreDeviceProxy) at the address SIBOOTX_DIRECT names: Wi-Fi's and the hotspot's
   addresses picked among the others, the tunnel opened with every port dialled the same, a file kept beside the
   pairing in use, one the iPhone doesn't know, a locked iPhone, a tunnel that doesn't open, nobody
-  answering, turned off, another iPhone selected. The IPv6 socket on a machine with IPv6. Not run on an iPhone yet.
+  answering, turned off, another iPhone selected. The IPv6 socket on a machine with IPv6. Confirmed on an iPhone in a-Shell
+  (2.11.1, owner, 24 December 2026).
 - **siboot X 2.10.0, quicker answers** (17 December 2026): with strace, three requests to the page made
   three writes with TCP_NODELAY on, where they made six before. New tests: a tunnel that opens too late
   is closed, and the ticker doesn't tick while no connection is open. 321 tests, one file at a time;

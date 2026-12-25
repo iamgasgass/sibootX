@@ -4,7 +4,7 @@ Settings to connect. The code is made when the iPhone asks for it (after
 "Pair with siboot X" and the passcode), as Open Minis and rootshell did, and
 shown in the page's Picture in Picture over Settings: a-Shell posts no
 notifications, and the Picture in Picture is also what keeps a-Shell running
-behind Settings. Up to three tries, each with a new code."""
+behind Settings. Up to five tries, each with a new code."""
 
 import os
 import threading
@@ -15,7 +15,7 @@ from ..log import line as log
 from . import announcer, identity, imported, ways
 
 DISPLAY_NAME = "siboot X"
-TRIES = 3
+TRIES = 5
 WAIT_FOR_DEVICE = 10 * 60
 # The first sends happen with a-Shell in front (the tap on Pair), where iOS
 # asks for Local Network access; nothing sent by then means it was refused.
@@ -180,7 +180,8 @@ def run(on_event, cancelled=None, target=None, where=None, other=False):
             on_event("paired", record.peer.name)
             return record
         if seen["wrong"] >= TRIES:
-            raise Failed("Pairing failed after three tries")
+            raise Failed("Pairing failed: the code didn't match five times. It's the code siboot X shows, not this "
+                         "iPhone's passcode.")
         raise Failed(_why(ann.error) if ann.error else "pairing stopped")
     finally:
         ann.stop()

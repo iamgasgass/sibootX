@@ -9,6 +9,7 @@
 const nodeCrypto = require('crypto');
 const plist = require('../plist');
 const codesign = require('./codesign');
+const { line: log } = require('../log');
 const { ZipReader, ZipWriter, ZipError } = require('./zip');
 
 class BundleError extends Error {}
@@ -266,12 +267,25 @@ const RULES2 = { '.*\\.dSYM($|/)': { weight: R(11) }, '^(.*/)?\\.DS_Store$': { o
   '^Base\\.lproj/': { weight: R(1010) }, '^Info\\.plist$': { omit: true, weight: R(20) }, '^PkgInfo$': { omit: true, weight: R(20) },
   '^embedded\\.provisionprofile$': { weight: R(20) }, '^version\\.plist$': { weight: R(20) } };
 
+/** Whether the symbolic link at `path` could point outside the app: only a relative target with any `..` at its start,
+ *  no more of them than the link is deep in the app, is kept (SideInstaller 2.7.0). The ones frameworks carry
+ *  (`Versions/Current`, `X -> Versions/Current/X`) are. */
+function leadsOut(path, target) {
+  const text = target.toString('utf8');
+  if (!text || text.startsWith('/') || text.includes('\0') || !Buffer.from(text, 'utf8').equals(target)) return true;
+  const parts = text.split('/').filter(p => p !== '.');
+  let up = 0;
+  while (up < parts.length && parts[up] === '..') up++;
+  // Payload/App.app/X is in the app's own folder: no way up from there.
+  return parts.slice(up).includes('..') || up > Math.max(path.split('/').length - 3, 0);
+}
+
 class Ipa {
   /** Reads the IPA at `path` (see bundle.py's Ipa): only what signing changes
    * or reads is kept in memory; the file must stay as it is until written. */
   static async open(path, progress = () => {}) {
     const ipa = new Ipa();
-    ipa.path = path; ipa.files = new Map(); ipa.order = []; ipa.leftovers = 0; ipa.watchApps = [];
+    ipa.path = path; ipa.files = new Map(); ipa.order = []; ipa.leftovers = 0; ipa.watchApps = []; ipa.linksOut = [];
     const z = archive(path);
     try {
       const infos = [];
@@ -288,11 +302,17 @@ class Ipa {
       const total = infos.reduce((n, i) => n + i.compressSize, 0) || 1;
       let done = 0, lastYield = Date.now();
       for (const info of infos) {
-        ipa.files.set(info.filename, await Ipa.readEntry(z, info));
+        const entry = await Ipa.readEntry(z, info);
+        if (entry.symlink && leadsOut(info.filename, entry.data)) ipa.linksOut.push(info.filename);
+        else ipa.files.set(info.filename, entry);
         done += info.compressSize;
         progress(done, total);
         // Thousands of small files: the page's requests get in now and then.
         if (Date.now() - lastYield > 50) { await new Promise(r => setImmediate(r)); lastYield = Date.now(); }
+      }
+      if (ipa.linksOut.length) {
+        ipa.order = ipa.order.filter(p => !ipa.linksOut.includes(p));
+        log(`install: ${ipa.linksOut.length} link(s) that could lead out of the app left out: ${ipa.linksOut.slice(0, 5).join(', ')}`);
       }
     } catch (e) {
       if (e instanceof ZipError || (e && e.code && /^E[A-Z]+$/.test(e.code)) || /zlib|incorrect|invalid|unexpected end/i.test(e.message)) {
@@ -828,6 +848,6 @@ function verify(ipa) {
 }
 
 module.exports = { BundleError, Entry, APP, EXTENSION, FRAMEWORK, bundleKind, Bundle, Signing, Plan, archive, names, APPLE_DOUBLE,
-  watchApp, macosLeftover, extensionCounts, Peek, peek, jitRequestsOf, icon, profilePlist, Packing, ICON_FILES, Ipa, COPY_LEAVES_OUT,
+  watchApp, macosLeftover, extensionCounts, Peek, peek, jitRequestsOf, icon, profilePlist, Packing, ICON_FILES, leadsOut, Ipa, COPY_LEAVES_OUT,
   newUuid, livecontainerCopy, replaceIcon, sign, verify, byCodePoint, INFO_STRINGS, NAME_LIMIT, validName, validMinIos,
   versionKey, renamedStrings, applyInfoOptions };

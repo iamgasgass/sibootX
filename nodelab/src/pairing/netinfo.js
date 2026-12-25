@@ -98,12 +98,18 @@ function lan(ifaces, route) {
   return found.find(f => f[1].addr === route) || found.find(f => f[0].name === 'en0') || found[0] || null;
 }
 
-/** {how, interfaces, wifi {iface, addr, mask, broadcast, ifindex}, vpn {iface, addr, peer} (the loopback), v6, route,
+/** The Wi-Fi interface when it has no IPv4 address but an IPv6 one of its own: a link-local one doesn't count, every
+ *  interface has that (iLoader X's NetworkStatus.links). null without. */
+function lan6(ifaces) {
+  return ifaces.find(i => /^en\d+$/.test(i.name) && i.inet6.some(a => !a.toLowerCase().startsWith('fe80') && a !== '::1')) || null;
+}
+
+/** {how, interfaces, wifi {iface, addr, mask, broadcast, ifindex}, wifi6 {iface} when it gives IPv6 alone, vpn {iface, addr, peer} (the loopback), v6, route,
  *  inets, inet6s} */
 async function discover() {
   const ifaces = interfaces();
   const info = { how: 'os.networkInterfaces', interfaces: ifaces, wifi: null, vpn: null, v6: null,
-    route: await routeAddress(), inets: [], inet6s: [] };
+    route: await routeAddress(), inets: [], inet6s: [], wifi6: null };
   for (const i of ifaces) {
     for (const e of i.inet) {
       if (!e.addr.startsWith('127.')) info.inets.push([i.name, e.addr]);
@@ -118,6 +124,14 @@ async function discover() {
     info.wifi = { iface: i.name, addr: e.addr, mask, broadcast: e.broadcast || broadcast(e.addr, mask), ifindex: 0 };
     const v6 = i.inet6.find(a => a.toLowerCase().startsWith('fe80'));
     info.v6 = v6 ? v6.split('%')[0] : null;
+  } else {
+    // A Wi-Fi that gives no IPv4 address (IPv6 alone, with NAT64): the interface with an IPv6 one of its own.
+    const i = lan6(ifaces);
+    if (i) {
+      info.wifi6 = { iface: i.name };
+      const v6 = i.inet6.find(a => a.toLowerCase().startsWith('fe80'));
+      info.v6 = v6 ? v6.split('%')[0] : null;
+    }
   }
   if (!ifaces.length && info.route && !info.route.startsWith('10.7.')) {
     info.wifi = { iface: '?', addr: info.route, mask: '255.255.255.0', broadcast: broadcast(info.route, '255.255.255.0'), ifindex: 0 };
@@ -150,14 +164,15 @@ class Links {
 }
 
 /** Links from the interfaces. Wi-Fi is what `lan` finds: an `en` interface
- *  with an IPv4 address that isn't link-local, en0 or not (BariStore 1.3.4).
+ *  with an IPv4 address that isn't link-local, en0 or not (BariStore 1.3.4), or one
+ *  with an IPv6 address alone (`lan6`).
  *  Mobile data is a pdp_ip interface with an IPv4 address, or an IPv6 one
  *  that isn't link-local (an IPv6-only carrier gives it no IPv4). The a-Shell
  *  build also asks for UP in ifconfig's flags; os.networkInterfaces has no
  *  flags, and lists an address only on an interface that has one. */
 function linksOf(ifaces) {
   if (!ifaces.length) return new Links(false, false, false);
-  const wifi = lan(ifaces, null) !== null;
+  const wifi = lan(ifaces, null) !== null || lan6(ifaces) !== null;
   const mobile = ifaces.some(i => i.name.startsWith('pdp_ip') &&
     (i.inet.length > 0 || i.inet6.some(a => !a.toLowerCase().startsWith('fe80'))));
   return new Links(wifi, mobile);
@@ -272,5 +287,5 @@ async function links() {
   return l;
 }
 
-module.exports = { VPN_PEER, VPN_KINDS, INTERNET, ANSWERS, SUBNET_LIMIT, vpnOf, discoverVpn, interfaces, lan, discover, Links,
+module.exports = { VPN_PEER, VPN_KINDS, INTERNET, ANSWERS, SUBNET_LIMIT, vpnOf, discoverVpn, interfaces, lan, lan6, discover, Links,
   linksOf, links, reachable, routeSource, fullTunnel, answers, internetAnswers, routeAddress, broadcast, subnetHosts, isVpn };

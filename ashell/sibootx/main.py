@@ -692,6 +692,10 @@ def serve(saved, restarted, kept):
         return 1
     running.save()
     threading.Thread(target=server.watch, daemon=True, name="watch").start()
+    from . import doctor
+    from .pairing import imported
+    imported.name()         # an imported pairing file's name stays out of the log
+    log(doctor.device_line())
     log("siboot X %s %s on port %d" % (VERSION, "started again" if restarted else "starting", port))
     open_page(running, restarted, kept, server.window)
     if not restarted:

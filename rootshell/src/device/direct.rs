@@ -160,8 +160,10 @@ pub fn keep(data: &[u8], name: &str) -> Result<bool, KeepError> {
     }
     let record = imported::parse(data).unwrap_or_default();
     lockdown::config(&record).map_err(|e| KeepError::Unusable(e.to_string()))?;
+    let name = imported::shown_name(name);
+    crate::log::hide(&name); // it stays out of the log
     state::write_private(&path(), data).map_err(KeepError::Disk)?;
-    state::write_private(&state::path(FILES[1]), imported::shown_name(name).as_bytes()).map_err(KeepError::Disk)?;
+    state::write_private(&state::path(FILES[1]), name.as_bytes()).map_err(KeepError::Disk)?;
     let _ = std::fs::remove_file(state::path(FILES[2])); // picked by the user: tried again, whatever was said before
     go_ahead();
     Ok(true)
@@ -220,6 +222,7 @@ pub fn record() -> Option<PairingRecord> {
             keys.remove(key);
         }
         let name = text(FILES[1]);
+        crate::log::hide(&name);
         Some(PairingRecord { host: None, peer: Peer { udid: k.udid, ..Default::default() }, lockdown: Some(keys),
                              imported: Some(if name.is_empty() { "pairing file".into() } else { name }), raw: Some(data) })
     });

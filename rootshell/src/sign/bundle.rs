@@ -57,6 +57,8 @@ pub struct Ipa {
     /// How many files macOS added to the archive were left out
     /// (`macos_leftover`).
     pub leftovers: usize,
+    /// The symbolic links left out (`leads_out`).
+    pub links_out: Vec<String>,
     /// The archive as read, for copying unchanged entries.
     source: zip::ZipArchive<Source>,
 }
@@ -387,6 +389,7 @@ impl Ipa {
         let mut files = BTreeMap::new();
         let mut order = Vec::new();
         let (mut watch_apps, mut leftovers) = (Vec::<String>::new(), 0);
+        let mut links_out = Vec::new();
         let source = zip::ZipArchive::new(Source::open(path)?).map_err(|e| format!("not an IPA (zip): {e}"))?;
         {
             let mut zip = source.clone();
@@ -425,12 +428,17 @@ impl Ipa {
             for (i, size) in entries {
                 crate::rt::check_in();
                 let (name, entry) = read_entry(&mut zip, i)?;
-                files.insert(name, entry);
+                if entry.symlink && leads_out(&name, &entry.data) {
+                    links_out.push(name);
+                } else {
+                    files.insert(name, entry);
+                }
                 done += size;
                 progress(done, total);
             }
         }
-        Ok(Ipa { files, order, watch_apps, leftovers, source })
+        order.retain(|p| !links_out.contains(p));
+        Ok(Ipa { files, order, watch_apps, leftovers, links_out, source })
     }
 
     pub fn bundles(&self) -> Result<Vec<Bundle>, String> {
@@ -793,6 +801,21 @@ fn each<T, R>(items: &[T], f: impl Fn(&T) -> Result<R, String>) -> Result<Vec<R>
         crate::rt::check_in();
         f(item)
     }).collect()
+}
+
+/// Whether the symbolic link at `path` could point outside the app: only a
+/// relative target with any `..` at its start, no more of them than the link
+/// is deep in the app, is kept (SideInstaller 2.7.0). The ones frameworks
+/// carry (`Versions/Current`, `X -> Versions/Current/X`) are.
+fn leads_out(path: &str, target: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(target) else { return true };
+    if text.is_empty() || text.starts_with('/') || text.contains('\0') {
+        return true;
+    }
+    let parts: Vec<&str> = text.split('/').filter(|p| *p != ".").collect();
+    let up = parts.iter().take_while(|p| **p == "..").count();
+    // Payload/App.app/X is in the app's own folder: no way up from there.
+    parts[up..].contains(&"..") || up > path.split('/').count().saturating_sub(3)
 }
 
 /// One entry of the archive: kept whole when signing needs its bytes, else
@@ -1506,6 +1529,11 @@ pub mod tests {
     pub fn zipped_as(name: &str, files: &[(&str, Vec<u8>, u32)]) -> std::path::PathBuf {
         let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
         for (name, data, mode) in files {
+            if mode & 0o170000 == 0o120000 {
+                let target = String::from_utf8(data.clone()).unwrap();
+                zip.add_symlink(*name, target, zip::write::SimpleFileOptions::default()).unwrap();
+                continue;
+            }
             zip.start_file(*name, zip::write::SimpleFileOptions::default().unix_permissions(*mode)).unwrap();
             zip.write_all(data).unwrap();
         }
@@ -1539,6 +1567,31 @@ pub mod tests {
         assert!(ipa.bundles().unwrap().iter().all(|b| b.id != "com.n.watchkitapp"));
         assert_eq!(watch_app("Payload/N.app/Watch/NW.app/NW"), Some("NW.app"));
         assert_eq!(watch_app("Payload/N.app/Watchful/x"), None);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// Links that could lead out of the app are left out, the ones frameworks
+    /// carry kept (SideInstaller 2.7.0).
+    #[test]
+    fn links_out_of_the_app_are_left_out() {
+        for (at, target, out) in [
+            ("Frameworks/X.framework/X", "Versions/Current/X", false), ("Frameworks/X.framework/Versions/Current", "A", false),
+            ("Frameworks/X.framework/Y", "../Z.framework/Y", false), ("embedded.mobileprovision", "../../../Library/x", true),
+            ("a", "../b", true), ("d/a", "../b", false), ("d/a", "../../b", true), ("a", "/etc/hosts", true),
+            ("a", "Versions/Current/../A", true), ("a", "", true)] {
+            assert_eq!(leads_out(&format!("Payload/A.app/{at}"), target.as_bytes()), out, "{at} -> {target}");
+        }
+        assert!(leads_out("Payload/A.app/a", &[0xff, 0xfe]));
+        let path = zipped_as("links.ipa", &[
+            ("Payload/N.app/Info.plist", info("com.n", "N", &[]), 0o644),
+            ("Payload/N.app/N", b"exe".to_vec(), 0o755),
+            ("Payload/N.app/bad", b"/etc/hosts".to_vec(), 0o120777),
+            ("Payload/N.app/good", b"N".to_vec(), 0o120777),
+        ]);
+        let ipa = Ipa::read(&path, &|_, _| {}).unwrap();
+        assert_eq!(ipa.links_out, ["Payload/N.app/bad"]);
+        assert!(!ipa.files.contains_key("Payload/N.app/bad") && !ipa.order.iter().any(|p| p == "Payload/N.app/bad"));
+        assert!(ipa.files["Payload/N.app/good"].symlink);
         let _ = std::fs::remove_file(path);
     }
 

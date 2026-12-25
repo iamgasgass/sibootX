@@ -26,7 +26,7 @@ const saved = [];
 const patch = (o, k, v) => { saved.push([o, k, o[k]]); o[k] = v; };
 afterEach(() => { for (const [o, k, v] of saved.reverse()) o[k] = v; saved.length = 0; });
 
-const MAC = 'https://new.ani.sidestore.io', OTHER = 'https://mac-ani.jkcoxson.com';
+const MAC = 'https://new.ani.sidestore.io', OTHER = 'https://ani.iloader.app';
 const ADV = { client_info: '<MacBookPro18,3> <Mac OS X;26.6;25F84> <x>', user_agent: 'akd' };
 const HEADERS = { result: 'Headers', 'X-Apple-I-MD-M': 'm', 'X-Apple-I-MD': 'o' };
 

@@ -29,6 +29,24 @@ class WrongPassword extends LoginError {
 class IdentityRefused extends LoginError {
   constructor(d) { super(d, 'Apple refused the sign-in identity (' + d + ')'); }
 }
+/** -29004, "possible environment mismatch": since December 2026 Apple turns down about half of all new anisette
+ *  identities before it looks at the Apple ID, and never takes one it has turned down (SideInstaller 2.7.0). `picked`:
+ *  only the server chosen in Settings was tried. */
+class IdentityMismatch extends IdentityRefused {
+  constructor(d, picked = false) {
+    super(d);
+    this.message = "Apple refused the sign-in before checking your password (error -29004, “possible environment mismatch”). "
+      + "It isn't about your Apple ID or your password: Apple didn't accept the device details the anisette server sent. "
+      + 'Try again later, or pick another server in Settings › Anisette server.'
+      + (picked ? ' Only the server picked there was tried. Choose Auto to let siboot X try the others when one fails.' : '');
+  }
+}
+// How many identities a sign-in offers Apple through one server before it gives up on -29004, and on how many servers:
+// with half of them refused, six fail together about once in 60 sign-ins.
+const MAX_IDENTITIES = 6;
+const MAX_MISMATCHED = 2;
+/** gsa.apple.com didn't answer its first request, which uses no anisette data: every server would fail it the same way. */
+class AppleUnreachable extends Error {}
 class ServiceRefused extends LoginError {
   constructor(d) { super(d, "Apple's sign-in server refused every client siboot X can claim to be (" + d + '). Try again later or update siboot X'); }
 }
@@ -57,6 +75,7 @@ function check(response) {
   const what = code + ' ' + (status.em || '');
   log('gsa: Apple answered ' + what);
   if ([-20101, -20970, -22406].includes(code)) throw new WrongPassword(what);
+  if (code === -29004) throw new IdentityMismatch(what);
   if ([-80045, -80046, -23782, -22410].includes(code)) throw new IdentityRefused(what);
   if (code === -20209) throw new Stop('Apple locked this Apple Account for security reasons (' + what + '); unlock it at iforgot.apple.com');
   throw new Other('Apple error ' + what);
@@ -89,7 +108,7 @@ class GrandSlam {
       const r = await gs.http.get(URL_BAG, { headers: gs.baseHeaders(false) });
       bag = plist.loads(await r.read());
     } catch (e) {
-      if (e instanceof http.HttpError) throw new Error('gsa.apple.com: ' + e.message);
+      if (e instanceof http.HttpError) throw new AppleUnreachable('gsa.apple.com: ' + e.message);
       throw new Error('URL bag: ' + e.message);
     }
     const urls = isDict(bag) ? bag.urls : null;
@@ -534,7 +553,7 @@ async function candidateServers(client) {
   const c = anisette.chosen();
   if (c) return [c];
   const route = savedRoute();
-  const out = anisette.candidates(route ? route[0] : null);
+  const out = anisette.candidates(route ? route[0] : null, anisette.failing());
   let listed = [];
   try {
     const v = await (await client.get(SERVER_LIST, { timeout: 10000 })).json();
@@ -553,44 +572,78 @@ async function candidateServers(client) {
 async function login(email, password, ask, status, storeClient) {
   email = email.trim().toLowerCase();
   let last = new Other('no anisette server answered');
-  const refused = [], noCode = [];
-  let attempts = 0;
+  const refused = [], noCode = [], mismatched = [];
+  let attempts = 0, unreachable = 0;
   const route = savedRoute();
   for (const server of await candidateServers(storeClient)) {
     let adv;
     try { adv = await anisette.advertised(httpClient(), server); } catch (e) {
       log('gsa: ' + e.message);
-      last = new Other(e.message);
+      anisette.noteAnswer(server, false);
+      if (!mismatched.length) last = new Other(e.message);
       continue;
     }
     let claims = [...anisette.CLAIMS];
     if (route && route[0] === server) claims = [route[1], ...claims.filter(c => c !== route[1])];
     for (const claim of claims) {
-      if (refused.filter(c => c === claim).length >= 2 || noCode.includes(claim)) continue;
+      if (refused.filter(c => c === claim).length >= 2 || noCode.includes(claim) || mismatched.includes(server)) continue;
       let gs;
-      try { gs = await GrandSlam.open(server, adv, claim); } catch (e) { log('gsa: ' + e.message); continue; }
+      try { gs = await module.exports.GrandSlam.open(server, adv, claim); } catch (e) {
+        log('gsa: ' + e.message);
+        if (e instanceof AppleUnreachable) {
+          unreachable += 1;
+          last = new Other(`Couldn't reach Apple to sign in (${e.message.replace('gsa.apple.com: ', '')}). Check the internet `
+            + 'connection, and any VPN or DNS filter, then try again.');
+          if (unreachable >= 2) throw last;
+        }
+        continue;
+      }
       const hostName = server.startsWith('https://') ? server.slice(8) : server;
       attempts += 1;
       status(attempts === 1 ? 'Signing in to Apple' : 'Signing in to Apple (attempt ' + attempts + ')');
       log('gsa: trying ' + hostName + ' as ' + claim + ' (' + gs.info.client_info + ')');
       try {
-        const account = await loginOn(gs, email, password, ask);
+        const account = await loginPastMismatch(gs, email, password, ask, hostName);
+        anisette.noteAnswer(server, true);
         saveRoute(server, claim, adv);
         return [gs, account];
       } catch (e) {
         if (e instanceof ServiceRefused) { log('gsa: ' + hostName + ' as ' + claim + ': ' + e.detail); refused.push(claim); last = e; }
         else if (e instanceof NoCode) { log('gsa: ' + hostName + ' as ' + claim + ': Apple sent no code (' + e.detail + ')'); noCode.push(claim); last = e; }
-        else if (e instanceof IdentityRefused) {
+        else if (e instanceof IdentityMismatch) {
+          last = new IdentityMismatch(e.detail, !!anisette.chosen());
+          mismatched.push(server);
+          if (mismatched.length >= MAX_MISMATCHED) throw last;
+        } else if (e instanceof IdentityRefused) {
           log('gsa: ' + hostName + ' as ' + claim + ': identity refused (' + e.detail + ')');
           await gs.lock.run(async () => gs.anisette.forget());
           last = e;
         } else if (e instanceof WrongPassword || e instanceof Stop || e instanceof Cancelled) throw e;
-        else if (e instanceof Other) { log('gsa: ' + hostName + ' as ' + claim + ': ' + e.message); last = e; }
-        else { log('gsa: ' + hostName + ' as ' + claim + ': ' + e.message); last = new Other(e.message); }
+        else {
+          log('gsa: ' + hostName + ' as ' + claim + ': ' + e.message);
+          if (String(e.message).startsWith('anisette') || String(e.message).startsWith(server)) anisette.noteAnswer(server, false);
+          if (!mismatched.length) last = e instanceof Other ? e : new Other(e.message);
+        }
       }
     }
   }
   throw last;
+}
+
+/** loginOn, with another anisette identity each time Apple turns one down with -29004. The last one is given up as
+ *  well, so the next sign-in doesn't start with it. */
+async function loginPastMismatch(gs, email, password, ask, hostName) {
+  for (let n = 1; ; n++) {
+    try { return await module.exports.loginOn(gs, email, password, ask); } catch (e) {
+      if (!(e instanceof IdentityMismatch)) throw e;
+      await gs.lock.run(async () => gs.anisette.forget());
+      if (n === MAX_IDENTITIES) {
+        log(`gsa: ${hostName}: Apple refused ${n} anisette identities (-29004)`);
+        throw e;
+      }
+      log(`gsa: Apple refused this anisette identity (-29004); trying another (${n + 1} of ${MAX_IDENTITIES})`);
+    }
+  }
 }
 
 /** Reuses the saved session: refreshes the Xcode token without a password, with the anisette identity that signed in
@@ -643,6 +696,7 @@ async function probe(server, claim) {
   }
 }
 
-module.exports = { URL_BAG, SERVER_LIST, httpClient, LoginError, WrongPassword, IdentityRefused, ServiceRefused, NoCode, Stop,
+module.exports = { URL_BAG, SERVER_LIST, httpClient, LoginError, WrongPassword, IdentityRefused, IdentityMismatch, MAX_IDENTITIES, MAX_MISMATCHED,
+  AppleUnreachable, ServiceRefused, NoCode, Stop,
   Cancelled, Other, TokenRefused, SessionEnded, renew, saveRoute, savedAdvertised, check, requestBody, barePlist, GrandSlam, Account, resyncSim, srpLogin, DEVICES, Ways, waysOf, serviceError,
   sendCode, checkCode, CodePrompt, prompt, answerOf, secondFactor, appToken, loginOn, savedRoute, candidateServers, login, resume, probe };

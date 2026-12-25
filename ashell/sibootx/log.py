@@ -4,6 +4,7 @@ page and `sibootx log`."""
 
 import collections
 import os
+import re
 import sys
 import threading
 import time
@@ -44,11 +45,36 @@ def stamp():
     return time.strftime("%H:%M:%S", time.gmtime(now)) + ".%03dZ" % int(now % 1 * 1000)
 
 
+# What no line shows, though the page may: the names of imported pairing files (people name them after themselves),
+# and what a link carries besides its host and path (SideInstaller 2.7.0).
+PAIRING_FILE = "the pairing file"
+_hidden = set()
+_FRAGMENT = re.compile(r"(https?://[^\s#]+)#[^\s\"')]+")
+_QUERY = re.compile(r"\?[^\s?=\"']*=[^\s\"')]*")
+_USER = re.compile(r"(\b[a-z][a-z0-9+.-]*://)[^/\s@\"']+@", re.I)
+
+
+def hide(name):
+    """Keeps an imported pairing file's `name` out of every line from now on."""
+    name = os.path.basename(name or "").strip()
+    if len(name) >= 3 and name != "pairing file":
+        _hidden.add(name)
+
+
+def scrub(text):
+    """`text` without what no log line shows."""
+    for name in sorted(_hidden, key=len, reverse=True):
+        text = text.replace(name, PAIRING_FILE)
+    if "://" in text or "?" in text:
+        text = _QUERY.sub("", _FRAGMENT.sub(r"\1", _USER.sub(r"\1", text)))
+    return text
+
+
 def line(text):
     """One line, written whole (two threads' lines never run into each
     other)."""
     global _file, _written
-    entry = "%s %s" % (stamp(), text)
+    entry = "%s %s" % (stamp(), scrub(str(text)))
     if os.environ.get("SIBOOTX_ECHO"):
         print(entry, file=sys.stderr, flush=True)
     with _lock:

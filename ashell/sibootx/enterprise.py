@@ -228,7 +228,7 @@ def forget():
     state.remove_tree(state.path(DIR))
 
 
-def sign(ent, ipa_path, build, opts, status, progress):
+def sign(ent, ipa_path, build, opts, status, progress, ios=""):
     """install.sign for the enterprise certificate: the same reading and
     signing, every bundle with the one profile and its entitlements. A
     profile for `TEAM.*` takes siboot X's usual identifiers (the original with
@@ -259,6 +259,7 @@ def sign(ent, ipa_path, build, opts, status, progress):
         log("install: %d extension files left out" % ipa.drop_extensions())
     install.apply_info(ipa, opts, status)
     main = ipa.main_app()
+    install.check_ios(main, ios)
     if ipa.watch_apps:
         log("install: %s's Apple Watch app left out (%s)" % (main.name, ", ".join(ipa.watch_apps)))
     if ipa.leftovers:

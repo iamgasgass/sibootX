@@ -64,6 +64,7 @@ WAYS = {
 DEFAULT = ("uni-wifi", "bc-subnet", "uni6")
 TARGET = "uni-target"
 OTHER = "uni-subnet"
+V6_GLOBAL = "uni6-global"       # used too on a Wi-Fi that gives IPv6 alone
 # An address of the subnet that nobody has refuses a send once its ARP
 # fails (EHOSTDOWN): it's left out that long, so the Wi-Fi isn't asked for
 # it every second.
@@ -81,7 +82,7 @@ class Net:
     """This device's Wi-Fi as `netinfo.discover()` found it."""
 
     def __init__(self, info, target=None):
-        wifi = info.get("wifi") or {}
+        wifi = info.get("wifi") or info.get("wifi6") or {}
         self.target = target
         self.ip = wifi.get("addr")
         self.broadcast = wifi.get("broadcast")
@@ -91,6 +92,8 @@ class Net:
         self.v6_global = [a.split("%")[0] for i, a in info.get("inet6s", [])
                           if i == self.iface and not a.lower().startswith("fe80")]
         self.mask = wifi.get("mask")
+        # A network without IPv4 gives Settings only IPv6 addresses to dial.
+        self.v6_alone = [] if self.ip else self.v6_global
 
     def hosts(self):
         """Every other address of the Wi-Fi subnet (netinfo.subnet_hosts)."""

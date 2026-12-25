@@ -68,7 +68,12 @@ pub fn defaults() -> serde_json::Value {
                        // A refresh renews profiles only where it can (AltStore's, SideStore's, BariStore 1.5.3's).
                        "quick_refresh": true,
                        // This iPhone reached without a VPN first (device/direct.rs, iSH).
-                       "direct_connection": true})
+                       "direct_connection": true,
+                       // An install through the backup connection waits before the sign-in and before installing, for a
+                       // VPN Apple is only reached through.
+                       "pause_vpn": false,
+                       // The page's main and secondary color, six hex digits ("" is garnet).
+                       "color": "", "color2": ""})
 }
 
 static SETTINGS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -98,6 +103,11 @@ pub fn settings() -> serde_json::Value {
     }
     if !matches!(s["theme"].as_str(), Some("system" | "light" | "dark")) {
         s["theme"] = "system".into();
+    }
+    for key in ["color", "color2"] {
+        if !s[key].as_str().is_some_and(|c| c.len() == 6 && c.bytes().all(|b| b.is_ascii_hexdigit())) {
+            s[key] = "".into();
+        }
     }
     s
 }
@@ -157,6 +167,9 @@ mod tests {
         assert_eq!(s["anisette_servers"][0], "https://a");
         std::fs::write(path("settings.json"), br#"{"theme": "purple"}"#).unwrap();
         assert_eq!(settings()["theme"], "system");
+        save_settings(&serde_json::json!({"color": "2669ED", "color2": "red;}<", "pause_vpn": true}));
+        let s = settings();
+        assert_eq!((s["color"].as_str(), s["color2"].as_str(), s["pause_vpn"].as_bool()), (Some("2669ED"), Some(""), Some(true)));
         let _ = std::fs::remove_file(path("settings.json"));
     }
 }

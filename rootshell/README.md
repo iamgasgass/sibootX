@@ -100,7 +100,7 @@ IPA of one of iLoader X's apps is set up as that app's own download is.
 Madeira's builds of main for Nightly).
 
 **Install** runs iLoader X's eight steps on a timeline, each with what it's
-doing and a progress bar: Connect the VPN, Get pairing file, Open the device
+doing and a progress bar: Check the connection, Get pairing file, Open the device
 link, Sign in to Apple ID, Download, Sign the app, Install, Finish setup.
 **Cancel** stops it. Questions come as iLoader X's popups: the pairing
 card, then the code in large digits while Settings waits for it; the sign-in
@@ -228,7 +228,7 @@ siboot X. The announcement goes out again every 20 s while siboot X waits, and i
 withdrawn when it's done or cancelled. The code is made when Settings asks for
 it, posted as a notification (OSC 777, which rootshell posts in the background
 with Terminal Notifications on) and shown on the page; a mistyped code means a
-new one at the next try, three tries in all.
+new one at the next try, five tries in all.
 
 ### Where GitHub is blocked
 

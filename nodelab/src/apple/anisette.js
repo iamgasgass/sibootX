@@ -36,19 +36,21 @@ const LIST = [
   ["Jayden's Server", 'https://ani.jaydenha.uk'],
   ["crystall1nedev's server", 'https://anisette.crystall1ne.dev'],
   ["ethxn's omnisette server :3", 'https://omni.ethxn.xyz'],
-  ['lillq', 'https://anisette.lillq.me'],
-  ['StikStore (Mac ADI)', 'https://ani3.stikstore.app'],
-  ['StikStore 2 (Mac ADI)', 'https://ani2.stikstore.app'],
   ['iLoader (Mac ADI)', 'https://ani.iloader.app'],
   ['iLoader 2 (Mac ADI)', 'https://ani2.iloader.app'],
+  ['StikStore (Mac ADI)', 'https://ani3.stikstore.app'],
+  ['StikStore 2 (Mac ADI)', 'https://ani2.stikstore.app'],
+  ['lillq', 'https://anisette.lillq.me'],
 ];
 const NAMES = new Map(LIST.map(([name, url]) => [url, name]));
 
-// Apple's ADI library each server runs, as iLoader X tells them (anisette.py).
-const POOL = 'pool', MAC = 'mac', WINDOWS = 'windows', ANDROID = 'android';
+// Apple's ADI library each server runs, as iLoader X tells them (anisette.py). jkcoxson's servers run a
+// newer macOS one since December 2026, whose identities the others don't take.
+const POOL = 'pool', MAC = 'mac', NEWER_MAC = 'newermac', WINDOWS = 'windows', ANDROID = 'android';
 const POOL_HOSTS = ['anisette.lillq.me'];
-const MAC_ORDER = ['new.ani.sidestore.io', 'mac-ani.jkcoxson.com', 'ani.iloader.app', 'ani3.stikstore.app',
-  'ani2.iloader.app', 'ani.jkcoxson.com', 'ani2.stikstore.app'];
+const SHARED = [MAC, NEWER_MAC, WINDOWS];      // libraries several servers run with one identity
+const MAC_ORDER = ['ani.iloader.app', 'new.ani.sidestore.io', 'ani3.stikstore.app', 'ani2.stikstore.app', 'ani2.iloader.app'];
+const NEWER_MAC_ORDER = ['mac-ani.jkcoxson.com', 'ani.jkcoxson.com'];
 const WINDOWS_HOSTS = ['win.ani.sidestore.io'];
 
 const hostOf = url => String(url).split('://').pop().split('/')[0].split(':')[0].toLowerCase();
@@ -58,6 +60,7 @@ function library(url) {
   const h = hostOf(url);
   if (POOL_HOSTS.includes(h)) return POOL;
   if (MAC_ORDER.includes(h)) return MAC;
+  if (NEWER_MAC_ORDER.includes(h)) return NEWER_MAC;
   if (WINDOWS_HOSTS.includes(h)) return WINDOWS;
   const name = (NAMES.get(String(url).replace(/\/+$/, '')) || '').toLowerCase();
   return name.includes('mac adi') ? MAC : name.includes('windows') ? WINDOWS : ANDROID;
@@ -65,33 +68,61 @@ function library(url) {
 
 function byLibrary(kind) {
   const found = LIST.map(([, u]) => u).filter(u => library(u) === kind);
-  if (kind === MAC) {
-    const at = u => { const i = MAC_ORDER.indexOf(hostOf(u)); return i < 0 ? MAC_ORDER.length : i; };
+  const order = kind === MAC ? MAC_ORDER : kind === NEWER_MAC ? NEWER_MAC_ORDER : null;
+  if (order) {
+    const at = u => { const i = order.indexOf(hostOf(u)); return i < 0 ? order.length : i; };
     found.sort((a, b) => at(a) - at(b));
   }
   return found;
 }
 
-// The servers Auto tries, in iLoader X Auto's order: lillq's pool, the macOS-library servers, the
-// Windows-library one. The Android-library ones are listed, never tried (Apple refuses their token: -80046).
-const SERVERS = byLibrary(POOL).concat(byLibrary(MAC), byLibrary(WINDOWS));
+// The servers Auto tries, in iLoader X Auto's order: the macOS-library servers, iLoader's first, then
+// jkcoxson's, lillq's pool (offline since December 2026) and the Windows-library one. The Android-library ones are listed, never tried (Apple refuses their token: -80046).
+const SERVERS = byLibrary(MAC).concat(byLibrary(NEWER_MAC), byLibrary(POOL), byLibrary(WINDOWS));
 
-/** Auto's order (anisette.py's candidates): `first` with the rest of its library, then the others. */
-function candidates(first) {
+// A server that failed by itself is tried after the others of its library for this long (iLoader X's RecentFailures).
+const FAILED_FOR = 12 * 60 * 60;
+
+function failures(now) {
+  let kept;
+  try { kept = JSON.parse(state.readText('anisette-failing') || '{}'); } catch (e) { return new Map(); }
+  if (!kept || typeof kept !== 'object' || Array.isArray(kept)) return new Map();
+  return new Map(Object.entries(kept).filter(([, t]) => typeof t === 'number' && now - t >= 0 && now - t < FAILED_FOR));
+}
+
+/** The servers that failed by themselves lately. */
+function failing(now = Date.now() / 1000) { return new Set(failures(now).keys()); }
+
+/** Remembers that `server` failed by itself, or forgets it once it signed in. */
+function noteAnswer(server, answered) {
+  const now = Math.floor(Date.now() / 1000), kept = failures(Date.now() / 1000);
+  if (answered === !kept.has(server)) return;
+  if (answered) kept.delete(server); else kept.set(server, now);
+  try { state.writePrivate(state.path('anisette-failing'), JSON.stringify(Object.fromEntries(kept))); } catch (e) { /* tried again */ }
+}
+
+/** Auto's order (anisette.py's candidates): `first` with the rest of its library, then the others; in each library the
+ *  servers in `down` (`failing`) go last. lillq's identities work nowhere else, so once its pool has failed it waits
+ *  for its own place. */
+function candidates(first, down = new Set()) {
   const out = [];
-  const add = group => { for (const u of group) if (!out.includes(u)) out.push(u); };
+  const add = group => {
+    const left = group.filter(u => !out.includes(u));
+    for (const u of [...left.filter(x => !down.has(x)), ...left.filter(x => down.has(x))]) if (!out.includes(u)) out.push(u);
+  };
   if (first) {
     const kind = library(first);
-    add([first].concat(kind === MAC || kind === WINDOWS ? byLibrary(kind) : []));
+    if (SHARED.includes(kind)) add([first, ...byLibrary(kind)]);
+    else if (kind !== POOL || !down.has(first)) add([first]);
   }
-  add(SERVERS);
+  for (const kind of [MAC, NEWER_MAC, POOL, WINDOWS]) add(byLibrary(kind));
   return out;
 }
 
 /** `server` and the servers of Auto's order that share its identity (iLoader X's sameLibrary). */
 function sameLibrary(server) {
   const kind = library(server);
-  return [server].concat(kind === MAC || kind === WINDOWS ? SERVERS.filter(u => u !== server && library(u) === kind) : []);
+  return [server].concat(SHARED.includes(kind) ? SERVERS.filter(u => u !== server && library(u) === kind) : []);
 }
 
 /** The other servers asked for `server`'s identity when it doesn't answer: those of its library, none when the user
@@ -164,7 +195,8 @@ const CLAIMS = [CURRENT_MAC, ADVERTISED];
 function claimInfo(claim, adv) {
   if (claim === ADVERTISED) {
     const ua = adv.user_agent.trim();
-    return { client_info: adv.client_info.trim(), user_agent: ua || AKD_USER_AGENT };
+    // jkcoxson's servers name a Mac in the spelling Apple answers with HTTP 503 (anisette.py).
+    return { client_info: adv.client_info.trim().replace('<macOS;', '<Mac OS X;'), user_agent: ua || AKD_USER_AGENT };
   }
   return { client_info: CURRENT_MAC_CLIENT_INFO, user_agent: CURRENT_MAC_USER_AGENT };
 }
@@ -384,5 +416,5 @@ class Anisette {
   }
 }
 
-module.exports = { LIST, NAMES, SERVERS, POOL, MAC, WINDOWS, ANDROID, library, candidates, sameLibrary, AKD_USER_AGENT, CURRENT_MAC_CLIENT_INFO, CURRENT_MAC_USER_AGENT, STOCK_CLIENTS, chosen, added, choose,
+module.exports = { LIST, NAMES, SERVERS, POOL, MAC, NEWER_MAC, WINDOWS, ANDROID, FAILED_FOR, failing, noteAnswer, library, candidates, sameLibrary, AKD_USER_AGENT, CURRENT_MAC_CLIENT_INFO, CURRENT_MAC_USER_AGENT, STOCK_CLIENTS, chosen, added, choose,
   androidAdi, macVersion, CURRENT_MAC, ADVERTISED, CLAIMS, claimInfo, siblings, advertised, advertisedFor, Headers, Anisette };

@@ -3,7 +3,7 @@
 //! the device asks for it (after "Pair with siboot X" and the passcode), as
 //! Open Minis did: it goes out as a notification, which the user sees over
 //! Settings (rootshell posts it in the background too, with its Terminal
-//! Notifications on), and shows on the page. Up to three tries, each with a
+//! Notifications on), and shows on the page. Up to five tries, each with a
 //! new code.
 //! rootshell keeps running in the background while its Location Diary Mode
 //! is on.
@@ -21,7 +21,7 @@ use crate::{logf, mdns, rt, state};
 
 /// What Settings › Developer Mode lists: "Pair with siboot X".
 pub const DISPLAY_NAME: &str = "siboot X";
-const TRIES: u32 = 3;
+const TRIES: u32 = 5;
 const WAIT_FOR_DEVICE: Duration = Duration::from_secs(10 * 60);
 const WAIT_FOR_CODE: Duration = Duration::from_secs(5 * 60);
 /// How often the announcement goes out again while pairing waits. In iSH
@@ -201,7 +201,7 @@ pub async fn run_with(events: mpsc::UnboundedSender<Event>, target: Option<[u8; 
     let _ = events.send(Event::Waiting);
 
     let started = Instant::now();
-    let mut attempt = 0;
+    let (mut attempt, mut wrong) = (0, 0);
     let mut announced = Instant::now();
     let mut woke = Instant::now();
     loop {
@@ -269,13 +269,18 @@ pub async fn run_with(events: mpsc::UnboundedSender<Event>, target: Option<[u8; 
             }
             Ok(Err(PairError::WrongCode)) => {
                 logf!("pair: wrong code on try {attempt}");
-                let _ = events.send(Event::WrongCode { attempts_left: TRIES.saturating_sub(attempt) });
+                wrong += 1;
+                let _ = events.send(Event::WrongCode { attempts_left: TRIES.saturating_sub(wrong) });
             }
             Ok(Err(e)) => logf!("pair: try {attempt} ended: {e}"),
             Err(_) => logf!("pair: try {attempt}: no code typed within 5 minutes"),
         }
-        if attempt >= TRIES {
-            return Err("Pairing failed after three tries".into());
+        if wrong >= TRIES {
+            return Err("Pairing failed: the code didn't match five times. It's the code siboot X shows, not this iPhone's \
+                        passcode.".into());
+        }
+        if attempt >= 2 * TRIES {
+            return Err("Pairing failed: Settings' connection ended every time. Try again.".into());
         }
     }
 }

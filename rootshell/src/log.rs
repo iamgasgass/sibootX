@@ -34,11 +34,104 @@ pub fn stamp() -> String {
     format!("{h:02}:{m:02}:{s:02}.{:03}Z", now.subsec_millis())
 }
 
+/// What no line shows, though the page may: the names of imported pairing
+/// files (people name them after themselves), and what a link carries besides
+/// its host and path (SideInstaller 2.7.0).
+const PAIRING_FILE: &str = "the pairing file";
+static HIDDEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Keeps an imported pairing file's `name` out of every line from now on.
+pub fn hide(name: &str) {
+    let name = name.rsplit('/').next().unwrap_or("").trim();
+    if name.chars().count() < 3 || name == "pairing file" {
+        return;
+    }
+    let mut hidden = HIDDEN.lock().unwrap_or_else(|e| e.into_inner());
+    if !hidden.iter().any(|h| h == name) {
+        hidden.push(name.to_string());
+        hidden.sort_by_key(|h| std::cmp::Reverse(h.len()));
+    }
+}
+
+/// `text` without what no log line shows.
+pub fn scrub(text: &str) -> String {
+    let mut text = text.to_string();
+    for name in HIDDEN.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|n| *n != PAIRING_FILE) {
+        if text.contains(name.as_str()) {
+            text = text.replace(name.as_str(), PAIRING_FILE);
+        }
+    }
+    if text.contains("://") {
+        text = without_link_secrets(&text);
+    }
+    if text.contains('?') { without_queries(&text) } else { text }
+}
+
+/// How much of `s` is before the first character `stop` says.
+fn until(s: &str, stop: impl Fn(char) -> bool) -> usize {
+    s.find(stop).unwrap_or(s.len())
+}
+
+/// Where a link's query or fragment ends in a sentence.
+fn ends(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '"' | '\'' | ')')
+}
+
+/// Links without `user:password@` and `#…`.
+fn without_link_secrets(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("://") {
+        let (scheme, after) = rest.split_at(at + 3);
+        out.push_str(scheme);
+        rest = after;
+        if !scheme[..at].ends_with(|c: char| c.is_ascii_alphanumeric()) {
+            continue;
+        }
+        let user = until(rest, |c| c.is_whitespace() || matches!(c, '/' | '@' | '"' | '\''));
+        if user > 0 && rest[user..].starts_with('@') {
+            rest = &rest[user + 1..];
+        }
+        if scheme[..at].ends_with("http") || scheme[..at].ends_with("https") {
+            let link = until(rest, |c| c.is_whitespace() || c == '#');
+            // Another link inside this one is looked at by itself.
+            let link = rest[..link].find("://").unwrap_or(link);
+            out.push_str(&rest[..link]);
+            rest = &rest[link..];
+            if link > 0 && rest.starts_with('#') {
+                rest = &rest[1 + until(&rest[1..], ends)..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Without every `?name=…`.
+fn without_queries(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('?') {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 1..];
+        let name = until(after, |c| c.is_whitespace() || matches!(c, '?' | '=' | '"' | '\''));
+        if after[name..].starts_with('=') {
+            rest = &after[name..];
+            rest = &rest[until(rest, ends)..];
+        } else {
+            out.push('?');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// The log file, kept open: each opening is a call to rootshell.
 static FILE: Mutex<Option<std::fs::File>> = Mutex::new(None);
 
 pub fn line(text: impl AsRef<str>) {
-    let entry = format!("{} {}", stamp(), text.as_ref());
+    let entry = format!("{} {}", stamp(), scrub(text.as_ref()));
     if std::env::var_os("SIBOOTX_ECHO").is_some() {
         eprintln!("{entry}");
     }
@@ -66,6 +159,25 @@ macro_rules! logf {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn links_lose_their_secrets_and_an_imported_file_its_name() {
+        for (text, shown) in [
+            ("got https://u:p@h.example/a.ipa?token=x&sig=y#z done", "got https://h.example/a.ipa done"),
+            ("h.example/a b.ipa?rlkey=1 failed", "h.example/a b.ipa failed"),
+            ("open: sidestore://install?url=https://h/a.ipa?a=b", "open: sidestore://install"),
+            ("why? because a=b", "why? because a=b"),
+            ("(https://h.example/a#frag) x", "(https://h.example/a) x"),
+            ("mail a@b.c é://x", "mail a@b.c é://x"),
+            ("https://h.example/a.ipa: HTTP 404", "https://h.example/a.ipa: HTTP 404")] {
+            assert_eq!(super::scrub(text), shown);
+        }
+        super::hide("/x/Jane Appleseed's iPhone.plist");
+        super::hide("pairing file");
+        assert_eq!(super::scrub("pairing: imported Jane Appleseed's iPhone.plist (12 bytes)"),
+                   "pairing: imported the pairing file (12 bytes)");
+        assert_eq!(super::scrub("a pairing file"), "a pairing file");
+    }
+
     #[test]
     fn long_logs_keep_their_last_lines() {
         let path = crate::state::scratch("log");

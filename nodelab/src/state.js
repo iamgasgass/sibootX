@@ -75,7 +75,10 @@ const DEFAULTS = { theme: 'system', oled: false, increased_memory: true, remove_
   // quick_refresh: a refresh renews profiles only where it can (AltStore's, SideStore's, BariStore 1.5.3's).
   quick_refresh: true,
   // direct_connection: this iPhone reached without a VPN first (device/direct.js).
-  direct_connection: true };
+  direct_connection: true,
+  // pause_vpn: an install through the backup connection waits before the sign-in and before installing, for a VPN
+  // Apple is only reached through; color, color2: the page's main and secondary color, six hex digits ('' = garnet).
+  pause_vpn: false, color: '', color2: '' };
 
 function typeOf(v) { return Array.isArray(v) ? 'array' : v === null ? 'null' : typeof v; }
 
@@ -91,6 +94,7 @@ function settings() {
   const s = JSON.parse(JSON.stringify(DEFAULTS));
   try { merge(s, JSON.parse(fs.readFileSync(p('settings.json'), 'utf8'))); } catch (e) { /* defaults */ }
   if (!['system', 'light', 'dark'].includes(s.theme)) s.theme = 'system';
+  for (const k of ['color', 'color2']) if (!/^[0-9A-Fa-f]{6}$/.test(s[k])) s[k] = '';
   return s;
 }
 

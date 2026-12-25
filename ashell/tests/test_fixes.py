@@ -26,7 +26,7 @@ from sibootx.device import jit, services, tcp  # noqa: E402
 from sibootx.sign import bundle, codesign, zipwriter  # noqa: E402
 
 MAC = "https://new.ani.sidestore.io"
-OTHER = "https://mac-ani.jkcoxson.com"
+OTHER = "https://ani.iloader.app"
 ADV = {"client_info": "<MacBookPro18,3> <Mac OS X;26.6;25F84> <x>", "user_agent": "akd"}
 
 

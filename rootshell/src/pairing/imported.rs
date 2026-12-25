@@ -104,6 +104,7 @@ pub fn name() -> Option<String> {
         return None;
     }
     let n = std::fs::read_to_string(name_path()).unwrap_or_default().trim().to_string();
+    crate::log::hide(&n);
     Some(if n.is_empty() { "pairing file".into() } else { n })
 }
 
@@ -117,6 +118,7 @@ pub fn shown_name(filename: &str) -> String {
 /// message when it isn't a pairing file, or it can't be saved.
 pub fn save(data: &[u8], filename: &str) -> Result<Kind, String> {
     let filename = shown_name(filename);
+    crate::log::hide(&filename);
     let k = kind_of(data);
     if !k.usable() {
         return Err(not_a_pairing_file(&filename));

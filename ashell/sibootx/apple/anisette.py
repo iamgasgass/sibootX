@@ -25,7 +25,7 @@ from ..log import line as log
 # The servers Settings › Anisette server lists: iLoader X's own list
 # (AnisetteServers.swift, `bundledDefaults` + `extras`), names and order as it
 # has them: SideStore's community list as iLoader X bundles it, then the
-# macOS-library servers that aren't on it, lillq's pool first.
+# macOS-library servers that aren't on it, iLoader's first and lillq's pool last.
 LIST = [
     ("SideStore", "https://ani.sidestore.io"),
     ("SideStore (.app)", "https://ani.sidestore.app"),
@@ -46,22 +46,25 @@ LIST = [
     ("Jayden's Server", "https://ani.jaydenha.uk"),
     ("crystall1nedev's server", "https://anisette.crystall1ne.dev"),
     ("ethxn's omnisette server :3", "https://omni.ethxn.xyz"),
-    ("lillq", "https://anisette.lillq.me"),
-    ("StikStore (Mac ADI)", "https://ani3.stikstore.app"),
-    ("StikStore 2 (Mac ADI)", "https://ani2.stikstore.app"),
     ("iLoader (Mac ADI)", "https://ani.iloader.app"),
     ("iLoader 2 (Mac ADI)", "https://ani2.iloader.app"),
+    ("StikStore (Mac ADI)", "https://ani3.stikstore.app"),
+    ("StikStore 2 (Mac ADI)", "https://ani2.stikstore.app"),
+    ("lillq", "https://anisette.lillq.me"),
 ]
 NAMES = dict((url, name) for name, url in LIST)
 
 # Apple's ADI library each server makes its anisette with, as iLoader X tells
 # them (`ADILibrary`): an identity works on every server of its library and
 # nowhere else. lillq's pool has identities of its own. The macOS-library
-# hosts are in the order Auto tries them (iLoader X's `macADIOrder`).
-POOL, MAC, WINDOWS, ANDROID = "pool", "mac", "windows", "android"
+# hosts are in the order Auto tries them (iLoader X's `macADIOrder`); jkcoxson's
+# run a newer one since December 2026, whose identities the others don't take.
+POOL, MAC, NEWER_MAC, WINDOWS, ANDROID = "pool", "mac", "newermac", "windows", "android"
+SHARED = (MAC, NEWER_MAC, WINDOWS)      # libraries several servers run with one identity
 POOL_HOSTS = ("anisette.lillq.me",)
-MAC_ORDER = ("new.ani.sidestore.io", "mac-ani.jkcoxson.com", "ani.iloader.app", "ani3.stikstore.app",
-             "ani2.iloader.app", "ani.jkcoxson.com", "ani2.stikstore.app")
+MAC_ORDER = ("ani.iloader.app", "new.ani.sidestore.io", "ani3.stikstore.app", "ani2.stikstore.app",
+             "ani2.iloader.app")
+NEWER_MAC_ORDER = ("mac-ani.jkcoxson.com", "ani.jkcoxson.com")
 WINDOWS_HOSTS = ("win.ani.sidestore.io",)
 
 
@@ -77,6 +80,8 @@ def library(url):
         return POOL
     if h in MAC_ORDER:
         return MAC
+    if h in NEWER_MAC_ORDER:
+        return NEWER_MAC
     if h in WINDOWS_HOSTS:
         return WINDOWS
     name = NAMES.get(url.rstrip("/"), "").lower()
@@ -85,34 +90,77 @@ def library(url):
 
 def _by_library(kind):
     found = [u for _, u in LIST if library(u) == kind]
-    if kind == MAC:
-        found.sort(key=lambda u: MAC_ORDER.index(host_of(u)) if host_of(u) in MAC_ORDER else len(MAC_ORDER))
+    order = {MAC: MAC_ORDER, NEWER_MAC: NEWER_MAC_ORDER}.get(kind)
+    if order:
+        found.sort(key=lambda u: order.index(host_of(u)) if host_of(u) in order else len(order))
     return found
 
 
-# The servers Auto tries, in iLoader X Auto's order (`candidates`): lillq's
-# pool, then the macOS-library servers, then the Windows-library one. The
+# The servers Auto tries, in iLoader X Auto's order (`candidates`): the
+# macOS-library servers, iLoader's first, then jkcoxson's, lillq's pool
+# (offline since December 2026), and the Windows-library one. The
 # Android-library servers are listed but never tried: since 2026-10-21 Apple
 # refuses the sign-in token made through them (-80046).
-SERVERS = _by_library(POOL) + _by_library(MAC) + _by_library(WINDOWS)
+SERVERS = _by_library(MAC) + _by_library(NEWER_MAC) + _by_library(POOL) + _by_library(WINDOWS)
 
 
-def candidates(first=None):
+# A server that failed by itself is tried after the others of its library for
+# this long (iLoader X's `RecentFailures`).
+FAILED_FOR = 12 * 60 * 60
+
+
+def failing(now=None):
+    """The servers that failed by themselves lately."""
+    now = time.time() if now is None else now
+    try:
+        kept = json.loads(state.read_text("anisette-failing") or "{}")
+        return {u for u, t in kept.items() if isinstance(t, (int, float)) and 0 <= now - t < FAILED_FOR}
+    except (ValueError, AttributeError):
+        return set()
+
+
+def note_answer(server, answered):
+    """Remembers that `server` failed by itself, or forgets it once it signed in."""
+    there = failing()
+    if answered == (server not in there):
+        return
+    now = int(time.time())
+    try:
+        kept = json.loads(state.read_text("anisette-failing") or "{}")
+        kept = {u: kept[u] for u in there if u != server}
+    except (ValueError, AttributeError, KeyError):
+        kept = {}
+    if not answered:
+        kept[server] = now
+    try:
+        state.write_private(state.path("anisette-failing"), json.dumps(kept))
+    except OSError:
+        pass
+
+
+def candidates(first=None, down=()):
     """Auto's order, as iLoader X's: `first` (the server that signed in last)
-    with the rest of its library, then lillq's pool, then the macOS-library
-    servers, then the Windows-library ones. Staying on the library keeps the
-    anisette identity, and with it Apple's trust and the saved token: moving
-    costs a new second factor."""
+    with the rest of its library, then the macOS-library servers, jkcoxson's,
+    lillq's pool and the Windows-library ones; in each library the servers in
+    `down` (`failing`) go last. Staying on the library keeps the anisette
+    identity, and with it Apple's trust and the saved token: moving costs a
+    new second factor. lillq's identities work nowhere else, so once its pool
+    has failed it waits for its own place."""
     out = []
 
     def add(group):
-        for u in group:
+        group = [u for u in group if u not in out]
+        for u in [u for u in group if u not in down] + [u for u in group if u in down]:
             if u not in out:
                 out.append(u)
     if first:
         kind = library(first)
-        add([first] + (_by_library(kind) if kind in (MAC, WINDOWS) else []))
-    add(SERVERS)
+        if kind in SHARED:
+            add([first] + _by_library(kind))
+        elif kind != POOL or first not in down:
+            add([first])
+    for kind in (MAC, NEWER_MAC, POOL, WINDOWS):
+        add(_by_library(kind))
     return out
 
 
@@ -121,7 +169,7 @@ def same_library(server):
     X's `sameLibrary`): what Madeira is handed, so a server it moves on to
     takes the identity it's handed."""
     kind = library(server)
-    return [server] + ([u for u in SERVERS if u != server and library(u) == kind] if kind in (MAC, WINDOWS) else [])
+    return [server] + ([u for u in SERVERS if u != server and library(u) == kind] if kind in SHARED else [])
 
 
 def siblings(server):
@@ -214,7 +262,9 @@ CLAIMS = (CURRENT_MAC, ADVERTISED)
 def claim_info(claim, advertised):
     if claim == ADVERTISED:
         ua = advertised["user_agent"].strip()
-        return {"client_info": advertised["client_info"].strip(), "user_agent": ua or AKD_USER_AGENT}
+        # jkcoxson's servers name a Mac in the spelling Apple answers with HTTP 503 (above).
+        info = advertised["client_info"].strip().replace("<macOS;", "<Mac OS X;")
+        return {"client_info": info, "user_agent": ua or AKD_USER_AGENT}
     return {"client_info": CURRENT_MAC_CLIENT_INFO, "user_agent": CURRENT_MAC_USER_AGENT}
 
 

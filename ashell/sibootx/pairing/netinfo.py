@@ -153,15 +153,30 @@ def _lan(ifaces, route=None):
         next((f for f in found if f[0]["name"] == "en0"), None) or (found[0] if found else None)
 
 
+def _lan6(ifaces):
+    """The Wi-Fi interface when it has no IPv4 address but an IPv6 one of its
+    own: a link-local one doesn't count, every interface has that (iLoader X's
+    `NetworkStatus.links`). None without."""
+    return next((i for i in ifaces if re.fullmatch(r"en\d+", i["name"]) and
+                 any(not a.lower().startswith("fe80") and a != "::1" for a in i["inet6"])), None)
+
+
+def _index(iface):
+    try:
+        return socket.if_nametoindex(iface)
+    except (OSError, ValueError, AttributeError):
+        return 0
+
+
 def discover():
     """A dict: interfaces, inets [(iface, addr)] and inet6s [(iface, addr)] of
     every address this device has, wifi {iface, addr, mask, broadcast,
-    ifindex} (`_lan`), vpn {iface, addr, peer} (the loopback), v6 (the Wi-Fi
+    ifindex} (`_lan`), wifi6 {iface, ifindex} when it gives IPv6 alone, vpn {iface, addr, peer} (the loopback), v6 (the Wi-Fi
     interface's link-local address), how it was found."""
     text, how = run_ifconfig()
     ifaces = parse_ifconfig(text) if text else []
     info = {"how": how, "interfaces": ifaces, "wifi": None, "vpn": None, "v6": None, "route": route_address(),
-            "inets": [], "inet6s": []}
+            "inets": [], "inet6s": [], "wifi6": None}
     for i in ifaces:
         for e in i["inet"]:
             if not e["addr"].startswith("127."):
@@ -178,15 +193,18 @@ def discover():
         info["wifi"] = {"iface": i["name"], "addr": e["addr"], "mask": mask,
                         "broadcast": e["broadcast"] or _broadcast(e["addr"], mask)}
         info["v6"] = next((a.split("%")[0] for a in i["inet6"] if a.lower().startswith("fe80")), None)
+    elif ifaces:
+        # A Wi-Fi that gives no IPv4 address (IPv6 alone, with NAT64): the interface with an IPv6 one of its own.
+        i = _lan6(ifaces)
+        if i:
+            info["wifi6"] = {"iface": i["name"], "ifindex": _index(i["name"])}
+            info["v6"] = next((a.split("%")[0] for a in i["inet6"] if a.lower().startswith("fe80")), None)
     if not ifaces and info["route"] and not info["route"].startswith("10.7."):
         info["wifi"] = {"iface": "?", "addr": info["route"], "mask": "255.255.255.0",
                         "broadcast": _broadcast(info["route"], "255.255.255.0")}
         info["how"] += " + route"
     if info["wifi"]:
-        try:
-            info["wifi"]["ifindex"] = socket.if_nametoindex(info["wifi"]["iface"])
-        except (OSError, ValueError, AttributeError):
-            info["wifi"]["ifindex"] = 0
+        info["wifi"]["ifindex"] = _index(info["wifi"]["iface"])
     return info
 
 
@@ -236,14 +254,14 @@ class Links:
 def links_of(text):
     """Links from `ifconfig`'s output. Wi-Fi is what `_lan` finds: an `en`
     interface with an IPv4 address that isn't link-local, en0 or not
-    (BariStore 1.3.4). Mobile data is a pdp_ip interface that is up with an
+    (BariStore 1.3.4), or one with an IPv6 address alone (`_lan6`). Mobile data is a pdp_ip interface that is up with an
     IPv4 address, or an IPv6 one that isn't link-local (an IPv6-only carrier
     gives it no IPv4). Up, not running too, as SideInstaller asks: iOS's
     ifconfig commonly shows pdp_ip0 as `flags=8011<UP,POINTOPOINT,MULTICAST>`."""
     if not text.strip():
         return Links(False, False, known=False)
     ifaces = parse_ifconfig(text)
-    wifi = _lan(ifaces) is not None
+    wifi = _lan(ifaces) is not None or _lan6(ifaces) is not None
     mobile = False
     for i in ifaces:
         if i["name"].startswith("pdp_ip") and "UP" in i["flags"]:

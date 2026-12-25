@@ -3,7 +3,7 @@
 // wait for Settings to connect. The code is made when the iPhone asks for it
 // (after "Pair with siboot X" and the passcode) and shown in the page's
 // Picture in Picture over Settings, which is also what keeps Node.js Lab
-// running behind Settings. Up to three tries, each with a new code. Port of
+// running behind Settings. Up to five tries, each with a new code. Port of
 // ashell/sibootx/pairing/flow.py.
 
 const fs = require('fs');
@@ -17,7 +17,7 @@ const ways = require('./ways');
 
 const DISPLAY_NAME = 'siboot X';
 const APP_NAME = 'Node.js Lab';
-const TRIES = 3;
+const TRIES = 5;
 const WAIT_FOR_DEVICE = 10 * 60;
 // The first sends happen with Node.js Lab in front, where iOS asks for Local
 // Network access; nothing sent by then means it was refused.
@@ -155,7 +155,7 @@ async function run(onEvent, cancelled = null, options = {}) {
       onEvent('paired', record.peer.name);
       return record;
     }
-    if (wrong >= TRIES) throw new Failed('Pairing failed after three tries');
+    if (wrong >= TRIES) throw new Failed("Pairing failed: the code didn't match five times. It's the code siboot X shows, not this iPhone's passcode.");
     throw new Failed(ann.error ? why(ann.error) : 'pairing stopped');
   } finally {
     await ann.stop();

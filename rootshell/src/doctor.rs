@@ -103,7 +103,8 @@ pub async fn report(checks: bool) -> String {
     if checks {
         let servers: Vec<String> = match &chosen {
             Some(server) => vec![server.clone()],
-            None => apple::anisette::candidates(apple::gsa::Route::saved().map(|r| r.server).as_deref()),
+            None => apple::anisette::candidates(apple::gsa::Route::saved().map(|r| r.server).as_deref(),
+                                                 &apple::anisette::failing()),
         };
         for server in &servers {
             add!("anisette", format!("{server:<32} {}", reach(&format!("{server}/v3/client_info")).await));
@@ -122,7 +123,7 @@ pub async fn report(checks: bool) -> String {
         let _ = writeln!(out, "  {} {} ({} h left)", a.name, a.version, a.expires.saturating_sub(now) / 3600);
     }
     let _ = writeln!(out, "--- last log lines ---");
-    let log = std::fs::read_to_string(state::path("sibootx.log")).unwrap_or_default();
+    let log = crate::log::scrub(&std::fs::read_to_string(state::path("sibootx.log")).unwrap_or_default());
     let lines: Vec<&str> = log.lines().collect();
     for line in &lines[lines.len().saturating_sub(200)..] {
         let _ = writeln!(out, "{line}");
@@ -154,6 +155,13 @@ fn environment() -> String {
             if cfg!(feature = "ish") { "iSH (i586)" } else { crate::rootshell::HOST })
 }
 
+/// The log's first line: siboot X's version, where it runs and this iPhone's
+/// iOS (SideInstaller 2.7.0).
+pub fn device_line() -> String {
+    let ios = crate::ios::text();
+    if ios.is_empty() { environment() } else { format!("{} · iOS {ios}", environment()) }
+}
+
 /// What an issue must not show: the Apple ID, its owner's name and its
 /// team's, the device's name (unless it's only its kind).
 fn private_words() -> Vec<String> {
@@ -179,10 +187,11 @@ fn private_words() -> Vec<String> {
     words
 }
 
-/// `words` taken out where they stand as words ("Dev" stays in "Developer").
+/// `words` taken out where they stand as words ("Dev" stays in "Developer"),
+/// and what no log line shows (log.rs `scrub`).
 pub fn redact(text: &str, words: &[String]) -> String {
     let wordy = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
-    let mut text = text.to_string();
+    let mut text = crate::log::scrub(text);
     for w in words {
         let mut out = String::with_capacity(text.len());
         let mut rest = text.as_str();

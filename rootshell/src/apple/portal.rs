@@ -79,10 +79,16 @@ pub struct PortalError {
 
 impl std::fmt::Display for PortalError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.code == TOO_YOUNG {
+            return write!(f, "Apple's developer services aren't available to this Apple Account: its owner is too young for \
+                              them, or it can't use them. Use another Apple ID (Apple code {TOO_YOUNG}).");
+        }
         if self.code == 0 { write!(f, "{}", self.message) } else { write!(f, "{} (Apple code {})", self.message, self.code) }
     }
 }
 
+/// The developer services' answer to an account whose owner is too young.
+const TOO_YOUNG: i64 = 1102;
 /// The developer services' answer to a token they no longer take.
 const SESSION_EXPIRED: i64 = 1100;
 
@@ -202,7 +208,7 @@ impl Portal<'_> {
                 .body(crate::pairing::record::plist_xml(&body)).send().await
                 .map_err(|e| err(format!("developer services: {e}")))?;
             let status = resp.status();
-            let text = resp.text().await.map_err(|e| err(e.to_string()))?;
+            let text = resp.text().await.map_err(|e| err(format!("developer services: {e}")))?;
             if !token_refused(status.as_u16(), &text) {
                 break (status, text);
             }
@@ -634,7 +640,7 @@ mod tests {
     #[test]
     fn iloaders_second_server_is_among_the_mac_ones() {
         let at = |s: &str| super::super::anisette::SERVERS.iter().position(|x| *x == s).unwrap();
-        assert!(at("https://ani3.stikstore.app") < at("https://ani2.iloader.app"));
+        assert!(at("https://ani.iloader.app") < at("https://ani3.stikstore.app"));
         assert!(at("https://ani2.iloader.app") < at("https://ani.jkcoxson.com"));
     }
 

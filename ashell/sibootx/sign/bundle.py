@@ -13,6 +13,7 @@ import zipfile
 import zlib
 
 from . import codesign
+from ..log import line as log
 from .zipwriter import ZipWriter
 
 
@@ -328,6 +329,24 @@ ICON_FILES = [("SibootXIcon60x60@2x.png", 120), ("SibootXIcon60x60@3x.png", 180)
               ("SibootXIcon76x76@2x~ipad.png", 152), ("SibootXIcon83.5x83.5@2x~ipad.png", 167)]
 
 
+def leads_out(path, target):
+    """Whether the symbolic link at `path` could point outside the app: only
+    a relative target with any `..` at its start, no more of them than the
+    link is deep in the app, is kept (SideInstaller 2.7.0). The ones frameworks carry
+    (`Versions/Current`, `X -> Versions/Current/X`) are."""
+    try:
+        parts = [p for p in target.decode("utf-8").split("/") if p != "."]
+    except UnicodeDecodeError:
+        return True
+    if target.startswith(b"/") or not target or b"\0" in target:
+        return True
+    up = 0
+    while up < len(parts) and parts[up] == "..":
+        up += 1
+    # Payload/App.app/X is in the app's own folder: no way up from there.
+    return ".." in parts[up:] or up > max(len(path.split("/")) - 3, 0)
+
+
 class Ipa:
     def __init__(self, path, progress=lambda done, total: None):
         """Reads the IPA at `path`. Only what signing changes or reads is kept
@@ -350,6 +369,7 @@ class Ipa:
         self.order = []
         self.leftovers = 0
         self.watch_apps = []
+        self.links_out = []
         z = archive(path)
         try:
             infos = []
@@ -372,9 +392,18 @@ class Ipa:
             total = sum(i.compress_size for i in infos) or 1
             done = 0
             for info in infos:
-                self.files[info.filename] = self._read_entry(z, info)
+                entry = self._read_entry(z, info)
                 done += info.compress_size
                 progress(done, total)
+                if entry.symlink and leads_out(info.filename, entry.data):
+                    self.links_out.append(info.filename)
+                    continue
+                self.files[info.filename] = entry
+            if self.links_out:
+                out = set(self.links_out)
+                self.order = [p for p in self.order if p not in out]
+                log("install: %d link(s) that could lead out of the app left out: %s" % (
+                    len(out), ", ".join(self.links_out[:5])))
         except (zipfile.BadZipFile, OSError, EOFError, zlib.error) as e:
             raise BundleError("the IPA cannot be read: %s" % e)
         finally:

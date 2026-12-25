@@ -37,6 +37,11 @@ pub enum LoginError {
     WrongPassword(String),
     /// Apple refused this anisette identity (-80045/-80046/-23782): try another server.
     IdentityRefused(String),
+    /// -29004, "possible environment mismatch": since December 2026 Apple
+    /// turns down about half of all new anisette identities before it looks
+    /// at the Apple ID, and never takes one it has turned down (SideInstaller
+    /// 2.7.0). True: only the server chosen in Settings was tried.
+    IdentityMismatch(bool),
     /// Apple's front end answered HTTP 503: it refuses the client claimed.
     ServiceRefused(String),
     /// Apple asked for a text-message code and refused to send one (a bare
@@ -49,6 +54,14 @@ pub enum LoginError {
     TokenRefused(String),
     Other(String),
 }
+
+/// How many identities a sign-in offers Apple through one server before it
+/// gives up on -29004, and on how many servers: with half of them refused,
+/// six fail together about once in 60 sign-ins.
+const MAX_IDENTITIES: u32 = 6;
+const MAX_MISMATCHED: usize = 2;
+/// What an answer gsa.apple.com didn't give starts with.
+const NO_APPLE: &str = "gsa.apple.com: ";
 
 /// Apple refused the saved sign-in: only signing in again helps.
 fn session_ended(why: &str) -> String {
@@ -64,6 +77,12 @@ impl std::fmt::Display for LoginError {
             LoginError::Stop(why) => write!(f, "{why}"),
             LoginError::ServiceRefused(why) => write!(f, "Apple's sign-in server refused every client siboot X can claim to be ({why}). Try again later, or update siboot X"),
             LoginError::IdentityRefused(why) => write!(f, "Apple refused the sign-in identity ({why})"),
+            LoginError::IdentityMismatch(picked) => write!(f,
+                "Apple refused the sign-in before checking your password (error -29004, “possible environment mismatch”). \
+                 It isn't about your Apple ID or your password: Apple didn't accept the device details the anisette \
+                 server sent. Try again later, or pick another server in Settings › Anisette server.{}",
+                if *picked { " Only the server picked there was tried. Choose Auto to let siboot X try the others when \
+                               one fails." } else { "" }),
             LoginError::NoCode(why) => write!(f,
                 "Apple asked for a verification code but could not send one ({why}), whichever client siboot X \
                  signed in as. If this Apple ID has no trusted phone number or Apple device (one made without a \
@@ -115,6 +134,7 @@ fn check(response: &Dictionary) -> Result<(), LoginError> {
     logf!("gsa: Apple answered {what}");
     Err(match code {
         -20101 | -20970 | -22406 => LoginError::WrongPassword(what),
+        -29004 => LoginError::IdentityMismatch(false),
         // -22410: an identity provisioned under another client info (iloader #1304).
         -80045 | -80046 | -23782 | -22410 => LoginError::IdentityRefused(what),
         -20209 => LoginError::Stop(format!("Apple locked this Apple Account for security reasons ({what}); \
@@ -145,8 +165,8 @@ impl GrandSlam {
                                  recent: std::sync::Mutex::new(None), renewed: std::sync::Mutex::new(None),
                                  renewing: tokio::sync::Mutex::new(()) };
         let text = gs.http.get(URL_BAG).headers(gs.base_headers(false)).send().await
-            .map_err(|e| format!("gsa.apple.com: {e}"))?
-            .text().await.map_err(|e| e.to_string())?;
+            .map_err(|e| format!("{NO_APPLE}{e}"))?
+            .text().await.map_err(|e| format!("{NO_APPLE}{e}"))?;
         let bag: Dictionary = plist::from_bytes(text.as_bytes()).map_err(|e| format!("URL bag: {e}"))?;
         gs.bag = bag.get("urls").and_then(Value::as_dictionary).cloned().ok_or("URL bag without urls")?;
         Ok(gs)
@@ -810,7 +830,7 @@ pub async fn login(email: &str, password: &str, ask: &CodeAsker, status: &dyn Fn
     let email = email.trim().to_lowercase();
     let mut last = LoginError::Other("no anisette server answered".into());
     let (mut refused, mut no_code): (Vec<Claim>, Vec<Claim>) = (Vec::new(), Vec::new());
-    let mut attempts = 0;
+    let (mut attempts, mut unreachable, mut mismatched) = (0, 0, 0);
     let saved = Route::saved();
     for server in candidate_servers().await {
         let http = http_client();
@@ -818,7 +838,10 @@ pub async fn login(email: &str, password: &str, ask: &CodeAsker, status: &dyn Fn
             Ok(a) => a,
             Err(e) => {
                 logf!("gsa: {e}");
-                last = LoginError::Other(e);
+                anisette::note_answer(&server, false);
+                if mismatched == 0 {
+                    last = LoginError::Other(e);
+                }
                 continue;
             }
         };
@@ -835,6 +858,15 @@ pub async fn login(email: &str, password: &str, ask: &CodeAsker, status: &dyn Fn
                 Ok(gs) => gs,
                 Err(e) => {
                     logf!("gsa: {e}");
+                    // Its first request uses no anisette data: every server would fail it the same way.
+                    if let Some(why) = e.strip_prefix(NO_APPLE) {
+                        unreachable += 1;
+                        last = LoginError::Other(format!("Couldn't reach Apple to sign in ({why}). Check the internet \
+                                                          connection, and any VPN or DNS filter, then try again."));
+                        if unreachable >= 2 {
+                            return Err(last);
+                        }
+                    }
                     continue;
                 }
             };
@@ -843,8 +875,11 @@ pub async fn login(email: &str, password: &str, ask: &CodeAsker, status: &dyn Fn
             status(if attempts == 1 { "Signing in to Apple".into() }
                    else { format!("Signing in to Apple (attempt {attempts})") });
             logf!("gsa: trying {host} as {} ({})", claim.name(), gs.info.client_info);
-            match login_on(&gs, &email, password, ask).await {
+            let signed_in = past_mismatch(host, || login_on(&gs, &email, password, ask),
+                                          || async { gs.anisette.lock().await.forget() }).await;
+            match signed_in {
                 Ok(account) => {
+                    anisette::note_answer(&server, true);
                     Route { server: server.clone(), claim }.save(&advertised);
                     return Ok((gs, account));
                 }
@@ -864,14 +899,50 @@ pub async fn login(email: &str, password: &str, ask: &CodeAsker, status: &dyn Fn
                     last = LoginError::IdentityRefused(why);
                 }
                 Err(e @ (LoginError::WrongPassword(_) | LoginError::Stop(_) | LoginError::Cancelled)) => return Err(e),
+                Err(LoginError::IdentityMismatch(_)) => {
+                    last = LoginError::IdentityMismatch(anisette::chosen().is_some());
+                    mismatched += 1;
+                    if mismatched >= MAX_MISMATCHED {
+                        return Err(last);
+                    }
+                    break; // its other claim would get identities of the same library
+                }
                 Err(LoginError::TokenRefused(why) | LoginError::Other(why)) => {
                     logf!("gsa: {host} as {}: {why}", claim.name());
-                    last = LoginError::Other(why);
+                    if why.starts_with("anisette") || why.starts_with(&server) {
+                        anisette::note_answer(&server, false);
+                    }
+                    if mismatched == 0 {
+                        last = LoginError::Other(why);
+                    }
                 }
             }
         }
     }
     Err(last)
+}
+
+/// `once` (a sign-in), with another anisette identity (`forget`) each time
+/// Apple turns one down with -29004. The last one is given up as well, so the
+/// next sign-in doesn't start with it.
+async fn past_mismatch<T, A, B>(host: &str, mut once: impl FnMut() -> A, mut forget: impl FnMut() -> B)
+                                -> Result<T, LoginError>
+where A: Future<Output = Result<T, LoginError>>, B: Future<Output = ()> {
+    for n in 1.. {
+        match once().await {
+            Err(LoginError::IdentityMismatch(_)) if n < MAX_IDENTITIES => {
+                forget().await;
+                logf!("gsa: Apple refused this anisette identity (-29004); trying another ({} of {MAX_IDENTITIES})", n + 1);
+            }
+            Err(e @ LoginError::IdentityMismatch(_)) => {
+                forget().await;
+                logf!("gsa: {host}: Apple refused {n} anisette identities (-29004)");
+                return Err(e);
+            }
+            other => return other,
+        }
+    }
+    unreachable!()
 }
 
 /// Reuses the saved session: refreshes the Xcode token without a password,
@@ -903,15 +974,15 @@ pub async fn resume() -> Result<(GrandSlam, Account), String> {
 }
 
 /// The server chosen in Options alone; else Auto's order (iLoader X's: the
-/// saved server with the rest of its library, lillq's pool, the macOS- and
-/// Windows-library servers, `anisette::candidates`), then macOS- and
+/// saved server with the rest of its library, then the others,
+/// `anisette::candidates`), then macOS- and
 /// Windows-library servers from SideStore's live list (kind 2 and 1) we do
 /// not know yet.
 async fn candidate_servers() -> Vec<String> {
     if let Some(server) = anisette::chosen() {
         return vec![server];
     }
-    let mut list = anisette::candidates(Route::saved().map(|r| r.server).as_deref());
+    let mut list = anisette::candidates(Route::saved().map(|r| r.server).as_deref(), &anisette::failing());
     let live = async {
         let v: serde_json::Value = crate::http::shared().get(SERVER_LIST)
             .timeout(std::time::Duration::from_secs(10)).send().await.ok()?.json().await.ok()?;
@@ -956,6 +1027,34 @@ pub async fn probe(server: &str, claim: Claim) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// -29004: another identity each time, six at most; the last is given up too.
+    #[test]
+    fn a_refused_identity_is_replaced() {
+        let answer = |ec: i64| {
+            let status = Dictionary::from_iter([("ec".to_string(), Value::Integer(ec.into())),
+                                                ("em".to_string(), Value::String("possible environment mismatch".into()))]);
+            check(&Dictionary::from_iter([("Status".to_string(), Value::Dictionary(status))]))
+        };
+        let run = |refused: u32, ec: i64| {
+            let (tried, forgot) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+            let r = crate::rt::block_on(past_mismatch("h", || {
+                tried.set(tried.get() + 1);
+                let r = if tried.get() <= refused { answer(ec) } else { Ok(()) };
+                async move { r }
+            }, || {
+                forgot.set(forgot.get() + 1);
+                async {}
+            }));
+            (r, tried.get(), forgot.get())
+        };
+        assert!(matches!(run(3, -29004), (Ok(()), 4, 3)));
+        assert!(matches!(run(99, -29004), (Err(LoginError::IdentityMismatch(false)), 6, 6)));
+        assert!(matches!(run(1, -20101), (Err(LoginError::WrongPassword(_)), 1, 0)));
+        assert!(!LoginError::IdentityMismatch(false).to_string().contains("Choose Auto"));
+        let picked = LoginError::IdentityMismatch(true).to_string();
+        assert!(picked.contains("It isn't about your Apple ID") && picked.ends_with("Choose Auto to let siboot X try the others when one fails."), "{picked}");
+    }
 
     /// The route keeps what the server advertises, in the lines the other
     /// builds write, and reads one saved without it.

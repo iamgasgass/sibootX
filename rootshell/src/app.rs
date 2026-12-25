@@ -447,7 +447,7 @@ impl App {
             "name": k.build.name(), "channel": k.channel, "version": k.version, "size": k.size,
         })).collect();
         let installed = install::installed();
-        let updates = sources_updates(&i.catalog, &installed);
+        let updates = sources_updates(&i.catalog, &installed, &ios_of(&i.device));
         let tracks: serde_json::Map<String, Json> = installed.iter()
             .map(|e| (e.bundle_id.clone(), json!(tracks(&i.catalog, e)))).collect();
         let mut out = json!({
@@ -545,28 +545,6 @@ impl App {
     async fn confirm(&self, title: &str, message: &str, button: &str) -> bool {
         self.ask(Question { kind: "confirm".into(), title: title.into(), message: message.into(), button: button.into(),
                             ..Default::default() }).await == Some(json!(true))
-    }
-
-    /// Turn on Loopback, as the install's first step asks for it: WireGuard,
-    /// Loopback.conf and siboot X's own server (siboot 2.3.0's popup).
-    async fn loopback_guide(&self) -> bool {
-        let wasm = cfg!(target_arch = "wasm32");
-        let q = if wasm {
-            Question { kind: "guide".into(), title: "Connect LocalDevVPN".into(), button: "Continue".into(),
-                       steps: vec!["Open LocalDevVPN and tap Connect.".into(), "Come back and tap Continue.".into()],
-                       ..Default::default() }
-        } else {
-            Question { kind: "guide".into(), title: "Turn on Loopback".into(), button: "Continue".into(), loopback: true,
-                       message: match &lock(&self.inner).device {
-                           d if d.direct.as_deref() == Some("") && !d.direct_why.is_empty() => {
-                               format!("Direct Connection isn't available now. {} {LOOPBACK_WHY}", d.direct_why)
-                           }
-                           _ => LOOPBACK_WHY.into(),
-                       },
-                       steps: LOOPBACK_STEPS.iter().map(|s| s.to_string()).collect(),
-                       notes: LOOPBACK_NOTES.iter().map(|s| s.to_string()).collect(), ..Default::default() }
-        };
-        self.ask(q).await == Some(json!(true))
     }
 
     /// Questions from install.rs, as choice popups.
@@ -1035,7 +1013,11 @@ impl App {
                     }
                     flow::Event::WrongCode { attempts_left } => {
                         lock(&app.inner).pairing = Some(None);
-                        app.status(format!("Wrong code. Tap Pair with siboot X again for a new one ({attempts_left} tries left)."));
+                        app.status(match attempts_left {
+                            0 => "The code didn't match five times.".to_string(),
+                            n => format!("The code didn't match. It's siboot X's code, not your passcode. Tap Pair with siboot X \
+                                          again for a new one ({n} {} left).", if n == 1 { "try" } else { "tries" }),
+                        });
                     }
                     flow::Event::Paired { name } => app.status(format!("Paired with {name}")),
                     // The page says why Settings showed nothing meanwhile.
@@ -1542,7 +1524,7 @@ impl App {
         let fail = |e: String| (e, None);
         let build = choice.build;
 
-        // 1 · Connect the VPN. Where GitHub is blocked it's reached only
+        // 1 · Check the connection. Where GitHub is blocked it's reached only
         // through another VPN, and iOS runs one VPN at a time: while
         // Loopback isn't on, the IPA is got first (step 5, early), then
         // Loopback is asked for.
@@ -1551,11 +1533,7 @@ impl App {
         let mut asked = false;
         let mut early: Option<(std::path::PathBuf, Option<Release>)> = None;
         // Without a VPN first (Direct Connection): Loopback isn't asked for when it opens.
-        let direct_up = match self.direct_opens().await {
-            Ok(up) => up,
-            Err(OpenError::NotPaired) => true, // another pairing file is asked for at step 2
-            Err(e) => return Err((e.to_string(), Some(direct_guide()))),
-        };
+        let mut direct_up = self.direct_first().await?;
         while !direct_up {
             match self.check_route().await {
                 // On mobile data alone, step 3 asks whether to use Mobile Data Mode.
@@ -1577,11 +1555,15 @@ impl App {
                         }
                     }
                     self.set_step("network", StepState::Waiting);
-                    let go = self.loopback_guide().await;
-                    if !go {
+                    let how = self.loopback_guide().await;
+                    if how == direct_link::Loopback::Cancelled {
                         return Err(fail("Install cancelled.".into()));
                     }
                     self.set_step("network", StepState::Active);
+                    if how == direct_link::Loopback::Direct {
+                        direct_up = self.direct_first().await?;
+                        asked = direct_up; // it answers, but doesn't open: Loopback is asked for after all
+                    }
                 }
                 Err(why) => return Err((why.to_string(), Some(route_guide(why)))),
             }
@@ -1591,7 +1573,7 @@ impl App {
         // 2 · Get pairing file, 3 · Open the device link.
         let mut paired_now = false;
         let mut why = String::new();
-        let _session = loop {
+        let session = loop {
             if flow::load_record().is_none() {
                 // Below iOS 27 this iPhone's popup takes a pairing file only (pair_with).
                 self.set_step("pair", StepState::Waiting);
@@ -1676,8 +1658,10 @@ impl App {
 
         // 4 · Sign in to Apple ID (not with an enterprise certificate: it
         // and its profile sign without Apple).
-        self.set_step("signin", StepState::Active);
         let ent = crate::enterprise::load();
+        let away = self.switch_vpn(&session, ent.is_none() || (build != Build::Custom && early.is_none())).await.map_err(fail)?;
+        drop(session);
+        self.set_step("signin", StepState::Active);
         let signed_in = match &ent {
             Some(e) => {
                 logf!("install: signing with the enterprise certificate {}", e.name);
@@ -1733,6 +1717,7 @@ impl App {
 
         // 7 · Install.
         self.set_step("install", StepState::Active);
+        self.still_there(away).await.map_err(fail)?;
         let app = self.clone();
         let (prepared, opts, session) = self.install_or_ask(&mut signer, &ipa, known, prepared, opts, &move |stage, pct| {
             let what = if stage == "Sending" { "Sending" } else { "Installing" };
@@ -3227,7 +3212,7 @@ fn steps_for(build: Build) -> Vec<StepView> {
     STEPS.iter().map(|k| StepView {
         key: k,
         title: match *k {
-            "network" => "Connect the VPN".into(),
+            "network" => "Check the connection".into(),
             "pair" => "Get pairing file".into(),
             "connect" => "Open the device link".into(),
             "signin" => "Sign in to Apple ID".into(),
@@ -3255,13 +3240,18 @@ fn certificate_only(team: &str, cert: &portal::DevCert) -> Option<SignIn> {
 /// A signing failure, with iLoader X's guide for it when there's one.
 fn sign_failure(e: &str) -> (String, Option<Guide>) {
     let m = e.to_lowercase();
-    let guide = if m.contains("app id") && (m.contains("all 10") || m.contains("no app id left")) {
+    let guide = if ["developer services: ", "gsa.apple.com: "].iter().any(|w| m.contains(w)) {
+        // The request didn't get through: not Apple refusing it.
+        Some(Guide { title: "The connection was lost".into(), action: None, steps: vec![
+            "The connection to Apple was lost while signing. Your Apple ID and the app are fine.".into(),
+            "Check Wi-Fi or mobile data, and any VPN, then install again.".into()] })
+    } else if m.contains("app id") && (m.contains("all 10") || m.contains("no app id left")) {
         Some(Guide { title: "Out of App IDs".into(), action: None, steps: vec![
             "A free Apple ID gets 10 App IDs a week, one per app.".into(),
             "Wait for one to expire, or use another Apple ID.".into()] })
     } else if m.contains("1102") {
         Some(Guide { title: "Apple won't sign for this Apple ID".into(), action: None, steps: vec![
-            "Apple's developer services aren't available to this Apple ID.".into(),
+            "Apple's developer services aren't available to this Apple Account: its owner is too young for them.".into(),
             "Use another Apple ID.".into()] })
     } else if m.contains("2160") {
         Some(Guide { title: "Verify the Apple ID's email".into(), action: None, steps: vec![
@@ -3420,14 +3410,15 @@ impl App {
         let (app1, app2) = (self.clone(), self.clone());
         let status = move |t: String| app1.status(t);
         let progress = move |t: String, p: u32| app2.progress(t, p);
+        let ios = ios_of(&lock(&self.inner).device);
         match signer {
             Signer::Enterprise(ent) => {
-                rt::block_in_place(|| install::sign_enterprise(ent, path, build, opts, &status, &progress))
+                rt::block_in_place(|| install::sign_enterprise(ent, path, build, opts, &ios, &status, &progress))
             }
             Signer::Apple { apple, team, udid, device_name, ask, shared } => {
                 let ctx = install::Context { portal: portal::Portal { gs: &apple.0, account: &apple.1 }, team, udid,
                                              device_name, ask: ask.as_ref(), status: &status, progress: &progress };
-                install::sign(&ctx, shared, path, build, flow::load_record().as_ref(), opts).await
+                install::sign(&ctx, shared, path, build, flow::load_record().as_ref(), opts, &ios).await
             }
         }
     }
@@ -3496,7 +3487,7 @@ impl App {
     pub async fn update_all(&self) -> Result<String, String> {
         let listed: Vec<String> = {
             let i = lock(&self.inner);
-            sources_updates(&i.catalog, &install::installed()).iter()
+            sources_updates(&i.catalog, &install::installed(), &ios_of(&i.device)).iter()
                 .filter_map(|u| u["bundle_id"].as_str().map(str::to_string)).collect()
         };
         if listed.is_empty() {
@@ -3510,7 +3501,7 @@ impl App {
         if ids.len() == 1 {
             let e = install::installed().into_iter().find(|x| x.bundle_id == ids[0])
                 .ok_or("siboot X didn't install this app.")?;
-            if offer(&lock(&self.inner).catalog, &e).is_none() {
+            if self.offers(&e).is_none() {
                 return Err(format!("Its source no longer offers {}.", e.name));
             }
         }
@@ -3543,12 +3534,18 @@ impl App {
         Ok(if total == 1 { last } else { format!("{total} apps updated.") })
     }
 
+    /// Whether its source still offers `e` a version for this iPhone.
+    fn offers(&self, e: &Installed) -> Option<usize> {
+        let i = lock(&self.inner);
+        offer(&i.catalog, e, &ios_of(&i.device)).map(|(_, at)| at)
+    }
+
     async fn update_one(&self, signer: &mut Signer, _session: &Session, bundle_id: &str) -> Result<String, String> {
         let mut e = install::installed().into_iter().find(|x| x.bundle_id == bundle_id)
             .ok_or("siboot X didn't install this app.")?;
         let (a, v) = {
             let i = lock(&self.inner);
-            let (a, at) = offer(&i.catalog, &e).ok_or_else(|| format!("Its source no longer offers {}.", e.name))?;
+            let (a, at) = offer(&i.catalog, &e, &ios_of(&i.device)).ok_or_else(|| format!("Its source no longer offers {}.", e.name))?;
             (a.clone(), a.versions[at].clone())
         };
         self.require_internet(Need::Download).await?;
@@ -3645,7 +3642,10 @@ impl App {
         }
         self.status("Checking for a newer siboot X");
         let newer = self.check_self_update().await;
-        let n = sources_updates(&lock(&self.inner).catalog, &install::installed()).len() + usize::from(newer.is_some());
+        let n = {
+            let i = lock(&self.inner);
+            sources_updates(&i.catalog, &install::installed(), &ios_of(&i.device)).len() + usize::from(newer.is_some())
+        };
         Ok(if n == 0 { "Everything is up to date.".into() } else { format!("{n} update{}.", if n == 1 { "" } else { "s" }) })
     }
 
@@ -3916,19 +3916,26 @@ fn saved_team() -> Option<(String, String, Option<bool>)> {
     Some((id, name, free))
 }
 
+/// The selected iPhone's iOS as its tunnel said it, else this one's; "" when
+/// neither can be told.
+fn ios_of(device: &DeviceInfo) -> String {
+    if device.ios.is_empty() && session::remote().is_none() { crate::ios::text() } else { device.ios.clone() }
+}
+
 /// The sources' offer for an app siboot X installed (BariStore's): the
 /// same app from the same source and track; for an app installed before
 /// siboot X kept those, or from Files, the same app's stable version from
-/// any source. (catalog app, version index).
-fn offer<'a>(catalog: &'a [sources::App], e: &Installed) -> Option<(&'a sources::App, usize)> {
+/// any source. Of versions that say the iOS they need, only one `ios` runs.
+/// (catalog app, version index).
+fn offer<'a>(catalog: &'a [sources::App], e: &Installed, ios: &str) -> Option<(&'a sources::App, usize)> {
     for a in catalog {
         if a.bundle_id != e.original_id && (e.store_key.is_empty() || a.key != e.store_key) {
             continue;
         }
         let at = if e.origin.is_empty() {
-            a.versions.iter().position(|v| v.channel.is_empty())
+            a.versions.iter().position(|v| install::runs_on(&v.min_os, ios) && v.channel.is_empty())
         } else {
-            a.versions.iter().position(|v| v.source_url == e.origin && v.channel == e.channel)
+            a.versions.iter().position(|v| install::runs_on(&v.min_os, ios) && v.source_url == e.origin && v.channel == e.channel)
         };
         if let Some(at) = at {
             return Some((a, at));
@@ -3953,9 +3960,9 @@ fn tracks(catalog: &[sources::App], e: &Installed) -> Vec<String> {
 
 /// Apps siboot X installed whose source offers another version (on the
 /// app's track). iLoader X's builds update from the Install tab.
-fn sources_updates(catalog: &[sources::App], installed: &[Installed]) -> Vec<Json> {
+fn sources_updates(catalog: &[sources::App], installed: &[Installed], ios: &str) -> Vec<Json> {
     installed.iter().filter(|e| e.build.is_empty() || e.build == Build::Custom.key()).filter_map(|e| {
-        let (a, index) = offer(catalog, e)?;
+        let (a, index) = offer(catalog, e, ios)?;
         let v = &a.versions[index];
         if v.version.is_empty() || v.version == e.version {
             return None;
@@ -4188,7 +4195,7 @@ fn pairing_question() -> Question {
             steps: vec![
                 "Tap Start pairing, then open Settings › Privacy & Security › Developer Mode.".into(),
                 "Tap Pair with siboot X at the bottom.".into(),
-                "Enter your passcode, then siboot X's code.".into(),
+                "Enter your passcode, then the code siboot X shows (it isn't your passcode).".into(),
                 "Come back here.".into(),
             ],
             notes: vec![
@@ -4206,7 +4213,7 @@ fn pairing_question() -> Question {
         steps: vec![
             "Tap Start pairing, then open Settings › Privacy & Security › Developer Mode.".into(),
             "Tap Pair with siboot X at the bottom.".into(),
-            "Enter your passcode, then siboot X's code.".into(),
+            "Enter your passcode, then the code siboot X shows (it isn't your passcode).".into(),
             "Come back here.".into(),
         ],
         notes: vec![
@@ -4425,22 +4432,31 @@ mod tests {
         let mut e = Installed { bundle_id: "com.delta.T".into(), original_id: "com.delta".into(), version: "1.5".into(),
                                 ..Default::default() };
         // From Files: the first stable version, newer only.
-        assert_eq!(offer(&catalog, &e).map(|(_, i)| i), Some(0));
-        assert_eq!(sources_updates(&catalog, std::slice::from_ref(&e))[0]["version"], "1.6");
+        assert_eq!(offer(&catalog, &e, "").map(|(_, i)| i), Some(0));
+        assert_eq!(sources_updates(&catalog, std::slice::from_ref(&e), "")[0]["version"], "1.6");
         e.version = "1.9".into();
-        assert!(sources_updates(&catalog, std::slice::from_ref(&e)).is_empty());
+        assert!(sources_updates(&catalog, std::slice::from_ref(&e), "").is_empty());
         // From source b: its own version, which it has.
         (e.origin, e.version) = ("https://b".into(), "1.5".into());
-        assert!(sources_updates(&catalog, std::slice::from_ref(&e)).is_empty());
+        assert!(sources_updates(&catalog, std::slice::from_ref(&e), "").is_empty());
         assert_eq!(tracks(&catalog, &e), vec![""]);
         // From source a, on beta: a different version is an update, even an older-looking one.
         (e.origin, e.channel, e.version) = ("https://a".into(), "beta".into(), "1.8".into());
-        let u = sources_updates(&catalog, std::slice::from_ref(&e));
+        let u = sources_updates(&catalog, std::slice::from_ref(&e), "");
         assert_eq!((u[0]["version"].as_str(), u[0]["channel"].as_str(), u[0]["index"].as_u64()), (Some("1.7b2"), Some("beta"), Some(1)));
         assert_eq!(tracks(&catalog, &e), vec!["", "beta"]);
+        // Of versions that name their iOS, only one this iPhone runs.
+        let mut newer = catalog.clone();
+        for a in &mut newer {
+            a.versions[0].min_os = "28.0".into();
+        }
+        let plain = Installed { bundle_id: e.bundle_id.clone(), original_id: e.original_id.clone(), ..Default::default() };
+        let (old, new) = (offer(&newer, &plain, "27.0").map(|(_, i)| i), offer(&newer, &plain, "28.1").map(|(_, i)| i));
+        assert_eq!(new, Some(0));
+        assert_ne!(old, Some(0));
         // iLoader X's own builds update from the Install tab.
         e.build = "sidestore".into();
-        assert!(sources_updates(&catalog, std::slice::from_ref(&e)).is_empty());
+        assert!(sources_updates(&catalog, std::slice::from_ref(&e), "").is_empty());
     }
 
     #[test]
@@ -4636,6 +4652,11 @@ mod tests {
         assert_eq!(sign_failure("Your Apple ID has used all 10 App IDs").1.map(|g| g.title).as_deref(), Some("Out of App IDs"));
         assert!(sign_failure("Apple refused: developer error 2160").1.is_some());
         assert!(sign_failure("something else").1.is_none());
+        let lost = sign_failure("developer services: the connection was reset (app id 1102)").1.unwrap();
+        assert_eq!(lost.title, "The connection was lost");
+        let young = portal::PortalError { code: 1102, message: "x".into() }.to_string();
+        assert!(young.contains("too young"));
+        assert_eq!(sign_failure(&young).1.unwrap().title, "Apple won't sign for this Apple ID");
         assert_eq!(livecontainer_certificate_url(&[0xFB, 0xFF], "a b"), "livecontainer://certificate?cert=%2B%2F8%3D&password=a%20b");
     }
 }

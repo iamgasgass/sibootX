@@ -611,11 +611,11 @@ impl App {
         Ok(Offer::Accepted)
     }
 
-    /// Shows Mobile Data Mode's popup `q` until `poll()` says None: it closes
+    /// Shows Mobile Data Mode's popup `q` (or one like it, direct_link.rs) until `poll()` says None: it closes
     /// by itself, as the user does what it says. What `poll()` says otherwise
     /// is what it still waits for, shown under it. Its Cancel (or the run's or
     /// the task's) ends it with the action's Cancelled.
-    async fn hold<F, Fut>(&self, mut q: Question, mut poll: F) -> Result<(), String>
+    pub(super) async fn hold<F, Fut>(&self, mut q: Question, mut poll: F) -> Result<(), String>
     where F: FnMut() -> Fut, Fut: std::future::Future<Output = Option<String>> {
         let cancelled = self.cancelled_words();
         let (tx, mut rx) = tokio::sync::oneshot::channel();

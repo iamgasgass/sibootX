@@ -115,7 +115,7 @@ test('a whole pairing: announced, a wrong code, then paired; the record saved; g
     const saved = flow.loadRecord();
     assert.strictEqual(saved.peer.udid, '00008140-TEST');
     assert.strictEqual(saved.host.identifier, record.host.identifier);
-    assert.deepStrictEqual(events.find(e => e[0] === 'wrong'), ['wrong', 2]);
+    assert.deepStrictEqual(events.find(e => e[0] === 'wrong'), ['wrong', 4]);
     assert.deepStrictEqual(events[events.length - 1], ['paired', 'Test device']);
     assert.ok(firstCode);
     await until(() => r.goodbyes() >= 2, 'the goodbyes');

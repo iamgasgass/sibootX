@@ -543,6 +543,8 @@ async function serve(saved, restarted, kept) {
   server.watch();
   const door = new web.Door(port);
   if (await door.start()) server.door = door;
+  require('./pairing/imported').name();         // an imported pairing file's name stays out of the log
+  log(require('./doctor').deviceLine());
   log(`siboot X ${VERSION} ${restarted ? 'started again' : 'starting'} on port ${port}`);
   if (!restarted) {
     showPage(running, !!server.door);

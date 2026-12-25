@@ -146,6 +146,31 @@ def apply_info(ipa, opts, status=None):
     log("install: Info.plist: %s" % ("; ".join(changes) or "nothing to change"))
 
 
+def runs_on(minimum, ios):
+    """Whether an app whose oldest iOS is `minimum` runs on `ios`; yes when
+    either can't be told."""
+    need, have = numbers(minimum), numbers(ios)
+    return not need or not have or have >= need
+
+
+def numbers(version):
+    """"16.4.1" as [16, 4, 1], without the zeros at its end; [] for anything else."""
+    parts = str(version or "").strip().split(".")
+    if not all(p.isascii() and p.isdigit() for p in parts):
+        return []
+    out = [int(p) for p in parts]
+    while len(out) > 1 and out[-1] == 0:
+        out.pop()
+    return out
+
+
+def check_ios(main, ios):
+    """Stops an app that needs a newer iOS before it's signed: iOS would refuse it only at the end."""
+    need = main.info.get("MinimumOSVersion")
+    if isinstance(need, str) and not runs_on(need, ios):
+        raise InstallError("%s needs iOS %s or later, and this iPhone has iOS %s." % (main.name, need, ios))
+
+
 def custom_identifier(typed, team):
     """An identifier typed for a custom App ID (BariStore's): letters, digits,
     '-' and '.', with the team appended as siboot X's own are (an App ID
@@ -359,9 +384,9 @@ def _unix(v):
     return 0
 
 
-def sign(ctx, sh, ipa_path, build, record, opts=None):
+def sign(ctx, sh, ipa_path, build, record, opts=None, ios=""):
     """Signs the IPA at `ipa_path` for this iPhone, with the user's `opts`
-    (Options). `record` is the pairing, which AltStore 2.3 takes sealed in its
+    (Options). `ios`: the iPhone's, which has to be the app's minimum or newer. `record` is the pairing, which AltStore 2.3 takes sealed in its
     bundle."""
     opts = opts or Options()
     team = ctx.team.id
@@ -384,6 +409,7 @@ def sign(ctx, sh, ipa_path, build, record, opts=None):
         log("install: %d extension files left out" % ipa.drop_extensions())
     apply_info(ipa, opts, ctx.status)
     main = ipa.main_app()
+    check_ios(main, ios)
     bundles = ipa.bundles()
     if ipa.watch_apps:
         log("install: %s's Apple Watch app left out (%s)" % (main.name, ", ".join(ipa.watch_apps)))
@@ -582,6 +608,11 @@ def landed(prepared, before, apps):
                 (old is None or bool(old.get("Path") and new.get("Path")) and old["Path"] != new["Path"]))
 
 
+THREE_APPS = ("A free Apple Account can have 3 sideloaded apps at once. Delete one, then try again. An expired app that "
+              "isn't on the Home Screen still counts: look in Tools › Sideloaded apps, the App Library and Settings › "
+              "General › iPhone Storage.")
+
+
 class Unconfirmed(InstallError):
     """The install was sent, but iOS's answer was lost: only the iPhone knows whether the app is on it (`landed`)."""
 
@@ -595,7 +626,7 @@ def install(session, prepared, status):
     except (services.ServiceError, OSError, Exception) as e:
         m = str(e).lower()
         if "maximum number of installed apps" in m or "maximum number of apps for free" in m:
-            raise InstallError("A free Apple Account can have 3 apps at once. Delete one, then try again.")
+            raise InstallError(THREE_APPS)
         if "applicationverificationfailed" in m:
             raise InstallError("iOS refused the app's signature (%s). Try again." % e)
         raise InstallError("iOS wouldn't install the app (%s)." % e)

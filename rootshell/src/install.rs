@@ -143,6 +143,36 @@ pub fn apply_info(ipa: &mut Ipa, opts: &Options, status: &dyn Fn(String)) -> Res
     Ok(())
 }
 
+/// "16.4.1" as [16, 4, 1], without the zeros at its end; empty for anything
+/// else.
+fn numbers(version: &str) -> Vec<u32> {
+    let mut out = version.trim().split('.')
+        .map(|p| p.bytes().all(|b| b.is_ascii_digit()).then(|| p.parse().ok()).flatten())
+        .collect::<Option<Vec<u32>>>().unwrap_or_default();
+    while out.len() > 1 && out.last() == Some(&0) {
+        out.pop();
+    }
+    out
+}
+
+/// Whether an app whose oldest iOS is `minimum` runs on `ios`; yes when
+/// either can't be told.
+pub fn runs_on(minimum: &str, ios: &str) -> bool {
+    let (need, have) = (numbers(minimum), numbers(ios));
+    need.is_empty() || have.is_empty() || have >= need
+}
+
+/// Stops an app that needs a newer iOS before it's signed: iOS would refuse
+/// it only at the end (SideInstaller 2.7.0).
+fn check_ios(main: &bundle::Bundle, ios: &str) -> Result<(), String> {
+    match main.info.get("MinimumOSVersion").and_then(Value::as_string) {
+        Some(need) if !runs_on(need, ios) => {
+            Err(format!("{} needs iOS {need} or later, and this iPhone has iOS {ios}.", main.name))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// An identifier typed for a custom App ID (BariStore's): letters, digits,
 /// '-' and '.', with the team appended as siboot X's own are (an App ID
 /// belongs to one team everywhere).
@@ -354,6 +384,10 @@ fn log_left_out(ipa: &Ipa) -> Result<(), String> {
     if ipa.leftovers > 0 {
         logf!("install: {} file(s) macOS added to the IPA left out (__MACOSX, ._ files)", ipa.leftovers);
     }
+    if !ipa.links_out.is_empty() {
+        logf!("install: {} link(s) that could lead out of the app left out: {}", ipa.links_out.len(),
+              ipa.links_out.iter().take(5).cloned().collect::<Vec<_>>().join(", "));
+    }
     Ok(())
 }
 
@@ -462,7 +496,7 @@ pub fn app_id_cost(shared: &Shared, original_id: &str, team: &Team) -> Option<(u
 /// Signs the IPA at `ipa_path` for this iPhone, with the user's `opts`.
 /// `record` is the pairing, which AltStore 2.3 takes sealed in its bundle.
 pub async fn sign(ctx: &Context<'_>, shared: &mut Shared, ipa_path: &Path, build: Option<Build>,
-                  record: Option<&PairingRecord>, opts: &Options) -> Result<Prepared, String> {
+                  record: Option<&PairingRecord>, opts: &Options, ios: &str) -> Result<Prepared, String> {
     let team = ctx.team.id.as_str();
     (ctx.status)("Reading the app".into());
     let shown = std::cell::Cell::new(u32::MAX);
@@ -485,6 +519,7 @@ pub async fn sign(ctx: &Context<'_>, shared: &mut Shared, ipa_path: &Path, build
     }
     apply_info(&mut ipa, opts, &|t| (ctx.status)(t))?;
     let main = ipa.main_app()?;
+    check_ios(&main, ios)?;
     let bundles = ipa.bundles()?;
     let special = special_of(&main, &bundles);
     let build = build.or_else(|| Build::recognize(&main.id, special == Some(Special::SideStoreLc)));
@@ -728,7 +763,7 @@ fn fewer(own: usize) -> &'static str {
 /// `opts.app_id` (typed, or an app's own when it's signed again over itself,
 /// its data kept) is used as it is when the profile covers it.
 pub fn sign_enterprise(ent: &crate::enterprise::Enterprise, ipa_path: &Path, build: Option<Build>, opts: &Options,
-                       status: &dyn Fn(String), progress: &dyn Fn(String, u32)) -> Result<Prepared, String> {
+                       ios: &str, status: &dyn Fn(String), progress: &dyn Fn(String, u32)) -> Result<Prepared, String> {
     if ent.expired() {
         return Err("The certificate or its profile has expired: use another in Settings, or your Apple ID.".into());
     }
@@ -754,6 +789,7 @@ pub fn sign_enterprise(ent: &crate::enterprise::Enterprise, ipa_path: &Path, bui
     }
     apply_info(&mut ipa, opts, status)?;
     let main = ipa.main_app()?;
+    check_ios(&main, ios)?;
     if !opts.icon.is_empty() {
         let picture = custom_icon(&opts.icon)
             .ok_or_else(|| format!("The icon chosen for {} is gone: choose it again.", main.name))?;
@@ -832,13 +868,16 @@ pub fn signed_path() -> PathBuf {
     state::path("signed.ipa")
 }
 
-/// Installs the signed IPA, and removes it.
+const THREE_APPS: &str = "A free Apple Account can have 3 sideloaded apps at once. Delete one, then try again. An expired app \
+                          that isn't on the Home Screen still counts: look in Tools › Sideloaded apps, the App Library and \
+                          Settings › General › iPhone Storage.";
+
 /// What an install's failure means to the user (`App::install_prepared`
 /// uploads and installs).
 pub fn explain(e: &str) -> String {
     let m = e.to_lowercase();
     if m.contains("maximum number of installed apps") || m.contains("maximum number of apps for free") {
-        "A free Apple ID can have 3 apps at once. Delete one, then try again.".to_string()
+        THREE_APPS.to_string()
     } else if m.contains("applicationverificationfailed") {
         format!("iOS refused the app's signature ({e}). Try again.")
     } else {
@@ -1138,6 +1177,20 @@ pub async fn install_quick(session: &Session, plans: &[Quick], fetched: &HashMap
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_app_for_a_newer_ios_is_stopped() {
+        for (need, have, runs) in [("17.0", "17", true), ("17", "16.7.1", false), ("26.4", "26.10", true), ("", "17", true),
+                                   ("abc", "17", true), ("17.4", "", true), ("28.1", "28.1.1", true)] {
+            assert_eq!(runs_on(need, have), runs, "{need} on {have}");
+        }
+        let main = bundle::Bundle { dir: String::new(), kind: Kind::App, id: "a.b".into(), name: "A".into(), version: String::new(),
+                                    executable: String::new(), info: Dictionary::from_iter([
+                                        ("MinimumOSVersion".to_string(), Value::String("28.1".into()))]) };
+        assert_eq!(check_ios(&main, "27.0").unwrap_err(), "A needs iOS 28.1 or later, and this iPhone has iOS 27.0.");
+        assert_eq!((check_ios(&main, "28.1"), check_ios(&main, "")), (Ok(()), Ok(())));
+        assert!(explain("This device has reached the maximum number of installed apps").contains("Tools › Sideloaded apps"));
+    }
 
     fn quick_profile(team: &str, id: &str, cert: &[u8], extra: &[(&str, Value)], expires: u64) -> Dictionary {
         let mut e = Dictionary::new();

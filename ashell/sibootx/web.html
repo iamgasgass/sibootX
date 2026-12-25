@@ -32,7 +32,7 @@
 :root {
   --page: #14060a; --card: #210c11; --raised: #2e1218;
   --control: rgb(250 204 212 / .07); --hairline: rgb(250 204 212 / .1); --hairline2: rgb(250 204 212 / .17);
-  --muted: #b08c94; --navy: #700e22; --blue: #ac1a32; --accent: #ff7082;
+  --muted: #b08c94; --navy: #700e22; --blue: #ac1a32; --on-blue: #fff; --accent: #ff7082;
   --positive: #4cc38a; --warning: #e5a140; --negative: #ff8a4c;
   --text: #fbf3f5; --secondary: rgb(245 226 231 / .64);
   --wash: rgb(112 14 34 / .4); --seg: rgb(118 118 128 / .24); --seg-thumb: rgb(99 99 102 / .85);
@@ -199,7 +199,14 @@ a.btn { text-decoration: none; color: inherit; }
        border: 1px solid var(--hairline); background: var(--control); min-height: 44px; padding: 0 16px;
        font-size: 15px; font-weight: 500; text-align: center; }
 .btn.primary { width: 100%; min-height: 52px; padding: 0 20px; background: var(--blue); border-color: transparent;
-               color: #fff; font-size: 17px; font-weight: 600; }
+               color: var(--on-blue); font-size: 17px; font-weight: 600; }
+.row.newer .strong { color: var(--muted); }
+.swatches { display: grid; grid-template-columns: repeat(9, minmax(0, 1fr)); gap: 8px; max-width: 420px; }
+.swatch { aspect-ratio: 1; padding: 0; border: 0; border-radius: 50%; background: var(--c);
+          box-shadow: inset 0 0 0 1px var(--hairline2); cursor: pointer; }
+.swatch.on { box-shadow: 0 0 0 2px var(--card), 0 0 0 4px var(--text); }
+.colorset { display: flex; flex-direction: column; gap: 10px; }
+.wheel { flex: 0 0 56px; width: 56px; min-width: 56px; padding: 6px; cursor: pointer; }
 .btn.primary:disabled { background: var(--control); color: var(--muted); opacity: 1; }
 .btn.small { min-height: 32px; padding: 0 12px; border-radius: 8px; font-size: 13px; flex: none; }
 .btn.danger { color: var(--negative); }
@@ -555,11 +562,81 @@ const segmented = (options, value, pick) => {
     options.map(([v, label], i) => h('button', {type: 'button', role: 'radio', 'aria-checked': i === at ? 'true' : 'false',
       onclick: () => { if (i !== at) pick(v); }}, label)));
 };
+/** Settings › Colors: a main color for the buttons, icons and the wash at the top of the page, and a secondary one the
+ *  page, cards, popups and quiet buttons take a faint shade of, as iLoader X draws them (AccentPalette.swift, after
+ *  SideInstaller 2.7.0). A color too dark or too light to read is moved just far enough; siboot X's garnet, the
+ *  default, keeps the shades picked by hand. */
+const GARNET = 'AC1A32';
+const COLORS = [['Garnet', GARNET], ['Blue', '2669ED'], ['Purple', '824AE4'], ['Pink', 'DB2C87'], ['Red', 'DB2B33'],
+                ['Orange', 'F97D14'], ['Yellow', 'F5BF0D'], ['Green', '118A41'], ['Teal', '0B8589']];
+const rgbOf = hex => {
+  let t = String(hex || '').trim().replace(/^#/, '');
+  if (/^[0-9a-f]{3}$/i.test(t)) t = t.replace(/./g, '$&$&');
+  return /^[0-9a-f]{6}$/i.test(t) ? [0, 2, 4].map(i => parseInt(t.slice(i, i + 2), 16)) : null;
+};
+const hexOf = c => c.map(v => v.toString(16).padStart(2, '0')).join('').toUpperCase();
+const lumOf = c => { const l = c.map(v => (v /= 255) <= .04045 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4);
+  return .2126 * l[0] + .7152 * l[1] + .0722 * l[2]; };
+const contrastOf = (a, b) => { const x = lumOf(a), y = lumOf(b); return (Math.max(x, y) + .05) / (Math.min(x, y) + .05); };
+const mixOf = (a, b, share) => a.map((v, i) => Math.round(v + (b[i] - v) * share));
+const lightenedTo = (c, ratio, on) => {
+  for (let s = 0; s < 1; s += .01) { const m = mixOf(c, [255, 255, 255], s); if (contrastOf(m, on) >= ratio) return m; }
+  return [255, 255, 255];
+};
+const darkenedTo = (c, from, enough) => {
+  for (let s = from; s < 1; s += .01) { const m = mixOf(c, [0, 0, 0], s); if (enough(m)) return m; }
+  return [0, 0, 0];
+};
+const strengthOf = c => { const hi = Math.max(...c), lo = Math.min(...c); return hi ? (hi - lo) / hi : 0; };
+/** `c`'s hue, as bright as `model` and as strong. */
+function tonedLike(c, model) {
+  const hi = Math.max(...c), lo = Math.min(...c), strength = strengthOf(model) * Math.min(strengthOf(c) / .6, 1), want = lumOf(model);
+  for (let v = 255; v >= 0; v--) {
+    const t = c.map(b => Math.round(v * (1 - strength * (1 - (hi === lo ? 1 : (b - lo) / (hi - lo))))));
+    if (lumOf(t) <= want) return t;
+  }
+  return [0, 0, 0];
+}
+/** The page's custom properties for the two colors: a style sheet over the one above, "" for siboot X's own. */
+function paletteCss(main, second) {
+  const a = rgbOf(main), b = rgbOf(second), own = c => !c || hexOf(c) === GARNET;
+  const WHITE = [255, 255, 255], PAGE = [20, 6, 10], CARD = [33, 12, 17], RAISED = [46, 18, 24], LIGHT = [248, 241, 243];
+  const h6 = c => '#' + hexOf(c), t = (c, o) => 'rgb(' + c.join(' ') + ' / ' + o + ')';
+  let dark = '', light = '', black = '';
+  if (!own(a)) {
+    const ink = f => h6(contrastOf(f, WHITE) >= 3 ? WHITE : PAGE);
+    const fill = lightenedTo(a, 2, CARD), lightFill = darkenedTo(a, 0, m => contrastOf(m, LIGHT) >= 2);
+    const shade = darkenedTo(fill, .4, m => contrastOf(m, WHITE) >= 4.5), wash = darkenedTo(shade, 0, m => contrastOf(m, PAGE) <= 2.2);
+    dark += `--navy: ${h6(shade)}; --blue: ${h6(fill)}; --on-blue: ${ink(fill)}; --accent: ${h6(lightenedTo(fill, 4.5, RAISED))}; --wash: ${t(wash, .4)};`;
+    light += `--blue: ${h6(lightFill)}; --on-blue: ${ink(lightFill)}; --accent: ${h6(darkenedTo(lightFill, 0, m => contrastOf(m, LIGHT) >= 4.6))}; --wash: ${t(lightFill, .1)};`;
+    black += `--wash: ${t(wash, .22)};`;
+  }
+  if (!own(b)) {
+    const s = m => tonedLike(b, m), page = s(PAGE), ice = s([250, 204, 212]), lp = s(LIGHT), deep = s([112, 14, 34]);
+    const quiet = (c, x, y, z, w) => `--control: ${t(c, x)}; --hairline: ${t(c, y)}; --hairline2: ${t(c, z)}; --row-tint: ${t(c, w)};`;
+    dark += `--page: ${h6(page)}; --card: ${h6(s(CARD))}; --raised: ${h6(s(RAISED))}; --muted: ${h6(s([176, 140, 148]))}; --bar: ${t(page, .9)};` +
+            quiet(ice, .07, .1, .17, .025);
+    light += `--page: ${h6(lp)}; --card: #fff; --raised: #fff; --muted: ${h6(s([123, 90, 98]))}; --bar: ${t(lp, .9)}; --code: ${t(deep, .05)};` +
+             quiet(deep, .06, .1, .16, .02);
+    black += `--page: #000; --card: ${h6(s([14, 7, 9]))}; --raised: ${h6(s([21, 10, 13]))}; --bar: rgb(0 0 0 / .9);`;
+  }
+  if (!dark) return '';
+  return `:root { ${dark} }\n@media (prefers-color-scheme: light) { :root:not([data-theme="dark"]) { ${light} } }\n` +
+    `:root[data-theme="light"] { ${light} }\n@media (prefers-color-scheme: dark) { :root[data-oled]:not([data-theme="light"]) { ${black} } }\n` +
+    `:root[data-theme="dark"][data-oled] { ${black} }`;
+}
+function applyColors(set) {
+  const css = paletteCss(set.color, set.color2);
+  let el = document.getElementById('colors');
+  if (!el) { if (!css) return; el = document.createElement('style'); el.id = 'colors'; document.head.append(el); }
+  if (el.textContent !== css) el.textContent = css;
+}
 /** Settings › Appearance, as BariStore applies it: the theme on the page's root, the black background beside it. */
 function applyTheme() {
   const set = (S && S.settings) || {}, r = document.documentElement;
   if (!set.theme || set.theme === 'system') r.removeAttribute('data-theme'); else r.setAttribute('data-theme', set.theme);
   if (set.oled) r.setAttribute('data-oled', ''); else r.removeAttribute('data-oled');
+  applyColors(set);
   const meta = document.querySelector('meta[name="theme-color"]');
   if (meta) meta.setAttribute('content', getComputedStyle(r).getPropertyValue('--page').trim() || '#14060a');
 }
@@ -1198,7 +1275,7 @@ function render() {
     const key = r.slice('tools/sources/'.length);
     fill('top', 'back' + targetSig(), () => topBar('Sources', 'tools/sources'));
     fill('header', J([key, S.catalog.some(a => a.key === key)]), () => sourceAppHeader(key));
-    fill('body', J([key, S.catalog, S.installed, S.task, busy()]), () => sourceAppBody(key));
+    fill('body', J([key, S.catalog, S.installed, S.task, S.device.ios, S.this_ios, busy()]), () => sourceAppBody(key));
   } else {
     const tool = TOOLS.find(t => r === 'tools/' + t.id);
     fill('top', 'back' + targetSig(), () => topBar('Tools', 'tools'));
@@ -1353,6 +1430,9 @@ function switchTab(t) {
 
 // ------------------------------------------------------------- Install tab
 
+/** Whether Direct Connection is set up here: Loopback is then the backup, named only once this iPhone doesn't answer. */
+const directSetUp = () => !selectedOther() && S.direct.on && !!S.direct.file;
+
 function installHeader() {
   const d = S.device;
   let dot;
@@ -1368,7 +1448,7 @@ function installHeader() {
   if (d.direct) dot = dotLine((d.paired && d.name ? d.name + (d.ios ? ' · iOS ' + d.ios : '') + ' · ' : '') + 'Direct Connection', 'positive');
   else if (d.vpn === true && d.mobile) dot = dotLine('On mobile data', 'warning');
   else if (d.vpn === true) dot = dotLine(d.paired && d.name ? d.name + (d.ios ? ' · iOS ' + d.ios : '') : 'Loopback on', 'positive');
-  else if (d.vpn === false) dot = dotLine('Loopback off', 'negative');
+  else if (d.vpn === false) dot = dotLine(directSetUp() ? 'Couldn’t connect to this iPhone' : 'Loopback off', 'negative');
   else dot = dotLine(d.paired ? 'Paired with ' + (d.name || 'this iPhone') : 'Not paired yet', 'muted');
   return brand('SibootLogo', 'siboot X', dot);
 }
@@ -1473,14 +1553,14 @@ function requirement() {
   const why = S.direct.on && S.direct.file && S.device.direct_why;
   if (why && S.direct.alone) {
     return [pairing, card(h('div', {class: 'req'}, icon('wifi', 'negative'), h('div', {class: 'text'},
-      h('div', {class: 'strong'}, 'Direct Connection isn’t available'), meta(why),
+      h('div', {class: 'strong'}, 'Couldn’t connect to this iPhone'), meta(why),
       h('div', {class: 'btns'}, secondary('Check again', () => act(S.direct.held ? 'check_direct' : 'check'), {small: true, icon: 'refresh', disabled: busy()}),
         secondary('Pairing', () => go('tools/pairing'), {small: true, icon: 'link'})))))].filter(Boolean);
   }
   const loopback = S.device.vpn === false && card(h('div', {class: 'req'}, icon('warn', 'negative'), h('div', {class: 'text'},
-    h('div', {class: 'strong'}, 'Turn on Loopback'),
-    meta('siboot X reaches this iPhone through Loopback, a VPN in WireGuard.'),
-    why && meta('Direct Connection, which needs no VPN, isn’t available now. ' + why),
+    h('div', {class: 'strong'}, why ? 'Couldn’t connect to this iPhone' : 'Turn on Loopback'),
+    why ? [meta(why), meta('Try the other network first: join Wi-Fi, or turn on Personal Hotspot. Loopback is the backup.')]
+        : meta('siboot X reaches this iPhone through Loopback, a VPN in WireGuard.'),
     h('div', {class: 'btns'}, secondary('Set up Loopback', loopbackLocal, {small: true, icon: 'link'}),
       secondary('Check again', () => act('check', null, true), {small: true, icon: 'refresh'})))));
   return [pairing, loopback].filter(Boolean);
@@ -2360,17 +2440,21 @@ function jitScriptPick(a, key = a.bundle_id) {
      opt('legacy', 'Legacy'), opt('geode', 'Geode'), opt('macios', 'maciOS'));
 }
 function jitBody() {
-  const list = S.jit_apps;
+  const all = S.jit_apps, find = (ui.jitFind || '').trim().toLowerCase(), searching = all && all.length >= 8;
+  const list = searching && find ? all.filter(a => (a.name + ' ' + a.bundle_id).toLowerCase().includes(find)) : all;
   return [
     taskBox('jit'),
     card(meta('For emulators and other apps that need JIT.'),
       h('div', {class: 'btns'}, secondary(list ? 'Reload' : 'Load apps', () => act('jit_apps'), {disabled: busy()})),
+      searching && textInput('jit-find', {type: 'search', placeholder: 'Search by name or bundle ID', value: ui.jitFind || '',
+        autocapitalize: 'none', autocomplete: 'off', spellcheck: 'false', enterkeyhint: 'search',
+        oninput: e => { ui.jitFind = e.target.value; render(); }}),
       list && list.length && !S.jit_txm && meta('This iPhone has no TXM: every app is attached and let go at once, which is all JIT takes here.'),
       list && (list.length ? h('div', {class: 'rows'}, list.map(a => h('div', {class: 'row jitrow', 'data-k': a.bundle_id},
           h('div', {class: 'grow text'}, h('div', {class: 'strong ellipsis'}, a.name),
             S.jit_txm ? jitScriptPick(a) : h('div', {class: 'meta'}, 'Attached, then let go')),
           secondary('Enable JIT', () => act('jit', {bundle_id: a.bundle_id, name: a.name}), {small: true, icon: 'bolt', disabled: busy()}))))
-        : meta('No app here can use JIT. Apps siboot X installs can.'))),
+        : meta(find && searching ? 'No app matches “' + ui.jitFind.trim() + '”.' : 'No app here can use JIT. Apps siboot X installs can.'))),
     lcJitCard(),
   ];
 }
@@ -2467,6 +2551,15 @@ function sourceAppHeader(key) {
     (a.developer || a.subtitle) && h('p', {class: 'sub'}, a.developer || a.subtitle)));
 }
 
+/** Whether an app whose oldest iOS is `need` runs on this iPhone's; yes when either can't be told. */
+function runsHere(need) {
+  const nums = v => /^\d+(\.\d+)*$/.test(v || '') ? v.split('.').map(Number) : null;
+  const a = nums(need), b = nums(S.device.ios || (selectedOther() ? '' : S.this_ios));
+  if (!a || !b) return true;
+  for (let i = 0; i < Math.max(a.length, b.length); i++) if ((a[i] || 0) !== (b[i] || 0)) return (a[i] || 0) < (b[i] || 0);
+  return true;
+}
+
 function sourceAppBody(key) {
   const a = S.catalog.find(x => x.key === key);
   if (!a) return card(meta('This app isn’t in your sources any more.'));
@@ -2479,12 +2572,14 @@ function sourceAppBody(key) {
     (a.description || a.subtitle) && card(h('p', {class: 'desc'}, a.description || a.subtitle)),
     shots.length > 0 && h('div', {class: 'shots'}, shots.map(u => h('img', {src: u, alt: '', loading: 'lazy', referrerpolicy: 'no-referrer'}))),
     card(sectionTitle('install', 'Versions'),
-      a.versions.length ? h('div', {class: 'rows'}, a.versions.map((v, i) => h('div', {class: 'row', 'data-k': v.url},
+      a.versions.length ? h('div', {class: 'rows'}, a.versions.map((v, i) => { const runs = runsHere(v.min_os);
+        return h('div', {class: 'row' + (runs ? '' : ' newer'), 'data-k': v.url},
         h('div', {class: 'grow text'}, h('div', {class: 'strong'}, v.version + (v.channel ? ' · ' + cap(v.channel) : '')),
-          h('div', {class: 'meta'}, [fmtDay(v.date), fmtSize(v.size), v.source, v.min_os && 'iOS ' + v.min_os + '+'].filter(Boolean).join(' · ')),
+          h('div', {class: 'meta'}, [fmtDay(v.date), fmtSize(v.size), v.source, v.min_os && runs && 'iOS ' + v.min_os + '+'].filter(Boolean).join(' · ')),
+          !runs && h('div', {class: 'meta warning'}, 'Needs iOS ' + v.min_os),
           v.warning && h('div', {class: 'meta warning'}, v.warning)),
-        h('div', {class: 'btns col'}, secondary('Get', () => act('source_get', {key, index: i}), {small: true, disabled: busy()}),
-          secondary('To LiveContainer', () => act('lc_install', {key, index: i, name: a.name}), {small: true, disabled: busy()})))))
+        h('div', {class: 'btns col'}, secondary('Get', () => act('source_get', {key, index: i}), {small: true, disabled: busy() || !runs}),
+          secondary('To LiveContainer', () => act('lc_install', {key, index: i, name: a.name}), {small: true, disabled: busy() || !runs}))); }))
       : meta('No versions listed.')),
     taskBox('lc'),
     meta('To LiveContainer: LiveContainer installs it inside itself (no App ID, no signing here); it gets this ' +
@@ -2556,7 +2651,7 @@ function drawSheet() {
   }
   const wg = S.loopback.wireguard;
   const sig = JSON.stringify([S.account, S.anisette, S.anisette_servers, S.anisette_added, ui.anisette && [ui.anisette.http, ui.anisette.busy, ui.anisette.error], ui.sheetRedraw,
-                             S.device, S.downloads, ui.log, ui.sizes, ui.checking, S.settings, S.enterprise, ui.switchFiles,
+                             S.device, S.downloads, ui.log, ui.sizes, ui.checking, S.settings, S.direct, (S.devices || {}).target, S.enterprise, ui.switchFiles,
                              taskFor('settings'), taskFor('about'), S.version, busy(),
                              ui.report && [ui.report.kind, ui.report.logs, ui.report.sent], wg && wg.error]);
   if (el._body._sig !== sig) {
@@ -2596,7 +2691,7 @@ function settingsBody() {
   };
   // iLoader X's list (its names); one on Apple's Android library is listed as there, though Apple refuses
   // sign-ins through it.
-  const LIB = {pool: 'lillq’s pool', mac: 'macOS library', windows: 'Windows library',
+  const LIB = {pool: 'lillq’s pool', mac: 'macOS library', newermac: 'newer macOS library', windows: 'Windows library',
                android: 'Android library · Apple refuses sign-ins through it'};
   const serverRow = (s, own) => {
     const u = own ? s : s.url;
@@ -2640,8 +2735,7 @@ function settingsBody() {
       h('div', {class: 'rows'},
         kv('Paired', d.paired ? d.name || d.imported || 'Yes' : 'No'),
         selectedOther() ? kv('Reached', d.vpn == null ? 'Over Wi-Fi · not checked' : d.vpn ? 'Over Wi-Fi' : 'Not on this Wi-Fi')
-          : [d.direct && kv('Direct Connection', 'Answers at ' + d.direct), kv('Loopback', d.vpn == null ? 'Not checked' : d.vpn ? (d.via ? 'On · ' + d.via : 'On') : 'Off')],
-        S.loopback.wireguard && S.loopback.wireguard.error && kv('WireGuard', 'Another app answers it'),
+          : S.direct.on && kv('Direct Connection', d.direct ? 'Answers at ' + d.direct : !S.direct.file ? 'Needs a Lockdown file' : d.direct_why ? 'Doesn’t answer' : 'Not checked'),
         (d.mobile || S.mobile.on) && kv('Mobile Data Mode', S.mobile.on ? 'On (beta)' : 'Offered when you start something'),
         kv('Developer Mode', d.devmode == null ? 'Not checked' : d.devmode ? 'On' : 'Off')),
       taskBox('settings'),
@@ -2649,11 +2743,21 @@ function settingsBody() {
         d.devmode !== true && secondary('Show Developer Mode in Settings', () => act('devmode_show'), {disabled: busy() || !d.paired}),
         d.devmode === false && secondary('Turn on Developer Mode', () => localPopup({title: 'Turn on Developer Mode?', ok: 'Turn on',
           message: 'Only works without a passcode. The iPhone restarts.', onok: () => act('devmode_on')}), {disabled: busy()}),
-        secondary('Check Loopback', () => act('check'), {disabled: busy()}),
-        secondary('Set up Loopback', loopbackLocal),
+        selectedOther() && secondary('Check', () => act('check'), {disabled: busy()}),
         d.paired && secondary('Forget pairing', () => localPopup({title: 'Forget the pairing?', ok: 'Forget', danger: true,
           message: S.self_pair || selectedOther() ? 'siboot X pairs again next time.' : 'siboot X needs a pairing file imported again.',
           onok: () => act('forget_pairing')}), {danger: true, disabled: busy()}))),
+    !selectedOther() && card(sectionTitle('link', 'Backup connection'),
+      meta('Direct Connection comes first where it’s set up. Loopback, a VPN in WireGuard, is for when this iPhone doesn’t answer without one.'),
+      h('div', {class: 'rows'},
+        kv('Loopback', d.vpn == null ? 'Not checked' : d.vpn && !d.direct ? (d.via ? 'On · ' + d.via : 'On') : d.vpn ? 'Not needed now' : 'Off'),
+        S.loopback.wireguard && S.loopback.wireguard.error && kv('WireGuard', 'Another app answers it'),
+        toggleRow('pause_vpn', 'Pause to switch VPNs', 'Where Apple is only reached through a VPN of yours: an install stops before ' +
+          'the sign-in, for you to turn it on, and again before installing, to go back to Loopback.',
+          (S.settings || {}).pause_vpn, v => { saveSetting({pause_vpn: v}); })),
+      h('div', {class: 'btns'},
+        secondary('Check Loopback', () => act('check'), {disabled: busy()}),
+        secondary('Set up Loopback', loopbackLocal))),
     card(sectionTitle('file', 'Downloads'),
       S.downloads.length ? h('div', {class: 'rows'}, S.downloads.map(f => h('div', {class: 'row', 'data-k': f.file},
         h('div', {class: 'grow text'}, h('div', {class: 'strong'}, f.name + ' ' + f.version),
@@ -2684,6 +2788,7 @@ function settingsBody() {
         toggleRow('full_screen', 'Full screen', 'The page in a view of its own over ' + APP() + ', as BariStore’s: ' +
           'without ' + APP() + '’s bar, above the keyboard, turning with the iPhone. Quit siboot X (below) brings the ' +
           'terminal back.', (S.settings || {}).full_screen === true, v => saveSetting({full_screen: v})))),
+    colorsCard(),
     card(sectionTitle('file', 'Storage'),
       meta('The IPAs installed apps are signed from are stored: a refresh that signs an app again needs its IPA. ' +
            'The rest is cache.'),
@@ -2739,6 +2844,32 @@ function settingsBody() {
           message: 'Type sibootx in ' + APP() + ' to open it again.',
           onok: async () => { quit = true; await act('quit'); }}), {danger: true}))),
   ];
+}
+
+/** Settings › Colors: the two colors, each with nine presets, a hex code and the color picker. */
+function colorsCard() {
+  const set = S.settings || {};
+  const pick = (key, hex) => saveSetting({[key]: hex === GARNET ? '' : hex});
+  const rows = (key, title, note) => {
+    const now = hexOf(rgbOf(set[key]) || rgbOf(GARNET));
+    const typed = e => {
+      const c = rgbOf(e.target.value);
+      if (!c) { e.target.value = '#' + now; return toast('Type a color as six hex digits, like #2669ED.', true); }
+      pick(key, hexOf(c));
+    };
+    return h('div', {class: 'colorset', 'data-k': key}, h('div', {class: 'subhead'}, title), note && meta(note),
+      h('div', {class: 'swatches', role: 'radiogroup', 'aria-label': title}, COLORS.map(([name, hex]) => h('button', {type: 'button',
+        class: 'swatch' + (hex === now ? ' on' : ''), role: 'radio', 'aria-checked': hex === now ? 'true' : 'false', 'aria-label': name,
+        title: name, style: `--c:#${hex}`, onclick: () => { if (hex !== now) pick(key, hex); }}))),
+      h('div', {class: 'linkrow'},
+        h('input', {class: 'field input', type: 'text', 'data-key': key, 'aria-label': title + ', hex code', value: '#' + now, maxlength: 7,
+                    autocapitalize: 'characters', autocomplete: 'off', spellcheck: 'false', onchange: typed}),
+        h('input', {class: 'field wheel', type: 'color', 'aria-label': title + ', color picker', value: '#' + now.toLowerCase(),
+                    onchange: typed})));
+  };
+  return card(sectionTitle('sun', 'Colors'),
+    rows('color', 'Main color', 'Buttons, icons and the glow at the top of each page.'),
+    rows('color2', 'Secondary color', 'The page, cards, popups and quiet buttons use a faint shade of it.'));
 }
 
 /** Settings › Help (BariStore 1.3.4): Report a problem or Request or suggestion, written here and opened as a new

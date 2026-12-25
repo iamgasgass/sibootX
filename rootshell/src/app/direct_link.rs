@@ -7,6 +7,21 @@ use crate::device::direct;
 use crate::pairing::imported::Kind;
 
 const NO_DIRECT: &str = "This build has no Direct Connection.";
+/// What to try first where Direct Connection is set up and this iPhone
+/// doesn't answer.
+const OTHER_NETWORK: &str = "Try the other network first: join Wi-Fi, or turn on Personal Hotspot. Loopback, below, is the backup.";
+/// Between two looks for it under a popup.
+const LOOK_EVERY: Duration = Duration::from_secs(3);
+
+/// How the Turn on Loopback popup ended.
+#[derive(Debug, PartialEq)]
+pub(super) enum Loopback {
+    /// Its Continue.
+    On,
+    /// This iPhone answers without a VPN after all.
+    Direct,
+    Cancelled,
+}
 
 impl App {
     /// Whether Direct Connection may be used at all now: for this iPhone
@@ -147,6 +162,169 @@ impl App {
         Ok(self.device_by(true).await?.is_some())
     }
 
+    /// Why this iPhone doesn't answer without a VPN, where it's set up to.
+    pub(super) fn direct_silent(&self) -> Option<String> {
+        let i = lock(&self.inner);
+        (i.device.direct.as_deref() == Some("") && !i.device.direct_why.is_empty()).then(|| i.device.direct_why.clone())
+    }
+
+    /// Turn on Loopback, as the install's first step asks for it: WireGuard,
+    /// Loopback.conf and siboot X's own server (siboot 2.3.0's popup). Where
+    /// Direct Connection is set up, Loopback is the backup (SideInstaller
+    /// 2.7.0): the other network is suggested first, and the popup closes
+    /// once this iPhone answers there.
+    pub(super) async fn loopback_guide(&self) -> Loopback {
+        let silent = self.direct_silent();
+        let q = if cfg!(target_arch = "wasm32") {
+            Question { kind: "guide".into(), title: "Connect LocalDevVPN".into(), button: "Continue".into(),
+                       steps: vec!["Open LocalDevVPN and tap Connect.".into(), "Come back and tap Continue.".into()],
+                       ..Default::default() }
+        } else {
+            Question { kind: "guide".into(), button: "Continue".into(), loopback: true,
+                       title: if silent.is_some() { "Couldn't connect to this iPhone" } else { "Turn on Loopback" }.into(),
+                       message: match &silent {
+                           Some(why) => format!("{why} {OTHER_NETWORK}"),
+                           None => LOOPBACK_WHY.into(),
+                       },
+                       steps: LOOPBACK_STEPS.iter().map(|s| s.to_string()).collect(),
+                       notes: LOOPBACK_NOTES.iter().map(|s| s.to_string()).collect(), ..Default::default() }
+        };
+        logf!("device: {}", if silent.is_some() { "this iPhone doesn't answer without a VPN, and Loopback isn't on" }
+                            else { "Loopback isn't on; showing how to turn it on" });
+        let mut asked = std::pin::pin!(self.ask(q));
+        loop {
+            if let Ok(answer) = rt::time::timeout(LOOK_EVERY, asked.as_mut()).await {
+                return if answer == Some(json!(true)) { Loopback::On } else { Loopback::Cancelled };
+            }
+            if silent.is_some() && !self.look_direct().await.is_empty() {
+                let mut i = lock(&self.inner);
+                if let Some(q) = i.question.take() {
+                    i.answers.remove(&q.id);
+                }
+                return Loopback::Direct;
+            }
+        }
+    }
+
+    /// Whether to wait for this iPhone to answer, when only Direct Connection
+    /// reaches it: not without a page, nor when it answered and didn't open.
+    async fn worth_waiting(&self) -> bool {
+        self.can_ask() && self.look_direct().await.is_empty() && direct::held().is_none()
+    }
+
+    /// `direct_opens` for an install: where only Direct Connection reaches
+    /// this iPhone and it has no address that answers, how to give it one
+    /// comes first, once.
+    pub(super) async fn direct_first(&self) -> Result<bool, (String, Option<Guide>)> {
+        let mut waited = false;
+        loop {
+            match self.direct_opens().await {
+                Ok(up) => return Ok(up),
+                Err(OpenError::NotPaired) => return Ok(true), // another pairing file is asked for at step 2
+                Err(e) if waited || !self.worth_waiting().await => return Err((e.to_string(), Some(direct_guide()))),
+                Err(e) => {
+                    waited = true;
+                    self.set_step("network", StepState::Waiting);
+                    self.wait_for_direct(&e.to_string()).await.map_err(|e| (e, None))?;
+                    self.set_step("network", StepState::Active);
+                }
+            }
+        }
+    }
+
+    /// How to give this iPhone an address that answers, until it does.
+    async fn wait_for_direct(&self, why: &str) -> Result<(), String> {
+        logf!("device: {why}");
+        let q = Question { title: "Couldn't connect to this iPhone".into(), message: why.into(),
+                           steps: direct_guide().steps.into_iter().take(2).collect(), ..Default::default() };
+        self.hold(q, || async {
+            rt::time::sleep(Duration::from_millis(600)).await;
+            self.look_direct().await.is_empty().then(|| "Waiting for this iPhone to answer…".to_string())
+        }).await
+    }
+
+    /// The connection went away (Wi-Fi left, the VPN turned off): what to
+    /// turn on, until this iPhone answers again.
+    async fn wait_for_route(&self, why: &str) -> Result<(), String> {
+        logf!("device: waiting for the connection: {why}");
+        let mut guide = route_guide(why);
+        guide.steps.pop(); // "Tap Install again."
+        let q = Question { title: guide.title, steps: guide.steps, waiting: Some(why.into()), ..Default::default() };
+        let looked = std::cell::Cell::new(None::<std::time::Instant>);
+        let said = std::cell::RefCell::new(why.to_string());
+        self.hold(q, || async {
+            if looked.get().is_none_or(|at| at.elapsed() >= LOOK_EVERY) {
+                if !self.look_direct().await.is_empty() {
+                    return None;
+                }
+                let route = session::route_selected(false).await;
+                self.note_route(&route);
+                looked.set(Some(std::time::Instant::now()));
+                match route {
+                    Ok(()) | Err(session::MOBILE_DATA) => return None,
+                    Err(now) => *said.borrow_mut() = now.to_string(),
+                }
+            }
+            Some(said.borrow().clone())
+        }).await
+    }
+
+    /// Settings › Backup connection › Pause to switch VPNs (SideInstaller
+    /// 2.7.0): iOS runs one VPN at a time, so where Apple is only reached
+    /// through another, the install waits here while the user turns it on in
+    /// Loopback's place. Nothing to switch with Direct Connection, for
+    /// another iPhone, or when nothing comes from the internet (`online`).
+    /// Whether it paused.
+    pub(super) async fn switch_vpn(&self, session: &Session, online: bool) -> Result<bool, String> {
+        if !online || !self.can_ask() || state::settings()["pause_vpn"] != json!(true) || session::remote().is_some()
+            || !session.direct.is_empty() {
+            return Ok(false);
+        }
+        self.pause_for_vpn().await.map(|()| true)
+    }
+
+    async fn pause_for_vpn(&self) -> Result<(), String> {
+        self.set_step("signin", StepState::Waiting);
+        logf!("install: paused to switch VPNs");
+        let q = Question { kind: "guide".into(), title: "Switch to your VPN".into(), button: "Continue".into(),
+                           steps: vec!["Turn on the VPN that reaches Apple. iOS turns Loopback off by itself.".into(),
+                                       "Come back here and tap Continue.".into()],
+                           notes: vec!["siboot X signs in, downloads and signs, then asks for Loopback again.".into()],
+                           ..Default::default() };
+        if self.ask(q).await == Some(json!(true)) { Ok(()) } else { Err("Install cancelled.".into()) }
+    }
+
+    /// Before the app goes over, once it's signed: the session kept while it
+    /// answers, else a new one. A connection that went away meanwhile is
+    /// waited for, not the end of the install. `away`: the VPN was switched,
+    /// so its tunnel is gone.
+    pub(super) async fn still_there(&self, away: bool) -> Result<(), String> {
+        if away {
+            *self.session.lock().await = None;
+        }
+        let mut waited = false;
+        loop {
+            let e = match self.device().await {
+                Ok(_) => return Ok(()),
+                Err(OpenError::NotPaired) => return Err(not_paired()),
+                Err(e) => e,
+            };
+            let alone = record_alone();
+            let worth = if alone { self.worth_waiting().await } else { self.can_ask() && matches!(e, OpenError::NoVpn(_)) };
+            if waited || !worth {
+                return Err(format!("The connection to this iPhone was lost ({e}). Try again."));
+            }
+            waited = true;
+            self.set_step("install", StepState::Waiting);
+            if alone {
+                self.wait_for_direct(&e.to_string()).await?;
+            } else {
+                self.wait_for_route(&e.to_string()).await?;
+            }
+            self.set_step("install", StepState::Active);
+        }
+    }
+
     /// Tools › Pairing › Direct Connection › Check: a tunnel of its own with
     /// the Lockdown file, closed again.
     pub async fn check_direct(&self) -> Result<String, String> {
@@ -282,7 +460,7 @@ mod tests {
 
     /// An iPhone on iOS 27.0 (and the home, which serializes these tests);
     /// everything back as it was once dropped.
-    struct Home(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+    struct Home(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>, #[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
 
     impl Home {
         fn new() -> Home {
@@ -290,7 +468,8 @@ mod tests {
             crate::devices::tests::clean();
             flow::forget();
             std::env::set_var("SIBOOTX_IOS", "27.0");
-            Home(home)
+            // lockdown.rs' tests count the heartbeats running.
+            Home(home, crate::device::lockdown::tests::HEARTBEATS.lock().unwrap_or_else(|e| e.into_inner()))
         }
 
         /// A stand-in lockdownd at this iPhone's own address, which knows `host_id`.
@@ -521,6 +700,101 @@ mod tests {
             assert!(direct::held().is_none(), "looked for again the next time");
             let why = lock(&app.inner).device.direct_why.clone();
             assert!(why.contains("refused the connection") && !why.contains("ffff"), "{why}");
+        });
+    }
+
+    /// Waits (up to 5 s) for the popup titled `title`.
+    async fn shown(app: &App, title: &str) -> Question {
+        for _ in 0..250 {
+            if let Some(q) = lock(&app.inner).question.clone().filter(|q| q.title == title) {
+                return q;
+            }
+            rt::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("no popup {title:?}, but {:?}", lock(&app.inner).question.as_ref().map(|q| q.title.clone()));
+    }
+
+    const LOST: &str = "Couldn't connect to this iPhone";
+
+    #[test]
+    fn loopback_is_the_backup_and_its_popup_closes_once_this_iphone_answers() {
+        let Some(c) = certs() else { return };
+        let home = Home::new();
+        home.answers(&c, "HOST-1", true);
+        home.own_pairing();
+        let app = App::new();
+        rt::block_on(async {
+            // Not set up: Loopback alone.
+            let me = app.clone();
+            let popup = rt::spawn(async move { me.loopback_guide().await });
+            let q = shown(&app, "Turn on Loopback").await;
+            assert!(q.loopback && q.message == LOOPBACK_WHY);
+            app.answer(q.id, Some(json!(true)));
+            assert_eq!(popup.await.unwrap(), Loopback::On);
+            // Set up, with no address: the other network first.
+            app.import_pairing(&b64(&lockdown_file(&c)), "lock.plist").unwrap();
+            *direct::FAKE_HOSTS.lock().unwrap() = Some(Vec::new());
+            assert_eq!(app.look_direct().await, "");
+            let me = app.clone();
+            let popup = rt::spawn(async move { me.loopback_guide().await });
+            let q = shown(&app, LOST).await;
+            assert!(q.message.starts_with(&format!("{} Try the other network first", direct::NO_ADDRESS)), "{}", q.message);
+            *direct::FAKE_HOSTS.lock().unwrap() = None;
+            assert_eq!(popup.await.unwrap(), Loopback::Direct);
+            assert!(lock(&app.inner).question.is_none() && lock(&app.inner).answers.is_empty());
+        });
+    }
+
+    #[test]
+    fn alone_without_an_address_it_waits_for_one_once() {
+        let Some(c) = certs() else { return };
+        let home = Home::new();
+        home.answers(&c, "HOST-1", true);
+        let app = App::new();
+        rt::block_on(async {
+            app.import_pairing(&b64(&lockdown_file(&c)), "lock.plist").unwrap();
+            *direct::FAKE_HOSTS.lock().unwrap() = Some(Vec::new());
+            app.mobile_begin("Install", false, "Install cancelled.");
+            let me = app.clone();
+            let first = rt::spawn(async move { me.direct_first().await.map_err(|(e, _)| e) });
+            let q = shown(&app, LOST).await;
+            assert_eq!((q.message.as_str(), q.steps.len()), (direct::NO_ADDRESS, 2));
+            *direct::FAKE_HOSTS.lock().unwrap() = None;
+            assert_eq!(first.await.unwrap(), Ok(true));
+            assert!(lock(&app.inner).question.is_none());
+            // The app is signed, and the connection went meanwhile.
+            *app.session.lock().await = None;
+            *direct::FAKE_HOSTS.lock().unwrap() = Some(Vec::new());
+            let me = app.clone();
+            let again = rt::spawn(async move { me.still_there(false).await });
+            shown(&app, LOST).await;
+            *direct::FAKE_HOSTS.lock().unwrap() = None;
+            assert_eq!(again.await.unwrap(), Ok(()));
+            // It answers and doesn't open: said at once.
+            *app.session.lock().await = None;
+            home.answers(&c, "HOST-1", false);
+            let (why, guide) = app.direct_first().await.unwrap_err();
+            assert!(why.contains("the connection didn't open") && guide.is_some(), "{why}");
+            assert!(app.still_there(false).await.unwrap_err().starts_with("The connection to this iPhone was lost ("));
+            // No page to show a popup on.
+            *direct::FAKE_HOSTS.lock().unwrap() = Some(Vec::new());
+            app.set_headless();
+            assert_eq!(app.direct_first().await.unwrap_err().0, direct::NO_ADDRESS);
+        });
+    }
+
+    #[test]
+    fn an_install_pauses_to_switch_vpns() {
+        let _home = Home::new();
+        let app = App::new();
+        rt::block_on(async {
+            for go in [true, false] {
+                let me = app.clone();
+                let paused = rt::spawn(async move { me.pause_for_vpn().await });
+                let q = shown(&app, "Switch to your VPN").await;
+                app.answer(q.id, go.then(|| json!(true)));
+                assert_eq!(paused.await.unwrap(), if go { Ok(()) } else { Err("Install cancelled.".to_string()) });
+            }
         });
     }
 }

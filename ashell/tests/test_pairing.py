@@ -336,7 +336,7 @@ class Flow(unittest.TestCase):
             code = next(v for k, v in events if k == "code")[0]
             self.assertIn("error", d.finish("000000" if code != "000000" else "111111"))
             d.close()
-            wait(lambda: ("wrong", 2) in events, "wrong")
+            wait(lambda: ("wrong", 4) in events, "wrong")
             mock_device.pair("127.0.0.1", port, lambda: wait(
                 lambda: [v for k, v in events if k == "code"][-1][1] == 2, "the second code")
                 or [v for k, v in events if k == "code"][-1][0])

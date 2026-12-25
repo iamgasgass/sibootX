@@ -946,7 +946,7 @@ pub mod tests {
     }
 
     /// The tests that count the heartbeats (`beating`), one at a time.
-    static HEARTBEATS: Mutex<()> = Mutex::new(());
+    pub static HEARTBEATS: Mutex<()> = Mutex::new(());
 
     #[test]
     fn a_session_the_heartbeat_and_core_device_proxy() {
@@ -1021,6 +1021,7 @@ pub mod tests {
 
     #[test]
     fn refusals_said_apart() {
+        let _one = HEARTBEATS.lock().unwrap_or_else(|e| e.into_inner());
         let Some(c) = certs() else { return };
         let (port, _) = start(&c, Behaviour { host_id: "HOST-2".into(), ..Default::default() });
         let (hung, _) = start(&c, Behaviour { hang_up: true, ..Default::default() });

@@ -1,6 +1,6 @@
 # siboot X for Node.js Lab
 
-siboot X 2.11.1 (`2.11.1-nodelab.1`) for [Node.js Lab](https://apps.apple.com/app/id1550710789),
+siboot X 2.12.0 (`2.12.0-nodelab.1`) for [Node.js Lab](https://apps.apple.com/app/id1550710789),
 free on the App Store: siboot X for a-Shell ([`../ashell`](../ashell#readme)) written again in
 JavaScript for Node.js Lab's Node 18, module for module, with the same page (iLoader X's tabs) in
 Node.js Lab's browser. Nothing from npm: one file, `sibootx.js`, and Node's own modules.
@@ -133,6 +133,37 @@ As in a-Shell: siboot X's page is served on the iPhone's loopback (127.0.0.1) un
 128-bit key, and every request's host and origin are checked. Without the key, the address answers
 only with the way to the page, and only for 10 minutes after siboot X starts (or `app.js` is run
 again) and until the page is opened. Port 80 answers only with the way to siboot X's port.
+
+## SideInstaller 2.7.0's changes (2.12.0-nodelab.1)
+
+[SideInstaller 2.7.0](https://github.com/FrizzleM/SideInstaller)'s changes, where siboot X has the same thing:
+
+- **Sign-in gets past error -29004** (“possible environment mismatch”). Since December 2026 Apple refuses about half
+  of all new anisette identities, whatever the Apple ID and the password. siboot X makes another one and tries
+  again, up to six times on each of two servers, and says in plain words when none was taken.
+- **Anisette servers in a new order.** Auto starts with iLoader's servers, then SideStore's and StikStore's, then
+  jkcoxson's, which run a newer macOS library now and no longer share their identities with the others, then lillq's
+  pool (offline since December) and the Windows one. A server that failed goes after the others of its library for
+  12 hours.
+- **When Apple can't be reached** the sign-in stops after two servers and says so, instead of trying them all.
+- **Colors.** Settings › Colors has a main and a secondary color: nine presets, a hex code or the color picker.
+- **Direct Connection first, Loopback the backup.** Where a Lockdown file is set up and the iPhone doesn't answer,
+  siboot X suggests the other network (Wi-Fi or Personal Hotspot) first, and goes on by itself once the iPhone
+  answers. Settings › **Backup connection** has Loopback's state, its check and its setup.
+- **Pause to switch VPNs** (Settings › Backup connection, off by default), for where Apple is only reached through a
+  VPN of yours: an install stops before the sign-in for you to turn it on, then asks for Loopback again before
+  installing.
+- **A connection lost while signing** is waited for before the app goes over, instead of ending the install, and one
+  to Apple is told apart from Apple's refusals.
+- **Pairing takes five wrong codes**, and says that the code is the one siboot X shows, not the iPhone's passcode.
+- **Wi-Fi with IPv6 alone.** Pairing in Settings is announced and answered there too.
+- **An app that needs a newer iOS** is stopped before it's signed. Sources offer as an update the newest version this
+  iPhone runs, and the others say “Needs iOS …”.
+- **Links in an IPA that could lead out of the app** are left out of it.
+- **The log** starts with siboot X's version, where it runs and the iOS, and never holds an imported pairing file's
+  name, or the user, query and fragment of a link.
+- Clearer words for an Apple Account whose owner is too young for Apple's developer services, and for the limit of three
+  apps. Tools › JIT has a search from eight apps on.
 
 ## Direct Connection: no VPN (2.11.0-nodelab.1)
 

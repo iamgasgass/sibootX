@@ -30,7 +30,7 @@ const path = require('path');
 const net = require('net');
 const state = require('../state');
 const sock = require('../sock');
-const { line: log } = require('../log');
+const { hide, line: log } = require('../log');
 const { TimeoutError } = require('../util');
 const identity = require('../pairing/identity');
 const imported = require('../pairing/imported');
@@ -57,6 +57,13 @@ const NEEDS_FILE = 'This iPhone answers without a VPN. Now it needs a Lockdown p
   'idevice_pair, choose “Lockdown”, click “Create”, then “Save to file…”, and import that file here.';
 
 // --- the socket -----------------------------------------------------------------------
+
+/** The Lockdown file's name, which stays out of the log. */
+function keptName() {
+  const name = state.readText('direct-name').trim() || 'pairing file';
+  hide(name);
+  return name;
+}
 
 /** `host` as an IPv6 socket takes it: 192.168.1.5 is ::ffff:192.168.1.5. */
 const mapped = host => (net.isIPv4(host) ? '::ffff:' + host : host);
@@ -127,6 +134,7 @@ function keep(data, name) {
   if (!k.lockdown) return false;
   lockdown.context(imported.parse(data));
   state.writePrivate(filePath(), Buffer.from(data));
+  hide(name);
   state.writePrivate(state.path('direct-name'), path.basename(String(name || '')).trim() || 'pairing file');
   remove('direct-refused');       // picked by the user: tried again, whatever was said before
   goAhead();
@@ -170,7 +178,7 @@ function record() {
     const d = imported.parse(data), keys = {};
     for (const key of Object.keys(d)) if (!identity.REMOTE_KEYS.includes(key)) keys[key] = d[key];
     const kept = new identity.PairingRecord(null, new identity.Peer(k.udid),
-      { lockdown: keys, imported: state.readText('direct-name').trim() || 'pairing file', raw: data });
+      { lockdown: keys, imported: keptName(), raw: data });
     if (!isRefused(kept)) return kept;
   }
   const r = imported.loadRecord();

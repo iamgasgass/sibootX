@@ -23,7 +23,7 @@ use crate::{logf, state};
 /// The servers Settings › Anisette server lists: iLoader X's own list
 /// (AnisetteServers.swift, `bundledDefaults` + `extras`), names and order as
 /// it has them: SideStore's community list as iLoader X bundles it, then the
-/// macOS-library servers that aren't on it, lillq's pool first.
+/// macOS-library servers that aren't on it, iLoader's first, and lillq's pool.
 pub const LIST: &[(&str, &str)] = &[
     ("SideStore", "https://ani.sidestore.io"),
     ("SideStore (.app)", "https://ani.sidestore.app"),
@@ -44,47 +44,63 @@ pub const LIST: &[(&str, &str)] = &[
     ("Jayden's Server", "https://ani.jaydenha.uk"),
     ("crystall1nedev's server", "https://anisette.crystall1ne.dev"),
     ("ethxn's omnisette server :3", "https://omni.ethxn.xyz"),
-    ("lillq", "https://anisette.lillq.me"),
-    ("StikStore (Mac ADI)", "https://ani3.stikstore.app"),
-    ("StikStore 2 (Mac ADI)", "https://ani2.stikstore.app"),
     ("iLoader (Mac ADI)", "https://ani.iloader.app"),
     ("iLoader 2 (Mac ADI)", "https://ani2.iloader.app"),
+    ("StikStore (Mac ADI)", "https://ani3.stikstore.app"),
+    ("StikStore 2 (Mac ADI)", "https://ani2.stikstore.app"),
+    ("lillq", "https://anisette.lillq.me"),
 ];
 
-/// The servers Auto tries, in iLoader X Auto's order (`candidates`): lillq's
-/// pool, then the macOS-library servers (`MAC_ORDER`), then the
+/// The servers Auto tries, in iLoader X Auto's order (`candidates`): the
+/// macOS-library servers (`MAC_ORDER`), iLoader's first, then jkcoxson's
+/// (`NEWER_MAC_ORDER`), lillq's pool (offline since December 2026) and the
 /// Windows-library one. The Android-library servers are listed but never
 /// tried: since 2026-10-21 Apple refuses the sign-in token made through them
 /// (-80046). (A test checks it against `LIST` and `library`.)
 pub const SERVERS: &[&str] = &[
-    "https://anisette.lillq.me",
-    "https://new.ani.sidestore.io",
-    "https://mac-ani.jkcoxson.com",
     "https://ani.iloader.app",
+    "https://new.ani.sidestore.io",
     "https://ani3.stikstore.app",
-    "https://ani2.iloader.app",
-    "https://ani.jkcoxson.com",
     "https://ani2.stikstore.app",
+    "https://ani2.iloader.app",
+    "https://mac-ani.jkcoxson.com",
+    "https://ani.jkcoxson.com",
+    "https://anisette.lillq.me",
     "https://win.ani.sidestore.io",
 ];
 
 /// Apple's ADI library a server makes its anisette with, as iLoader X tells
 /// them (`ADILibrary`): an identity works on every server of its library and
-/// nowhere else; lillq's pool has identities of its own.
+/// nowhere else; lillq's pool has identities of its own. jkcoxson's servers
+/// run a newer macOS one since December 2026, whose identities the other
+/// macOS-library servers don't take (nor it theirs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Library { Pool, Mac, Windows, Android }
+pub enum Library { Pool, Mac, NewerMac, Windows, Android }
 
 impl Library {
     /// How the page names it.
     pub fn key(self) -> &'static str {
-        match self { Library::Pool => "pool", Library::Mac => "mac", Library::Windows => "windows", Library::Android => "android" }
+        match self {
+            Library::Pool => "pool",
+            Library::Mac => "mac",
+            Library::NewerMac => "newermac",
+            Library::Windows => "windows",
+            Library::Android => "android",
+        }
+    }
+
+    /// Whether several servers run it with one identity.
+    fn shared(self) -> bool {
+        matches!(self, Library::Mac | Library::NewerMac | Library::Windows)
     }
 }
 
 const POOL_HOSTS: &[&str] = &["anisette.lillq.me"];
 /// The macOS-library hosts, in the order Auto tries them (iLoader X's `macADIOrder`).
-const MAC_ORDER: &[&str] = &["new.ani.sidestore.io", "mac-ani.jkcoxson.com", "ani.iloader.app", "ani3.stikstore.app",
-                             "ani2.iloader.app", "ani.jkcoxson.com", "ani2.stikstore.app"];
+const MAC_ORDER: &[&str] = &["ani.iloader.app", "new.ani.sidestore.io", "ani3.stikstore.app", "ani2.stikstore.app",
+                             "ani2.iloader.app"];
+/// jkcoxson's, on the newer macOS library.
+const NEWER_MAC_ORDER: &[&str] = &["mac-ani.jkcoxson.com", "ani.jkcoxson.com"];
 const WINDOWS_HOSTS: &[&str] = &["win.ani.sidestore.io"];
 
 fn host_of(url: &str) -> String {
@@ -108,6 +124,9 @@ pub fn library(url: &str) -> Library {
     if MAC_ORDER.contains(&h.as_str()) {
         return Library::Mac;
     }
+    if NEWER_MAC_ORDER.contains(&h.as_str()) {
+        return Library::NewerMac;
+    }
     if WINDOWS_HOSTS.contains(&h.as_str()) {
         return Library::Windows;
     }
@@ -115,22 +134,70 @@ pub fn library(url: &str) -> Library {
     if name.contains("mac adi") { Library::Mac } else if name.contains("windows") { Library::Windows } else { Library::Android }
 }
 
+/// A server that failed by itself is tried after the others of its library
+/// for this long, in seconds (iLoader X's RecentFailures).
+const FAILED_FOR: u64 = 12 * 60 * 60;
+
+fn failures(now: u64) -> std::collections::BTreeMap<String, u64> {
+    let mut kept: std::collections::BTreeMap<String, u64> = std::fs::read(state::path("anisette-failing")).ok()
+        .and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    kept.retain(|_, at| *at <= now && now - *at < FAILED_FOR);
+    kept
+}
+
+/// The servers that failed by themselves lately.
+pub fn failing() -> Vec<String> {
+    failures(crate::install::now()).into_keys().collect()
+}
+
+/// Remembers that `server` failed by itself, or forgets it once it signed in.
+pub fn note_answer(server: &str, answered: bool) {
+    let now = crate::install::now();
+    let mut kept = failures(now);
+    if answered {
+        if kept.remove(server).is_none() {
+            return;
+        }
+    } else if kept.insert(server.to_string(), now).is_some() {
+        return; // since it first failed
+    }
+    if let Ok(b) = serde_json::to_vec(&kept) {
+        let _ = state::write_private(&state::path("anisette-failing"), &b);
+    }
+}
+
 /// Auto's order, as iLoader X's: `first` (the server that signed in last)
-/// with the rest of its library, then lillq's pool, then the macOS-library
-/// servers, then the Windows-library ones. Staying on the library keeps the
-/// anisette identity, and with it Apple's trust and the saved token: moving
-/// costs a new second factor.
-pub fn candidates(first: Option<&str>) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    let mut add = |u: &str| if !out.iter().any(|o| o == u) { out.push(u.to_string()) };
-    if let Some(first) = first {
-        add(first);
-        let kind = library(first);
-        if matches!(kind, Library::Mac | Library::Windows) {
-            SERVERS.iter().filter(|u| library(u) == kind).for_each(|u| add(u));
+/// with the rest of its library, then the macOS-library servers, jkcoxson's,
+/// lillq's pool and the Windows-library ones; in each library the servers in
+/// `down` (`failing`) go last. Staying on the library keeps the anisette
+/// identity, and with it Apple's trust and the saved token: moving costs a
+/// new second factor. lillq's identities work nowhere else, so once its pool
+/// has failed it waits for its own place.
+pub fn candidates(first: Option<&str>, down: &[String]) -> Vec<String> {
+    fn add(out: &mut Vec<String>, group: &[&str], down: &[String]) {
+        for late in [false, true] {
+            for u in group.iter().filter(|u| down.iter().any(|d| d == *u) == late) {
+                if !out.iter().any(|o| o == u) {
+                    out.push(u.to_string());
+                }
+            }
         }
     }
-    SERVERS.iter().for_each(|u| add(u));
+    let of = |kind: Library| SERVERS.iter().copied().filter(|u| library(u) == kind).collect::<Vec<_>>();
+    let mut out: Vec<String> = Vec::new();
+    if let Some(first) = first {
+        let kind = library(first);
+        if kind.shared() {
+            let mut group = vec![first];
+            group.extend(of(kind));
+            add(&mut out, &group, down);
+        } else if kind != Library::Pool || !down.iter().any(|d| d == first) {
+            add(&mut out, &[first], down);
+        }
+    }
+    for kind in [Library::Mac, Library::NewerMac, Library::Pool, Library::Windows] {
+        add(&mut out, &of(kind), down);
+    }
     out
 }
 
@@ -139,7 +206,7 @@ pub fn candidates(first: Option<&str>) -> Vec<String> {
 pub fn same_library(server: &str) -> Vec<String> {
     let kind = library(server);
     let mut out = vec![server.to_string()];
-    if matches!(kind, Library::Mac | Library::Windows) {
+    if kind.shared() {
         out.extend(SERVERS.iter().filter(|u| **u != server && library(u) == kind).map(|u| u.to_string()));
     }
     out
@@ -276,7 +343,8 @@ impl Claim {
         match self {
             Claim::Advertised => {
                 let ua = advertised.user_agent.trim();
-                ClientInfo { client_info: advertised.client_info.trim().into(),
+                // jkcoxson's servers name a Mac in the spelling Apple answers with HTTP 503 (CURRENT_MAC_CLIENT_INFO).
+                ClientInfo { client_info: advertised.client_info.trim().replacen("<macOS;", "<Mac OS X;", 1),
                              user_agent: if ua.is_empty() { AKD_USER_AGENT } else { ua }.into() }
             }
             Claim::CurrentMac => ClientInfo { client_info: CURRENT_MAC_CLIENT_INFO.into(), user_agent: CURRENT_MAC_USER_AGENT.into() },
@@ -603,7 +671,7 @@ mod tests {
         let _home = crate::state::test_home();
         let _ = std::fs::remove_file(state::path("settings.json"));
         const MAC: &str = "https://new.ani.sidestore.io";
-        const OTHER: &str = "https://mac-ani.jkcoxson.com";
+        const OTHER: &str = "https://ani.iloader.app";
         let adv = ClientInfo { client_info: "<MacBookPro18,3> <Mac OS X;26.6;25F84> <x>".into(), user_agent: "akd".into() };
         let mut a = Anisette::new(MAC, &adv, Claim::Advertised).unwrap();
         a.adi_pb = Some(b"adi".to_vec());
@@ -652,28 +720,57 @@ mod tests {
     fn the_list_is_iloader_xs_and_auto_keeps_to_a_library() {
         assert_eq!(LIST.len(), 24);
         assert_eq!(name_of("https://ani2.iloader.app/"), Some("iLoader 2 (Mac ADI)"));
-        // Auto's order is the list's pool, macOS and Windows servers, in iLoader X's order.
-        let mut mac: Vec<&str> = LIST.iter().map(|(_, u)| *u).filter(|u| library(u) == Library::Mac).collect();
-        mac.sort_by_key(|u| MAC_ORDER.iter().position(|h| *h == host_of(u)).unwrap_or(MAC_ORDER.len()));
-        let mut derived: Vec<&str> = LIST.iter().map(|(_, u)| *u).filter(|u| library(u) == Library::Pool).collect();
-        derived.extend(mac);
-        derived.extend(LIST.iter().map(|(_, u)| *u).filter(|u| library(u) == Library::Windows));
+        // Auto's order is the list's macOS servers, jkcoxson's, the pool and Windows, in iLoader X's order.
+        let of = |kind: Library, order: &[&str]| {
+            let mut l: Vec<&str> = LIST.iter().map(|(_, u)| *u).filter(|u| library(u) == kind).collect();
+            l.sort_by_key(|u| order.iter().position(|h| *h == host_of(u)).unwrap_or(order.len()));
+            l
+        };
+        let derived = [of(Library::Mac, MAC_ORDER), of(Library::NewerMac, NEWER_MAC_ORDER), of(Library::Pool, &[]),
+                       of(Library::Windows, &[])].concat();
         assert_eq!(derived, SERVERS);
         assert_eq!(library("https://ani.sidestore.io"), Library::Android);
         assert_eq!(library("http://5.249.163.88:6969"), Library::Android);
         assert_eq!(library("https://own.example"), Library::Android);
+        assert_eq!(library("https://ani.jkcoxson.com").key(), "newermac");
         // The server that signed in last, then its library, then the others.
-        let c = candidates(Some("https://ani.iloader.app"));
-        assert_eq!(&c[..3], ["https://ani.iloader.app", "https://new.ani.sidestore.io", "https://mac-ani.jkcoxson.com"]);
+        let c = candidates(Some("https://ani2.iloader.app"), &[]);
+        assert_eq!(&c[..3], ["https://ani2.iloader.app", "https://ani.iloader.app", "https://new.ani.sidestore.io"]);
         assert_eq!(c.iter().position(|u| u == "https://anisette.lillq.me"), Some(7));
         assert_eq!(c.len(), SERVERS.len());
-        assert_eq!(candidates(None), SERVERS);
-        assert_eq!(candidates(Some("https://own.example"))[..2], ["https://own.example", "https://anisette.lillq.me"]);
+        assert_eq!(candidates(None, &[]), SERVERS);
+        assert_eq!(candidates(Some("https://own.example"), &[])[..2], ["https://own.example", "https://ani.iloader.app"]);
+        assert_eq!(candidates(Some("https://ani.jkcoxson.com"), &[])[..3],
+                   ["https://ani.jkcoxson.com", "https://mac-ani.jkcoxson.com", "https://ani.iloader.app"]);
+        // One that failed lately goes after the others of its library; lillq's pool to its own place.
+        let down = [SERVERS[0].to_string()];
+        let c = candidates(Some(SERVERS[0]), &down);
+        assert_eq!((c[0].as_str(), c[4].as_str(), c.len()), (SERVERS[1], SERVERS[0], SERVERS.len()));
+        let lillq = "https://anisette.lillq.me";
+        assert_eq!(candidates(Some(lillq), &[])[0], lillq);
+        assert_eq!(candidates(Some(lillq), &[lillq.to_string()]).iter().position(|u| u == lillq), Some(7));
         // What Madeira is handed takes the identity.
-        assert_eq!(same_library("https://anisette.lillq.me"), ["https://anisette.lillq.me"]);
+        assert_eq!(same_library(lillq), [lillq]);
         assert!(same_library("https://ani2.stikstore.app").iter().skip(1).all(|u| library(u) == Library::Mac));
-        assert_eq!(same_library("https://ani2.stikstore.app").len(), 7);
+        assert_eq!(same_library("https://ani2.stikstore.app").len(), 5);
+        assert_eq!(same_library("https://ani.jkcoxson.com"), ["https://ani.jkcoxson.com", "https://mac-ani.jkcoxson.com"]);
         assert_eq!(same_library("https://win.ani.sidestore.io"), ["https://win.ani.sidestore.io"]);
+    }
+
+    #[test]
+    fn a_server_that_fails_is_tried_later_until_it_answers() {
+        let _home = crate::state::test_home();
+        let _ = std::fs::remove_file(state::path("anisette-failing"));
+        note_answer(SERVERS[0], true);
+        assert!(!state::path("anisette-failing").exists());
+        note_answer(SERVERS[0], false);
+        assert_eq!(failing(), [SERVERS[0]]);
+        assert!(failures(crate::install::now() + FAILED_FOR + 5).is_empty());
+        note_answer(SERVERS[0], true);
+        assert!(failing().is_empty());
+        std::fs::write(state::path("anisette-failing"), b"[1]").unwrap();
+        assert!(failing().is_empty());
+        let _ = std::fs::remove_file(state::path("anisette-failing"));
     }
 
     fn info(c: &str, ua: &str) -> ClientInfo {
@@ -687,6 +784,8 @@ mod tests {
         let adv = info(OLD_MAC, "akd/1.0 CFNetwork/811.5.4 Darwin/16.7.0");
         assert_eq!(Claim::Advertised.info(&adv), adv);
         assert_eq!(Claim::CurrentMac.info(&adv).client_info, CURRENT_MAC_CLIENT_INFO);
+        assert_eq!(Claim::Advertised.info(&info("<Mac16,8> <macOS;26.0;25A354> <x>", "akd")).client_info,
+                   "<Mac16,8> <Mac OS X;26.0;25A354> <x>");
         for c in Claim::ALL {
             assert!(Anisette::new("https://example.invalid", &adv, c).is_some());
         }

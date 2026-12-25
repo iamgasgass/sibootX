@@ -78,6 +78,9 @@ const LOCKDOWN_THIS_IPHONE = '%s holds only a lockdown record, which works for t
 const BUSY = 'siboot X is busy. Try again when it’s done.';
 const PAIRING_NEEDS_WIFI = 'Pairing needs Wi-Fi: siboot X shows itself to Settings over Wi-Fi. Join Wi-Fi and pair once; ' +
   'after that, Mobile Data Mode (beta) works on mobile data.';
+// What to try first where Direct Connection is set up and this iPhone doesn't answer.
+const OTHER_NETWORK = 'Try the other network first: join Wi-Fi, or turn on Personal Hotspot. Loopback, below, is the backup.';
+const LOOK_EVERY = 3000;        // ms between two looks for it under the popup
 // Under the Turn on Loopback popup while nothing answers.
 const WAITING_LOOPBACK = 'Waiting for Loopback…';
 
@@ -172,6 +175,7 @@ const BUGS = [TypeError, ReferenceError, RangeError, SyntaxError];
 /** An error in words for the page; one siboot X didn't expect is logged with where it happened. */
 function words(e) {
   if (!(e instanceof Error)) return String(e);
+  if (e instanceof portalMod.PortalError && e.code === 1102) return TOO_YOUNG;
   const bug = BUGS.some(c => e instanceof c) && !KNOWN.some(c => e instanceof c);
   if (!bug) return e.message || e.constructor.name;
   log('crashed:\n' + (e.stack || e.message));
@@ -199,22 +203,31 @@ const displayName = d => text(d, 'CFBundleDisplayName') || text(d, 'CFBundleName
 
 function stepsFor(build) {
   const name = catalog.SHORT[build];
-  const titles = { network: 'Connect the VPN', pair: 'Get pairing file', connect: 'Open the device link',
+  const titles = { network: 'Check the connection', pair: 'Get pairing file', connect: 'Open the device link',
     signin: 'Sign in to Apple ID', download: build === catalog.CUSTOM ? 'Use your imported IPA' : `Download ${name}`,
     sign: 'Sign the app', install: build === catalog.CUSTOM ? 'Install it' : `Install ${name}`, finish: 'Finish setup' };
   return STEPS.map(k => ({ key: k, title: titles[k], state: PENDING }));
 }
 
+// How the portal and the sign-in say that a request to Apple didn't get through (not Apple refusing it).
+const LOST_WORDS = ['developer services: ', 'gsa.apple.com: '];
+const TOO_YOUNG = "Apple's developer services aren't available to this Apple Account: its owner is too young for them, or it "
+  + "can't use them. Use another Apple ID.";
+
 /** A signing failure, with iLoader X's guide for it when there's one. */
 function signFailure(e) {
   const m = String(e.message).toLowerCase();
   let guide = null;
-  if (m.includes('app id') && (m.includes('all 10') || m.includes('no app id left'))) {
+  if (LOST_WORDS.some(w => m.includes(w))) {
+    guide = { title: 'The connection was lost', action: null, steps: [
+      'The connection to Apple was lost while signing. Your Apple ID and the app are fine.',
+      'Check Wi-Fi or mobile data, and any VPN, then install again.'] };
+  } else if (m.includes('app id') && (m.includes('all 10') || m.includes('no app id left'))) {
     guide = { title: 'Out of App IDs', action: null, steps: [
       'A free Apple ID gets 10 App IDs a week, one per app.', 'Wait for one to expire, or use another Apple ID.'] };
   } else if (m.includes('1102')) {
     guide = { title: "Apple won't sign for this Apple ID", action: null, steps: [
-      "Apple's developer services aren't available to this Apple ID.", 'Use another Apple ID.'] };
+      "Apple's developer services aren't available to this Apple Account: its owner is too young for them.", 'Use another Apple ID.'] };
   } else if (m.includes('2160')) {
     guide = { title: "Verify the Apple ID's email", action: null, steps: [
       'Verify your email at account.apple.com.', 'Then install again.'] };
@@ -255,13 +268,14 @@ function savedTeam() {
 /** The sources' offer for an app siboot X installed (BariStore's): the same app
  *  from the same source and track; for an app installed before siboot X kept
  *  those, or from Files, the same app's stable version from any source.
+ *  Of versions that say the iOS they need, only one `ios` runs.
  *  [catalog app, version index, version] or null. */
-function offer(listed, e) {
+function offer(listed, e, ios = '') {
   for (const a of listed) {
     if (a.bundle_id !== e.original_id && a.key !== (e.store_key || null)) continue;
     let at = -1;
-    if (e.origin) at = a.versions.findIndex(v => v.source_url === e.origin && (v.channel || '') === (e.channel || ''));
-    if (at < 0 && !e.origin) at = a.versions.findIndex(v => !v.channel);
+    if (e.origin) at = a.versions.findIndex(v => install.runsOn(v.min_os, ios) && v.source_url === e.origin && (v.channel || '') === (e.channel || ''));
+    if (at < 0 && !e.origin) at = a.versions.findIndex(v => install.runsOn(v.min_os, ios) && !v.channel);
     if (at >= 0) return [a, at, a.versions[at]];
   }
   return null;
@@ -287,11 +301,11 @@ function compareNumbers(a, b) {
 }
 
 /** Apps siboot X installed whose source offers another version (on the app's track). */
-function sourcesUpdates(listed, entries) {
+function sourcesUpdates(listed, entries, ios = '') {
   const out = [];
   for (const e of entries) {
     if (e.build && e.build !== catalog.CUSTOM) continue;     // iLoader X's builds update from the Install tab
-    const o = offer(listed, e);
+    const o = offer(listed, e, ios);
     if (o === null) continue;
     const [a, index, v] = o;
     if (!v.version || v.version === e.version) continue;
@@ -435,7 +449,7 @@ class App {
       builds, custom: i.custom, run: i.run, task: i.task, question: i.question, pairing: i.pairing, open: i.open,
       versions, apps: i.apps, profiles: i.profiles, devices: this.devicesView(), discovered: i.discovered, certs: i.certs, certs_xcode: i.certs_xcode, targets: i.targets, app_ids: i.app_ids, app_ids_info: i.app_ids_info,
       jit_apps: i.jit_apps, jit_txm: i.jit_txm, lc_apps: i.lc_apps, sources: i.sources, suggested: sources.suggested(i.sources),
-      catalog: i.catalog, refreshing: i.refreshing, updates: sourcesUpdates(i.catalog, entries), tracks: trackOf,
+      catalog: i.catalog, refreshing: i.refreshing, updates: sourcesUpdates(i.catalog, entries, this.ios()), tracks: trackOf,
       installed: entries.map(e => e.json()), downloads, settings: state.settings(), options: this.installOptions().json(),
       anisette: anisette.chosen() || '', anisette_servers: anisette.LIST.map(([name, url]) => ({ name, url, library: anisette.library(url) })),
       anisette_added: anisette.added(),
@@ -831,17 +845,30 @@ class App {
     return this.noteRoute(await sessionMod.route());
   }
 
+  /** The selected iPhone's iOS as its tunnel said it, else this one's; '' when neither can be told. */
+  ios() { return this.i.device.ios || (sessionMod.remote() !== null ? '' : host.iosText()); }
+
   snapshotDevice() {
     return { ...this.i.device };
   }
 
   /** The Turn on Loopback popup (WireGuard) until the loopback answers: it
    *  closes by itself once the user turned it on and came back. Under it,
-   *  what it still waits for. Its Cancel throws Cancelled(`cancelled`). */
+   *  what it still waits for. Where Direct Connection is set up, Loopback is
+   *  the backup: the other network is suggested first, and the popup closes
+   *  too once this iPhone answers there. True then. Its Cancel throws
+   *  Cancelled(`cancelled`). */
   async waitForLoopback(cancelled) {
-    log("device: Loopback isn't on; showing how to turn it on");
+    const d = this.i.device, silent = d.direct === '' ? d.direct_why : '';
+    log('device: ' + (silent ? "this iPhone doesn't answer without a VPN, and Loopback isn't on"
+      : "Loopback isn't on; showing how to turn it on"));
     const started = Date.now();
+    let looked = started, found = false;
     const poll = async () => {
+      if (silent && Date.now() - looked >= LOOK_EVERY) {
+        looked = Date.now();
+        if (await this.lookDirect()) { found = true; return true; }
+      }
       if (await sessionMod.vpnUp(1, true)) {
         log(`device: Loopback answers, after ${Math.round((Date.now() - started) / 1000)} s ` +
           `(${sessionMod.loopbackKind() || "an app siboot X can't tell"})`);
@@ -850,18 +877,50 @@ class App {
       const why = sessionMod.notUpWhy();
       return why === sessionMod.NO_VPN ? WAITING_LOOPBACK : why;
     };
-    const d = this.i.device, off = d.direct === '' ? d.direct_why : '';
-    await this.hold({ kind: 'loopback', title: 'Turn on Loopback',
-      message: off ? "Direct Connection isn't available now. " + off : '' }, poll, cancelled);
+    await this.hold({ kind: 'loopback', title: silent ? "Couldn't connect to this iPhone" : 'Turn on Loopback',
+      message: silent ? silent + ' ' + OTHER_NETWORK : '' }, poll, cancelled);
+    return found;
+  }
+
+  /** Where only Direct Connection reaches this iPhone and it has no address
+   *  that answers: how to give it one, until it does. */
+  async waitForDirect(why, cancelled) {
+    log('device: ' + why);
+    let looked = Date.now();
+    const poll = async () => {
+      if (Date.now() - looked < 1000) return 'Waiting for this iPhone to answer…';
+      looked = Date.now();
+      return await this.lookDirect() ? true : 'Waiting for this iPhone to answer…';
+    };
+    await this.hold({ title: "Couldn't connect to this iPhone", message: why, steps: DIRECT_GUIDE.steps.slice(0, 2) }, poll, cancelled);
+  }
+
+  /** The connection went away (Wi-Fi left, the VPN turned off): what to turn
+   *  on, until this iPhone answers again. */
+  async waitForRoute(why, cancelled) {
+    const guide = routeGuide(why);
+    log('device: waiting for the connection: ' + why);
+    let looked = 0, said = why;
+    const poll = async () => {
+      if (Date.now() - looked >= LOOK_EVERY) {
+        if (await this.lookDirect()) return true;
+        const now = this.noteRoute(await sessionMod.route());
+        if (now === null || now === sessionMod.MOBILE_DATA) return true;
+        looked = Date.now(); said = now;
+      }
+      return said;
+    };
+    await this.hold({ title: guide.title, message: '', steps: guide.steps.slice(0, -1) }, poll, cancelled);
   }
 
   /** Before a new tunnel, in what the user started: the Turn on Loopback
    *  popup while the loopback doesn't answer. Elsewhere (a page's own load,
-   *  `sibootx refresh` without the page) the route check says so instead. */
+   *  `sibootx refresh` without the page) the route check says so instead.
+   *  True when Direct Connection answers meanwhile. */
   async ensureLoopback() {
-    if (sessionMod.overrideEndpoint() || sessionMod.remote() !== null || !this.mobile.canAsk()) return;
-    if (await sessionMod.vpnUp()) return;
-    await this.waitForLoopback(this.mobile.action().cancelled);
+    if (sessionMod.overrideEndpoint() || sessionMod.remote() !== null || !this.mobile.canAsk()) return false;
+    if (await sessionMod.vpnUp()) return false;
+    return this.waitForLoopback(this.mobile.action().cancelled);
   }
 
   /** A live session (reused while it answers), or why there's none. `wait`
@@ -934,7 +993,11 @@ class App {
       return this.openSession(record, wait);
     }
     for (let attempt = 1; attempt <= 2; attempt++) {
-      await this.ensureLoopback();
+      if (await this.ensureLoopback()) {
+        const s = await this.openDirect(record);
+        if (s !== null) return s;
+        await this.ensureLoopback();
+      }
       await this.mobile.prepare(kept && attempt === 1 && this.mobile.on);
       let s;
       try {
@@ -1068,7 +1131,7 @@ class App {
       : (answer = await this.ask('pairing', 'Pair this iPhone', { message: why, button: 'Start pairing', import: true, steps: [
         'Tap Start pairing, then open Settings › Privacy & Security › Developer Mode.',
         'Tap Pair with siboot X at the bottom.',
-        "Enter your passcode, then siboot X's code.",
+        "Enter your passcode, then the code siboot X shows (it isn't your passcode).",
         `Come back to ${host.appName()}.`], notes: [
         'No Developer Mode in Settings? It appears once pairing starts.',
         "A Picture in Picture keeps siboot X running while you're in Settings, and shows the code.",
@@ -1094,7 +1157,8 @@ class App {
         this.show(attempt > 1 ? 'Enter the new code in Settings' : 'Enter the code in Settings');
       } else if (kind === 'wrong') {
         this.i.pairing = { code: null };
-        this.show(`Wrong code. Tap Pair with siboot X again for a new one (${value} tries left).`);
+        this.show(value ? "The code didn't match. It's siboot X's code, not your passcode. Tap Pair with siboot X again for a new "
+          + `one (${value} ${value === 1 ? 'try' : 'tries'} left).` : "The code didn't match five times.");
       } else if (kind === 'suspended') {
         // The Picture in Picture was closed (or never played): the page says why Settings showed nothing.
         if (this.i.pairing !== null) this.i.pairing = { ...this.i.pairing, stopped: value };
@@ -1326,7 +1390,7 @@ class App {
     const ent = enterprise.load();
     if (ent !== null) {
       const sign = async (ipa, build, opts) => {
-        try { return await enterprise.sign(ent, ipa, build, opts, t => this.status(t), (t, p) => this.progress(t, p)); } catch (e) {
+        try { return await enterprise.sign(ent, ipa, build, opts, t => this.status(t), (t, p) => this.progress(t, p), this.ios()); } catch (e) {
           throw signingError(e) ? signFailure(e) : e;
         }
       };
@@ -1340,7 +1404,7 @@ class App {
     try { sh = await install.shared(ctx); } catch (e) { throw signingError(e) ? signFailure(e) : e; }
     const record = flow.loadRecord();
     const sign = async (ipa, build, opts) => {
-      try { return await install.sign(ctx, sh, ipa, build, record, opts); } catch (e) {
+      try { return await install.sign(ctx, sh, ipa, build, record, opts, this.ios()); } catch (e) {
         throw signingError(e) ? signFailure(e) : e;
       }
     };
@@ -1559,6 +1623,46 @@ class App {
     return [p, release];
   }
 
+  /** Settings › Backup connection › Pause to switch VPNs (SideInstaller
+   *  2.7.0): iOS runs one VPN at a time, so where Apple is only reached
+   *  through another, the install waits here while the user turns it on in
+   *  Loopback's place. Nothing to switch with Direct Connection, for another
+   *  iPhone, or when nothing comes from the internet (`online`). Whether it
+   *  paused. */
+  async switchVpn(session, online) {
+    if (!online || this.headless || !state.settings().pause_vpn || sessionMod.remote() !== null || (session && session.direct)) return false;
+    this.setStep('signin', WAITING);
+    log('install: paused to switch VPNs');
+    if (!await this.guide('Switch to your VPN', [
+      'Turn on the VPN that reaches Apple. iOS turns Loopback off by itself.',
+      'Come back here and tap Continue.'], [
+      'siboot X signs in, downloads and signs, then asks for Loopback again.'], 'Continue')) throw new Cancelled('Install cancelled.');
+    return true;
+  }
+
+  /** The session the app goes over, once it's signed: the one kept while it
+   *  answers, else a new one. A connection that went away meanwhile is waited
+   *  for, not the end of the install. `away`: the VPN was switched, so its
+   *  tunnel is gone. */
+  async stillThere(session, away) {
+    if (away) await this.dropSession();
+    for (let waited = false; ;) {
+      try { return await this.device(); } catch (e) {
+        if (!(e instanceof sessionMod.OpenError) || e instanceof sessionMod.NotPaired) throw e;
+        this.checkCancel();
+        const alone = recordAlone();
+        if (waited || this.headless || !(alone || e instanceof sessionMod.NoRoute) || (alone && (await this.lookDirect() || direct.held()))) {
+          throw new Failure(`The connection to this iPhone was lost (${e.message}). Try again.`);
+        }
+        waited = true;
+        this.setStep('install', WAITING);
+        if (alone) await this.waitForDirect(e.message, 'Install cancelled.');
+        else await this.waitForRoute(e.message, 'Install cancelled.');
+        this.setStep('install', ACTIVE);
+      }
+    }
+  }
+
   async installRun(c, custom) {
     const build = c.build;
 
@@ -1570,10 +1674,17 @@ class App {
     this.status('Checking the connection');
     let asked = false, early = null, directUp;
     // Without a VPN first (Direct Connection): Loopback isn't asked for when it opens.
-    try { directUp = await this.directOpens(); } catch (e) {
-      if (!(e instanceof sessionMod.OpenError)) throw e;
-      if (!(e instanceof sessionMod.NotPaired)) throw new Failure(e.message, DIRECT_GUIDE);
-      directUp = true;            // another pairing file is asked for at step 2
+    for (let waited = false; ;) {
+      try { directUp = await this.directOpens(); break; } catch (e) {
+        if (!(e instanceof sessionMod.OpenError)) throw e;
+        if (e instanceof sessionMod.NotPaired) { directUp = true; break; }     // another pairing file is asked for at step 2
+        // It answered and didn't open: nothing to wait for (`held`).
+        if (waited || this.headless || await this.lookDirect() || direct.held()) throw new Failure(e.message, DIRECT_GUIDE);
+        waited = true;
+        this.setStep('network', WAITING);
+        await this.waitForDirect(e.message, 'Install cancelled.');
+        this.setStep('network', ACTIVE);
+      }
     }
     while (!directUp) {
       const why = this.noteRoute(await sessionMod.route());
@@ -1594,8 +1705,14 @@ class App {
           }
         }
         this.setStep('network', WAITING);
-        await this.waitForLoopback('Install cancelled.');
+        const found = await this.waitForLoopback('Install cancelled.');
         this.setStep('network', ACTIVE);
+        if (found) {
+          try { directUp = await this.directOpens(); } catch (e) {
+            throw e instanceof sessionMod.OpenError ? new Failure(e.message, DIRECT_GUIDE) : e;
+          }
+          asked = directUp;
+        }
         continue;
       }
       throw new Failure(why, routeGuide(why));
@@ -1665,8 +1782,9 @@ class App {
 
     // 4 · Sign in to Apple ID (not with an enterprise certificate: it and its
     // profile sign without Apple).
-    this.setStep('signin', ACTIVE);
     const ent = enterprise.load();
+    const away = await this.switchVpn(session, ent === null || (build !== catalog.CUSTOM && early === null));
+    this.setStep('signin', ACTIVE);
     let apple = null, sh = null, team;
     if (ent !== null) {
       team = new portalMod.Team(ent.team, ent.teamName, 'enterprise', false);
@@ -1711,8 +1829,8 @@ class App {
     let opts = this.installOptions();
     const signed = async o => {
       try {
-        return ent ? await enterprise.sign(ent, ipa, known, o, t => this.status(t), (t, p) => this.progress(t, p))
-          : await install.sign(ctx, sh, ipa, known, record, o);
+        return ent ? await enterprise.sign(ent, ipa, known, o, t => this.status(t), (t, p) => this.progress(t, p), this.ios())
+          : await install.sign(ctx, sh, ipa, known, record, o, this.ios());
       } catch (e) { throw signingError(e) ? signFailure(e) : e; }
     };
     let prepared = await signed(opts);
@@ -1721,6 +1839,7 @@ class App {
     // 7 · Install.
     this.setStep('install', ACTIVE);
     this.checkCancel();
+    session = await this.stillThere(session, away);
     try {
       [prepared, opts] = await this.installOrAsk(session, prepared, opts, ent, signed);
     } catch (e) {
@@ -2096,7 +2215,7 @@ class App {
 
   // --- Updates (BariStore's My Apps › Updates) ------------------------------------------------------
 
-  updates() { return sourcesUpdates([...this.i.catalog], install.installed()); }
+  updates() { return sourcesUpdates([...this.i.catalog], install.installed(), this.ios()); }
 
   /** Installs the version its source offers over the app, keeping its App ID,
    *  its data and its options. */
@@ -2132,7 +2251,7 @@ class App {
   async updateOne(session, sign, bundleId) {
     const e = install.installed().find(x => x.bundle_id === bundleId);
     if (!e) throw new Failure("siboot X didn't install this app.");
-    const o = offer([...this.i.catalog], e);
+    const o = offer([...this.i.catalog], e, this.ios());
     if (o === null) throw new Failure(`Its source no longer offers ${e.name}.`);
     const [a, , v] = o;
     await this.mobile.requireInternet('download');
@@ -3073,7 +3192,7 @@ class App {
     this.i.catalog = listed; this.i.sources = kept;
     this.status('Checking for a newer siboot X');
     const newer = await this.checkSelfUpdate();
-    const n = sourcesUpdates(listed, install.installed()).length + (newer ? 1 : 0);
+    const n = sourcesUpdates(listed, install.installed(), this.ios()).length + (newer ? 1 : 0);
     return n ? `${n} update${n === 1 ? '' : 's'}.` : 'Everything is up to date.';
   }
 

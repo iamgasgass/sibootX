@@ -34,6 +34,7 @@ const WAYS = {
 const DEFAULT = ['uni-wifi', 'bc-subnet', 'uni6'];
 const TARGET = 'uni-target';
 const OTHER = 'uni-subnet';
+const V6_GLOBAL = 'uni6-global';       // used too on a Wi-Fi that gives IPv6 alone
 // An address of the subnet that nobody has refuses a send once its ARP fails (EHOSTDOWN): it's left out that long,
 // so the Wi-Fi isn't asked for it every second.
 const DOWN_FOR = 15.0;
@@ -47,7 +48,7 @@ function errText(e) {
 /** This device's Wi-Fi as `netinfo.discover()` found it. */
 class Net {
   constructor(info, target = null) {
-    const wifi = (info && info.wifi) || {};
+    const wifi = (info && (info.wifi || info.wifi6)) || {};
     this.target = target || null;
     this.ip = wifi.addr || null;
     this.broadcast = wifi.broadcast || null;
@@ -56,6 +57,8 @@ class Net {
     this.v6Global = ((info && info.inet6s) || []).filter(([i, a]) => i === this.iface && !a.toLowerCase().startsWith('fe80'))
       .map(([, a]) => a.split('%')[0]);
     this.mask = wifi.mask || null;
+    // A network without IPv4 gives Settings only IPv6 addresses to dial.
+    this.v6Alone = this.ip ? [] : this.v6Global;
   }
 
   /** Every other address of the Wi-Fi subnet (netinfo.subnetHosts). */
@@ -144,4 +147,4 @@ class Way {
   }
 }
 
-module.exports = { WAYS, DEFAULT, TARGET, OTHER, DOWN_FOR, Net, Way, errText };
+module.exports = { WAYS, DEFAULT, TARGET, OTHER, V6_GLOBAL, DOWN_FOR, Net, Way, errText };

@@ -20,6 +20,7 @@ import os
 import plistlib
 
 from .. import state
+from ..log import hide
 from . import identity
 
 # A pairing file is a few KB; anything far bigger isn't one (SideInstaller's
@@ -91,13 +92,16 @@ def name():
     """The imported file's name, or None when this iPhone's pairing isn't one."""
     if not os.path.isfile(path()):
         return None
-    return state.read_text("imported-name").strip() or "pairing file"
+    kept = state.read_text("imported-name").strip() or "pairing file"
+    hide(kept)
+    return kept
 
 
 def save(data, filename):
     """Keeps `data` as the pairing siboot X connects with; its Kind. Raises
     ValueError (the page's message) when it isn't a pairing file."""
     filename = os.path.basename(filename or "").strip() or "pairing file"
+    hide(filename)
     k = kind_of(data)
     if not k.usable:
         raise ValueError(NOT_A_PAIRING_FILE % filename)

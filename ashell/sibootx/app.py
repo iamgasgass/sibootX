@@ -54,6 +54,9 @@ LOCKDOWN_THIS_IPHONE = ("%s holds only a lockdown record, which works for this i
 BUSY = "siboot X is busy. Try again when it’s done."
 PAIRING_NEEDS_WIFI = ("Pairing needs Wi-Fi: siboot X shows itself to Settings over Wi-Fi. Join Wi-Fi and pair once; "
                       "after that, Mobile Data Mode (beta) works on mobile data.")
+# What to try first where Direct Connection is set up and this iPhone doesn't answer.
+OTHER_NETWORK = "Try the other network first: join Wi-Fi, or turn on Personal Hotspot. Loopback, below, is the backup."
+LOOK_EVERY = 3.0            # seconds between two looks for it under the popup
 # Under the Turn on Loopback popup while nothing answers.
 WAITING_LOOPBACK = "Waiting for Loopback…"
 
@@ -176,6 +179,8 @@ def words(e):
              services.ServiceError, tcp.TcpError, xpc.XpcError, tls_psk.TlsError, RuntimeError, ValueError, OSError,
              TimeoutError)
     if isinstance(e, known):
+        if isinstance(e, portal_mod.PortalError) and e.code == 1102:
+            return TOO_YOUNG
         return str(e) or type(e).__name__
     log("crashed:\n%s" % "".join(traceback.format_exception(type(e), e, e.__traceback__)))
     return "siboot X failed: %s: %s" % (type(e).__name__, e)
@@ -212,22 +217,33 @@ def display_name(d):
 
 def steps_for(build):
     name = catalog.SHORT[build]
-    titles = {"network": "Connect the VPN", "pair": "Get pairing file", "connect": "Open the device link",
+    titles = {"network": "Check the connection", "pair": "Get pairing file", "connect": "Open the device link",
               "signin": "Sign in to Apple ID", "download": "Use your imported IPA" if build == catalog.CUSTOM
               else "Download %s" % name, "sign": "Sign the app",
               "install": "Install it" if build == catalog.CUSTOM else "Install %s" % name, "finish": "Finish setup"}
     return [{"key": k, "title": titles[k], "state": PENDING} for k in STEPS]
 
 
+# How the portal and the sign-in say that a request to Apple didn't get through (not Apple refusing it).
+LOST_WORDS = ("developer services: ", "gsa.apple.com: ")
+TOO_YOUNG = ("Apple's developer services aren't available to this Apple Account: its owner is too young for them, or it "
+             "can't use them. Use another Apple ID.")
+
+
 def sign_failure(e):
     """A signing failure, with iLoader X's guide for it when there's one."""
     m = str(e).lower()
-    if "app id" in m and ("all 10" in m or "no app id left" in m):
+    if any(w in m for w in LOST_WORDS):
+        guide = {"title": "The connection was lost", "action": None, "steps": [
+            "The connection to Apple was lost while signing. Your Apple ID and the app are fine.",
+            "Check Wi-Fi or mobile data, and any VPN, then install again."]}
+    elif "app id" in m and ("all 10" in m or "no app id left" in m):
         guide = {"title": "Out of App IDs", "action": None, "steps": [
             "A free Apple ID gets 10 App IDs a week, one per app.", "Wait for one to expire, or use another Apple ID."]}
     elif "1102" in m:
         guide = {"title": "Apple won't sign for this Apple ID", "action": None, "steps": [
-            "Apple's developer services aren't available to this Apple ID.", "Use another Apple ID."]}
+            "Apple's developer services aren't available to this Apple Account: its owner is too young for them.",
+            "Use another Apple ID."]}
     elif "2160" in m:
         guide = {"title": "Verify the Apple ID's email", "action": None, "steps": [
             "Verify your email at account.apple.com.", "Then install again."]}
@@ -272,20 +288,22 @@ def saved_team():
     return lines[0], lines[1] if len(lines) > 1 else "", True if kind == "free" else False if kind == "paid" else None
 
 
-def offer(listed, e):
+def offer(listed, e, ios=""):
     """The sources' offer for an app siboot X installed (BariStore's): the same
     app from the same source and track; for an app installed before siboot X
     kept those, or from Files, the same app's stable version from any source.
+    Of versions that say the iOS they need, only one `ios` runs.
     (catalog app, version index, version) or None."""
     for a in listed:
         if a["bundle_id"] != e.original_id and a["key"] != (e.store_key or None):
             continue
         at = None
+        runs = [(n, v) for n, v in enumerate(a["versions"]) if install.runs_on(v.get("min_os"), ios)]
         if e.origin:
-            at = next((n for n, v in enumerate(a["versions"])
+            at = next((n for n, v in runs
                        if v["source_url"] == e.origin and (v["channel"] or "") == (e.channel or "")), None)
         if at is None and not e.origin:
-            at = next((n for n, v in enumerate(a["versions"]) if not v["channel"]), None)
+            at = next((n for n, v in runs if not v["channel"]), None)
         if at is not None:
             return a, at, a["versions"][at]
     return None
@@ -303,14 +321,14 @@ def tracks(listed, e):
     return out
 
 
-def sources_updates(listed, entries):
+def sources_updates(listed, entries, ios=""):
     """Apps siboot X installed whose source offers another version (on the
     app's track)."""
     out = []
     for e in entries:
         if e.build and e.build != catalog.CUSTOM:
             continue        # iLoader X's builds update from the Install tab
-        o = offer(listed, e)
+        o = offer(listed, e, ios)
         if o is None:
             continue
         a, index, v = o
@@ -458,7 +476,7 @@ class App:
                 "certs": i["certs"], "certs_xcode": i["certs_xcode"], "targets": i["targets"], "app_ids": i["app_ids"], "app_ids_info": i["app_ids_info"], "jit_apps": i["jit_apps"], "jit_txm": i["jit_txm"],
                 "lc_apps": i["lc_apps"],
                 "sources": i["sources"], "suggested": sources.suggested(i["sources"]), "catalog": i["catalog"],
-                "refreshing": i["refreshing"], "updates": sources_updates(i["catalog"], entries),
+                "refreshing": i["refreshing"], "updates": sources_updates(i["catalog"], entries, self.ios()),
                 "tracks": {e.bundle_id: tracks(i["catalog"], e) for e in entries},
                 "installed": [e.json() for e in entries], "downloads": downloads,
                 "settings": state.settings(), "options": self.install_options().json(),
@@ -877,6 +895,10 @@ class App:
             return self.note_route(session_mod.not_up_why())
         return self.note_route(session_mod.route())
 
+    def ios(self):
+        """The selected iPhone's iOS as its tunnel said it, else this one's; "" when neither can be told."""
+        return self.i["device"].get("ios") or ("" if session_mod.remote() is not None else ashell.ios_text())
+
     def snapshot_device(self):
         with self.lock:
             return dict(self.i["device"])
@@ -884,12 +906,23 @@ class App:
     def wait_for_loopback(self, cancelled):
         """The Turn on Loopback popup (WireGuard) until the
         loopback answers: it closes by itself once the user turned it on and
-        came back. Under it, what it still waits for. Its Cancel raises
-        Cancelled(`cancelled`)."""
-        log("device: Loopback isn't on; showing how to turn it on")
+        came back. Under it, what it still waits for. Where Direct Connection
+        is set up, Loopback is the backup: the other network is suggested
+        first, and the popup closes too once this iPhone answers there. True
+        then. Its Cancel raises Cancelled(`cancelled`)."""
+        with self.lock:
+            silent = self.i["device"]["direct_why"] if self.i["device"]["direct"] == "" else ""
+        log("device: %s" % ("this iPhone doesn't answer without a VPN, and Loopback isn't on" if silent
+                            else "Loopback isn't on; showing how to turn it on"))
         started = time.monotonic()
+        found, looked = [], [started]
 
         def poll():
+            if silent and time.monotonic() - looked[0] >= LOOK_EVERY:
+                looked[0] = time.monotonic()
+                if self.look_direct():
+                    found.append(True)
+                    return True
             if session_mod.vpn_up(tries=1, quiet=True):
                 log("device: Loopback answers, after %.0f s (%s)" % (time.monotonic() - started,
                                                                      session_mod.loopback_kind() or "an app siboot X can't tell"))
@@ -897,21 +930,51 @@ class App:
             why = session_mod.not_up_why()
             return WAITING_LOOPBACK if why == session_mod.NO_VPN else why
 
-        with self.lock:
-            why = self.i["device"]["direct_why"] if self.i["device"]["direct"] == "" else ""
-        self.hold(dict(kind="loopback", title="Turn on Loopback",
-                       message="Direct Connection isn't available now. %s" % why if why else ""), poll, cancelled)
+        self.hold(dict(kind="loopback", title="Couldn't connect to this iPhone" if silent else "Turn on Loopback",
+                       message="%s %s" % (silent, OTHER_NETWORK) if silent else ""), poll, cancelled)
+        return bool(found)
+
+    def wait_for_direct(self, why, cancelled):
+        """Where only Direct Connection reaches this iPhone and it has no
+        address that answers: how to give it one, until it does."""
+        log("device: %s" % why)
+
+        def poll():
+            time.sleep(1)
+            return True if self.look_direct() else "Waiting for this iPhone to answer…"
+
+        self.hold(dict(title="Couldn't connect to this iPhone", message=why, steps=DIRECT_GUIDE["steps"][:2]),
+                  poll, cancelled)
+
+    def wait_for_route(self, why, cancelled):
+        """The connection went away (Wi-Fi left, the VPN turned off): what to
+        turn on, until this iPhone answers again."""
+        guide = route_guide(why)
+        log("device: waiting for the connection: %s" % why)
+        last = [0.0, why]
+
+        def poll():
+            if time.monotonic() - last[0] >= LOOK_EVERY:
+                if self.look_direct():
+                    return True
+                now = self.note_route(session_mod.route())
+                if now is None or now == session_mod.MOBILE_DATA:
+                    return True
+                last[:] = [time.monotonic(), now]
+            return last[1]
+
+        self.hold(dict(title=guide["title"], message="", steps=guide["steps"][:-1]), poll, cancelled)
 
     def ensure_loopback(self):
         """Before a new tunnel, in what the user started: the Turn on
         Loopback popup while the loopback doesn't answer. Elsewhere (a page's
         own load, `sibootx refresh` without the page) the route check says
-        so instead."""
+        so instead. True when Direct Connection answers meanwhile."""
         if session_mod.override_endpoint() or session_mod.remote() is not None or not self.mobile.can_ask():
-            return
+            return False
         if session_mod.vpn_up():
-            return
-        self.wait_for_loopback(self.mobile.action().cancelled)
+            return False
+        return self.wait_for_loopback(self.mobile.action().cancelled)
 
     def device(self, wait=True, direct_only=False):
         """A live session (reused while it answers), or why there's none.
@@ -994,7 +1057,11 @@ class App:
             self.check_route()
             return self._open_session(record, wait)
         for attempt in (1, 2):
-            self.ensure_loopback()
+            if self.ensure_loopback():
+                s = self._open_direct(record)
+                if s is not None:
+                    return s
+                self.ensure_loopback()
             self.mobile.prepare(again=kept and attempt == 1 and self.mobile.on)
             try:
                 self.check_route()
@@ -1125,7 +1192,7 @@ class App:
             answer = self.ask("pairing", "Pair this iPhone", message=why, button="Start pairing", steps=[
                 "Tap Start pairing, then open Settings › Privacy & Security › Developer Mode.",
                 "Tap Pair with siboot X at the bottom.",
-                "Enter your passcode, then siboot X's code.",
+                "Enter your passcode, then the code siboot X shows (it isn't your passcode).",
                 "Come back to %s." % ashell.app_name()], notes=[
                 "No Developer Mode in Settings? It appears once pairing starts.",
                 "A Picture in Picture keeps siboot X running while you're in Settings, and shows the code.",
@@ -1157,7 +1224,9 @@ class App:
             elif kind == "wrong":
                 with self.lock:
                     self.i["pairing"] = {"code": None}
-                self.show("Wrong code. Tap Pair with siboot X again for a new one (%d tries left)." % value)
+                self.show("The code didn't match. It's siboot X's code, not your passcode. Tap Pair with siboot X again for "
+                          "a new one (%d %s left)." % (value, "try" if value == 1 else "tries")
+                          if value else "The code didn't match five times.")
             elif kind == "suspended":
                 # The Picture in Picture was closed (or never played): the page says why Settings showed nothing.
                 with self.lock:
@@ -1408,7 +1477,7 @@ class App:
         if ent is not None:
             def sign(ipa, build, opts):
                 try:
-                    return enterprise.sign(ent, ipa, build, opts, self.status, self.progress)
+                    return enterprise.sign(ent, ipa, build, opts, self.status, self.progress, self.ios())
                 except (install.InstallError, portal_mod.PortalError, bundle.BundleError, p12.P12Error) as e:
                     raise sign_failure(e)
             sign.team, sign.enterprise = ent.team, ent
@@ -1424,7 +1493,7 @@ class App:
 
         def sign(ipa, build, opts):
             try:
-                return install.sign(ctx, sh, ipa, build, record, opts)
+                return install.sign(ctx, sh, ipa, build, record, opts, self.ios())
             except (install.InstallError, portal_mod.PortalError, bundle.BundleError, p12.P12Error) as e:
                 raise sign_failure(e)
         sign.ctx, sign.sh, sign.team, sign.enterprise = ctx, sh, team.id, None
@@ -1687,12 +1756,22 @@ class App:
         self.status("Checking the connection")
         asked, early = False, None
         # Without a VPN first (Direct Connection): Loopback isn't asked for when it opens.
-        try:
-            direct_up = self.direct_opens()
-        except session_mod.NotPaired:
-            direct_up = True            # another pairing file is asked for at step 2
-        except session_mod.OpenError as e:
-            raise Failure(str(e), DIRECT_GUIDE)
+        waited = False
+        while True:
+            try:
+                direct_up = self.direct_opens()
+            except session_mod.NotPaired:
+                direct_up = True            # another pairing file is asked for at step 2
+            except session_mod.OpenError as e:
+                # It answered and didn't open: nothing to wait for (`held`).
+                if waited or self.headless or self.look_direct() or direct.held():
+                    raise Failure(str(e), DIRECT_GUIDE)
+                waited = True
+                self.set_step("network", WAITING)
+                self.wait_for_direct(str(e), "Install cancelled.")
+                self.set_step("network", ACTIVE)
+                continue
+            break
         while not direct_up:
             why = self.note_route(session_mod.route())
             # On mobile data alone, step 3 asks whether to use Mobile Data Mode.
@@ -1714,8 +1793,14 @@ class App:
                         log("install: no download before Loopback: %s" % words(e))
                         self.set_step("download", PENDING)
                 self.set_step("network", WAITING)
-                self.wait_for_loopback("Install cancelled.")
+                found = self.wait_for_loopback("Install cancelled.")
                 self.set_step("network", ACTIVE)
+                if found:
+                    try:
+                        direct_up = self.direct_opens()
+                    except session_mod.OpenError as e:
+                        raise Failure(str(e), DIRECT_GUIDE)
+                    asked = direct_up
                 continue
             raise Failure(why, route_guide(why))
         self.set_step("network", DONE)
@@ -1794,8 +1879,9 @@ class App:
 
         # 4 · Sign in to Apple ID (not with an enterprise certificate: it
         # and its profile sign without Apple).
-        self.set_step("signin", ACTIVE)
         ent = enterprise.load()
+        away = self.switch_vpn(session, ent is None or (build != catalog.CUSTOM and early is None))
+        self.set_step("signin", ACTIVE)
         if ent is not None:
             apple, sh = None, None
             team = portal_mod.Team(ent.team, ent.team_name, "enterprise", False)
@@ -1841,8 +1927,8 @@ class App:
 
         def signed(opts):
             try:
-                return enterprise.sign(ent, ipa, known, opts, self.status, self.progress) if ent else \
-                    install.sign(ctx, sh, ipa, known, record, opts)
+                return enterprise.sign(ent, ipa, known, opts, self.status, self.progress, self.ios()) if ent else \
+                    install.sign(ctx, sh, ipa, known, record, opts, self.ios())
             except (install.InstallError, portal_mod.PortalError, bundle.BundleError, p12.P12Error) as e:
                 raise sign_failure(e)
         prepared = signed(opts)
@@ -1851,6 +1937,7 @@ class App:
         # 7 · Install.
         self.set_step("install", ACTIVE)
         self.check_cancel()
+        session = self.still_there(session, away)
         try:
             prepared, opts = self.install_or_ask(session, prepared, opts, ent, signed)
         except install.InstallError as e:
@@ -1926,6 +2013,52 @@ class App:
         return {"title": "%s is installed" % prepared.name, "notes": notes, "trust": first,
                 "open": catalog.URL_SCHEMES.get(prepared.build) if prepared.build else None,
                 "lc_certificate": lc_certificate}
+
+    def switch_vpn(self, session, online):
+        """Settings › Backup connection › Pause to switch VPNs (SideInstaller
+        2.7.0): iOS runs one VPN at a time, so where Apple is only reached
+        through another, the install waits here while the user turns it on in
+        Loopback's place. Nothing to switch with Direct Connection, for
+        another iPhone, or when nothing comes from the internet (`online`).
+        Whether it paused."""
+        if not online or self.headless or not state.settings()["pause_vpn"] or session_mod.remote() is not None or \
+                getattr(session, "direct", ""):
+            return False
+        self.set_step("signin", WAITING)
+        log("install: paused to switch VPNs")
+        if not self.guide("Switch to your VPN", [
+                "Turn on the VPN that reaches Apple. iOS turns Loopback off by itself.",
+                "Come back here and tap Continue."], [
+                "siboot X signs in, downloads and signs, then asks for Loopback again."], "Continue"):
+            raise Cancelled("Install cancelled.")
+        return True
+
+    def still_there(self, session, away):
+        """The session the app goes over, once it's signed: the one kept while
+        it answers, else a new one. A connection that went away meanwhile is
+        waited for, not the end of the install. `away`: the VPN was switched,
+        so its tunnel is gone."""
+        if away:
+            self.drop_session()
+        waited = False
+        while True:
+            try:
+                return self.device()
+            except session_mod.NotPaired:
+                raise
+            except session_mod.OpenError as e:
+                self.check_cancel()
+                alone = record_alone()
+                if waited or self.headless or not (alone or isinstance(e, session_mod.NoRoute)) or \
+                        alone and (self.look_direct() or direct.held()):
+                    raise Failure("The connection to this iPhone was lost (%s). Try again." % e)
+                waited = True
+                self.set_step("install", WAITING)
+                if alone:
+                    self.wait_for_direct(str(e), "Install cancelled.")
+                else:
+                    self.wait_for_route(str(e), "Install cancelled.")
+                self.set_step("install", ACTIVE)
 
     # ------------------------------------------------------------ Tools
 
@@ -2264,7 +2397,7 @@ class App:
     def updates(self):
         with self.lock:
             listed = list(self.i["catalog"])
-        return sources_updates(listed, install.installed())
+        return sources_updates(listed, install.installed(), self.ios())
 
     def update_app(self, bundle_id):
         """Installs the version its source offers over the app, keeping its App
@@ -2305,7 +2438,7 @@ class App:
             raise Failure("siboot X didn't install this app.")
         with self.lock:
             listed = list(self.i["catalog"])
-        o = offer(listed, e)
+        o = offer(listed, e, self.ios())
         if o is None:
             raise Failure("Its source no longer offers %s." % e.name)
         a, _, v = o
@@ -3457,7 +3590,7 @@ class App:
             self.i["catalog"], self.i["sources"] = listed, kept
         self.status("Checking for a newer siboot X")
         newer = self.check_self_update()
-        n = len(sources_updates(listed, install.installed())) + (1 if newer else 0)
+        n = len(sources_updates(listed, install.installed(), self.ios())) + (1 if newer else 0)
         return "%d update%s." % (n, "" if n == 1 else "s") if n else "Everything is up to date."
 
     def update_siboot(self):

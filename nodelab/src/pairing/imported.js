@@ -23,6 +23,7 @@ const fs = require('fs');
 const path = require('path');
 const plist = require('../plist');
 const state = require('../state');
+const { hide } = require('../log');
 const identity = require('./identity');
 
 // A pairing file is a few KB; anything far bigger isn't one (maxPairingFileBytes).
@@ -70,13 +71,16 @@ const namePath = () => state.path('imported-name');
 /** The imported file's name, or null when this iPhone's pairing isn't one. */
 function name() {
   if (!fs.existsSync(filePath())) return null;
-  return state.readText('imported-name').trim() || 'pairing file';
+  const kept = state.readText('imported-name').trim() || 'pairing file';
+  hide(kept);
+  return kept;
 }
 
 /** Keeps `data` as the pairing siboot X connects with to this iPhone; its
  *  Kind. Throws Error (the page's message) when it isn't a pairing file. */
 function save(data, filename) {
   filename = path.basename(String(filename || '')).trim() || 'pairing file';
+  hide(filename);
   const k = kindOf(data);
   if (!k.usable) throw new Error(NOT_A_PAIRING_FILE.replace('%s', filename));
   state.writePrivate(filePath(), Buffer.from(data));

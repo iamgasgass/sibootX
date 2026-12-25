@@ -181,7 +181,7 @@ function remove(id) {
 function forget() { state.removeTree(state.path(DIR)); }
 
 /** install.sign for the enterprise certificate: every bundle with the one profile and its entitlements. */
-async function sign(ent, ipaPath, build, opts, status, progress) {
+async function sign(ent, ipaPath, build, opts, status, progress, ios = '') {
   const catalog = require('./catalog');
   const icons = require('./icons');
   const install = require('./install');
@@ -199,6 +199,7 @@ async function sign(ent, ipaPath, build, opts, status, progress) {
   if (opts.removeExtensions) log(`install: ${ipa.dropExtensions()} extension files left out`);
   install.applyInfo(ipa, opts, status);
   const main = ipa.mainApp();
+  install.checkIos(main, ios);
   if (ipa.watchApps.length) log(`install: ${main.name}'s Apple Watch app left out (${ipa.watchApps.join(', ')})`);
   if (ipa.leftovers) log(`install: ${ipa.leftovers} file(s) macOS added to the IPA left out (__MACOSX, ._ files)`);
   if (opts.icon) {
