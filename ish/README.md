@@ -18,8 +18,7 @@
 > screen as a Home Screen web app and keeps the other iPhones steadier ([below](#whats-new-in-191)), 1.9.2
 > keeps several certificates of your own and has Mobile Data Mode through Clash Meta apps that take every
 > route, quicker and after a restart too ([below](#whats-new-in-192)), 1.10.0 reaches the iPhone without a
-> VPN with a Lockdown pairing file ([below](#whats-new-in-1100)), 1.11.0 has SideInstaller 2.7.0's changes
-> ([below](#whats-new-in-1110)), and it
+> VPN with a Lockdown pairing file and has SideInstaller 2.7.0's changes ([below](#whats-new-in-1100)), and it
 > keeps the iPhone through an install (a tunnel that goes is opened again and the upload goes on where it
 > stopped), with iLoader X 1.6's JIT ([below](#whats-new-in-140)).
 
@@ -190,9 +189,35 @@ its own lookups through the servers the iPhone had
 ([`src/pairing/dnssd.rs`](../rootshell/src/pairing/dnssd.rs)). Set it back
 anyway: Settings › Wi-Fi › ⓘ › Configure DNS › **Automatic**.
 
-## What's new in 1.11.0
+## What's new in 1.10.0
 
-[SideInstaller 2.7.0](https://github.com/FrizzleM/SideInstaller)'s changes, where siboot X has the same thing:
+Two things: this iPhone reached with no VPN, and SideInstaller 2.7.0's changes.
+
+### Direct Connection: no VPN
+
+As siboot X 2.11.0 for a-Shell ([details](../ashell/README.md#direct-connection-no-vpn)): with a **Lockdown** pairing
+file made on a computer (idevice_pair › Lockdown), siboot X reaches this iPhone without Loopback, on Wi-Fi or with
+Personal Hotspot on. It goes first, and Loopback is used when it isn't available. Tools › Pairing ›
+**Direct Connection** imports the file (**Import Lockdown pairing file**), checks it, says why it isn't available,
+turns it off and removes its file. Confirmed working on an iPhone in iSH (December 2026).
+
+What iSH needed of its own:
+
+- **The iPhone's address.** iSH shows no interface list: siboot X takes the addresses iOS sends from, and tries to
+  bind Personal Hotspot's (172.20.10.1), which works only while it's on.
+- **The socket.** iSH can't bind it to the loopback interface, as a-Shell and iLoader X do, so the connection
+  goes to `::ffff:` and the iPhone's address without that (`rootshell/src/device/direct.rs`). iOS lets
+  it reach lockdownd.
+- **More than TLS keeps at once.** The Lockdown route takes out what TLS has decrypted as it comes (TLS holds 16 KB,
+  and the iPhone's list of services is more) and sends an app's upload past TLS's 64 KB of waiting data, through
+  Loopback too (iOS 26.3 and earlier). A tunnel that stops sending says so in the log.
+- Where siboot X doesn't know the iPhone's iOS yet, a Lockdown file is tried through Loopback too, as before.
+
+**Reset siboot X** forgets an imported pairing file too: it used to stay.
+
+### SideInstaller 2.7.0's changes
+
+What [SideInstaller 2.7.0](https://github.com/FrizzleM/SideInstaller) changed, where siboot X has the same thing:
 
 - **Sign-in gets past error -29004** (“possible environment mismatch”). Since December 2026 Apple refuses about half
   of all new anisette identities, whatever the Apple ID and the password. siboot X makes another one and tries
@@ -222,38 +247,6 @@ anyway: Settings › Wi-Fi › ⓘ › Configure DNS › **Automatic**.
 
 Pairing still needs a Wi-Fi with IPv4: iSH shows no interface list, so siboot X can't tell a Wi-Fi with IPv6 alone from
 mobile data.
-
-## What's new in 1.10.2
-
-- **Direct Connection opens in iSH.** The iPhone answered, then the connection closed with “received plaintext
-  buffer full”: siboot X kept handing TLS what came without taking out what it had decrypted, and TLS holds 16 KB.
-  The iPhone's list of services is more than that.
-- **Sending through a Lockdown pairing file no longer stops at 64 KB**, TLS's limit on what waits to go, which an
-  app's upload is past at once. A tunnel that stops sending now says so in the log.
-- Both were in the Lockdown route through Loopback too (iOS 26.3 and earlier).
-
-## What's new in 1.10.0
-
-### Direct Connection: no VPN
-
-As siboot X 2.11.0 for a-Shell ([details](../ashell/README.md#direct-connection-no-vpn)): with a **Lockdown** pairing
-file made on a computer (idevice_pair › Lockdown), siboot X reaches this iPhone without Loopback, on Wi-Fi or with
-Personal Hotspot on. It goes first, and Loopback is used when it isn't available. Tools › Pairing ›
-**Direct Connection** imports the file (**Import Lockdown pairing file**, since 1.10.1), checks it, says why it isn't available, turns it off and removes its file.
-
-What iSH needed of its own:
-
-- **The iPhone's address.** iSH shows no interface list: siboot X takes the addresses iOS sends from, and tries to
-  bind Personal Hotspot's (172.20.10.1), which works only while it's on.
-- **The socket.** iSH can't bind it to the loopback interface, as a-Shell and iLoader X do, so the connection
-  goes to `::ffff:` and the iPhone's address without that (`rootshell/src/device/direct.rs`). iOS let such a
-  connection reach other ports of the same iPhone; whether lockdownd's takes it hasn't been seen on an iPhone yet.
-- Where siboot X doesn't know the iPhone's iOS yet, a Lockdown file is tried through Loopback too, as before.
-
-**Reset siboot X** forgets an imported pairing file too: it used to stay.
-
-Tests: `cargo test --features ish` and `cargo test` pass, with a stand-in lockdownd; the IPv6 connection on a
-Linux machine with IPv6. Not run in iSH on an iPhone yet.
 
 ## What's new in 1.9.2
 
@@ -323,6 +316,7 @@ VPN, an install whose answer is lost, the keepalive probe).
   library costs a new second factor), then lillq's pool, then the macOS-library servers, then the
   Windows one; servers on Apple's Android library are listed, as in iLoader X, and never tried (Apple
   refuses their token, -80046). Madeira is handed only the servers that take the identity it gets.
+  The order changed in 1.10.0 ([above](#sideinstaller-270s-changes)).
 - **Settings › Shortcuts** lists every command a "Run Command" action can run: `sibootx`, `refresh`
   and `refresh BUNDLE-ID`, `openjit APP` and `openjit lc APP` (with their scripts), `install IPA` and
   `install IPA --lc`, `update`, `log` and `--version`.
@@ -586,7 +580,7 @@ with never came back through it.
   to reach, coming from 10.7.0.1 ([`src/net.rs`](../rootshell/src/net.rs), `tcp_echo`, as
   a-Shell's `tcp_echo`). Not with rootshell's connect, which has no time limit: the system's, on a
   thread of its own, with 0.8 seconds to connect, so a missing Loopback can't hold up siboot X.
-- Turn on Loopback (Install, the Install tab's card, Settings › iPhone › **Set up Loopback**) says
+- Turn on Loopback (Install, the Install tab's card, Settings › Backup connection › **Set up Loopback**) says
   Clash Mi works too, and "Loopback isn't on" names both apps.
 - The address siboot X tells the pairing host by skips all of 10.7.x.x (Clash Mi's tunnel is 10.7.1.1).
 - rootshell's WebAssembly build is unchanged.
@@ -604,7 +598,7 @@ so WireGuard reaches it as it reaches a-Shell's siboot X.
 
 - **Turn on Loopback**: when Loopback doesn't answer, Install shows how (get WireGuard, **Save
   Loopback.conf**, in WireGuard tap +, then Create from file or archive, turn it on, then **Continue**),
-  and so do the Install tab's card and Settings › iPhone › **Set up Loopback**. Save Loopback.conf
+  and so do the Install tab's card and Settings › Backup connection › **Set up Loopback**. Save Loopback.conf
   hands the file to Safari's share sheet: save it in Files. It's the same file as
   [iamgasgass.github.io/iLoaderX/loopback.html](https://iamgasgass.github.io/iLoaderX/loopback.html)'s
   and SideStore.conf's keys, so a SideStore user's tunnel works too.
@@ -776,7 +770,7 @@ Needs iOS 27 or later, Wi-Fi (once paired, mobile data too, with Clash Mi or Cla
 2. **Loopback:** on Wi-Fi, Connect it in Clash Mi
    ([Add to Clash Mi](https://iamgasgass.github.io/iLoaderX/loopback.html#clashmi)) or in Clash Meta
    ([the same Loopback.yaml](https://iamgasgass.github.io/iLoaderX/loopback.html#clashmeta)), or turn it on in
-   WireGuard. siboot X shows WireGuard's way when it's off (Settings › iPhone › **Set up Loopback**
+   WireGuard. siboot X shows WireGuard's way when it's off (Settings › Backup connection › **Set up Loopback**
    too). LocalDevVPN, taken down from the App Store, still works where it's installed.
 3. **Location for iSH: Always.** iSH asks the first time siboot X starts; or
    Settings › Privacy & Security › Location Services › iSH. It's what keeps
@@ -912,6 +906,10 @@ cd root && ../ish/build/ish -r . /bin/sh -c '/bin/siboot-tests --test-threads=1 
 
 ## What's been tested
 
+- **siboot X 1.10.0 for iSH** (25 December 2026): confirmed working on an iPhone, Direct Connection included. On
+  Linux: 219 tests with `ish`, with stand-ins for lockdownd (one whose list of services is more than TLS holds) and
+  for Apple (-29004); 198 without it; the IPv6 connection on a machine with IPv6; the page in Chromium, served by the
+  i586 binary.
 - **siboot X 1.9.0 for iSH, speed and freezes** (17 December 2026), all on the i586 binary on Linux:
   - **Page requests:** 100 requests to the page took 150 ms each before and 7.6 ms each now.
   - **Idle:** with nothing to do, 58 system calls in 5 s instead of 446, and CPU time from 15 ticks in

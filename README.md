@@ -7,7 +7,7 @@
 **iLoader X from a terminal. Sideload straight from your iPhone. No PC, no certificate.**
 
 [![Install](https://img.shields.io/badge/Install-siboot%20X-AC1A32?style=for-the-badge)](#how-to-use-it)
-[![Version](https://img.shields.io/badge/a--Shell-2.12.0-AC1A32?style=for-the-badge)](ashell#whats-been-tested)
+[![Version](https://img.shields.io/badge/a--Shell-2.11.0-AC1A32?style=for-the-badge)](ashell#whats-been-tested)
 [![Platform](https://img.shields.io/badge/platform-iOS%2027%2B-lightgrey?style=for-the-badge&logo=apple)](#requirements)
 [![Runs in](https://img.shields.io/badge/runs%20in-a--Shell-orange?style=for-the-badge)](https://apps.apple.com/app/id1473805438)
 [![Runs in](https://img.shields.io/badge/runs%20in-iSH-orange?style=for-the-badge)](https://apps.apple.com/app/id1436902243)
@@ -75,15 +75,16 @@ tools:
 
 - An iPhone or iPad on **iOS 27 or later**, or on iOS 17 to 26 with a pairing file made on a computer, in
   a-Shell, Node.js Lab or iSH ([how](ashell#below-ios-27-a-pairing-file-from-a-computer))
-- Wi-Fi (once paired, mobile data works too in a-Shell, Node.js Lab and iSH, through Airplane Mode, with
-  Loopback in Clash Mi or Clash Meta: [Mobile Data Mode, beta](ashell#mobile-data-mode-beta))
+- Wi-Fi (once paired, mobile data works too in a-Shell, Node.js Lab and iSH: with Personal Hotspot on, through
+  [Direct Connection](#direct-connection-no-vpn), or through Airplane Mode, with Loopback in Clash Mi or Clash
+  Meta: [Mobile Data Mode, beta](ashell#mobile-data-mode-beta))
 - [a-Shell](https://apps.apple.com/app/id1473805438) or [a-Shell mini](https://apps.apple.com/app/id1543537943)
   (or [iSH](https://apps.apple.com/app/id1436902243) / [Node.js Lab](https://apps.apple.com/app/id1550710789)) and,
   for [Loopback](#loopback), [Clash Mi](https://apps.apple.com/app/id6744321968) or
   [WireGuard](https://apps.apple.com/app/id1441195209), all free on the App Store, or
   [Clash Meta](https://apps.apple.com/app/id6809623222) with [the same profile](#loopback-in-clash-meta) as Clash Mi
   (LocalDevVPN, taken down from the App Store, still works where it's installed). With a **Lockdown** pairing file
-  from a computer, no VPN at all: [Direct Connection](ashell#direct-connection-no-vpn), new, on Wi-Fi or Personal Hotspot
+  from a computer, no VPN at all: [Direct Connection](#direct-connection-no-vpn), on Wi-Fi or Personal Hotspot
 - Your Apple Account (a free one works; it's never stored)
 
 ## How to use it
@@ -165,7 +166,7 @@ keeps Node.js Lab running meanwhile. Later, run `app.js` again; About › **Chec
 newest build. It's the a-Shell version written again in JavaScript, with the same page and tools.
 Details: [nodelab/README.md](nodelab#readme).
 
-The iSH version (1.11.0), the a-Shell version (2.12.0) and the Node.js Lab version (2.12.0) all have BariStore 1.3.3's extras: themes (OLED black included), your own
+The iSH version (1.10.0), the a-Shell version (2.11.0) and the Node.js Lab version (2.11.0) all have BariStore 1.3.3's extras: themes (OLED black included), your own
 anisette servers, install options (extensions, Increased Memory Limit, your own icon, App ID,
 LiveContainer copies), an app's own options and Sign again, updates from sources, Install to
 LiveContainer, a certificate imported from Files, enterprise certificates instead of the Apple ID,
@@ -212,7 +213,7 @@ a-Shell and iSH add **Full screen** (Settings › Appearance: a-Shell shows the 
 iSH as a Home Screen web app; Node.js Lab's page lives in its own browser, so it has none), and all three
 a steadier **Tools › Devices** ([how](ashell/README.md#whats-new-in-2101)).
 
-The a-Shell version (2.12.0), the Node.js Lab version (2.12.0) and the iSH version (1.11.0) keep **any number of
+The a-Shell version (2.10.2), the Node.js Lab version (2.10.2) and the iSH version (1.9.2) keep **any number of
 certificates of your own** (Settings › Enterprise certificate): a .p12 and its profile, or the .zip they came
 in; one signs, or your Apple ID, and an app that can't go over its old copy is installed beside it, with the
 old one named to delete. **Mobile Data Mode** also works through mihomo (Clash Meta) apps that take every route
@@ -220,9 +221,31 @@ and still hand 10.7.0.1 back ([Clash Meta, with Loopback.yaml](#loopback-in-clas
 a restart too. And they have BariStore's and SideInstaller's latest fixes for installs, sign-in, signing and JIT
 ([in a-Shell](ashell/README.md#whats-new-in-2102), [in iSH](ish/README.md#whats-new-in-192),
 [in Node.js Lab](nodelab/README.md#several-certificates-and-steadier-mobile-data-mode-2102-nodelab1)).
-SideInstaller 2.7.0's changes are in all three too: sign-in past Apple's error -29004, your own colors, Loopback as the backup
-of Direct Connection and a pause to switch VPNs ([in a-Shell](ashell/README.md#whats-new-in-2120), [in iSH](ish/README.md#whats-new-in-1110),
-[in Node.js Lab](nodelab/README.md#sideinstaller-270s-changes-2120-nodelab1)).
+
+New in the a-Shell version 2.11.0, the Node.js Lab version 2.11.0 and the iSH version 1.10.0:
+**[Direct Connection](#direct-connection-no-vpn)**, which needs no VPN, and SideInstaller 2.7.0's changes: sign-in
+past Apple's error -29004 (“possible environment mismatch”), your own colors, a pause to switch VPNs, an install that
+waits for a lost connection, and five tries at the pairing code
+([in a-Shell](ashell/README.md#sideinstaller-270s-changes), [in iSH](ish/README.md#sideinstaller-270s-changes),
+[in Node.js Lab](nodelab/README.md#sideinstaller-270s-changes-2110-nodelab1)). Confirmed working on an iPhone
+(December 2026).
+
+#### Direct Connection (no VPN)
+
+siboot X can reach the iPhone at its own address, with no loopback VPN: on Wi-Fi, or on mobile data with Personal
+Hotspot on (and Wi-Fi left on). It takes a **Lockdown** pairing file, made once on a computer:
+
+1. Connect the iPhone to the computer with a cable and tap **Trust**. In Finder, iTunes or Apple Devices, turn on
+   **Show this iPhone when on Wi-Fi** and click **Apply**.
+2. In [idevice_pair](https://github.com/jkcoxson/idevice_pair/releases/latest) pick the iPhone, choose **Lockdown**,
+   click **Create**, then **Save to file…**. A pairing file exported from iLoader works too.
+3. Send the file to the iPhone. In siboot X, Tools › Pairing › Direct Connection › **Import Lockdown pairing file**,
+   then **Check Direct Connection**.
+
+It goes first from then on, and Loopback is the backup, under Settings › Backup connection. The pairing siboot X
+already has stays. The same file works in iLoader X, in the same place (Tools › Pairing). Signing still needs the
+internet, to reach Apple. Details: [in a-Shell](ashell/README.md#direct-connection-no-vpn),
+[in iSH](ish/README.md#direct-connection-no-vpn), [in Node.js Lab](nodelab/README.md#direct-connection-no-vpn-2110-nodelab1).
 
 #### Loopback
 
@@ -390,9 +413,9 @@ and keep and run nothing that doesn't match.
 
 | Path | What's in it |
 | :-- | :-- |
-| `ish/` | siboot X 1.11.0 for iSH: the Rust source in `rootshell/` built as a 32-bit x86 Linux program (`bin/sibootx-i586`), and its `install.sh` |
-| `ashell/` | siboot X 2.12.0 for a-Shell and a-Shell mini (recommended): a Python package (`sibootx/`), built into `bin/sibootx.zip` by `build.py`, its page, tests and `install.sh` |
-| `nodelab/` | siboot X 2.12.0 for Node.js Lab: the a-Shell version written again in JavaScript (`src/`), built into one file, `bin/sibootx.js` (its SHA-256 in `bin/latest.json`), by `build.js`, its page, tests, and `bin/app.js`, the file kept in Node.js Lab that downloads and starts it |
+| `ish/` | siboot X 1.10.0 for iSH: the Rust source in `rootshell/` built as a 32-bit x86 Linux program (`bin/sibootx-i586`), and its `install.sh` |
+| `ashell/` | siboot X 2.11.0 for a-Shell and a-Shell mini (recommended): a Python package (`sibootx/`), built into `bin/sibootx.zip` by `build.py`, its page, tests and `install.sh` |
+| `nodelab/` | siboot X 2.11.0 for Node.js Lab: the a-Shell version written again in JavaScript (`src/`), built into one file, `bin/sibootx.js` (its SHA-256 in `bin/latest.json`), by `build.js`, its page, tests, and `bin/app.js`, the file kept in Node.js Lab that downloads and starts it |
 | `rootshell/` | siboot X's Rust source (the iSH build's too); for rootshell a WebAssembly program (`bin/sibootx.wasm`), discontinued there |
 | `minis/` | siboot X 0.23.0 for Open Minis (discontinued): its own Rust program on SideInstaller's vendored idevice and isideload, built for aarch64 Linux (`bin/sibootx-aarch64`), and its `install.sh` |
 

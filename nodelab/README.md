@@ -1,6 +1,6 @@
 # siboot X for Node.js Lab
 
-siboot X 2.12.0 (`2.12.0-nodelab.1`) for [Node.js Lab](https://apps.apple.com/app/id1550710789),
+siboot X 2.11.0 (`2.11.0-nodelab.1`) for [Node.js Lab](https://apps.apple.com/app/id1550710789),
 free on the App Store: siboot X for a-Shell ([`../ashell`](../ashell#readme)) written again in
 JavaScript for Node.js Lab's Node 18, module for module, with the same page (iLoader X's tabs) in
 Node.js Lab's browser. Nothing from npm: one file, `sibootx.js`, and Node's own modules.
@@ -29,7 +29,8 @@ install (the pairing file and the certificate) is in the [main README](../README
 
 Needs Node.js Lab and [Clash Mi](https://apps.apple.com/app/id6744321968),
 [Clash Meta](https://apps.apple.com/app/id6809623222) or
-[WireGuard](https://apps.apple.com/app/id1441195209) from the App Store. Before
+[WireGuard](https://apps.apple.com/app/id1441195209) from the App Store (none of the three with
+[Direct Connection](#direct-connection-no-vpn-2110-nodelab1)). Before
 the first run, as for every siboot X:
 
 1. **Developer Mode: On** (Settings › Privacy & Security › Developer Mode, then Restart). Not
@@ -38,9 +39,11 @@ the first run, as for every siboot X:
    [Loopback.yaml](https://iamgasgass.github.io/iLoaderX/loopback.html#clashmi), or Clash Meta
    with the same Loopback.yaml
    ([how](../ashell/README.md#loopback-clash-meta); Mobile Data Mode too, in both), or turn it on in WireGuard. siboot X shows WireGuard's steps when it's off (Settings ›
-   iPhone › **Set up Loopback** too): **Save Loopback.conf** puts the tunnel in Files (On My iPhone ›
+   Backup connection › **Set up Loopback** too): **Save Loopback.conf** puts the tunnel in Files (On My iPhone ›
    Node.js Lab › root › sibootx); in WireGuard, tap +, then Create from file or archive, and pick
-   it. LocalDevVPN, taken down from the App Store, still works where it's installed.
+   it. LocalDevVPN, taken down from the App Store, still works where it's installed. With a **Lockdown** pairing file
+   made once on a computer no VPN is needed, on Wi-Fi or with Personal Hotspot on:
+   [Direct Connection](#direct-connection-no-vpn-2110-nodelab1).
 3. **Local Network:** tap **Allow** when Node.js Lab asks (Settings › Privacy & Security › Local
    Network › Node.js Lab, if it was turned down).
 
@@ -134,9 +137,21 @@ As in a-Shell: siboot X's page is served on the iPhone's loopback (127.0.0.1) un
 only with the way to the page, and only for 10 minutes after siboot X starts (or `app.js` is run
 again) and until the page is opened. Port 80 answers only with the way to siboot X's port.
 
-## SideInstaller 2.7.0's changes (2.12.0-nodelab.1)
+## Direct Connection: no VPN (2.11.0-nodelab.1)
 
-[SideInstaller 2.7.0](https://github.com/FrizzleM/SideInstaller)'s changes, where siboot X has the same thing:
+As siboot X 2.11.0 for a-Shell ([details](../ashell/README.md#direct-connection-no-vpn)): with a **Lockdown** pairing
+file made on a computer (idevice_pair › Lockdown), siboot X reaches this iPhone without Loopback, on Wi-Fi or with
+Personal Hotspot on. It goes first, and Loopback is used when it isn't available. Tools › Pairing ›
+**Direct Connection** imports the file (**Import Lockdown pairing file**), checks it, says why it isn't available,
+turns it off and removes its file.
+
+One difference: Node can't bind a socket to the loopback interface, as a-Shell and iLoader X do, so here the
+connection goes to `::ffff:` and the iPhone's address without that (`src/device/direct.js`).
+Confirmed working on an iPhone (December 2026); on Linux, tested with a stand-in lockdownd, the IPv6 connection included.
+
+## SideInstaller 2.7.0's changes (2.11.0-nodelab.1)
+
+What [SideInstaller 2.7.0](https://github.com/FrizzleM/SideInstaller) changed, where siboot X has the same thing:
 
 - **Sign-in gets past error -29004** (“possible environment mismatch”). Since December 2026 Apple refuses about half
   of all new anisette identities, whatever the Apple ID and the password. siboot X makes another one and tries
@@ -165,17 +180,7 @@ again) and until the page is opened. Port 80 answers only with the way to siboot
 - Clearer words for an Apple Account whose owner is too young for Apple's developer services, and for the limit of three
   apps. Tools › JIT has a search from eight apps on.
 
-## Direct Connection: no VPN (2.11.0-nodelab.1)
-
-As siboot X 2.11.0 for a-Shell ([details](../ashell/README.md#direct-connection-no-vpn)): with a **Lockdown** pairing
-file made on a computer (idevice_pair › Lockdown), siboot X reaches this iPhone without Loopback, on Wi-Fi or with
-Personal Hotspot on. It goes first, and Loopback is used when it isn't available. Tools › Pairing ›
-**Direct Connection** imports the file (**Import Lockdown pairing file**, since 2.11.1), checks it, says why it isn't available, turns it off and removes its file.
-
-One difference: Node can't bind a socket to the loopback interface, as a-Shell and iLoader X do, so here the
-connection goes to `::ffff:` and the iPhone's address without that (`src/device/direct.js`). iOS let such a
-connection reach other ports of the same iPhone; whether lockdownd's takes it hasn't been seen on an iPhone yet.
-Tested on Linux with a stand-in lockdownd, the IPv6 connection included.
+Tests: 300 with `node --test`, 299 passing and 1 skipped, the new ones included (`test/sideinstaller27.test.js`).
 
 ## Several certificates and steadier Mobile Data Mode (2.10.2-nodelab.1)
 
@@ -236,6 +241,7 @@ certificates, Mobile Data Mode through a full-tunnel VPN and the port that opens
   library costs a new second factor), then lillq's pool, then the macOS-library servers, then the
   Windows one; servers on Apple's Android library are listed, as in iLoader X, and never tried (Apple
   refuses their token, -80046). Madeira is handed only the servers that take the identity it gets.
+  The order changed in 2.11.0 ([above](#sideinstaller-270s-changes-2110-nodelab1)).
 - **Settings › Running siboot X** lists every command: `refresh` and `refresh BUNDLE-ID`, `openjit APP`
   and `openjit lc APP` (with their scripts), `install IPA` and `install IPA --lc`, `update`, `log` and
   `--version`.

@@ -1,4 +1,4 @@
-// siboot X 2.12.0-nodelab.1 for Node.js Lab
+// siboot X 2.11.0-nodelab.1 for Node.js Lab
 // One file, built by nodelab/build.js from iamgasgass/sibootX (main): edit the sources, not this.
 // Run it in Node.js Lab (or through app.js, which keeps it up to date). MIT licensed.
 'use strict';
@@ -12362,7 +12362,7 @@ MODULES["src/index.js"] = function (module, exports, require, __filename, __dirn
 // module for module, with nothing from npm.
 
 module.exports = {
-  VERSION: '2.12.0-nodelab.1',
+  VERSION: '2.11.0-nodelab.1',
   // Where siboot X is published: the bootstrap and Check for updates read
   // nodelab/bin/sibootx.js and nodelab/bin/latest.json from this branch.
   REPOSITORY: 'iamgasgass/sibootX',

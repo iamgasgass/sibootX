@@ -199,7 +199,7 @@ class Pairing(unittest.TestCase):
         self.responder.heard.clear()
         b = announcer.Announcer(self.dir, "Other", net_info=LOOP)
         b.sweep()
-        self.assertIn(0, self.responder.ttls("sibootx"))
+        wait(lambda: 0 in self.responder.ttls("sibootx"), "the goodbye")
         self.assertFalse(os.path.exists(os.path.join(self.dir, "live.json")))
 
     def test_no_wifi(self):
