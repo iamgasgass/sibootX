@@ -31,7 +31,7 @@ test.afterEach(() => {
   for (const [owner, name, value] of undo.reverse()) owner[name] = value;
   undo = [];
   state.saveSettings({ anisette: '', anisette_before: '', store_sign_in: true, store_password: false, anisette_client: {} });
-  anisette.forgetOnDevice();
+  anisette.forgetIdentities(true);
 });
 
 test('each anisette engine keeps its own sign-in, and Auto never picks this iPhone', async () => {
@@ -152,14 +152,18 @@ test('client configuration: another Mac has an identity and a sign-in of its own
   assert.ok(Object.keys(clientconfig.current()).length);
   await app.resetAnisetteIdentity(false);
   assert.deepStrictEqual(clientconfig.current(), {});
-  // Off, the reset leaves the servers' sign-in alone.
+  // Off, the servers' go and this iPhone's stay.
   account.save();
   await app.anisetteOnDevice(false);
   Object.assign(new gsa.Account(), { email: 'server@b.c', adsid: '1', idmsToken: 't' }).save();
-  await app.resetAnisetteIdentity(true);
-  assert.strictEqual(gsa.Account.load().email, 'server@b.c');
-  await app.anisetteOnDevice(true);
+  const [server, phone] = ['anisette-ani.example-0123abcd.plist', 'anisette-on-this-device.plist'].map(n => state.path(n));
+  for (const f of [server, phone]) fs.writeFileSync(f, 'x');
+  await app.resetAnisetteIdentity(false);
   assert.strictEqual(gsa.Account.load(), null);
+  assert.deepStrictEqual([fs.existsSync(server), fs.existsSync(phone)], [false, true]);
+  assert.strictEqual(App.anisetteClient().keep, false);
+  await app.anisetteOnDevice(true);
+  assert.ok(gsa.Account.load());
 });
 
 const signIn = more => Object.assign(new handoff.SignIn('a@b.c', '000123', 'ABCDE12345', 'tok', 1900000000, Buffer.from([1, 2]), 'MACHINE-ID',

@@ -38,11 +38,15 @@ pub(super) fn state_path(info: &ClientInfo) -> std::path::PathBuf {
     state::path(&format!("{STATE}{dash}{}.plist", info.identity))
 }
 
-/// Deletes every identity made on this iPhone, whatever configuration it was
-/// made with.
-pub fn forget_all() -> std::io::Result<()> {
+/// Deletes every identity made on this iPhone (`here`), whatever configuration
+/// it was made with, or every one made with the servers.
+pub fn forget_identities(here: bool) -> std::io::Result<()> {
     for e in std::fs::read_dir(state::path(""))?.flatten() {
-        if e.file_name().to_string_lossy().starts_with(STATE) {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("anisette-") && name.ends_with(".plist") && name != "anisette-away-account.plist"
+            && name.starts_with(STATE) == here
+        {
             std::fs::remove_file(e.path())?;
         }
     }
@@ -352,7 +356,7 @@ mod tests {
         // What Apple isn't told when the identity is made leaves it.
         clientconfig::save(&Config::from([("customTimeZone", "UTC".into())]));
         assert_eq!(Anisette::of_this_iphone().device_id(), own.device_id(), "back to siboot X's Mac");
-        forget_all().unwrap();
+        forget_identities(true).unwrap();
         assert!(!own.state_path().exists());
         let _ = std::fs::remove_file(state::path("settings.json"));
     }

@@ -22,7 +22,7 @@ use crate::{logf, state};
 
 #[path = "on_device.rs"]
 mod on_device;
-pub use on_device::{forget_all as forget_on_device, on_device, ON_DEVICE};
+pub use on_device::{forget_identities, on_device, ON_DEVICE};
 
 /// The servers Settings › Anisette server lists: iLoader X's own list
 /// (AnisetteServers.swift, `bundledDefaults` + `extras`), names and order as

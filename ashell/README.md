@@ -323,8 +323,10 @@ name: what this iPhone's own engine tells Apple it is.
   one Apple couldn't take is refused before it's saved.
 - **Import and export** in SideStore's file format, so a file goes from one to the other, and to iLoader X.
 - **Fetch from the server** shows what your anisette server says it is, and can save that over your values.
-- **Reset to defaults**, and **Reset & sign out**: SideStore's “Reset adi.pb”. It deletes the identity made on this
-  iPhone and the sign-in made with it; the certificate and the servers' sign-in stay.
+- **Reset to Defaults** puts every value back, as SideStore's does; adi.pb and the sign-ins stay.
+- **Reset adi.pb**, under Client configuration as in SideStore, is for the engine in use, this iPhone's or the servers':
+  it signs out of the Apple ID and deletes that engine's anisette identity. The signing certificate stays, and so does
+  the client configuration, unless you turn off **Keep header customizations**.
 - **Another client info, device identifier or local user ID is another Mac to Apple**: it gets an identity and a sign-in
   of its own, so the next one may ask for a code. With the values of before, those of before come back.
 - A server says itself what it is: **none of this reaches a sign-in made through one**.

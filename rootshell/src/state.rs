@@ -76,8 +76,9 @@ pub fn defaults() -> serde_json::Value {
                        "pause_vpn": false,
                        // SideStore and AltStore open signed in; with the password where a token isn't enough (courier.rs).
                        "store_sign_in": true, "store_password": false,
-                       // What this iPhone's own anisette engine says it is (apple/clientconfig.rs).
-                       "anisette_client": {},
+                       // What this iPhone's own anisette engine says it is (apple/clientconfig.rs);
+                       // a reset of adi.pb leaves it when kept.
+                       "anisette_client": {}, "keep_anisette_client": true,
                        // The page's main and secondary color, six hex digits ("" is garnet).
                        "color": "", "color2": ""})
 }

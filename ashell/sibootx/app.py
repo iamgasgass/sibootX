@@ -3614,7 +3614,8 @@ class App:
     def anisette_client():
         """What the page shows: the values set, siboot X's own, and the configuration as JSON."""
         values = clientconfig.current()
-        return {"values": values, "defaults": clientconfig.defaults(), "json": clientconfig.as_json(values)}
+        return {"values": values, "defaults": clientconfig.defaults(), "json": clientconfig.as_json(values),
+                "keep": state.settings()["keep_anisette_client"]}
 
     def set_anisette_client(self, values):
         """`values` in place of the configuration. Which Mac this iPhone says it is belongs to its identity and its
@@ -3671,32 +3672,31 @@ class App:
                 "data": base64.b64encode(clientconfig.as_json(clientconfig.current()).encode()).decode()}
 
     def reset_anisette_identity(self, keep):
-        """SideStore's Reset adi.pb: the identities made on this iPhone go, and the sign-in made with one. The
-        signing certificate stays. Without `keep` the client configuration goes too."""
+        """SideStore's Reset adi.pb, for the engine in use: its identities go, and the sign-in made with one. The
+        signing certificate and the other engine's stay. Without `keep` the client configuration goes too."""
         if not self.busy_lock.acquire(blocking=False):
             raise Failure(BUSY)
         try:
             with self.apple_lock:
                 here = anisette.on_device()
-                if here:
-                    self.apple_pair = None
+                self.apple_pair = self.typed = None
                 for name in SIGN_IN_FILES:
                     try:
-                        os.remove(state.path(name if here else AWAY + name))
+                        os.remove(state.path(name))
                     except OSError:
                         pass
                 try:
-                    anisette.forget_on_device()
+                    anisette.forget_identities(here)
                 except OSError as e:
                     raise Failure("The identity couldn't be deleted: %s" % e)
-                if not keep:
-                    state.save_settings({"anisette_client": {}})
-            if here:
-                self._forget_account_view()
+                state.save_settings(dict({"keep_anisette_client": keep}, **({} if keep else {"anisette_client": {}})))
+            self._forget_account_view()
         finally:
             self.busy_lock.release()
-        log("anisette: this iPhone's identity was reset%s" % ("" if keep else ", and its client configuration"))
-        return "Reset. The next sign-in on this iPhone’s anisette makes another identity."
+        log("anisette: %s adi.pb was reset%s" % ("this iPhone's" if here else "the servers'",
+                                                 "" if keep else ", and the client configuration"))
+        return "Cleared adi.pb! Signed out of your Apple ID: the next sign-in starts fresh%s." \
+               % ("" if keep else ", and the client configuration is back to its defaults")
 
     def add_anisette(self, url):
         """A server of the user's own (http:// too, after the page's warning):

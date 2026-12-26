@@ -233,6 +233,7 @@ a.btn { text-decoration: none; color: inherit; }
 .row { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 48px; padding: 10px 14px;
        text-align: left; background: none; border: 0; border-bottom: 1px solid var(--hairline); }
 .row:last-child { border-bottom: 0; }
+.row:disabled { opacity: .5; }
 .row.choice.on { background: color-mix(in srgb, var(--accent) 8%, transparent); }
 .row .k { color: var(--secondary); flex: none; }
 .row .v { margin-left: auto; text-align: right; overflow-wrap: anywhere; min-width: 0; }
@@ -495,6 +496,7 @@ const ICONS = {
   about: 'M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM12 11v5.5M12 7.6v.01',
   back: 'M14.5 5.5 8 12l6.5 6.5',
   chevron: 'M9.5 5.5 16 12l-6.5 6.5',
+  trash: 'M4.5 7h15M9.5 7V4.5h5V7M6.5 7l.8 13h9.4l.8-13M10 10.5v6M14 10.5v6',
   updown: 'M8 9.5l4-4 4 4M8 14.5l4 4 4-4',
   check: 'M5 12.5l4.5 4.5L19 7.5',
   close: 'M6.5 6.5l11 11M17.5 6.5l-11 11',
@@ -2594,7 +2596,34 @@ function onDeviceCard() {
       }, busy())),
     meta(on ? 'It has a sign-in of its own: the one made with the servers comes back when you turn this off. Another app can’t take ' +
       'this sign-in over: to have SideStore open signed in, use a server.' : 'Off: the servers in Settings are used.'),
-    h('div', {class: 'btns'}, secondary('Client configuration', () => { ui.settings = false; go(CLIENT_ROUTE); }, {icon: 'gear'})));
+    h('div', {class: 'rows'},
+      actionRow('gear', 'Client configuration', () => { ui.settings = false; go(CLIENT_ROUTE); }),
+      actionRow('trash', 'Reset adi.pb', resetAdi, {danger: true, disabled: busy(), end: true,
+        note: 'Clear the anisette data kept on this iPhone'})));
+}
+
+/** A row that does something: SideStore's Settings rows, an icon and a chevron, or in red with its icon at the end. */
+const actionRow = (ic, label, onclick, o = {}) => h('button', {class: 'row choice', type: 'button', 'data-k': label, onclick, disabled: !!o.disabled},
+  !o.end && icon(ic, o.danger ? 'negative' : ''),
+  h('div', {class: 'grow text'}, h('div', {class: 'strong' + (o.danger ? ' negative' : '')}, label), o.note && h('div', {class: 'meta'}, o.note)),
+  o.end ? icon(ic, 'negative') : !o.danger && icon('chevron', 'muted'));
+
+/** SideStore's “Reset adi.pb”, for the engine in use: this iPhone's own or the servers'. */
+function resetAdi() {
+  let keep = S.anisette_client.keep;
+  localPopup({title: 'Reset adi.pb', icon: 'trash', ok: 'Reset & Sign Out', danger: true,
+    message: 'This signs you out of your Apple ID and clears the anisette data (adi.pb) ' + (S.anisette === ON_DEVICE ?
+      'made on this iPhone.' : 'made with the servers.') + ' Your signing certificate stays.',
+    extra: h('div', {class: 'rows'}, toggleRow('cfg-keep', 'Keep header customizations', null, keep, v => { keep = v; })),
+    onok: async () => {
+      const j = await act('anisette_identity_reset', {keep});
+      if (!j.ok) return;
+      S.anisette_client = j.client;
+      if (ui.client) ui.client.from = null;
+      ui.sheetRedraw = (ui.sheetRedraw || 0) + 1;
+      toast(j.message);
+      render();
+    }});
 }
 
 /** Developer portal › Anisette on this iPhone › Client configuration: SideStore's page of that name. What this iPhone's
@@ -2629,14 +2658,17 @@ function clientBody() {
   const c = S.anisette_client, d = clientDraft(), own = !Object.keys(c.values).length;
   const redraw = () => { d.n = (d.n || 0) + 1; render(); };
   // What was typed is read again from what siboot X kept, once it says it's saved.
-  const send = async (action, args) => {
+  const send = async (action, args, say = m => m) => {
     const j = await act(action, args);
     if (!j.ok) return;
-    if (j.message) toast(j.message);
+    if (j.message) toast(say(j.message));
     if (j.client) S.anisette_client = j.client;
     d.from = null; d.server = null;
     redraw();
   };
+  // SideStore's “Reset to Defaults”: every value, typed or saved; the identity and the sign-ins aren't touched.
+  const resetDefaults = () => send('anisette_client', {values: {}},
+    m => 'Reset to default configuration.' + (m.includes('another Mac') ? m.replace('Saved.', '') : ''));
   const input = ([key, title, header, hint, kind]) => h('div', {class: 'cfg', 'data-k': key},
     h('div', {class: 'strong'}, title), h('div', {class: 'meta'}, h('code', null, header)),
     h(kind === 'area' ? 'textarea' : 'input', Object.assign({class: 'field input' + (kind === 'area' ? ' area small' : ''),
@@ -2694,18 +2726,12 @@ function clientBody() {
         }, {icon: 'refresh', disabled: !!d.fetching}),
         d.server && secondary('Copy', () => copyText(d.server.json)),
         d.server && secondary('Save as overrides', () => send('anisette_client_json', {text: d.server.json, add: true}), {disabled: busy()}))),
-    card(sectionTitle('file', 'Actions'), h('div', {class: 'btns'},
-      secondary('Import config JSON', importFile, {icon: 'file', disabled: busy()}),
-      secondary('Export config JSON', async () => { const j = await act('anisette_client_export'); if (j.ok && j.file) offerFile(j.file); }, {icon: 'share'}),
-      !own && secondary('Reset to defaults', () => localPopup({title: 'Reset to defaults?', ok: 'Reset', danger: true,
-        message: 'Every value goes back to siboot X’s own.', onok: () => send('anisette_client', {values: {}})}), {danger: true, disabled: busy()}))),
-    card(sectionTitle('warn', 'Reset this iPhone’s identity'),
-      meta('SideStore’s “Reset adi.pb”: deletes the anisette identity made on this iPhone and signs out of the Apple ID used with it. The next ' +
-        'sign-in makes another and may ask for a verification code. Your certificate, your apps and the servers’ sign-in stay.'),
-      h('div', {class: 'rows'}, toggleRow('cfg-keep', 'Keep this configuration', null, d.keep !== false, v => { d.keep = v; redraw(); })),
-      h('div', {class: 'btns'}, secondary('Reset & sign out', () => localPopup({title: 'Reset this iPhone’s identity?', ok: 'Reset & sign out',
-        danger: true, message: 'The next sign-in on this iPhone’s anisette starts over.' + (d.keep !== false ? '' : ' The client configuration goes too.'),
-        onok: () => send('anisette_identity_reset', {keep: d.keep !== false})}), {danger: true, disabled: busy()}))),
+    card(sectionTitle('file', 'Actions'), h('div', {class: 'rows'},
+      actionRow('file', 'Import Config JSON', importFile, {disabled: busy()}),
+      actionRow('share', 'Export Config JSON', async () => { const j = await act('anisette_client_export'); if (j.ok && j.file) offerFile(j.file); }),
+      actionRow('refresh', 'Reset to Defaults', () => localPopup({title: 'Reset to Defaults?', ok: 'Reset', danger: true,
+        message: 'Every value goes back to siboot X’s recommended one. Your adi.pb and your sign-ins stay.', onok: resetDefaults}),
+        {danger: true, disabled: busy()}))),
   ];
 }
 
@@ -3480,7 +3506,7 @@ function localBuild(l) {
   };
   if (field) field.addEventListener('keydown', e => { if (e.key === 'Enter') ok(); });
   return popup({art: l.art, icon: l.art ? null : l.icon || (l.danger ? 'warn' : 'about'), tone: l.danger ? 'negative' : null,
-                title: l.title, body: [l.message && h('p', {class: 'msg'}, l.message), field],
+                title: l.title, body: [l.message && h('p', {class: 'msg'}, l.message), l.extra, field],
                 actions: [button(l.ok || 'OK', ok, {primary: !l.danger, danger: l.danger}), secondary('Cancel', closeLocal)]});
 }
 

@@ -3253,7 +3253,7 @@ class App {
   /** What the page shows: the values set, siboot X's own, and the configuration as JSON. */
   static anisetteClient() {
     const values = clientconfig.current();
-    return { values, defaults: clientconfig.defaults(), json: clientconfig.asJson(values) };
+    return { values, defaults: clientconfig.defaults(), json: clientconfig.asJson(values), keep: state.settings().keep_anisette_client };
   }
 
   /** `values` in place of the configuration. Which Mac this iPhone says it is belongs to its identity and its sign-in:
@@ -3309,18 +3309,19 @@ class App {
   async resetAnisetteIdentity(keep) {
     if (this.working) throw new Failure(BUSY);
     this.working = true;
+    const here = anisette.onDevice();
     try {
-      const here = anisette.onDevice();
       await this.appleLock.run(async () => {
-        if (here) this.applePair = null;
-        for (const name of SIGN_IN_FILES) remove(state.path(here ? name : AWAY + name));
-        try { anisette.forgetOnDevice(); } catch (e) { throw new Failure("The identity couldn't be deleted: " + e.message); }
-        if (!keep) state.saveSettings({ anisette_client: {} });
+        this.applePair = this.typed = null;
+        for (const name of SIGN_IN_FILES) remove(state.path(name));
+        try { anisette.forgetIdentities(here); } catch (e) { throw new Failure("The identity couldn't be deleted: " + e.message); }
+        state.saveSettings(keep ? { keep_anisette_client: true } : { keep_anisette_client: false, anisette_client: {} });
       });
-      if (here) this.forgetAccountView();
+      this.forgetAccountView();
     } finally { this.working = false; }
-    log("anisette: this iPhone's identity was reset" + (keep ? '' : ', and its client configuration'));
-    return 'Reset. The next sign-in on this iPhone’s anisette makes another identity.';
+    log(`anisette: ${here ? "this iPhone's" : "the servers'"} adi.pb was reset` + (keep ? '' : ', and the client configuration'));
+    return 'Cleared adi.pb! Signed out of your Apple ID: the next sign-in starts fresh'
+      + (keep ? '.' : ', and the client configuration is back to its defaults.');
   }
 
   /** A server of the user's own: checked, kept in the list and chosen. */

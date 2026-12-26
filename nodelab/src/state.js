@@ -81,8 +81,8 @@ const DEFAULTS = { theme: 'system', oled: false, increased_memory: true, remove_
   pause_vpn: false, color: '', color2: '',
   // store_sign_in: a SideStore or AltStore installed here opens signed in (courier.js); store_password: with the
   // password, for those that take only that. anisette_before: the server to go back to from this iPhone's own engine.
-  // anisette_client: what that engine says it is (apple/clientconfig.js).
-  store_sign_in: true, store_password: false, anisette_client: {} };
+  // anisette_client: what that engine says it is (apple/clientconfig.js); keep_anisette_client: a reset of adi.pb leaves it.
+  store_sign_in: true, store_password: false, anisette_client: {}, keep_anisette_client: true };
 
 function typeOf(v) { return Array.isArray(v) ? 'array' : v === null ? 'null' : typeof v; }
 

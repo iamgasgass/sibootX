@@ -529,10 +529,12 @@ def configured_headers(config, now=None):
     return out
 
 
-def forget_on_device():
-    """Deletes every identity made on this iPhone, whatever configuration it was made with."""
+def forget_identities(here):
+    """Deletes every identity made on this iPhone (`here`), whatever configuration it was made with, or every one made
+    with the servers."""
     for name in os.listdir(state.home()):
-        if name.startswith(ON_DEVICE_STATE):
+        if name.startswith("anisette-") and name.endswith(".plist") and name != "anisette-away-account.plist" \
+                and name.startswith(ON_DEVICE_STATE) == here:
             os.remove(state.path(name))
 
 

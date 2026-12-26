@@ -269,8 +269,11 @@ function configuredHeaders(config, now = Date.now()) {
 }
 
 /** Deletes every identity made on this iPhone, whatever configuration it was made with. */
-function forgetOnDevice() {
-  for (const name of fs.readdirSync(state.home())) if (name.startsWith(ON_DEVICE_STATE)) fs.unlinkSync(state.path(name));
+function forgetIdentities(here) {
+  for (const name of fs.readdirSync(state.home())) {
+    if (name.startsWith('anisette-') && name.endsWith('.plist') && name !== 'anisette-away-account.plist'
+        && name.startsWith(ON_DEVICE_STATE) === here) fs.unlinkSync(state.path(name));
+  }
 }
 
 class Headers {
@@ -598,5 +601,5 @@ async function download(client, source) {
   return source.cut(Buffer.concat(parts));
 }
 
-module.exports = { onDeviceInfo, configuredHeaders, forgetOnDevice, ON_DEVICE, DEVICE, onDevice, OnDevice, appleDaemon, LIST, NAMES, SERVERS, POOL, MAC, NEWER_MAC, WINDOWS, ANDROID, FAILED_FOR, failing, noteAnswer, library, candidates, sameLibrary, AKD_USER_AGENT, CURRENT_MAC_CLIENT_INFO, CURRENT_MAC_USER_AGENT, STOCK_CLIENTS, chosen, added, choose,
+module.exports = { onDeviceInfo, configuredHeaders, forgetIdentities, ON_DEVICE, DEVICE, onDevice, OnDevice, appleDaemon, LIST, NAMES, SERVERS, POOL, MAC, NEWER_MAC, WINDOWS, ANDROID, FAILED_FOR, failing, noteAnswer, library, candidates, sameLibrary, AKD_USER_AGENT, CURRENT_MAC_CLIENT_INFO, CURRENT_MAC_USER_AGENT, STOCK_CLIENTS, chosen, added, choose,
   androidAdi, macVersion, CURRENT_MAC, ADVERTISED, CLAIMS, claimInfo, siblings, advertised, advertisedFor, Headers, Anisette };

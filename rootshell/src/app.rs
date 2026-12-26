@@ -300,7 +300,8 @@ type Apple = (gsa::GrandSlam, gsa::Account);
 /// X's own, and the configuration as JSON.
 pub fn anisette_client() -> Json {
     let values = clientconfig::current();
-    json!({"values": values, "defaults": clientconfig::defaults(), "json": clientconfig::as_json(&values)})
+    json!({"values": values, "defaults": clientconfig::defaults(), "json": clientconfig::as_json(&values),
+           "keep": state::settings()["keep_anisette_client"]})
 }
 
 /// The Apple ID's saved sign-in, and what the other anisette engine's is
@@ -3213,18 +3214,20 @@ impl App {
         let mut apple = self.apple.lock().await;
         let here = anisette::on_device();
         for name in SIGN_IN_FILES {
-            let _ = std::fs::remove_file(state::path(&if here { name.to_string() } else { format!("{AWAY}{name}") }));
+            let _ = std::fs::remove_file(state::path(name));
         }
-        anisette::forget_on_device().map_err(|e| format!("The identity couldn't be deleted: {e}"))?;
+        *apple = None;
+        *lock(&self.typed) = None;
+        anisette::forget_identities(here).map_err(|e| format!("The identity couldn't be deleted: {e}"))?;
+        state::save_settings(&json!({"keep_anisette_client": keep}));
         if !keep {
             clientconfig::save(&clientconfig::Config::new());
         }
-        if here {
-            *apple = None;
-            self.show_saved_account();
-        }
-        logf!("anisette: this iPhone's identity was reset{}", if keep { "" } else { ", and its client configuration" });
-        Ok("Reset. The next sign-in on this iPhone’s anisette makes another identity.".into())
+        self.show_saved_account();
+        logf!("anisette: {} adi.pb was reset{}", if here { "this iPhone's" } else { "the servers'" },
+              if keep { "" } else { ", and the client configuration" });
+        Ok(format!("Cleared adi.pb! Signed out of your Apple ID: the next sign-in starts fresh{}.",
+                   if keep { "" } else { ", and the client configuration is back to its defaults" }))
     }
 
     /// A server of the user's own (http:// too, after the page's warning):
@@ -4608,8 +4611,17 @@ mod tests {
         assert!(team().is_none() && !clientconfig::current().is_empty());
         rt::block_on(app.anisette_on_device(false)).unwrap();
         assert!(team().unwrap().starts_with("SERVERS123"));
+        // On the servers, theirs go and this iPhone's stay.
+        let (server, phone) = (state::path("anisette-ani.example-0123abcd.plist"), state::path("anisette-on-this-device.plist"));
+        for f in [&server, &phone] {
+            std::fs::write(f, "x").unwrap();
+        }
+        std::fs::write(state::path("anisette-away-team"), "IPHONE1234\nB\npaid").unwrap();
         rt::block_on(app.reset_anisette_identity(false)).unwrap();
-        assert!(team().is_some() && clientconfig::current().is_empty());
+        assert!(team().is_none() && clientconfig::current().is_empty());
+        assert!(!server.exists() && phone.exists() && state::path("anisette-away-team").exists());
+        assert_eq!(app.snapshot()["anisette_client"]["keep"], json!(false));
+        let _ = std::fs::remove_file(phone);
         rt::block_on(app.sign_out());
         let _ = std::fs::remove_file(state::path("settings.json"));
     }

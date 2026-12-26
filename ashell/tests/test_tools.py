@@ -188,7 +188,7 @@ class ClientConfiguration(Patched):
 
     def tearDown(self):
         state.save_settings({"anisette_client": {}})
-        anisette.forget_on_device()
+        anisette.forget_identities(True)
         super().tearDown()
 
     def test_left_out_nothing_changes(self):
@@ -316,16 +316,26 @@ class ClientConfiguration(Patched):
         app.reset_anisette_identity(False)
         self.assertEqual(clientconfig.current(), {})
 
-    def test_a_reset_leaves_the_servers_sign_in(self):
+    def test_a_reset_is_for_the_engine_in_use(self):
         app = app_mod.App()
         app.anisette_on_device(True)
         gsa.Account("own@b.c", "1", "t").save()
         app.anisette_on_device(False)
         gsa.Account("server@b.c", "1", "t").save()
+        server, phone = state.path("anisette-ani.example-0123abcd.plist"), state.path("anisette-on-this-device.plist")
+        for path in (server, phone):
+            open(path, "w").close()
         app.reset_anisette_identity(True)
-        self.assertEqual(gsa.Account.load().email, "server@b.c")
-        app.anisette_on_device(True)
         self.assertIsNone(gsa.Account.load())
+        self.assertEqual((os.path.exists(server), os.path.exists(phone)), (False, True))
+        app.anisette_on_device(True)
+        self.assertEqual(gsa.Account.load().email, "own@b.c")
+        open(server, "w").close()
+        app.reset_anisette_identity(False)
+        self.assertIsNone(gsa.Account.load())
+        self.assertEqual((os.path.exists(server), os.path.exists(phone)), (True, False))
+        self.assertFalse(app.anisette_client()["keep"])
+        os.remove(server)
 
 
 def sign_in(**more):
