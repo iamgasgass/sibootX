@@ -77,6 +77,19 @@ class Mismatch(Patched):
         self.assertIn("It isn't about your Apple ID", str(e.exception))
         self.assertNotIn("Choose Auto", str(e.exception))
 
+    def test_this_iphones_engine_goes_on_to_a_hundred(self):
+        self.refused = 60
+        state.save_settings({"anisette": anisette.ON_DEVICE})
+        self.patch(gsa, "candidate_servers", lambda client: [anisette.ON_DEVICE])
+        self.assertEqual(self.login()[1], "account")
+        self.assertEqual(len(self.identities), 61)
+        self.identities, self.refused = [], 999
+        with self.assertRaises(gsa.IdentityMismatch) as e:
+            self.login()
+        self.assertEqual(len(self.identities), gsa.MAX_ON_DEVICE)
+        self.assertIn("made on this iPhone", str(e.exception))
+        self.assertNotIn("server", str(e.exception))
+
     def test_20970_doesnt_blame_the_password(self):
         with self.assertRaises(gsa.WrongPassword) as e:
             gsa.check({"Status": {"ec": -20970, "em": "Your account information was entered incorrectly."}})

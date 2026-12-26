@@ -502,7 +502,7 @@ class OnDevice extends Anisette {
     let made;
     for (let again = true; !made; again = false) {
       try {
-        if (this.adiPb === null) await this.provision(gs, binary);
+        if (this.adiPb === null) { made = await this.provision(gs, binary); break; }
         made = await macadi.withAdi({ binary, host: this.host, state: this.adiPb }, adi => {
           if (sim !== null) adi.synchronize(Buffer.from(sim, 'base64'));
           return { ...adi.passwords(), kept: adi.state() };
@@ -521,24 +521,27 @@ class OnDevice extends Anisette {
       this.config.customLocale || clientconfig.LOCALE);
   }
 
-  /** Has Apple provision a new identity: the two requests a new Mac makes, with no Apple Account in them. */
+  /** Has Apple provision a new identity: the two requests a new Mac makes, with no Apple Account in
+   *  them. Its first passwords. */
   async provision(gs, binary) {
     const start = gs.url('midStartProvisioning'), finish = gs.url('midFinishProvisioning');
     const extra = { 'X-Apple-I-MD-LU': this.localUser(), 'X-Mme-Device-Id': this.deviceId() };
     log("anisette: provisioning this iPhone's identity with Apple");
     const spim = blob(await gs.plistPost(start, { Header: {}, Request: {} }, extra), 'spim');
-    this.adiPb = await macadi.withAdi({ binary, host: this.host }, async adi => {
+    const made = await macadi.withAdi({ binary, host: this.host }, async adi => {
       const { cpim, session } = adi.startProvisioning(spim);
       const reply = await gs.plistPost(finish, { Header: {}, Request: { cpim: cpim.toString('base64') } }, extra);
       adi.finishProvisioning(session, blob(reply, 'ptm'), blob(reply, 'tk'));
       const routing = String(reply['X-Apple-I-MD-RINFO'] || '');
       if (/^\d{1,19}$/.test(routing)) { adi.setRouting(routing); this.routing = routing; }
-      adi.passwords();      // checked before it's kept
-      return adi.state();
+      const passwords = adi.passwords();      // checked before it's kept
+      return { ...passwords, kept: adi.state() };
     });
-    if (!this.adiPb) throw new Error('anisette on this iPhone: the daemon kept no identity');
+    if (!made.kept) throw new Error('anisette on this iPhone: the daemon kept no identity');
+    this.adiPb = made.kept;
     this.save();
     log('anisette: provisioned on this iPhone');
+    return made;
   }
 }
 

@@ -337,6 +337,11 @@ name: what this iPhone's own engine tells Apple it is.
   before the password is checked, a sign-in that doesn't say which app it comes from. siboot X now names itself.
 - **Up to 20 anisette identities** on each of two servers, up from six: Apple refuses eleven in twelve new ones with
   -29004. A first sign-in can take up to two and a half minutes; the page says which one it's at.
+- **Up to 100 on this iPhone's own engine**, which has no second server to go on with. On 26 December Apple took 3 of 93
+  new identities, chosen at random as far as measured: no value sent with them changed its answer, and one it refused
+  stays refused. So the first sign-in takes two minutes on average and seven at most, about one in 25 still fails (try
+  again: it goes on with new ones), and **the identity Apple takes is kept**, so later sign-ins start at once. Keep
+  siboot X in front meanwhile; the screen is kept on where WebKit allows it. Reset adi.pb throws that identity away.
 - **The message for -20970** no longer says the password is wrong: look for a typo in the address, and don't keep trying.
 
 ### When the apps expire, outside siboot X
@@ -349,7 +354,9 @@ refresh; the dates move. `sibootx expiry` prints the days left, soonest first (`
 
 The interpreter against 41,944 outcomes of a real x86-64 processor (4,000 of them in `tests/x86-vectors.bin.gz`), and
 Apple's daemon in it: provisioned with Apple with no Apple Account, it makes one-time passwords. The portal, the note
-and the calendar with stand-ins; the client configuration too, on the page in Chromium. **Not yet tried on an iPhone**, nor a whole sign-in with this iPhone's own anisette.
+and the calendar with stand-ins; the client configuration too, on the page in Chromium. On an iPhone,
+a-Shell's own engine downloaded Apple's code, ran it and was provisioned (26 December), 23 times, and Apple refused all
+23 with -29004: hence the hundred. **Not yet seen on an iPhone**: a sign-in that goes past that to the end.
 
 ## What's new in 2.11.0
 

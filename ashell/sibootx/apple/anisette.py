@@ -595,7 +595,9 @@ class OnDevice(Anisette):
         try:
             for again in (True, False):
                 if self.adi_pb is None:
-                    self._make(daemon, gs)
+                    machine, password = self._make(daemon, gs)
+                    kept = None
+                    break
                 try:
                     with macadi.Adi(daemon, self.host, self.adi_pb) as adi:
                         if sim is not None:
@@ -620,7 +622,7 @@ class OnDevice(Anisette):
 
     def _make(self, daemon, gs):
         """Has Apple provision a new identity: the two requests a new Mac
-        makes, with no Apple Account in them."""
+        makes, with no Apple Account in them. Its first passwords."""
         start, finish = gs.url("midStartProvisioning"), gs.url("midFinishProvisioning")
         extra = {"X-Apple-I-MD-LU": self.local_user(), "X-Mme-Device-Id": self.device_id()}
         log("anisette: provisioning this iPhone's identity with Apple")
@@ -634,12 +636,13 @@ class OnDevice(Anisette):
             if routing.isascii() and routing.isdigit() and len(routing) < 20:
                 adi.set_routing(int(routing))
                 self.routing = routing
-            adi.passwords()     # checked before it's kept
+            passwords = adi.passwords()     # checked before it's kept
             self.adi_pb = adi.state()
         if not self.adi_pb:
             raise ValueError("the daemon kept no identity")
         self._save()
         log("anisette: provisioned on this iPhone")
+        return passwords
 
 
 def _blob(reply, key):

@@ -41,9 +41,9 @@ pub enum LoginError {
     /// Apple refused this anisette identity (-80045/-80046/-23782): try another server.
     IdentityRefused(String),
     /// -29004, "possible environment mismatch": since December 2026 Apple
-    /// turns down about half of all new anisette identities before it looks
-    /// at the Apple ID, and never takes one it has turned down (SideInstaller
-    /// 2.7.0). True: only the server chosen in Settings was tried.
+    /// turns down most new anisette identities before it looks at the Apple
+    /// ID, and never takes one it has turned down (SideInstaller 2.7.0).
+    /// True: only the engine or the server chosen in Settings was tried.
     IdentityMismatch(bool),
     /// Apple's front end answered HTTP 503: it refuses the client claimed.
     ServiceRefused(String),
@@ -65,6 +65,11 @@ pub enum LoginError {
 /// takes 3 to 4 seconds.
 const MAX_IDENTITIES: u32 = 20;
 const MAX_MISMATCHED: usize = 2;
+/// On this iPhone's own engine, which has no second server to go on with and
+/// asks nobody but Apple: on 2026-12-26 Apple took 3 of 93 new identities, so
+/// twenty failed about every second time. A hundred fail about once in 25;
+/// the average is two minutes.
+const MAX_ON_DEVICE: u32 = 100;
 /// What an answer gsa.apple.com didn't give starts with.
 const NO_APPLE: &str = "gsa.apple.com: ";
 
@@ -86,14 +91,17 @@ impl std::fmt::Display for LoginError {
             LoginError::Stop(why) => write!(f, "{why}"),
             LoginError::ServiceRefused(why) => write!(f, "Apple's sign-in server refused every client siboot X can claim to be ({why}). Try again later, or update siboot X"),
             LoginError::IdentityRefused(why) => write!(f, "Apple refused the sign-in identity ({why})"),
+            LoginError::IdentityMismatch(true) if anisette::on_device() => write!(f,
+                "Apple refused {MAX_ON_DEVICE} new anisette identities made on this iPhone (error -29004, “possible \
+                 environment mismatch”) before checking your password. It isn't about your Apple ID or your password: \
+                 Apple takes only a few new identities, at random. Try again: siboot X goes on with new ones, and the \
+                 first one Apple takes is kept."),
             LoginError::IdentityMismatch(picked) => write!(f,
                 "Apple refused the sign-in before checking your password (error -29004, “possible environment mismatch”). \
                  It isn't about your Apple ID or your password: Apple didn't accept the device details the anisette \
                  server sent. Try again later, or pick another server in Settings › Anisette server.{}",
-                if *picked {
-                    format!(" Only {} tried. Choose Auto to let siboot X try the servers when one fails.",
-                            if anisette::on_device() { "this iPhone's own anisette was" } else { "the server picked there was" })
-                } else { String::new() }),
+                if *picked { " Only the server picked there was tried. Choose Auto to let siboot X try the servers when one fails." }
+                else { "" }),
             LoginError::NoCode(why) => write!(f,
                 "Apple asked for a verification code but could not send one ({why}), whichever client siboot X \
                  signed in as. If this Apple ID has no trusted phone number or Apple device (one made without a \
@@ -950,12 +958,13 @@ pub async fn login(email: &str, password: &str, ask: &CodeAsker, status: &dyn Fn
 async fn past_mismatch<T, A, B>(host: &str, mut once: impl FnMut() -> A, mut forget: impl FnMut() -> B,
                                 status: &dyn Fn(String)) -> Result<T, LoginError>
 where A: Future<Output = Result<T, LoginError>>, B: Future<Output = ()> {
+    let most = if host == anisette::ON_DEVICE { MAX_ON_DEVICE } else { MAX_IDENTITIES };
     for n in 1.. {
         match once().await {
-            Err(LoginError::IdentityMismatch(_)) if n < MAX_IDENTITIES => {
+            Err(LoginError::IdentityMismatch(_)) if n < most => {
                 forget().await;
-                logf!("gsa: Apple refused this anisette identity (-29004); trying another ({} of {MAX_IDENTITIES})", n + 1);
-                status(format!("Apple refused an anisette identity; trying another ({} of {MAX_IDENTITIES})", n + 1));
+                logf!("gsa: Apple refused this anisette identity (-29004); trying another ({} of {most})", n + 1);
+                status(format!("Apple refused an anisette identity; trying another ({} of {most})", n + 1));
             }
             Err(e @ LoginError::IdentityMismatch(_)) => {
                 forget().await;
@@ -1066,9 +1075,9 @@ mod tests {
                                                 ("em".to_string(), Value::String("possible environment mismatch".into()))]);
             check(&Dictionary::from_iter([("Status".to_string(), Value::Dictionary(status))]))
         };
-        let run = |refused: u32, ec: i64| {
+        let run_on = |host: &str, refused: u32, ec: i64| {
             let (tried, forgot) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
-            let r = crate::rt::block_on(past_mismatch("h", || {
+            let r = crate::rt::block_on(past_mismatch(host, || {
                 tried.set(tried.get() + 1);
                 let r = if tried.get() <= refused { answer(ec) } else { Ok(()) };
                 async move { r }
@@ -1078,6 +1087,9 @@ mod tests {
             }, &|_| {}));
             (r, tried.get(), forgot.get())
         };
+        let run = |refused, ec| run_on("h", refused, ec);
+        assert!(matches!(run_on(anisette::ON_DEVICE, 60, -29004), (Ok(()), 61, 60)));
+        assert!(matches!(run_on(anisette::ON_DEVICE, 999, -29004), (Err(_), MAX_ON_DEVICE, MAX_ON_DEVICE)));
         assert!(matches!(run(3, -29004), (Ok(()), 4, 3)));
         assert!(matches!(run(99, -29004), (Err(LoginError::IdentityMismatch(false)), MAX_IDENTITIES, MAX_IDENTITIES)));
         assert!(matches!(run(1, -20101), (Err(LoginError::WrongPassword(_)), 1, 0)));

@@ -54,6 +54,15 @@ test('-29004: twenty on each of two servers, and no more', async t => {
     [...Array(20).fill(anisette.SERVERS[0]), ...Array(20).fill(anisette.SERVERS[1])]);
 });
 
+test("-29004: this iPhone's own engine goes on to a hundred", async t => {
+  const m = mismatch(t, 60, anisette.ON_DEVICE);
+  assert.strictEqual((await m.login())[1], 'account');
+  assert.strictEqual(m.identities.filter(x => x !== 'forgot').length, 61);
+  const never = mismatch(t, 999, anisette.ON_DEVICE);
+  await assert.rejects(never.login(), e => /made on this iPhone/.test(e.message) && !/server/.test(e.message));
+  assert.strictEqual(never.identities.filter(x => x !== 'forgot').length, gsa.MAX_ON_DEVICE);
+});
+
 test('-20970 does not blame the password', () => {
   assert.throws(() => gsa.check({ Status: { ec: -20970, em: 'Your account information was entered incorrectly.' } }),
     e => e instanceof gsa.WrongPassword && /before checking the password/.test(e.message));

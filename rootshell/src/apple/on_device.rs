@@ -124,7 +124,7 @@ impl Anisette {
         let mut again = true;
         let (passwords, kept) = loop {
             if self.adi_pb.is_none() {
-                self.provision_on_device(&daemon, gs).await?;
+                break (self.provision_on_device(&daemon, gs).await?, None);
             }
             let (daemon, host, pb, resync) = (daemon.clone(), self.host, self.adi_pb.clone(), sim.clone());
             let made = crate::rt::off_thread(move || -> Result<(Passwords, Option<Vec<u8>>), Error> {
@@ -160,8 +160,8 @@ impl Anisette {
     }
 
     /// Has Apple provision a new identity: the two requests a new Mac makes,
-    /// with no Apple Account in them.
-    async fn provision_on_device(&mut self, daemon: &Arc<Vec<u8>>, gs: &GrandSlam) -> Result<(), String> {
+    /// with no Apple Account in them. Its first passwords.
+    async fn provision_on_device(&mut self, daemon: &Arc<Vec<u8>>, gs: &GrandSlam) -> Result<Passwords, String> {
         let (start, finish) = (gs.url("midStartProvisioning")?, gs.url("midFinishProvisioning")?);
         let mut extra = crate::http::HeaderMap::new();
         extra.insert("X-Apple-I-MD-LU", self.local_user());
@@ -187,20 +187,20 @@ impl Anisette {
         let (ptm, tk) = (blob(&reply, "ptm")?, blob(&reply, "tk")?);
         let routing = reply.get("X-Apple-I-MD-RINFO").and_then(Value::as_string)
             .and_then(|t| t.parse::<u64>().ok());
-        let kept = crate::rt::off_thread(move || -> Result<_, Error> {
+        let (passwords, kept) = crate::rt::off_thread(move || -> Result<_, Error> {
             adi.set_now(now());
             adi.finish_provisioning(session, &ptm, &tk)?;
             if let Some(routing) = routing {
                 adi.set_routing(routing)?;
             }
-            adi.passwords()?; // checked before it's kept
-            Ok(adi.state().map(<[u8]>::to_vec))
+            let passwords = adi.passwords()?; // checked before it's kept
+            Ok((passwords, adi.state().map(<[u8]>::to_vec)))
         }).await.map_err(failed)?;
         self.adi_pb = Some(kept.filter(|k| !k.is_empty()).ok_or_else(|| failed("the daemon kept no identity"))?);
         self.routing = routing.map(|r| r.to_string()).unwrap_or_default();
         self.save_on_device();
         logf!("anisette: provisioned on this iPhone");
-        Ok(())
+        Ok(passwords)
     }
 }
 
@@ -396,5 +396,22 @@ mod tests {
         assert_eq!(B64.decode(&first.machine_id).unwrap().len(), 60);
         assert_eq!(B64.decode(&first.otp).unwrap().len(), 28);
         assert_eq!((&first.machine_id, &first.device_id), (&second.machine_id, &second.device_id));
+    }
+
+    /// A whole sign-in up to the account: identities until Apple takes one,
+    /// then its answer about an address that can't exist. Minutes.
+    #[test]
+    #[ignore = "talks to Apple"]
+    fn a_sign_in_against_apple() {
+        let _home = crate::state::test_home();
+        crate::apple::anisette::choose(ON_DEVICE).unwrap();
+        let email = format!("sibootx{:08x}@icloud.invalid", rand::random::<u32>());
+        let never: &crate::apple::gsa::CodeAsker = &|_| Box::pin(async { None });
+        let r = crate::rt::block_on(crate::apple::gsa::login(&email, "not-a-password", never, &|s| eprintln!("{s}")));
+        assert!(matches!(&r, Err(crate::apple::gsa::LoginError::WrongPassword(why)) if why.starts_with("-20970")),
+                "{}", r.err().map(|e| e.to_string()).unwrap_or_default());
+        assert!(Anisette::of_this_iphone().identity().is_some(), "the identity Apple took is kept");
+        let _ = std::fs::remove_file(state::path("settings.json"));
+        forget_identities(true).unwrap();
     }
 }

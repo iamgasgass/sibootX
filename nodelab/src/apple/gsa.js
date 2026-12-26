@@ -36,16 +36,22 @@ class WrongPassword extends LoginError {
 class IdentityRefused extends LoginError {
   constructor(d) { super(d, 'Apple refused the sign-in identity (' + d + ')'); }
 }
-/** -29004, "possible environment mismatch": since December 2026 Apple turns down about half of all new anisette
+/** -29004, "possible environment mismatch": since December 2026 Apple turns down most new anisette
  *  identities before it looks at the Apple ID, and never takes one it has turned down (SideInstaller 2.7.0). `picked`:
- *  only the server chosen in Settings was tried. */
+ *  only the engine or the server chosen in Settings was tried. */
 class IdentityMismatch extends IdentityRefused {
   constructor(d, picked = false) {
     super(d);
+    if (picked && anisette.onDevice()) {
+      this.message = `Apple refused ${MAX_ON_DEVICE} new anisette identities made on this iPhone (error -29004, “possible environment `
+        + "mismatch”) before checking your password. It isn't about your Apple ID or your password: Apple takes only a few "
+        + 'new identities, at random. Try again: siboot X goes on with new ones, and the first one Apple takes is kept.';
+      return;
+    }
     this.message = "Apple refused the sign-in before checking your password (error -29004, “possible environment mismatch”). "
       + "It isn't about your Apple ID or your password: Apple didn't accept the device details the anisette server sent. "
       + 'Try again later, or pick another server in Settings › Anisette server.'
-      + (picked ? ` Only ${anisette.onDevice() ? "this iPhone's own anisette was" : 'the server picked there was'} tried. Choose Auto to let siboot X try the servers when one fails.` : '');
+      + (picked ? ' Only the server picked there was tried. Choose Auto to let siboot X try the servers when one fails.' : '');
   }
 }
 // How many identities a sign-in offers Apple through one server before it gives up on -29004, and on how many servers:
@@ -53,6 +59,10 @@ class IdentityMismatch extends IdentityRefused {
 // fail about once in 30 sign-ins (SideInstaller 2.7.1). Each takes 3 to 4 seconds.
 const MAX_IDENTITIES = 20;
 const MAX_MISMATCHED = 2;
+// On this iPhone's own engine, which has no second server to go on with and asks nobody but Apple: on 2026-12-26 Apple
+// took 3 of 93 new identities, so twenty failed about every second time. A hundred fail about once in 25; the average is
+// two minutes.
+const MAX_ON_DEVICE = 100;
 /** The app the password exchange (`init`, `complete`) says it comes from: since 2026-12-25 Apple answers an `init` that
  *  names none with -20970, whatever the address (SideInstaller 2.7.1). The other requests are read without a name. */
 const APP_HEADERS = { 'X-Apple-I-Client-Bundle-Id': 'com.iamgasgass.sibootx', 'X-Apple-Client-App-Name': 'siboot X' };
@@ -646,16 +656,17 @@ async function login(email, password, ask, status, storeClient) {
 /** loginOn, with another anisette identity each time Apple turns one down with -29004. The last one is given up as
  *  well, so the next sign-in doesn't start with it. */
 async function loginPastMismatch(gs, email, password, ask, hostName, status) {
+  const most = hostName === anisette.ON_DEVICE ? MAX_ON_DEVICE : MAX_IDENTITIES;
   for (let n = 1; ; n++) {
     try { return await module.exports.loginOn(gs, email, password, ask); } catch (e) {
       if (!(e instanceof IdentityMismatch)) throw e;
       await gs.lock.run(async () => gs.anisette.forget());
-      if (n === MAX_IDENTITIES) {
+      if (n === most) {
         log(`gsa: ${hostName}: Apple refused ${n} anisette identities (-29004)`);
         throw e;
       }
-      log(`gsa: Apple refused this anisette identity (-29004); trying another (${n + 1} of ${MAX_IDENTITIES})`);
-      status(`Apple refused an anisette identity; trying another (${n + 1} of ${MAX_IDENTITIES})`);
+      log(`gsa: Apple refused this anisette identity (-29004); trying another (${n + 1} of ${most})`);
+      status(`Apple refused an anisette identity; trying another (${n + 1} of ${most})`);
     }
   }
 }
@@ -716,7 +727,7 @@ async function probe(server, claim) {
   }
 }
 
-module.exports = { URL_BAG, SERVER_LIST, httpClient, LoginError, WrongPassword, IdentityRefused, IdentityMismatch, MAX_IDENTITIES, MAX_MISMATCHED,
+module.exports = { URL_BAG, SERVER_LIST, httpClient, LoginError, WrongPassword, IdentityRefused, IdentityMismatch, MAX_IDENTITIES, MAX_MISMATCHED, MAX_ON_DEVICE,
   AppleUnreachable, ServiceRefused, NoCode, Stop,
   Cancelled, Other, TokenRefused, SessionEnded, renew, saveRoute, savedAdvertised, check, requestBody, barePlist, GrandSlam, Account, resyncSim, srpLogin, DEVICES, Ways, waysOf, serviceError,
   sendCode, checkCode, CodePrompt, prompt, answerOf, secondFactor, appToken, loginOn, savedRoute, candidateServers, login, resume, probe };

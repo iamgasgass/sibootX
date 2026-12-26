@@ -932,6 +932,23 @@ async function poll() {
   const quick = S && (busy() || S.question || S.pairing);
   pollTimer = setTimeout(poll, document.hidden ? 5000 : quick ? 600 : 1500);
 }
+/** The screen stays on while siboot X works, where WebKit lets a page ask: a locked iPhone stops iSH, and a first sign-in
+ *  can take minutes. Asked again when the page is back in front, as WebKit lets go when it's hidden. */
+let awake = null;
+async function stayAwake() {
+  const wanted = busy() && !document.hidden;
+  if (!navigator.wakeLock || wanted === !!awake) return;
+  if (!wanted) { const lock = awake; awake = null; if (lock.release) lock.release().catch(() => {}); return; }
+  const asked = awake = {};
+  try {
+    const lock = await navigator.wakeLock.request('screen');
+    if (awake !== asked) { lock.release().catch(() => {}); return; }
+    awake = lock;
+    lock.addEventListener('release', () => { if (awake === lock) awake = null; });
+  } catch (e) { /* not allowed: asked again in five seconds */ if (awake === asked) awake = null; }
+}
+setInterval(stayAwake, 5000);
+
 function pollSoon() { clearTimeout(pollTimer); pollTimer = setTimeout(poll, 80); }
 
 async function act(action, args, quiet) {

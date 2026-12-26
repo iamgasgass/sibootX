@@ -56,7 +56,8 @@ As in a-Shell ([how each works](../ashell/README.md#unreleased-the-xtools-branch
   iPhone hasn't been measured.
 - **Client configuration** (Tools › Developer portal): SideStore's page of that name, for this iPhone's own anisette,
   and its **Reset adi.pb**.
-- **SideInstaller 2.7.1**: sign-in past error -20970, up to 20 anisette identities on each server, a clearer message.
+- **SideInstaller 2.7.1**: sign-in past error -20970, up to 20 anisette identities on each server, and
+  up to 100 on this iPhone's own engine ([why](../ashell/README.md#sideinstaller-271)), a clearer message.
 - **My apps › Expiry in Calendar**, and `sibootx expiry [--json]`.
 
 Tested on Linux only: 240 tests, and the engine against Apple with no Apple Account (a daemon downloaded, an identity

@@ -57,17 +57,21 @@ class IdentityRefused(LoginError):
 
 class IdentityMismatch(IdentityRefused):
     """-29004, "possible environment mismatch": since December 2026 Apple
-    turns down about half of all new anisette identities before it looks at
-    the Apple ID, and never takes one it has turned down (SideInstaller
-    2.7.0). `picked`: only the server chosen in Settings was tried."""
+    turns down most new anisette identities before it looks at the Apple ID,
+    and never takes one it has turned down (SideInstaller 2.7.0). `picked`:
+    only the engine or the server chosen in Settings was tried."""
     picked = False
 
     def __str__(self):
+        if self.picked and anisette.on_device():
+            return ("Apple refused %d new anisette identities made on this iPhone (error -29004, “possible environment "
+                    "mismatch”) before checking your password. It isn't about your Apple ID or your password: Apple takes "
+                    "only a few new identities, at random. Try again: siboot X goes on with new ones, and the first one "
+                    "Apple takes is kept." % MAX_ON_DEVICE)
         return ("Apple refused the sign-in before checking your password (error -29004, “possible environment "
                 "mismatch”). It isn't about your Apple ID or your password: Apple didn't accept the device details the "
                 "anisette server sent. Try again later, or pick another server in Settings › Anisette server.%s" % (
-                    " Only %s tried. Choose Auto to let siboot X try the servers when one fails." % (
-                        "this iPhone's own anisette was" if anisette.on_device() else "the server picked there was")
+                    " Only the server picked there was tried. Choose Auto to let siboot X try the servers when one fails."
                     if self.picked else ""))
 
 
@@ -76,6 +80,10 @@ class IdentityMismatch(IdentityRefused):
 # servers all fail about once in 30 sign-ins (SideInstaller 2.7.1). Each takes 3 to 4 seconds.
 MAX_IDENTITIES = 20
 MAX_MISMATCHED = 2
+# On this iPhone's own engine, which has no second server to go on with and asks nobody but Apple: on 2026-12-26 Apple
+# took 3 of 93 new identities (iLoader X's engine 1 in 25, this one 2 in 68), so twenty failed about every second time.
+# A hundred fail about once in 25; the average is two minutes.
+MAX_ON_DEVICE = 100
 # The app the password exchange (`init`, `complete`) says it comes from: since 2026-12-25 Apple answers an `init` that
 # names none with -20970, whatever the address (SideInstaller 2.7.1). The other requests are read without a name.
 APP_HEADERS = {"X-Apple-I-Client-Bundle-Id": "com.iamgasgass.sibootx", "X-Apple-Client-App-Name": "siboot X"}
@@ -760,7 +768,8 @@ def login(email, password, ask, status, store_client):
       server is tried. A claim refused with 503 on two servers is skipped
       after that (iLoader X's AppleRefusals).
     * -29004: Apple refused that identity alone. Another is made on the same
-      server, up to MAX_IDENTITIES, then on one more server.
+      server, up to MAX_IDENTITIES, then on one more server; on this
+      iPhone's own engine, up to MAX_ON_DEVICE.
     * No code (NoCode): the other claim is tried; that claim is not tried
       again on other servers (Apple decides it by the client).
     * -20101/-20970/-22406 (credentials) stop at once: more attempts with the
@@ -840,17 +849,18 @@ def _login_past_mismatch(gs, email, password, ask, host, status):
     """login_on, with another anisette identity each time Apple turns one
     down with -29004. The last one is given up as well, so the next sign-in
     doesn't start with it."""
-    for n in range(1, MAX_IDENTITIES + 1):
+    most = MAX_ON_DEVICE if host == anisette.ON_DEVICE else MAX_IDENTITIES
+    for n in range(1, most + 1):
         try:
             return login_on(gs, email, password, ask)
         except IdentityMismatch:
             with gs.anisette_lock:
                 gs.anisette.forget()
-            if n == MAX_IDENTITIES:
+            if n == most:
                 log("gsa: %s: Apple refused %d anisette identities (-29004)" % (host, n))
                 raise
-            log("gsa: Apple refused this anisette identity (-29004); trying another (%d of %d)" % (n + 1, MAX_IDENTITIES))
-            status("Apple refused an anisette identity; trying another (%d of %d)" % (n + 1, MAX_IDENTITIES))
+            log("gsa: Apple refused this anisette identity (-29004); trying another (%d of %d)" % (n + 1, most))
+            status("Apple refused an anisette identity; trying another (%d of %d)" % (n + 1, most))
 
 
 def resume():
