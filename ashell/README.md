@@ -329,6 +329,7 @@ name: what this iPhone's own engine tells Apple it is.
   locale, time zone, Xcode version. By hand (**Interactive**) or as **Raw JSON**. One left empty is siboot X's own, and
   one Apple couldn't take is refused before it's saved.
 - **Import and export** in SideStore's file format, so a file goes from one to the other, and to iLoader X.
+- **Save overrides** comes after the tokens and before the server, as in SideStore.
 - **Fetch from the server** shows what your anisette server says it is, and can save that over your values.
 - **Reset to Defaults** puts every value back, as SideStore's does; adi.pb and the sign-ins stay.
 - **Reset adi.pb**, under Client configuration as in SideStore, is for the engine in use, this iPhone's or the servers':

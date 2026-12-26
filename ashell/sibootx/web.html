@@ -2719,17 +2719,19 @@ function clientBody() {
         h('textarea', {class: 'field input area mono', 'data-key': 'cfg-raw', 'aria-label': 'Client configuration as JSON', rows: 12,
           value: d.raw, autocapitalize: 'off', autocorrect: 'off', spellcheck: 'false', oninput: e => { d.raw = e.target.value; }}),
         h('div', {class: 'btns'}, primary('Save Raw JSON', () => send('anisette_client_json', {text: d.raw}), {disabled: busy()})))]
-      : [...CLIENT_FIELDS.map(([title, ic, fields]) => card(sectionTitle(ic, title), h('div', {'data-k': title}, fields.map(input)))),
-         card(meta('An empty field goes back to siboot X’s own value. Another client info, device identifier or local user ID is another Mac ' +
-           'to Apple: it gets an identity of its own and a new sign-in, and the one of before comes back with its values.'),
-           h('div', {class: 'btns'}, primary('Save overrides', () => {
-             if (!d.values.clientInfo.trim() || !d.values.userAgent.trim()) return toast('Client Info and User Agent are needed.', true);
-             return send('anisette_client', {values: d.values});
-           }, {disabled: busy()})))]),
+      : [...CLIENT_FIELDS.map(([title, ic, fields]) => card(sectionTitle(ic, title), h('div', {'data-k': title}, fields.map(input))))]),
     card(sectionTitle('lock', 'Dynamic cryptographic tokens'), h('div', {class: 'rows'},
       token('One-Time Password', 'X-Apple-I-MD', 'Made here for each request. It can’t be set.'),
       token('Machine ID', 'X-Apple-I-MD-M', 'This iPhone’s identity, as Apple made it. It can’t be set.'),
       token('Client Time', 'X-Apple-I-Client-Time', 'The time of the request, sent along with a time zone.'))),
+    // SideStore's order: the values, the tokens, Save Overrides, then the server. Raw JSON has its own Save.
+    ...(d.tab === 'raw' ? [] : [
+      card(meta('An empty field goes back to siboot X’s own value. Another client info, device identifier or local user ID is another Mac ' +
+        'to Apple: it gets an identity of its own and a new sign-in, and the one of before comes back with its values.'),
+        h('div', {class: 'btns'}, primary('Save overrides', () => {
+          if (!d.values.clientInfo.trim() || !d.values.userAgent.trim()) return toast('Client Info and User Agent are needed.', true);
+          return send('anisette_client', {values: d.values});
+        }, {disabled: busy()})))]),
     card(sectionTitle('refresh', 'Remote server sync'),
       meta('What your anisette server says it is, or the first of siboot X’s that answers.'),
       d.server && [meta(d.server.server), h('pre', {class: 'cfgjson'}, d.server.json)],
