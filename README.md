@@ -230,13 +230,14 @@ waits for a lost connection, and five tries at the pairing code
 [in Node.js Lab](nodelab/README.md#sideinstaller-270s-changes-2110-nodelab1)). Confirmed working on an iPhone
 (December 2026).
 
-New in the a-Shell version 2.11.1, the Node.js Lab version 2.11.1 and the iSH version 1.10.1 (branch `xtools`):
+New in the a-Shell version 2.11.1, the Node.js Lab version 2.11.1 and the iSH version 1.10.1:
 **Tools › Developer portal** (the team's devices, App IDs, app groups and profiles), SideStore and AltStore that
 **open signed in**, **anisette made on this iPhone** by macOS's own ADI, with SideStore's **Client configuration**,
 **Reset to Defaults** and **Reset adi.pb**, a sign-in that gets past Apple's error -20970 and further past -29004
 (up to 100 identities with this iPhone's own anisette), and **My apps › Expiry in Calendar**
 ([in a-Shell](ashell/README.md#whats-new-in-2111), [in iSH](ish/README.md#whats-new-in-1101),
 [in Node.js Lab](nodelab/README.md#developer-portal-stores-signed-in-anisette-on-this-iphone-2111-nodelab1)).
+Confirmed working on an iPhone (December 2026).
 
 #### Direct Connection (no VPN)
 

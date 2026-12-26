@@ -149,11 +149,8 @@ The daemon runs in an interpreter written in JavaScript (`src/macadi/`), which g
 iLoader X. It holds inside vm2, where Node.js Lab runs siboot X: `eval` sees nothing of a module there, and a Buffer is
 a proxy. Without a JIT compiler, on a computer, the first code takes about 2 seconds and the next 0.6; an iPhone may
 take longer. Tested in Node against Apple with no Apple Account, a sign-in with a made-up address included (Apple
-took the seventh identity and went on to the account); not yet on an iPhone.
-
-It's on branch `xtools`, and `app.js` downloads from `main`: until it's there, save the branch's
-[`sibootx.js`](https://raw.githubusercontent.com/iamgasgass/sibootX/xtools/nodelab/bin/sibootx.js) beside `app.js` in Node.js
-Lab's root folder (in place of the one there), then run `app.js`: it starts the newest build it finds.
+took the seventh identity and went on to the account), then confirmed working on an iPhone (26 December 2026, its
+owner's report).
 
 ## Direct Connection: no VPN (2.11.0-nodelab.1)
 

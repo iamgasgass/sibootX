@@ -280,11 +280,7 @@ uses, and LiveContainer2/3 copies from it).
 ## What's new in 2.11.1
 
 A developer portal, stores that open signed in, anisette made on this iPhone, and a sign-in that gets past Apple's
-latest refusals. It's on branch `xtools`; until it's on `main`, install it with the branch's own line:
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/iamgasgass/sibootX/xtools/ashell/install.sh | sh
-```
+latest refusals. Confirmed working on an iPhone (26 December 2026, its owner's report).
 
 ### Developer portal
 
@@ -364,7 +360,7 @@ The interpreter against 41,944 outcomes of a real x86-64 processor (4,000 of the
 Apple's daemon in it: provisioned with Apple with no Apple Account, it makes one-time passwords. The portal, the note
 and the calendar with stand-ins; the client configuration too, on the page in Chromium. On an iPhone,
 a-Shell's own engine downloaded Apple's code, ran it and was provisioned (26 December), 23 times, and Apple refused all
-23 with -29004: hence the hundred. **Not yet seen on an iPhone**: a sign-in that goes past that to the end.
+23 with -29004: hence the hundred. With it, siboot X was confirmed working on an iPhone the same day.
 
 ## What's new in 2.11.0
 
@@ -1051,7 +1047,7 @@ cd ashell && python3 -c "import sys; sys.path.insert(0, '.'); from sibootx impor
 
 - **siboot X 2.11.1** (26 December 2026): on Linux, every test, and the page in Chromium. With this iPhone's own
   anisette, a sign-in against Apple with a made-up address: Apple took the 37th identity and went on to the account, in
-  two minutes. What's left to see on an iPhone is [above](#how-it-was-tested).
+  two minutes. Then confirmed working on an iPhone by its owner ([more](#how-it-was-tested)).
 - **siboot X 2.11.0** (25 December 2026): confirmed working on an iPhone. On Linux: every test, with `tests/test_sideinstaller27.py` for what's new
   (-29004 with a stand-in for Apple, the servers' order, the log, links in an IPA, the iOS an app needs, a Wi-Fi with
   IPv6 alone, the VPN switch, a connection lost and back), and the page in Chromium.

@@ -61,15 +61,10 @@ As siboot X 2.11.1 for a-Shell ([how each works](../ashell/README.md#whats-new-i
   up to 100 on this iPhone's own engine ([why](../ashell/README.md#sideinstaller-271)), a clearer message.
 - **My apps › Expiry in Calendar**, and `sibootx expiry [--json]`.
 
-Tested on Linux only: 240 tests, the page in Chromium, and the engine against Apple with no Apple Account (a daemon
+Tested on Linux: 240 tests, the page in Chromium, and the engine against Apple with no Apple Account (a daemon
 downloaded, an identity provisioned, one-time passwords made, then again from what was kept; and a sign-in with a made-up
-address, where Apple took the fourth identity and went on to the account). **Not yet tried on an iPhone.**
-
-It's on branch `xtools`; until it's on `main`, install it with the branch's own line:
-
-```sh
-wget -qO- https://raw.githubusercontent.com/iamgasgass/sibootX/xtools/ish/install.sh | sh
-```
+address, where Apple took the fourth identity and went on to the account). Then
+confirmed working on an iPhone (26 December 2026, its owner's report).
 
 ## What's different in iSH
 
@@ -936,7 +931,8 @@ cd root && ../ish/build/ish -r . /bin/sh -c '/bin/siboot-tests --test-threads=1 
 
 ## What's been tested
 
-- **siboot X 1.10.1 for iSH** (26 December 2026): on Linux only, as said [above](#whats-new-in-1101).
+- **siboot X 1.10.1 for iSH** (26 December 2026): on Linux, then confirmed working on an iPhone by its owner, as said
+  [above](#whats-new-in-1101).
 - **siboot X 1.10.0 for iSH** (25 December 2026): confirmed working on an iPhone, Direct Connection included. On
   Linux: 219 tests with `ish`, with stand-ins for lockdownd (one whose list of services is more than TLS holds) and
   for Apple (-29004); 198 without it; the IPv6 connection on a machine with IPv6; the page in Chromium, served by the
