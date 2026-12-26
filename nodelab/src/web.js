@@ -35,6 +35,7 @@ const nodeCrypto = require('crypto');
 const appMod = require('./app');
 const host = require('./host');
 const catalog = require('./catalog');
+const anisette = require('./apple/anisette');
 const resources = require('./resources');
 const direct = require('./device/direct');
 const state = require('./state');
@@ -54,7 +55,7 @@ const BODY_WAIT = 60;       // an upload that sends nothing for this long has st
 // (About's credits, the App Store).
 const OPENABLE = ['iloaderx://', 'sidestore://', 'livecontainer://', 'altstore-classic://', 'shortcuts://', 'https://'];
 // What the page may save in the Files app's sibootx folder.
-const SAVABLE = ['.plist', '.p12'];
+const SAVABLE = ['.plist', '.p12', '.mobileprovision', '.ics'];
 const QUIET = new Set(['answer', 'check', 'opened']);
 
 /** `%XX` decoded (a `+` stays a `+`: SideStore encodes base64's). */
@@ -270,6 +271,19 @@ async function action(app, r, web) {
         await app.forgetDirect();
         return ok;
       case 'pair_again': return task('pairing', 'Pairing', x => x.pairAgain());
+      case 'portal': return task('portal', 'Reading the developer portal', x => x.loadPortal());
+      case 'portal_add_device': case 'portal_add_app_id': case 'portal_add_group': {
+        const name = str(r, 'name'), value = str(r, 'value');
+        if (a === 'portal_add_device') return task('portal', 'Registering a device', x => x.portalAddDevice(name, value));
+        if (a === 'portal_add_app_id') return task('portal', 'Creating an App ID', x => x.portalAddAppId(name, value));
+        return task('portal', 'Creating an app group', x => x.portalAddGroup(name, value));
+      }
+      case 'portal_delete': {
+        const kind = str(r, 'kind'), id = str(r, 'id');
+        return task('portal', kind === 'group' ? 'Deleting an app group' : 'Deleting an App ID', x => x.portalDelete(kind, id));
+      }
+      case 'portal_profile': return { ok: true, file: await app.portalProfile(str(r, 'id')) };
+      case 'expiry_calendar': return { ok: true, file: app.expiryCalendar() };
       case 'app_ids': return task('entitlements', 'Reading the App IDs', x => x.loadAppIds());
       case 'capabilities': {
         const appId = str(r, 'app_id');
@@ -300,6 +314,10 @@ async function action(app, r, web) {
       case 'forget_pairing': await app.forgetPairing(); return ok;
       case 'anisette': return failureOf(() => app.setAnisette(str(r, 'url')));
       case 'anisette_add': return failureOf(() => app.addAnisette(str(r, 'url')));
+      case 'anisette_on_device': {
+        const message = await app.anisetteOnDevice(r.on === true);
+        return { ok: true, message, anisette: anisette.chosen() || '' };
+      }
       case 'anisette_remove': app.removeAnisette(str(r, 'url')); return ok;
       case 'delete_download': catalog.deleteKept(str(r, 'file')); return ok;
       case 'devmode_show': case 'devmode_on': {

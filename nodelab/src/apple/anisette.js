@@ -9,6 +9,8 @@ const fs = require('fs');
 const crypto = require('crypto');
 const http = require('../http');
 const plist = require('../plist');
+const macadi = require('../macadi');
+const { SOURCES } = require('../macadi/source');
 const state = require('../state');
 const { line: log } = require('../log');
 const { sleep } = require('../util');
@@ -47,6 +49,9 @@ const NAMES = new Map(LIST.map(([name, url]) => [url, name]));
 // Apple's ADI library each server runs, as iLoader X tells them (anisette.py). jkcoxson's servers run a
 // newer macOS one since December 2026, whose identities the others don't take.
 const POOL = 'pool', MAC = 'mac', NEWER_MAC = 'newermac', WINDOWS = 'windows', ANDROID = 'android';
+// What stands for the engine on this iPhone (OnDevice, below) where a server's address goes: an identity of its own,
+// used only when chosen, never by Auto.
+const ON_DEVICE = 'adi://macos', DEVICE = 'device';
 const POOL_HOSTS = ['anisette.lillq.me'];
 const SHARED = [MAC, NEWER_MAC, WINDOWS];      // libraries several servers run with one identity
 const MAC_ORDER = ['ani.iloader.app', 'new.ani.sidestore.io', 'ani3.stikstore.app', 'ani2.stikstore.app', 'ani2.iloader.app'];
@@ -57,6 +62,7 @@ const hostOf = url => String(url).split('://').pop().split('/')[0].split(':')[0]
 
 /** The library `url` runs: a known host's, else what iLoader X's list calls it, else Android's. */
 function library(url) {
+  if (url === ON_DEVICE) return DEVICE;
   const h = hostOf(url);
   if (POOL_HOSTS.includes(h)) return POOL;
   if (MAC_ORDER.includes(h)) return MAC;
@@ -110,7 +116,7 @@ function candidates(first, down = new Set()) {
     const left = group.filter(u => !out.includes(u));
     for (const u of [...left.filter(x => !down.has(x)), ...left.filter(x => down.has(x))]) if (!out.includes(u)) out.push(u);
   };
-  if (first) {
+  if (first && first !== ON_DEVICE) {
     const kind = library(first);
     if (SHARED.includes(kind)) add([first, ...byLibrary(kind)]);
     else if (kind !== POOL || !down.has(first)) add([first]);
@@ -153,22 +159,25 @@ function migrate() {
 function chosen() {
   migrate();
   const url = trimUrl(state.settings().anisette || '');
-  return isUrl(url) ? url : null;
+  return isUrl(url) || url === ON_DEVICE ? url : null;
 }
+
+/** Whether anisette is made on this iPhone rather than by a server. */
+const onDevice = () => chosen() === ON_DEVICE;
 
 /** The servers the user added (with one chosen before that list existed). */
 function added() {
   migrate();
   const out = (state.settings().anisette_servers || []).filter(u => typeof u === 'string');
   const c = chosen();
-  if (c && !NAMES.has(c) && !out.includes(c)) out.push(c);
+  if (c && c !== ON_DEVICE && !NAMES.has(c) && !out.includes(c)) out.push(c);
   return out;
 }
 
-/** Picks `url` (one of siboot X's servers or the user's), or Auto for "". */
+/** Picks `url` (one of siboot X's servers or the user's, or ON_DEVICE), or Auto for "". */
 function choose(url) {
   url = trimUrl(url);
-  if (url && !isUrl(url)) throw new Error("An anisette server's address starts with https://");
+  if (url && url !== ON_DEVICE && !isUrl(url)) throw new Error("An anisette server's address starts with https://");
   state.saveSettings({ anisette: url });
 }
 
@@ -203,6 +212,7 @@ function claimInfo(claim, adv) {
 
 /** What `server` advertises (/v3/client_info); Android-library servers are refused. */
 async function advertised(client, server) {
+  if (server === ON_DEVICE) return claimInfo(CURRENT_MAC, null);
   let info;
   try {
     const r = await client.get(server + '/v3/client_info', { timeout: 30000 });
@@ -258,6 +268,7 @@ function uuidFromBytes(b) {
 
 class Anisette {
   constructor(server, info) {
+    if (server === ON_DEVICE) return;     // OnDevice's
     this.server = server;     // made the identity, names its file, provisions
     this.via = server;        // the server that answered last, kept with the identity
     this.info = info;
@@ -273,6 +284,7 @@ class Anisette {
 
   /** null when the claim does not fit: only a server naming a Mac can claim another. */
   static forClaim(server, adv, claim) {
+    if (server === ON_DEVICE) return claim === CURRENT_MAC ? new OnDevice() : null;
     if (claim === CURRENT_MAC && macVersion(adv.client_info) === null) return null;
     return new Anisette(server, claimInfo(claim, adv));
   }
@@ -416,5 +428,142 @@ class Anisette {
   }
 }
 
-module.exports = { LIST, NAMES, SERVERS, POOL, MAC, NEWER_MAC, WINDOWS, ANDROID, FAILED_FOR, failing, noteAnswer, library, candidates, sameLibrary, AKD_USER_AGENT, CURRENT_MAC_CLIENT_INFO, CURRENT_MAC_USER_AGENT, STOCK_CLIENTS, chosen, added, choose,
+/** Anisette made on this iPhone, by the daemon macOS makes it with (../macadi): downloaded once from Apple, checked, and
+ *  run by siboot X's own interpreter. Only Apple is talked to. Its identity works in no other app. */
+class OnDevice extends Anisette {
+  constructor() {
+    super(ON_DEVICE);
+    this.server = this.via = ON_DEVICE;
+    this.info = claimInfo(CURRENT_MAC, null);
+    this.renew();
+    try {
+      const d = plist.loads(fs.readFileSync(this.statePath()));
+      if ([d.identifier, d.host, d.adi_pb].every(b => Buffer.isBuffer(b) && b.length) && d.identifier.length === 16 &&
+          d.host.length === 16 && d.provisioned_as === this.info.client_info) {
+        this.keychainId = Buffer.from(d.identifier); this.host = Buffer.from(d.host); this.adiPb = Buffer.from(d.adi_pb);
+        this.routing = typeof d.routing === 'string' ? d.routing : '';
+      }
+    } catch (e) { /* a new identity */ }
+  }
+
+  statePath() { return state.path('anisette-on-this-device.plist'); }
+
+  renew() { this.keychainId = crypto.randomBytes(16); this.host = crypto.randomBytes(16); this.adiPb = null; this.routing = ''; }
+
+  forget() {
+    this.renew();
+    try { fs.unlinkSync(this.statePath()); } catch (e) { /* none */ }
+  }
+
+  save() {
+    try {
+      state.writePrivate(this.statePath(), plist.dumpsXml({ identifier: this.keychainId, host: this.host, adi_pb: this.adiPb,
+        routing: this.routing, provisioned_as: this.info.client_info }));
+    } catch (e) { log("anisette: the identity couldn't be kept: " + e.message); }
+  }
+
+  /** Fresh headers, provisioning first when needed; with `sim`, after the resync GrandSlam asked for with an hsc 434. */
+  async headers(client, gs, sim = null) {
+    const binary = await appleDaemon();
+    let made;
+    for (let again = true; !made; again = false) {
+      try {
+        if (this.adiPb === null) await this.provision(gs, binary);
+        made = await macadi.withAdi({ binary, host: this.host, state: this.adiPb }, adi => {
+          if (sim !== null) adi.synchronize(Buffer.from(sim, 'base64'));
+          return { ...adi.passwords(), kept: adi.state() };
+        });
+      } catch (e) {
+        if (!(e instanceof macadi.AdiError)) throw e;
+        if (e.status !== macadi.NOT_PROVISIONED || !again) throw new Error('anisette on this iPhone: ' + e.message);
+        log("anisette: this iPhone's identity is no longer provisioned; making another");
+        this.forget();
+        sim = null;
+      }
+    }
+    if (made.kept && !made.kept.equals(this.adiPb)) { this.adiPb = made.kept; this.save(); }
+    return new Headers(made.machine.toString('base64'), made.otp.toString('base64'), this.routing || '17106176', this.deviceId());
+  }
+
+  /** Has Apple provision a new identity: the two requests a new Mac makes, with no Apple Account in them. */
+  async provision(gs, binary) {
+    const start = gs.url('midStartProvisioning'), finish = gs.url('midFinishProvisioning');
+    const extra = { 'X-Apple-I-MD-LU': this.localUser(), 'X-Mme-Device-Id': this.deviceId() };
+    log("anisette: provisioning this iPhone's identity with Apple");
+    const spim = blob(await gs.plistPost(start, { Header: {}, Request: {} }, extra), 'spim');
+    this.adiPb = await macadi.withAdi({ binary, host: this.host }, async adi => {
+      const { cpim, session } = adi.startProvisioning(spim);
+      const reply = await gs.plistPost(finish, { Header: {}, Request: { cpim: cpim.toString('base64') } }, extra);
+      adi.finishProvisioning(session, blob(reply, 'ptm'), blob(reply, 'tk'));
+      const routing = String(reply['X-Apple-I-MD-RINFO'] || '');
+      if (/^\d{1,19}$/.test(routing)) { adi.setRouting(routing); this.routing = routing; }
+      adi.passwords();      // checked before it's kept
+      return adi.state();
+    });
+    if (!this.adiPb) throw new Error('anisette on this iPhone: the daemon kept no identity');
+    this.save();
+    log('anisette: provisioned on this iPhone');
+  }
+}
+
+function blob(reply, key) {
+  const text = reply[key];
+  const data = typeof text === 'string' && /^[A-Za-z0-9+/=\s]+$/.test(text) ? Buffer.from(text, 'base64') : Buffer.alloc(0);
+  if (!data.length) throw new Error(`anisette on this iPhone: Apple's provisioning answer has no ${key}`);
+  return data;
+}
+
+let daemon = null;
+
+/** macOS's ADI daemon: the one kept from before, else downloaded from Apple (2 MB, once). */
+function appleDaemon() {
+  if (daemon === null) {
+    daemon = findDaemon();
+    daemon.catch(() => { daemon = null; });
+  }
+  return daemon;
+}
+
+async function findDaemon() {
+  const kept = SOURCES.map(s => [s, state.path('anisette-adid-' + s.sha256.slice(0, 16))]);
+  for (const [source, file] of kept) {
+    let data;
+    try { data = fs.readFileSync(file); } catch (e) { continue; }
+    if (source.checked(data)) return data;
+  }
+  const client = new http.Client({ timeout: 60000 });
+  let last;
+  for (const [source, file] of kept) {
+    log(`anisette: downloading ${source.system}'s ADI from Apple (${Math.floor(source.length / 1024)} KB)`);
+    let data;
+    try { data = await download(client, source); } catch (e) {
+      log(`anisette: ${source.system}: ${e.message}`);
+      last = e;
+      continue;
+    }
+    try { state.writePrivate(file, data); } catch (e) { log("anisette: Apple's ADI couldn't be kept for next time: " + e.message); }
+    return data;
+  }
+  throw new Error(`anisette on this iPhone: couldn't download macOS's ADI from Apple (${last.message})`);
+}
+
+async function download(client, source) {
+  const r = await client.get(source.url, { headers: { Range: source.range(), 'Accept-Encoding': 'identity' }, timeout: 60000 });
+  const parts = [];
+  let size = 0;
+  try {
+    // A server that ignored the range would send the whole image.
+    if (r.status !== 206) throw new Error(`Apple's server didn't send the part asked for (HTTP ${r.status})`);
+    while (size <= source.length) {
+      const piece = await r.chunk();
+      if (!piece.length) break;
+      parts.push(piece);
+      size += piece.length;
+    }
+  } finally { r.close(); }
+  if (size !== source.length) throw new Error(`Apple's server sent ${size} bytes of ${source.length}`);
+  return source.cut(Buffer.concat(parts));
+}
+
+module.exports = { ON_DEVICE, DEVICE, onDevice, OnDevice, appleDaemon, LIST, NAMES, SERVERS, POOL, MAC, NEWER_MAC, WINDOWS, ANDROID, FAILED_FOR, failing, noteAnswer, library, candidates, sameLibrary, AKD_USER_AGENT, CURRENT_MAC_CLIENT_INFO, CURRENT_MAC_USER_AGENT, STOCK_CLIENTS, chosen, added, choose,
   androidAdi, macVersion, CURRENT_MAC, ADVERTISED, CLAIMS, claimInfo, siblings, advertised, advertisedFor, Headers, Anisette };

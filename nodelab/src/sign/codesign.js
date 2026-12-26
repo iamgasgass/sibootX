@@ -13,7 +13,7 @@ const plist = require('../plist');
 
 const PAGE_SHIFT = 14;
 const PAGE = 1 << PAGE_SHIFT;
-const LC_SEGMENT_64 = 0x19, LC_CODE_SIGNATURE = 0x1D, LC_UUID = 0x1B, MH_EXECUTE = 2;
+const LC_SEGMENT_64 = 0x19, LC_CODE_SIGNATURE = 0x1D, LC_UUID = 0x1B, LC_LOAD_WEAK_DYLIB = 0x80000018, MH_EXECUTE = 2;
 const CSMAGIC_REQUIREMENT = 0xFADE0C00, CSMAGIC_REQUIREMENTS = 0xFADE0C01, CSMAGIC_CODEDIRECTORY = 0xFADE0C02;
 const CSMAGIC_EMBEDDED_SIGNATURE = 0xFADE0CC0, CSMAGIC_ENTITLEMENTS = 0xFADE7171, CSMAGIC_DER_ENTITLEMENTS = 0xFADE7172;
 const CSMAGIC_BLOBWRAPPER = 0xFADE0B01;
@@ -34,10 +34,11 @@ class Identity {
   constructor(leaf, chain, key, team, commonName) { Object.assign(this, { leaf, chain, key, team, commonName }); }
 }
 
-/** Per-binary inputs; `requests`: a Set the kinds of JIT request found in its code are added to (or null). */
+/** Per-binary inputs; `requests`: a Set the kinds of JIT request found in its code are added to (or null);
+ *  `load`: a library it's made to load as well, weakly (or null). */
 class Target {
-  constructor(identifier, entitlements = null, infoPlist = null, codeResources = null, requests = null) {
-    Object.assign(this, { identifier, entitlements, infoPlist, codeResources, requests });
+  constructor(identifier, entitlements = null, infoPlist = null, codeResources = null, requests = null, load = null) {
+    Object.assign(this, { identifier, entitlements, infoPlist, codeResources, requests, load });
   }
 }
 
@@ -141,6 +142,23 @@ class Thin {
   }
 }
 
+/** `head`, a thin Mach-O's first bytes, loading the library at `path` too: last, so that no library already there
+ *  changes place, and weakly, so that the program still opens without it. SignError when it has no room. */
+function weakLoad(head, path) {
+  const mach = new Thin(head, head.length);
+  const name = Buffer.from(path + '\0');
+  const size = Math.ceil((24 + name.length) / 8) * 8;
+  const at = 32 + mach.sizeofcmds;
+  // Room for a signature's command too, which `patched` may add.
+  if (mach.firstSection === null || mach.firstSection < at + size + 16 || head.length < at + size + 16
+      || head.subarray(at, at + size).some(b => b)) throw new SignError('no room for another library to load');
+  const d = Buffer.from(head);
+  d.writeUInt32LE(mach.ncmds + 1, 16); d.writeUInt32LE(mach.sizeofcmds + size, 20);
+  [LC_LOAD_WEAK_DYLIB, size, 24, 2, 0x10000, 0x10000].forEach((v, i) => d.writeUInt32LE(v, at + 4 * i));
+  name.copy(d, at + 24);
+  return d;
+}
+
 /** The UUID of a thin Mach-O (its first bytes are enough). */
 function machoUuid(data) {
   try { return new Thin(data, data.length).uuid; } catch (e) { if (e instanceof SignError) return null; throw e; }
@@ -159,13 +177,14 @@ async function readExact(f, n) {
   return parts.length === 1 ? parts[0] : Buffer.concat(parts, got);
 }
 
-/** A thin Mach-O's first bytes: a page at least, and its load commands with room for one more. */
-async function readHead(f, length, first = Buffer.alloc(0)) {
+/** A thin Mach-O's first bytes: a page at least, and its load commands with room for one more, and for `more`
+ *  bytes of others. */
+async function readHead(f, length, first = Buffer.alloc(0), more = 0) {
   let head = Buffer.from(first);
   const want = Math.min(length, PAGE);
   if (head.length < want) head = Buffer.concat([head, await readExact(f, want - head.length)]);
   if (head.length >= 24) {
-    const commands = Math.min(32 + le32(head, 20) + 16, length, MOST_COMMANDS);
+    const commands = Math.min(32 + le32(head, 20) + 16 + more, length, MOST_COMMANDS);
     if (head.length < commands) head = Buffer.concat([head, await readExact(f, commands - head.length)]);
   }
   return head;
@@ -288,7 +307,8 @@ function cms(cd, identity, sign = true, now = Math.floor(Date.now() / 1000)) {
  * `out` (async write(buf)) as it goes; resolves to the signature (SuperBlob).
  * Only the header and the page hashes are kept in memory. */
 async function signThin(f, length, target, identity, out, first = Buffer.alloc(0), now = undefined) {
-  let head = await readHead(f, length, first);
+  let head = await readHead(f, length, first, target.load ? 1024 : 0);
+  if (target.load) head = weakLoad(head, target.load);
   const mach = new Thin(head, length);
   const codeEnd = mach.codeEnd();
   const dataoff = Math.ceil(codeEnd / 16) * 16;
@@ -399,6 +419,6 @@ async function signMacho(data, target, identity, now = undefined) {
   return out;
 }
 
-module.exports = { PAGE_SHIFT, PAGE, LC_SEGMENT_64, LC_CODE_SIGNATURE, LC_UUID, MH_EXECUTE, SLOT_INFO, SLOT_RESOURCES, JIT_REQUESTS,
-  THIN, SignError, Identity, Target, jitRequests, isThin, isMacho, Thin, machoUuid, readExact, readHead, requirements, plistXml,
+module.exports = { PAGE_SHIFT, PAGE, LC_SEGMENT_64, LC_CODE_SIGNATURE, LC_UUID, LC_LOAD_WEAK_DYLIB, MH_EXECUTE, SLOT_INFO, SLOT_RESOURCES, JIT_REQUESTS,
+  THIN, SignError, Identity, Target, jitRequests, isThin, isMacho, Thin, weakLoad, machoUuid, readExact, readHead, requirements, plistXml,
   derEntitlements, codeDirectory, superblob, cms, signThin, signMacho, BytesReader };

@@ -61,9 +61,12 @@ class Bundle {
 /** What the portal produced for one app or extension bundle. */
 class Signing { constructor(newId, profile, entitlements) { Object.assign(this, { newId, profile, entitlements }); } }
 
-/** `bundles`: Signing by bundle dir; `infoEdits`: extra Info.plist keys by dir; `addFiles`: [[path, bytes]]. */
+/** `bundles`: Signing by bundle dir; `infoEdits`: extra Info.plist keys by dir; `addFiles`: [[path, bytes]]; `loads`:
+ *  a library its executable is made to load, by dir. */
 class Plan {
-  constructor(identity, bundles = {}, infoEdits = {}, addFiles = []) { Object.assign(this, { identity, bundles, infoEdits, addFiles }); }
+  constructor(identity, bundles = {}, infoEdits = {}, addFiles = [], loads = {}) {
+    Object.assign(this, { identity, bundles, infoEdits, addFiles, loads });
+  }
 }
 
 /** The IPA's zip directory; a file that is no zip is refused at once. */
@@ -439,6 +442,32 @@ class Ipa {
     return codesign.plistXml({ files, files2, rules: RULES, rules2: RULES2 });
   }
 
+  /** Whether the thin Mach-O at `p` has room to load `library`, and whether `needle` is in it. */
+  async canLoad(p, library, needle) {
+    const entry = this.files.get(p);
+    const z = entry.raw !== null ? archive(this.path) : null;
+    const f = z ? z.open(entry.raw) : new codesign.BytesReader(entry.data);
+    try {
+      const head = await codesign.readHead(f, entry.streamed || entry.data.length, Buffer.alloc(0), 1024);
+      let room = true;
+      try { codesign.weakLoad(head, library); } catch (e) {
+        if (!(e instanceof codesign.SignError)) throw e;
+        room = false;
+      }
+      let tail = head, found = head.includes(needle);
+      while (!found) {
+        const piece = await f.read(1 << 20);
+        if (!piece.length) break;
+        tail = Buffer.concat([tail.subarray(Math.max(0, tail.length - needle.length)), piece]);
+        found = tail.includes(needle);
+      }
+      return [room, found];
+    } finally {
+      if (f.close) f.close();
+      if (z) z.close();
+    }
+  }
+
   /** Signs the Mach-O at `p`: a thin one straight from the archive into the
    * signed IPA, a fat one in memory. `sealed`: a parent bundle seals it. */
   async signEntry(packing, p, target, identity, sealed, now) {
@@ -773,7 +802,7 @@ async function signAll(ipa, plan, packing, progress, now) {
       const resources = ipa.codeResources(b.dir, b.executable);
       const info = ipa.files.get(b.dir + '/Info.plist');
       const s = plan.bundles[b.dir];
-      const target = new codesign.Target(b.id, s ? s.entitlements : null, info ? info.data : null, resources, packing.requests);
+      const target = new codesign.Target(b.id, s ? s.entitlements : null, info ? info.data : null, resources, packing.requests, plan.loads[b.dir] || null);
       const main = b.dir + '/' + b.executable;
       try { await ipa.signEntry(packing, main, target, plan.identity, depth > 1, now); } catch (e) {
         if (e instanceof codesign.SignError || e instanceof BundleError) throw new BundleError(main + ': ' + e.message);

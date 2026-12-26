@@ -277,6 +277,54 @@ uses, and LiveContainer2/3 copies from it).
   is never sent back to the page, and the log never holds an email, a password,
   a code or the page's key.
 
+## Unreleased (the `xtools` branch)
+
+### Developer portal
+
+**Tools › Developer portal** shows the devices, App IDs and app groups of the team that signs, as iLoader X's does. It
+registers a device (its UDID is checked before Apple sees it), creates and deletes App IDs and app groups, and saves an
+App ID's **provisioning profile** as a file. Apple's own limits stay: a free Apple ID gets 10 App IDs in 7 days, a
+deleted one still counts until the 7 days are over, and a registered device can't be removed here.
+
+### SideStore and AltStore open signed in
+
+A SideStore, LiveContainer + SideStore or AltStore that siboot X installs with your Apple ID opens signed in
+(Settings › SideStore, AltStore; on by default). siboot X adds a small library to the store it signs, iLoader X's
+SignInCourier, and leaves a note in the store's container; at its first opening the library moves the note into the
+store's Keychain and deletes it. A note nobody opens isn't used after 7 days.
+
+- **SideStore builds that sign in with a token** get the developer-portal token, the anisette identity it belongs to and
+  the signing certificate: **never the password**.
+- **AltStore, and older SideStore builds, take only the password.** They get it only with **Hand over the password too**
+  on (off by default) and when you typed it since siboot X opened, as siboot X never saves it. Else they ask for it.
+- Until the store is opened, the note is a file in its container. In LiveContainer that's inside Documents, which the
+  Files app shows: open it right after the install.
+
+### Anisette made on this iPhone
+
+**Settings › Anisette server › Make anisette on this iPhone** (also in the Developer portal) is a second engine beside
+the servers, used **only when chosen**; Auto never picks it. It's the one a Mac has: the daemon of macOS's CoreADI,
+`adid`. siboot X downloads it **from Apple's own update servers** the first time (under 2 MB, out of a macOS update,
+checked against a SHA-256 written in the source), and runs its x86-64 code in an interpreter of its own (`macadi/`):
+nothing of Apple's is in this repository, and no server but Apple's is asked. The first code takes some seconds, the
+next about one.
+
+- **Each engine keeps its own sign-in**: switching puts the other's aside, and switching back finds it again.
+- **Its identity works in no other app.** With it, a token can't be handed to SideStore, AltStore or Madeira: they sign
+  in by themselves, or with the password if you allowed it.
+
+### When the apps expire, outside siboot X
+
+A terminal can't put a widget on the Home Screen or the Lock Screen. **My apps › Expiry in Calendar** makes a calendar
+file of the dates, each with an alert a day before: opened in Calendar, its widgets show them. Make it again after a
+refresh; the dates move. `sibootx expiry` prints the days left, soonest first (`--json` for a Shortcut).
+
+### How it was tested
+
+The interpreter against 41,944 outcomes of a real x86-64 processor (4,000 of them in `tests/x86-vectors.bin.gz`), and
+Apple's daemon in it: provisioned with Apple with no Apple Account, it makes one-time passwords. The portal, the note
+and the calendar with stand-ins. **Not yet tried on an iPhone**, nor a whole sign-in with this iPhone's own anisette.
+
 ## What's new in 2.11.0
 
 Two things: this iPhone reached with no VPN, and SideInstaller 2.7.0's changes.
@@ -931,6 +979,8 @@ passed over for the next host.
 cd ashell
 for t in tests/test_*.py; do python3 -I "$t"; done
 ```
+
+`MACOS_ADI=<adid's x86-64 slice>` also starts Apple's daemon in `tests/test_tools.py`.
 
 They want Python 3.13 or later (the stand-in iPhone's TLS-PSK uses `ssl`'s PSK
 callbacks; the rest also runs on 3.12), `cryptography` (a-Shell's 3.4.8 is

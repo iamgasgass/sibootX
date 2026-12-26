@@ -17,7 +17,7 @@ import threading
 import time
 import traceback
 
-from . import VERSION, ashell, catalog, devices, enterprise, handoff, held, install, lcapps, loopback, mobiledata, sources, \
+from . import VERSION, ashell, catalog, courier, devices, enterprise, expiry, handoff, held, install, lcapps, loopback, mobiledata, sources, \
     state, \
     switch
 from .apple import anisette, gsa, portal as portal_mod
@@ -52,6 +52,8 @@ LOCKDOWN_THIS_IPHONE = ("%s holds only a lockdown record, which works for this i
                         "another iPhone import a remote pairing file (idevice_pair › Remote pairing), or pair it in "
                         "Tools › Devices.")
 BUSY = "siboot X is busy. Try again when it’s done."
+# The Apple ID's saved sign-in, and what the other anisette engine's is called while it waits.
+SIGN_IN_FILES, AWAY = ("account.plist", "team", "anisette-server"), "anisette-away-"
 PAIRING_NEEDS_WIFI = ("Pairing needs Wi-Fi: siboot X shows itself to Settings over Wi-Fi. Join Wi-Fi and pair once; "
                       "after that, Mobile Data Mode (beta) works on mobile data.")
 # What to try first where Direct Connection is set up and this iPhone doesn't answer.
@@ -360,6 +362,7 @@ class App:
     def __init__(self):
         self.lock = threading.RLock()
         self.busy_lock = threading.Lock()
+        self.typed = None       # (Apple ID, password) typed since siboot X opened: only store_password reads it
         self.session_lock = threading.Lock()
         self.apple_lock = threading.Lock()
         self.session = None
@@ -397,19 +400,20 @@ class App:
             "enterprise": [], "self_update": None,
             "run": self._run(catalog.ILOADERX), "task": None,
             "question": None, "next_id": 0, "pairing": None, "versions": None, "madeira_stable": None,
-            "apps": None, "profiles": None, "certs": None, "certs_xcode": 0, "targets": None, "app_ids": None, "app_ids_info": None, "jit_apps": None, "jit_txm": False,
+            "apps": None, "profiles": None, "certs": None, "certs_xcode": 0, "targets": None, "app_ids": None, "app_ids_info": None, "portal": None, "jit_apps": None, "jit_txm": False,
             "lc_apps": None, "discovered": None,
             "catalog": sources.cached_catalog(), "sources": sources.sources(), "refreshing": False,
         }
         i["device"].update(self._device_at_rest())
         i["enterprise"] = [e.json() for e in enterprise.kept()]
-        account = gsa.Account.load()
-        if account is not None:
-            i["account"]["email"] = account.email
-        team = saved_team()
-        if team:
-            i["account"].update(team=team[0], team_name=team[1], free=team[2])
+        i["account"] = self._account_at_rest()
         return i
+
+    @staticmethod
+    def _account_at_rest():
+        """What the saved sign-in says of itself."""
+        account, team = gsa.Account.load(), saved_team() or ("", "", None)
+        return {"email": account.email if account else "", "team": team[0], "team_name": team[1], "free": team[2]}
 
     @staticmethod
     def _device_at_rest():
@@ -473,7 +477,7 @@ class App:
                 "builds": builds, "custom": i["custom"], "run": i["run"], "task": i["task"],
                 "question": i["question"], "pairing": i["pairing"], "versions": versions, "apps": i["apps"], "profiles": i["profiles"],
                 "devices": self.devices_view(), "discovered": i["discovered"],
-                "certs": i["certs"], "certs_xcode": i["certs_xcode"], "targets": i["targets"], "app_ids": i["app_ids"], "app_ids_info": i["app_ids_info"], "jit_apps": i["jit_apps"], "jit_txm": i["jit_txm"],
+                "certs": i["certs"], "certs_xcode": i["certs_xcode"], "targets": i["targets"], "app_ids": i["app_ids"], "app_ids_info": i["app_ids_info"], "portal": i["portal"], "jit_apps": i["jit_apps"], "jit_txm": i["jit_txm"],
                 "lc_apps": i["lc_apps"],
                 "sources": i["sources"], "suggested": sources.suggested(i["sources"]), "catalog": i["catalog"],
                 "refreshing": i["refreshing"], "updates": sources_updates(i["catalog"], entries, self.ios()),
@@ -1416,6 +1420,7 @@ class App:
                 raise Cancelled("Sign-in cancelled.")
             try:
                 account.save()
+                self.typed = (account.email, password)
             except OSError as e:
                 raise Failure("Signed in, but the sign-in couldn't be kept: %s" % e)
             with self.lock:
@@ -1450,13 +1455,19 @@ class App:
             self.i["account"].update(team=team.id, team_name=team.name, free=team.free)
         return team
 
-    def sign_in_handoff(self, apple, team, cert):
-        """What iLoader X, SideStore and Madeira take over with a sign-in."""
+    def sign_in_handoff(self, apple, team, cert, opens_signed_in=False):
+        """What iLoader X, SideStore, AltStore and Madeira take over with a
+        sign-in; `opens_signed_in`: a store that carries SignInCourier."""
         gs, account = apple
         with gs.anisette_lock:
             a = gs.anisette
             identifier, adi_pb, server = a.keychain_id, a.adi_pb, a.server
-        if not adi_pb:
+            if server == anisette.ON_DEVICE:
+                # Its identity only works with this iPhone's own engine: what's left is for a store that takes the
+                # password.
+                log("handoff: the token stays in siboot X, its anisette is made on this iPhone")
+                identifier, adi_pb = b"", b""
+        if not adi_pb and not opens_signed_in:
             return None
         # The servers that take this identity (iLoader X's sameLibrary).
         servers = anisette.same_library(server)
@@ -1465,8 +1476,20 @@ class App:
         except Exception as e:
             log("handoff: no .p12 for the sign-in: %s" % e)
             return None
-        return handoff.SignIn(account.email, account.adsid, team.id, account.xcode_token,
-                              account.xcode_expiry_ms // 1000, data, cert.machine_id, identifier, adi_pb, servers)
+        s = handoff.SignIn(account.email, account.adsid, team.id, account.xcode_token,
+                           account.xcode_expiry_ms // 1000, data, cert.machine_id, identifier, adi_pb, servers)
+        if opens_signed_in:
+            p = self.portal(apple)
+            s.password = self.store_password(account)
+            s.team_name, s.team_type, s.developer = team.name, p.team_type(team), p.developer(team.id)
+        return s
+
+    def store_password(self, account):
+        """The password typed for `account` since siboot X opened, when the
+        user lets a store have it (Settings); it's nowhere but in memory."""
+        if self.typed and self.typed[0] == account.email and state.settings()["store_password"]:
+            return self.typed[1]
+        return ""
 
     def signer(self):
         """How apps are signed now: (sign(ipa, build, opts) -> Prepared, the
@@ -1909,6 +1932,8 @@ class App:
         known = (custom or {}).get("recognized") if build == catalog.CUSTOM else build
         if ent is None:
             ctx = self.context(apple, team)
+            ctx.courier = courier.Choice(state.settings()["store_sign_in"], not anisette.on_device(),
+                                         bool(self.store_password(apple[1])))
             try:
                 sh = install.shared(ctx)
             except (install.InstallError, portal_mod.PortalError) as e:
@@ -1951,14 +1976,16 @@ class App:
         self.status("Handing over the pairing")
         notes = []
         if prepared.build and record is not None:
-            sign_in = None if ent else self.sign_in_handoff(apple, team, sh.cert) if prepared.build in (
-                catalog.ILOADERX, catalog.SIDESTORE, catalog.LIVECONTAINER, catalog.MADEIRA) else None
+            sign_in = None if ent else self.sign_in_handoff(apple, team, sh.cert, prepared.opens_signed_in) \
+                if prepared.opens_signed_in or prepared.build in (
+                    catalog.ILOADERX, catalog.SIDESTORE, catalog.LIVECONTAINER, catalog.MADEIRA) else None
             if sign_in is None and prepared.build == catalog.ILOADERX and ent is None:
                 # iLoader X takes only the certificate, which needs no
                 # anisette identity.
                 sign_in = certificate_only(team.id, sh.cert)
             signed = handoff.Signed(prepared.info, prepared.source,
-                                    prepared.sidestore_executable or prepared.executable)
+                                    prepared.sidestore_executable or prepared.executable,
+                                    prepared.opens_signed_in, prepared.takes_token, self.ios())
             try:
                 notes += handoff.hand_over(session, prepared.build, prepared.bundle_id, record, signed,
                                            sign_in).notes
@@ -3067,6 +3094,95 @@ class App:
                                       "left": max(portal_mod.FREE_APP_IDS - len(ids), 0)}
         return ""
 
+    # --- Tools › Developer portal (iLoader X's portal.rs): the team's devices, App IDs and app groups
+
+    def _portal_of_team(self):
+        apple = self.apple()
+        return self.portal(apple), self.team(apple)
+
+    def load_portal(self):
+        p, team = self._portal_of_team()
+        self.status("Reading the developer portal")
+        devices_, ids = p.devices(team.id), p.app_ids(team.id)
+        # A team Apple refuses app groups to still has devices and App IDs to show.
+        try:
+            groups, refused = p.groups(team.id), ""
+        except portal_mod.PortalError as e:
+            groups, refused = [], str(e)
+        with self.lock:
+            self.i["portal"] = {
+                "team": team.id, "team_name": team.name, "free": bool(team.free), "devices": devices_,
+                "app_ids": [{"id": a.id, "identifier": a.identifier, "name": a.name, "expires": a.expires}
+                            for a in ids],
+                "groups": groups, "groups_error": refused, "max": portal_mod.FREE_APP_IDS,
+                "left": max(portal_mod.FREE_APP_IDS - len(ids), 0) if team.free else None}
+        return ""
+
+    def portal_add_device(self, name, udid):
+        udid = portal_mod.clean_udid(udid)
+        p, team = self._portal_of_team()
+        self.status("Registering the device")
+        name = portal_mod.clean_device_name(name)
+        if not p.ensure_device(team.id, udid, name):
+            raise Failure("This device is registered with the team already.")
+        self.load_portal()
+        return "%s is registered." % name
+
+    def portal_add_app_id(self, name, identifier):
+        identifier = portal_mod.clean_identifier(identifier)
+        p, team = self._portal_of_team()
+        self.status("Creating the App ID")
+        p.add_app_id(team.id, identifier, name.strip() or identifier)
+        self.load_portal()
+        self._forget_app_ids()
+        return "%s is on the team." % identifier
+
+    def portal_add_group(self, name, identifier):
+        identifier = portal_mod.clean_group(identifier)
+        p, team = self._portal_of_team()
+        self.status("Creating the app group")
+        p.add_group(team.id, identifier, name.strip() or identifier)
+        self.load_portal()
+        return "%s is on the team." % identifier
+
+    def portal_delete(self, kind, id):
+        """`kind`: app_id or group; `id`: Apple's."""
+        p, team = self._portal_of_team()
+        self.status("Deleting it from the team")
+        if kind == "group":
+            p.delete_group(team.id, id)
+        else:
+            p.delete_app_id(team.id, id)
+        self.load_portal()
+        self._forget_app_ids()
+        return "Deleted."
+
+    def _forget_app_ids(self):
+        """My Apps › App IDs and Tools › Entitlements read them again."""
+        with self.lock:
+            self.i["app_ids"] = None
+
+    def portal_profile(self, id):
+        """The team's profile for one App ID, which Apple makes when it has none, as a file."""
+        p, team = self._portal_of_team()
+        app = next((a for a in p.app_ids(team.id) if a.id == id), None)
+        if app is None:
+            raise Failure("That App ID is no longer on the team.")
+        self.status("Getting the profile of %s" % app.identifier)
+        data = p.profile(team.id, app)
+        log("portal: got the profile of %s" % app.identifier)
+        # A wildcard App ID's name has a *, which no file name should.
+        return {"name": app.identifier.replace("*", "_") + ".mobileprovision", "type": "application/octet-stream",
+                "data": base64.b64encode(data).decode()}
+
+    def expiry_calendar(self):
+        """My apps › Expiry in Calendar: the dates as a calendar file."""
+        entries = install.installed()
+        if not expiry.listed(entries):
+            raise Failure("siboot X has installed no app with an expiry date.")
+        return {"name": "App expiry.ics", "type": "text/calendar",
+                "data": base64.b64encode(expiry.calendar(entries, install.now())).decode()}
+
     def add_capabilities(self, app_id, capabilities):
         """Tools › Entitlements: capabilities (Apple's ids, INCREASED_MEMORY_LIMIT
         and the others the page lists) turned on for an App ID, as GetMoreRam
@@ -3321,15 +3437,18 @@ class App:
     # ------------------------------------------------------------ Settings
 
     def sign_out(self):
-        self.apple_pair = None
-        for f in ("account.plist", "team", "anisette-server"):
+        self.apple_pair = self.typed = None
+        for f in SIGN_IN_FILES + tuple(AWAY + f for f in SIGN_IN_FILES):
             try:
                 os.remove(state.path(f))
             except OSError:
                 pass
+        self._forget_account_view()
+
+    def _forget_account_view(self):
         with self.lock:
             self.i["account"] = {"email": "", "team": "", "team_name": "", "free": None}
-            self.i["certs"] = self.i["app_ids"] = None
+            self.i["certs"] = self.i["app_ids"] = self.i["portal"] = None
             self.i["certs_xcode"] = 0
 
     # --- Settings: storage, reset (BariStore's Options) ---------------------------------------------
@@ -3387,7 +3506,7 @@ class App:
         pairing, sources, settings, downloads and its app list. Apps stay on
         the iPhone."""
         with self.apple_lock:
-            self.apple_pair = None
+            self.apple_pair = self.typed = None
         self.drop_session()
         for name in ("account.plist", "team", "pairing.plist", "installed.json", "catalog.json", "sources.json",
                      "settings.json", "signing-key.der", "signing-key.previous.der", "anisette-server",
@@ -3470,11 +3589,23 @@ class App:
         which must answer as an anisette v3 server (asked first)."""
         url = url.strip().rstrip("/")
         if not url:
-            anisette.choose("")
+            self._choose_engine("")
             return "Auto: siboot X tries the servers in turn, the ones most likely to work first."
         if url not in anisette.NAMES and url not in anisette.added():
             raise Failure("Add the server first.")
         return self._choose_anisette(url)
+
+    def anisette_on_device(self, on):
+        """Settings and Tools › Developer portal › Make anisette on this
+        iPhone; off, the server chosen before (or Auto) is again."""
+        if on == anisette.on_device():
+            return ""
+        if on:
+            state.save_settings({"anisette_before": anisette.chosen() or ""})
+            self._choose_engine(anisette.ON_DEVICE)
+            return "Anisette is made on this iPhone from the next sign-in."
+        self._choose_engine(state.settings()["anisette_before"])
+        return "Anisette comes from the servers again."
 
     def add_anisette(self, url):
         """A server of the user's own (http:// too, after the page's warning):
@@ -3497,12 +3628,46 @@ class App:
         if anisette.chosen() == url:
             anisette.choose("")
 
+    def _choose_engine(self, url):
+        """Saves the choice. A sign-in belongs to the identity it was made
+        with, so the one made with the servers waits aside while this iPhone
+        makes the anisette, and the other way round."""
+        if (url == anisette.ON_DEVICE) == anisette.on_device():
+            anisette.choose(url)
+            return
+        if not self.busy_lock.acquire(blocking=False):
+            raise Failure(BUSY)
+        try:
+            with self.apple_lock:
+                self.apple_pair = None
+                for name in SIGN_IN_FILES:
+                    here, away = state.path(name), state.path(AWAY + name)
+                    kept = {}
+                    for path in (here, away):
+                        try:
+                            with open(path, "rb") as f:
+                                kept[path] = f.read()
+                        except OSError:
+                            pass
+                    for path, other in ((here, away), (away, here)):
+                        if other in kept:
+                            state.write_private(path, kept[other])
+                        elif path in kept:
+                            os.remove(path)
+                anisette.choose(url)
+            self._forget_account_view()
+            with self.lock:
+                self.i["account"] = self._account_at_rest()
+        finally:
+            self.busy_lock.release()
+        log("anisette: made %s from now on" % ("on this iPhone" if url == anisette.ON_DEVICE else "by a server"))
+
     def _choose_anisette(self, url):
         try:
             info = anisette.advertised(gsa.http_client(), url)
         except RuntimeError as e:
             raise Failure(str(e))
-        anisette.choose(url)
+        self._choose_engine(url)
         log("anisette: chosen %s (%s)" % (url, info["client_info"]))
         shown = info["client_info"].split(">")[0].lstrip("<")
         return "Saved. %s answers as %s." % (anisette.NAMES.get(url) or url.split("://", 1)[-1], shown)

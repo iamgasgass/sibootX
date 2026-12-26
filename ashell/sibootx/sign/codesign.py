@@ -17,6 +17,7 @@ PAGE = 1 << PAGE_SHIFT
 LC_SEGMENT_64 = 0x19
 LC_CODE_SIGNATURE = 0x1D
 LC_UUID = 0x1B
+LC_LOAD_WEAK_DYLIB = 0x80000018
 MH_EXECUTE = 2
 
 CSMAGIC_REQUIREMENT = 0xFADE0C00
@@ -62,9 +63,11 @@ class Identity:
 class Target:
     """Per-binary inputs: identifier, entitlements (dict or None), the
     Info.plist and CodeResources bytes it seals (or None); `requests`, a set
-    the kinds of JIT request found in its code are added to (or None)."""
+    the kinds of JIT request found in its code are added to (or None);
+    `load`: a library it's made to load as well, weakly (or None)."""
 
-    def __init__(self, identifier, entitlements=None, info_plist=None, code_resources=None, requests=None):
+    def __init__(self, identifier, entitlements=None, info_plist=None, code_resources=None, requests=None, load=None):
+        self.load = load
         self.identifier, self.entitlements = identifier, entitlements
         self.info_plist, self.code_resources, self.requests = info_plist, code_resources, requests
 
@@ -198,6 +201,25 @@ class Thin:
         return bytes(d)
 
 
+def weak_load(head, path):
+    """`head`, a thin Mach-O's first bytes, loading the library at `path` too:
+    last, so that no library already there changes place, and weakly, so that
+    the program still opens without it. SignError when it has no room."""
+    mach = Thin(head, len(head))
+    name = path.encode() + b"\0"
+    size = 24 + len(name) + 7 & ~7
+    at = 32 + mach.sizeofcmds
+    # Room for a signature's command too, which `patched` may add.
+    if mach.first_section is None or mach.first_section < at + size + 16 or len(head) < at + size + 16 \
+            or any(head[at:at + size]):
+        raise SignError("no room for another library to load")
+    d = bytearray(head)
+    struct.pack_into("<II", d, 16, mach.ncmds + 1, mach.sizeofcmds + size)
+    struct.pack_into("<6I", d, at, LC_LOAD_WEAK_DYLIB, size, 24, 2, 0x10000, 0x10000)
+    d[at + 24:at + 24 + len(name)] = name
+    return bytes(d)
+
+
 def macho_uuid(data):
     """The UUID of a thin Mach-O (its first bytes are enough)."""
     try:
@@ -218,16 +240,16 @@ def read_exact(f, n):
     return b"".join(parts)
 
 
-def read_head(f, length, first=b""):
+def read_head(f, length, first=b"", more=0):
     """A thin Mach-O's first bytes, from `f` (at its start, after `first`;
     `length` bytes in all): a page at least, and its load commands with room
-    for one more."""
+    for one more, and for `more` bytes of others."""
     head = bytes(first)
     want = min(length, PAGE)
     if len(head) < want:
         head += read_exact(f, want - len(head))
     if len(head) >= 24:
-        commands = min(32 + _le32(head, 20) + 16, length, MOST_COMMANDS)
+        commands = min(32 + _le32(head, 20) + 16 + more, length, MOST_COMMANDS)
         if len(head) < commands:
             head += read_exact(f, commands - len(head))
     return head
@@ -354,7 +376,9 @@ def sign_thin(f, length, target, identity, out, first=b""):
     signs), so the header that announces it is written first, every page
     hashed once on its way out, and one RSA signature made. Only the header
     and the page hashes are kept: a big binary is never whole in memory."""
-    head = read_head(f, length, first)
+    head = read_head(f, length, first, 1024 if target.load else 0)
+    if target.load:
+        head = weak_load(head, target.load)
     mach = Thin(head, length)
     code_end = mach.code_end()
     dataoff = (code_end + 15) & ~15

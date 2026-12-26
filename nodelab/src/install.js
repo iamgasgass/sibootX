@@ -9,6 +9,7 @@
 const fs = require('fs');
 const nodeCrypto = require('crypto');
 const catalog = require('./catalog');
+const courier = require('./courier');
 const der = require('./der');
 const state = require('./state');
 const resources = require('./resources');
@@ -139,6 +140,7 @@ class Shared { constructor(cert, appIds) { this.cert = cert; this.appIds = appId
 class Context {
   constructor(portal, team, udid, deviceName, ask, status, progress) {
     Object.assign(this, { portal, team, udid, deviceName, ask, status, progress });
+    this.courier = null;      // courier.Choice for an install; a refresh has nothing to hand over
   }
 }
 
@@ -192,6 +194,7 @@ async function shared(ctx) {
 class Prepared {
   constructor(kw) {
     this.increasedMemory = true; this.memoryRefused = ''; this.special = null; this.requests = []; this.watchApps = []; this.extIds = []; this.extensions = 0;
+    this.opensSignedIn = this.takesToken = false;     // it carries SignInCourier, and takes the token
     Object.assign(this, kw);
     this.requests = [...this.requests].sort();
   }
@@ -444,8 +447,28 @@ async function sign(ctx, sh, ipaPath, build, record, opts = null, ios = '') {
     }
   }
 
+  const loads = {};
+  let takesToken = false;
+  if (ctx.courier && ctx.courier.on && courier.BUILDS.includes(build) && [SIDESTORE, SIDESTORE_LC, ALTSTORE].includes(special)) {
+    const store = special !== SIDESTORE_LC ? main
+      : bundles.find(b => b.kind === bundle.FRAMEWORK && b.id === 'com.SideStore.SideStore');
+    if (store) {
+      const [room, hasToken] = await ipa.canLoad(`${store.dir}/${store.executable}`, courier.LOAD_PATH, courier.TOKEN_MARKER);
+      let add;
+      [add, takesToken] = ctx.courier.takes(build, hasToken);
+      if (add && room) {
+        loads[store.dir] = courier.LOAD_PATH;
+        addFiles.push([`${main.dir}/Frameworks/${courier.LIBRARY}`, courier.library()]);
+        log('install: the store gets SignInCourier, to open signed in');
+      } else {
+        log(`install: the store asks for the Apple ID itself (${add ? 'no room for the library'
+          : "it takes no token, and it isn't given the password"})`);
+      }
+    }
+  }
+
   const commonName = der.nameValue(der.certInfo(cert.der).subject, '2.5.4.3') || '';
-  const plan = new bundle.Plan(new codesign.Identity(cert.der, module.exports.chain(cert.der), cert.key, team, commonName), planned, infoEdits, addFiles);
+  const plan = new bundle.Plan(new codesign.Identity(cert.der, module.exports.chain(cert.der), cert.key, team, commonName), planned, infoEdits, addFiles, loads);
   ctx.status('Signing');
   const started = Date.now();
   const out = signedPath();
@@ -457,7 +480,8 @@ async function sign(ctx, sh, ipaPath, build, record, opts = null, ios = '') {
   return new Prepared({ ipa: out, source: ipaPath, bundleId: mainNew, originalId: main.id, name: main.name, version: main.version,
     build, expires, certSerial: cert.serial, increasedMemory, memoryRefused, special, info: { ...main.info }, executable: `${main.dir}/${main.executable}`,
     sidestoreExecutable: framework ? `${framework.dir}/${framework.executable}` : null, requests: [...packing.requests],
-    watchApps: [...ipa.watchApps], extIds: own.filter(b => b.dir !== main.dir).map(b => ids[b.dir]), extensions: apps.length - 1 });
+    watchApps: [...ipa.watchApps], extIds: own.filter(b => b.dir !== main.dir).map(b => ids[b.dir]), extensions: apps.length - 1,
+    opensSignedIn: Object.keys(loads).length > 0, takesToken });
 }
 
 /** Where a task's signed IPA is written (one task at a time), removed once it's installed. */

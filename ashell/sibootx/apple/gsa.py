@@ -60,7 +60,8 @@ class IdentityMismatch(IdentityRefused):
         return ("Apple refused the sign-in before checking your password (error -29004, “possible environment "
                 "mismatch”). It isn't about your Apple ID or your password: Apple didn't accept the device details the "
                 "anisette server sent. Try again later, or pick another server in Settings › Anisette server.%s" % (
-                    " Only the server picked there was tried. Choose Auto to let siboot X try the others when one fails."
+                    " Only %s tried. Choose Auto to let siboot X try the servers when one fails." % (
+                        "this iPhone's own anisette was" if anisette.on_device() else "the server picked there was")
                     if self.picked else ""))
 
 
@@ -767,8 +768,8 @@ def login(email, password, ask, status, store_client):
             anisette.note_answer(server, False)
             last = Other(str(e)) if not mismatched else last
             continue
-        claims = list(anisette.CLAIMS)
-        if route and route[0] == server:
+        claims = [anisette.CURRENT_MAC] if server == anisette.ON_DEVICE else list(anisette.CLAIMS)
+        if route and route[0] == server and route[1] in claims:
             claims.remove(route[1])
             claims.insert(0, route[1])
         for claim in claims:
@@ -851,6 +852,8 @@ def resume():
         raise RuntimeError("not signed in")
     if not account.idms_token:
         raise SessionEnded("its session is over")
+    if saved_route() and (saved_route()[0] == anisette.ON_DEVICE) != anisette.on_device():
+        raise RuntimeError("it was made with the other anisette engine")
     route = saved_route() or (anisette.chosen() or anisette.SERVERS[0], anisette.ADVERTISED)
     kept = saved_advertised()
     adv = kept or anisette.advertised_for(http_client(), *route)

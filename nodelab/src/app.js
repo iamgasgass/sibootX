@@ -18,8 +18,10 @@ const { AsyncLocalStorage } = require('async_hooks');
 const { VERSION } = require('./index');
 const host = require('./host');
 const catalog = require('./catalog');
+const courier = require('./courier');
 const devices = require('./devices');
 const enterprise = require('./enterprise');
+const expiry = require('./expiry');
 const handoff = require('./handoff');
 const held = require('./held');
 const install = require('./install');
@@ -333,6 +335,9 @@ function percentEncode(s) {
 const livecontainerCertificateUrl = (data, password) =>
   `livecontainer://certificate?cert=${percentEncode(Buffer.from(data).toString('base64'))}&password=${percentEncode(password)}`;
 
+// The Apple ID's saved sign-in, and what the other anisette engine's is called while it waits.
+const SIGN_IN_FILES = ['account.plist', 'team', 'anisette-server'], AWAY = 'anisette-away-';
+
 const isFile = p => { try { return !!p && fs.statSync(p).isFile(); } catch (e) { return false; } };
 const remove = p => { try { fs.unlinkSync(p); return true; } catch (e) { return false; } };
 
@@ -346,6 +351,7 @@ class App {
     this.session = null;
     this.facts = null;          // the iPhone's model and iOS (RSD's ProductType, OSVersion), once connected
     this.applePair = null;      // [GrandSlam, Account]
+    this.typed = null;          // [Apple ID, password] typed since siboot X opened: only store_password reads it
     this.answers = new Map();   // question id -> {ev, value}
     this.job = 0;               // which install or task runs: a cancelled one ends without a word
     this.current = null;        // its Cancel
@@ -378,17 +384,20 @@ class App {
       enterprise: [], self_update: null,
       run: App.run(catalog.ILOADERX), task: null,
       question: null, next_id: 0, pairing: null, open: null, versions: null, madeira_stable: null,
-      apps: null, profiles: null, certs: null, certs_xcode: 0, targets: null, app_ids: null, app_ids_info: null, jit_apps: null, jit_txm: false, lc_apps: null,
+      apps: null, profiles: null, certs: null, certs_xcode: 0, targets: null, app_ids: null, app_ids_info: null, portal: null, jit_apps: null, jit_txm: false, lc_apps: null,
       discovered: null,
       catalog: sources.cachedCatalog(), sources: sources.sources(), refreshing: false,
     };
     Object.assign(i.device, App.deviceAtRest());
     i.enterprise = enterprise.kept().map(e => e.json());
-    const account = gsa.Account.load();
-    if (account !== null) i.account.email = account.email;
-    const team = savedTeam();
-    if (team) Object.assign(i.account, { team: team[0], team_name: team[1], free: team[2] });
+    i.account = App.accountAtRest();
     return i;
+  }
+
+  /** What the saved sign-in says of itself. */
+  static accountAtRest() {
+    const account = gsa.Account.load(), team = savedTeam() || ['', '', null];
+    return { email: account !== null ? account.email : '', team: team[0], team_name: team[1], free: team[2] };
   }
 
   /** What's known of the selected iPhone before a tunnel says more: its
@@ -447,7 +456,7 @@ class App {
       version: VERSION, app_name: host.appName(), boot: bootId(), device: { ...i.device }, account: { ...i.account },
       choice: { ...choice, version: choice.version ? choice.version.json() : null },
       builds, custom: i.custom, run: i.run, task: i.task, question: i.question, pairing: i.pairing, open: i.open,
-      versions, apps: i.apps, profiles: i.profiles, devices: this.devicesView(), discovered: i.discovered, certs: i.certs, certs_xcode: i.certs_xcode, targets: i.targets, app_ids: i.app_ids, app_ids_info: i.app_ids_info,
+      versions, apps: i.apps, profiles: i.profiles, devices: this.devicesView(), discovered: i.discovered, certs: i.certs, certs_xcode: i.certs_xcode, targets: i.targets, app_ids: i.app_ids, app_ids_info: i.app_ids_info, portal: i.portal,
       jit_apps: i.jit_apps, jit_txm: i.jit_txm, lc_apps: i.lc_apps, sources: i.sources, suggested: sources.suggested(i.sources),
       catalog: i.catalog, refreshing: i.refreshing, updates: sourcesUpdates(i.catalog, entries, this.ios()), tracks: trackOf,
       installed: entries.map(e => e.json()), downloads, settings: state.settings(), options: this.installOptions().json(),
@@ -1338,6 +1347,7 @@ class App {
         if (e instanceof gsa.Cancelled) throw new Cancelled('Sign-in cancelled.');
         throw e;
       }
+      this.typed = [pair[1].email, password];
       try { pair[1].save(); } catch (e) { throw new Failure(`Signed in, but the sign-in couldn't be kept: ${e.message}`); }
       this.i.account.email = pair[1].email;
       this.applePair = pair;
@@ -1366,11 +1376,17 @@ class App {
     return team;
   }
 
-  /** What iLoader X, SideStore and Madeira take over with a sign-in. */
-  async signInHandoff(apple, team, cert) {
+  /** What iLoader X, SideStore, AltStore and Madeira take over with a sign-in; `opensSignedIn`: a store that carries
+   *  SignInCourier. */
+  async signInHandoff(apple, team, cert, opensSignedIn = false) {
     const [gs, account] = apple;
-    const [identifier, adiPb, server] = await gs.lock.run(async () => [gs.anisette.keychainId, gs.anisette.adiPb, gs.anisette.server]);
-    if (!adiPb) return null;
+    let [identifier, adiPb, server] = await gs.lock.run(async () => [gs.anisette.keychainId, gs.anisette.adiPb, gs.anisette.server]);
+    if (server === anisette.ON_DEVICE) {
+      // Its identity only works with this iPhone's own engine: what's left is for a store that takes the password.
+      log('handoff: the token stays in siboot X, its anisette is made on this iPhone');
+      identifier = adiPb = Buffer.alloc(0);
+    }
+    if (!(adiPb && adiPb.length) && !opensSignedIn) return null;
     // The servers that take this identity (iLoader X's sameLibrary).
     const servers = anisette.sameLibrary(server);
     let data;
@@ -1378,8 +1394,20 @@ class App {
       log('handoff: no .p12 for the sign-in: ' + e.message);
       return null;
     }
-    return new handoff.SignIn(account.email, account.adsid, team.id, account.xcodeToken, Math.floor(account.xcodeExpiryMs / 1000),
-      data, cert.machineId, identifier, adiPb, servers);
+    const s = new handoff.SignIn(account.email, account.adsid, team.id, account.xcodeToken, Math.floor(account.xcodeExpiryMs / 1000),
+      data, cert.machineId, identifier, adiPb || Buffer.alloc(0), servers);
+    if (opensSignedIn) {
+      const p = this.portal(apple);
+      s.password = this.storePassword(account);
+      s.teamName = team.name; s.teamType = await p.teamType(team); s.developer = await p.developer(team.id);
+    }
+    return s;
+  }
+
+  /** The password typed for `account` since siboot X opened, when the user lets a store have it (Settings); it's
+   *  nowhere but in memory. */
+  storePassword(account) {
+    return this.typed && this.typed[0] === account.email && state.settings().store_password ? this.typed[1] : '';
   }
 
   /** How apps are signed now: [sign(ipa, build, opts) → Prepared, the team,
@@ -1812,6 +1840,7 @@ class App {
     let ctx = null;
     if (ent === null) {
       ctx = this.context(apple, team);
+      ctx.courier = new courier.Choice(state.settings().store_sign_in, !anisette.onDevice(), Boolean(this.storePassword(apple[1])));
       try { sh = await install.shared(ctx); } catch (e) { throw signingError(e) ? signFailure(e) : e; }
     }
     if (build === catalog.CUSTOM && ent === null) {
@@ -1855,14 +1884,16 @@ class App {
     const notes = [];
     if (prepared.build && record !== null) {
       let signIn = null;
-      if (!ent && [catalog.ILOADERX, catalog.SIDESTORE, catalog.LIVECONTAINER, catalog.MADEIRA].includes(prepared.build)) {
-        signIn = await this.signInHandoff(apple, team, sh.cert);
+      if (!ent && (prepared.opensSignedIn
+          || [catalog.ILOADERX, catalog.SIDESTORE, catalog.LIVECONTAINER, catalog.MADEIRA].includes(prepared.build))) {
+        signIn = await this.signInHandoff(apple, team, sh.cert, prepared.opensSignedIn);
       }
       if (signIn === null && prepared.build === catalog.ILOADERX && ent === null) {
         // iLoader X takes only the certificate, which needs no anisette identity.
         signIn = certificateOnly(team.id, sh.cert);
       }
-      const what = new handoff.Signed(prepared.info, prepared.source, prepared.sidestoreExecutable || prepared.executable);
+      const what = new handoff.Signed(prepared.info, prepared.source, prepared.sidestoreExecutable || prepared.executable,
+        prepared.opensSignedIn, prepared.takesToken, this.ios());
       try {
         notes.push(...(await handoff.handOver(session, prepared.build, prepared.bundleId, record, what, signIn)).notes);
       } catch (e) {
@@ -2773,6 +2804,88 @@ class App {
     return '';
   }
 
+  // --- Tools › Developer portal (iLoader X's portal.rs): the team's devices, App IDs and app groups
+
+  async portalOfTeam() {
+    const apple = await this.apple();
+    return [this.portal(apple), await this.team(apple)];
+  }
+
+  async loadPortal() {
+    const [p, team] = await this.portalOfTeam();
+    this.status('Reading the developer portal');
+    const devices_ = await p.devices(team.id), ids = await p.appIds(team.id);
+    // A team Apple refuses app groups to still has devices and App IDs to show.
+    let groups = [], refused = '';
+    try { groups = await p.groups(team.id); } catch (e) {
+      if (!(e instanceof portalMod.PortalError)) throw e;
+      refused = e.message;
+    }
+    this.i.portal = { team: team.id, team_name: team.name, free: !!team.free, devices: devices_,
+      app_ids: ids.map(a => ({ id: a.id, identifier: a.identifier, name: a.name, expires: a.expires })),
+      groups, groups_error: refused, max: portalMod.FREE_APP_IDS,
+      left: team.free ? Math.max(portalMod.FREE_APP_IDS - ids.length, 0) : null };
+    return '';
+  }
+
+  async portalAddDevice(name, udid) {
+    udid = portalMod.cleanUdid(udid);
+    name = portalMod.cleanDeviceName(name);
+    const [p, team] = await this.portalOfTeam();
+    this.status('Registering the device');
+    if (!(await p.ensureDevice(team.id, udid, name))) throw new Failure('This device is registered with the team already.');
+    await this.loadPortal();
+    return `${name} is registered.`;
+  }
+
+  async portalAddAppId(name, identifier) {
+    identifier = portalMod.cleanIdentifier(identifier);
+    const [p, team] = await this.portalOfTeam();
+    this.status('Creating the App ID');
+    await p.addAppId(team.id, identifier, name.trim() || identifier);
+    await this.loadPortal();
+    this.i.app_ids = null;      // My Apps › App IDs and Tools › Entitlements read them again
+    return `${identifier} is on the team.`;
+  }
+
+  async portalAddGroup(name, identifier) {
+    identifier = portalMod.cleanGroup(identifier);
+    const [p, team] = await this.portalOfTeam();
+    this.status('Creating the app group');
+    await p.addGroup(team.id, identifier, name.trim() || identifier);
+    await this.loadPortal();
+    return `${identifier} is on the team.`;
+  }
+
+  /** `kind`: app_id or group; `id`: Apple's. */
+  async portalDelete(kind, id) {
+    const [p, team] = await this.portalOfTeam();
+    this.status('Deleting it from the team');
+    if (kind === 'group') await p.deleteGroup(team.id, id); else await p.deleteAppId(team.id, id);
+    await this.loadPortal();
+    this.i.app_ids = null;
+    return 'Deleted.';
+  }
+
+  /** The team's profile for one App ID, which Apple makes when it has none, as a file. */
+  async portalProfile(id) {
+    const [p, team] = await this.portalOfTeam();
+    const app = (await p.appIds(team.id)).find(a => a.id === id);
+    if (!app) throw new Failure('That App ID is no longer on the team.');
+    this.status(`Getting the profile of ${app.identifier}`);
+    const data = await p.profile(team.id, app);
+    log('portal: got the profile of ' + app.identifier);
+    // A wildcard App ID's name has a *, which no file name should.
+    return { name: app.identifier.replace(/\*/g, '_') + '.mobileprovision', type: 'application/octet-stream', data: data.toString('base64') };
+  }
+
+  /** My apps › Expiry in Calendar: the dates as a calendar file. */
+  expiryCalendar() {
+    const entries = install.installed();
+    if (!expiry.listed(entries).length) throw new Failure('siboot X has installed no app with an expiry date.');
+    return { name: 'App expiry.ics', type: 'text/calendar', data: expiry.calendar(entries, install.now()).toString('base64') };
+  }
+
   /** Tools › Entitlements: capabilities (Apple's ids, INCREASED_MEMORY_LIMIT and the others the page lists) turned on
    *  for an App ID, as GetMoreRam does. The app takes them when it's signed and installed again. */
   async addCapabilities(appId, capabilities) {
@@ -3004,10 +3117,14 @@ class App {
   // ------------------------------------------------------------ Settings
 
   signOut() {
-    this.applePair = null;
-    for (const f of ['account.plist', 'team', 'anisette-server']) remove(state.path(f));
+    this.applePair = this.typed = null;
+    for (const f of SIGN_IN_FILES) { remove(state.path(f)); remove(state.path(AWAY + f)); }
+    this.forgetAccountView();
+  }
+
+  forgetAccountView() {
     this.i.account = { email: '', team: '', team_name: '', free: null };
-    this.i.certs = this.i.app_ids = null;
+    this.i.certs = this.i.app_ids = this.i.portal = null;
     this.i.certs_xcode = 0;
   }
 
@@ -3050,7 +3167,7 @@ class App {
   /** Settings › Reset siboot X: forgets the Apple ID session, the pairing,
    *  sources, settings, downloads and its app list. Apps stay on the iPhone. */
   async reset() {
-    await this.appleLock.run(async () => { this.applePair = null; });
+    await this.appleLock.run(async () => { this.applePair = this.typed = null; });
     await this.dropSession();
     for (const name of ['account.plist', 'team', 'pairing.plist', 'installed.json', 'catalog.json', 'sources.json',
       'settings.json', 'signing-key.der', 'signing-key.previous.der', 'anisette-server', 'anisette-choice', 'host-uuid',
@@ -3109,11 +3226,25 @@ class App {
   async setAnisette(url) {
     url = url.trim().replace(/\/+$/, '');
     if (!url) {
-      anisette.choose('');
+      await this.chooseEngine('');
       return 'Auto: siboot X tries the servers in turn, the ones most likely to work first.';
     }
     if (!anisette.NAMES.has(url) && !anisette.added().includes(url)) throw new Failure('Add the server first.');
     return this.chooseAnisette(url);
+  }
+
+  /** Settings and Tools › Developer portal › Make anisette on this iPhone; off, the server chosen before (or Auto) is
+   *  again. */
+  async anisetteOnDevice(on) {
+    if (on === anisette.onDevice()) return '';
+    if (on) {
+      const before = anisette.chosen() || '';
+      await this.chooseEngine(anisette.ON_DEVICE);
+      state.saveSettings({ anisette_before: before });
+      return 'Anisette is made on this iPhone from the next sign-in.';
+    }
+    await this.chooseEngine(state.settings().anisette_before);
+    return 'Anisette comes from the servers again.';
   }
 
   /** A server of the user's own: checked, kept in the list and chosen. */
@@ -3133,10 +3264,33 @@ class App {
     if (anisette.chosen() === url) anisette.choose('');
   }
 
+  /** Saves the choice. A sign-in belongs to the identity it was made with, so the one made with the servers waits aside
+   *  while this iPhone makes the anisette, and the other way round. */
+  async chooseEngine(url) {
+    if ((url === anisette.ON_DEVICE) === anisette.onDevice()) { anisette.choose(url); return; }
+    if (this.working) throw new Failure(BUSY);
+    this.working = true;
+    try {
+      await this.appleLock.run(async () => {
+        this.applePair = null;
+        const read = p => { try { return fs.readFileSync(p); } catch (e) { return null; } };
+        for (const name of SIGN_IN_FILES) {
+          const here = state.path(name), away = state.path(AWAY + name);
+          const now = read(here), waiting = read(away);
+          for (const [p, data] of [[here, waiting], [away, now]]) if (data !== null) state.writePrivate(p, data); else remove(p);
+        }
+        anisette.choose(url);
+      });
+      this.forgetAccountView();
+      this.i.account = App.accountAtRest();
+    } finally { this.working = false; }
+    log('anisette: made ' + (url === anisette.ON_DEVICE ? 'on this iPhone' : 'by a server') + ' from now on');
+  }
+
   async chooseAnisette(url) {
     let info;
     try { info = await anisette.advertised(gsa.httpClient(), url); } catch (e) { throw new Failure(e.message); }
-    anisette.choose(url);
+    await this.chooseEngine(url);
     log(`anisette: chosen ${url} (${info.client_info})`);
     const shown = info.client_info.split('>')[0].replace(/^</, '');
     return `Saved. ${anisette.NAMES.get(url) || url.split('://').slice(1).join('://') || url} answers as ${shown}.`;

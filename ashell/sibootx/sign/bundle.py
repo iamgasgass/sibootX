@@ -5,6 +5,7 @@ binaries not even that: each one is read from the archive as it is signed,
 into the signed IPA (`Packing`)."""
 
 import hashlib
+import io
 import os
 import plistlib
 import re
@@ -72,9 +73,11 @@ class Signing:
 class Plan:
     """`bundles`: Signing by bundle dir (frameworks need none); `info_edits`:
     extra Info.plist keys by bundle dir (ALTAppGroups, ALTCertificateID…);
-    `add_files`: [(path, bytes)] to add or replace."""
+    `add_files`: [(path, bytes)] to add or replace; `loads`: a library its
+    executable is made to load, by bundle dir."""
 
-    def __init__(self, identity, bundles=None, info_edits=None, add_files=None):
+    def __init__(self, identity, bundles=None, info_edits=None, add_files=None, loads=None):
+        self.loads = loads or {}
         self.identity, self.bundles = identity, bundles or {}
         self.info_edits, self.add_files = info_edits or {}, add_files or []
 
@@ -520,6 +523,27 @@ class Ipa:
                   "^version\\.plist$": {"weight": 20.0}}
         return codesign.plist_xml({"files": files, "files2": files2, "rules": rules, "rules2": rules2})
 
+    def can_load(self, path, library, needle):
+        """Whether the thin Mach-O at `path` has room to load `library`, and
+        whether `needle` is in it."""
+        entry = self.files[path]
+        stream = archive(self.path).open(entry.raw) if entry.raw is not None else io.BytesIO(entry.data)
+        with stream as f:
+            head = codesign.read_head(f, entry.streamed or len(entry.data), more=1024)
+            try:
+                codesign.weak_load(head, library)
+                room = True
+            except codesign.SignError:
+                room = False
+            tail, found = head, needle in head
+            while not found:
+                piece = f.read(1 << 20)
+                if not piece:
+                    break
+                tail = tail[-len(needle):] + piece
+                found = needle in tail
+        return room, found
+
     def _sign_entry(self, packing, path, target, identity, sealed):
         """Signs the Mach-O at `path`: a thin one straight from the archive
         into the signed IPA (inflated, hashed and compressed on its way, never
@@ -885,7 +909,7 @@ def _sign(ipa, plan, packing, progress):
             info = ipa.files.get(b.dir + "/Info.plist")
             s = plan.bundles.get(b.dir)
             target = codesign.Target(b.id, s.entitlements if s else None, info.data if info else None, resources,
-                                     packing.requests)
+                                     packing.requests, plan.loads.get(b.dir))
             main = b.dir + "/" + b.executable
             try:
                 ipa._sign_entry(packing, main, target, plan.identity, depth > 1)

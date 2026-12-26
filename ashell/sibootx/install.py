@@ -29,7 +29,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from . import catalog, der, state
+from . import catalog, courier, der, state
 from .apple import portal as portal_mod
 from .device import services
 from .log import line as log
@@ -213,6 +213,7 @@ class Context:
     def __init__(self, portal, team, udid, device_name, ask, status, progress):
         self.portal, self.team, self.udid, self.device_name = portal, team, udid, device_name
         self.ask, self.status, self.progress = ask, status, progress
+        self.courier = None     # courier.Choice for an install; a refresh has nothing to hand over
 
 
 def left_out(n):
@@ -285,6 +286,7 @@ class Prepared:
         self.increased_memory, self.special, self.requests = True, None, []
         self.memory_refused = ""
         self.watch_apps, self.ext_ids, self.extensions = [], [], 0
+        self.opens_signed_in = self.takes_token = False     # it carries SignInCourier, and takes the token
         self.__dict__.update(kw)
         self.requests = sorted(self.requests)
 
@@ -555,6 +557,23 @@ def sign(ctx, sh, ipa_path, build, record, opts=None, ios=""):
             add_files.append(("%s/ALTPairingFile.dat" % main.dir, seal_pairing(record.handed_over(),
                                                                                 cert.machine_id)))
 
+    loads, takes_token = {}, False
+    if ctx.courier is not None and ctx.courier.on and build in courier.BUILDS and \
+            special in (SIDESTORE, SIDESTORE_LC, ALTSTORE):
+        store = main if special != SIDESTORE_LC else next(
+            (b for b in bundles if b.kind == bundle.FRAMEWORK and b.id == "com.SideStore.SideStore"), None)
+        if store is not None:
+            room, has_token = ipa.can_load("%s/%s" % (store.dir, store.executable), courier.LOAD_PATH,
+                                           courier.TOKEN_MARKER)
+            add, takes_token = ctx.courier.takes(build, has_token)
+            if add and room:
+                loads[store.dir] = courier.LOAD_PATH
+                add_files.append(("%s/Frameworks/%s" % (main.dir, courier.LIBRARY), courier.library()))
+                log("install: the store gets SignInCourier, to open signed in")
+            else:
+                log("install: the store asks for the Apple ID itself (%s)" % (
+                    "no room for the library" if add else "it takes no token, and it isn't given the password"))
+
     if opts.icon:
         from . import icons
         picture = icons.custom_icon(opts.icon)
@@ -569,7 +588,7 @@ def sign(ctx, sh, ipa_path, build, record, opts=None, ios=""):
     leaf_info = der.cert_info(cert.der)
     common_name = der.name_value(leaf_info.subject, "2.5.4.3") or ""
     plan = bundle.Plan(codesign.Identity(cert.der, chain(cert.der), cert.key, team, common_name),
-                       planned, info_edits, add_files)
+                       planned, info_edits, add_files, loads)
     ctx.status("Signing")
     started = time.monotonic()
     out = signed_path()
@@ -587,7 +606,7 @@ def sign(ctx, sh, ipa_path, build, record, opts=None, ios=""):
                     sidestore_executable="%s/%s" % (framework.dir, framework.executable) if framework else None,
                     requests=packing.requests, watch_apps=list(ipa.watch_apps),
                     ext_ids=[ids[b.dir] for b in own if b.dir != main.dir],
-                    extensions=len(apps) - 1)
+                    extensions=len(apps) - 1, opens_signed_in=bool(loads), takes_token=takes_token)
 
 
 def signed_path():

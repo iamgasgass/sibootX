@@ -8,6 +8,7 @@ import calendar
 import datetime
 import json
 import plistlib
+import re
 import uuid
 
 from .. import crypto, der, http, state
@@ -94,6 +95,46 @@ def clean_name(name):
     cleaned = "".join(c if (c.isascii() and c.isalnum()) or c == " " else " " for c in name)
     trimmed = " ".join(cleaned.split())
     return trimmed[:60] if trimmed else "siboot X App"
+
+
+# What Tools › Developer portal is given to ask, checked before Apple sees it, so that a typo says what's wrong
+# (iLoader X's portal.rs). Each raises PortalError.
+
+def clean_udid(raw):
+    """A UDID as Apple registers it: 40 hexadecimal digits (up to the iPhone
+    X), or 8, a dash and 16 (since the XS), however it was typed or pasted."""
+    digits = "".join(c for c in raw if not c.isspace() and c != "-")
+    if not re.fullmatch(r"[0-9A-Fa-f]*", digits):
+        raise PortalError("A UDID has only the digits 0-9 and the letters A-F.")
+    if len(digits) == 40:
+        return digits.lower()
+    if len(digits) == 24:
+        return "%s-%s" % (digits[:8].upper(), digits[8:].upper())
+    raise PortalError("A UDID has 24 or 40 digits; this one has %d." % len(digits))
+
+
+def clean_identifier(raw):
+    """A reverse-DNS identifier as Apple takes it."""
+    i = raw.strip()
+    if len(i) > 155 or not re.fullmatch(r"[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+", i):
+        raise PortalError("“%s” isn't an identifier. Write it like com.example.app." % i[:80])
+    return i
+
+
+def clean_group(raw):
+    """An app group's identifier, with the `group.` Apple wants in front."""
+    return "group." + clean_identifier(raw.strip().removeprefix("group."))
+
+
+def clean_device_name(raw):
+    """A device's name, which Apple refuses when it's empty."""
+    return "".join(c for c in raw.strip() if c.isprintable())[:50] or "iPhone"
+
+
+def opaque(id):
+    if not re.fullmatch(r"[A-Za-z0-9]{1,64}", id):
+        raise PortalError("That isn't one of the portal's ids.")
+    return id
 
 
 def spki_matches(spki, pkcs1_public):
@@ -184,7 +225,7 @@ class Portal:
         return h
 
     def call(self, endpoint, team=None, body=None):
-        platform = "" if endpoint == "listTeams" else "ios/"
+        platform = "" if endpoint in ("listTeams", "viewDeveloper") else "ios/"
         url = "https://developerservices2.apple.com/services/QH65B2/%s%s.action?clientId=XABBG36SBA" % (
             platform, endpoint)
         body = dict(body or {})
@@ -230,12 +271,44 @@ class Portal:
         r = self.call("listTeams")
         return [Team(_s(t, "teamId"), _s(t, "name"), _s(t, "type"), is_free(t)) for t in _list(r, "teams")]
 
+    def team_type(self, team):
+        """A team's type as AltSign numbers them: 1 free, 2 an individual's
+        paid one, 3 an organization's."""
+        if team.free:
+            return 1
+        kind = team.kind
+        if not kind:
+            try:
+                kind = next((t.kind for t in self.teams() if t.id == team.id), "")
+            except PortalError:
+                pass
+        return 2 if kind == "Individual" else 3
+
+    def developer(self, team):
+        """(Apple's id for the account, first name, last name), as AltSign's
+        ALTAccount reads them; the team's id, as SideStore does, when Apple
+        doesn't say."""
+        try:
+            d = self.call("viewDeveloper", None).get("developer")
+        except PortalError:
+            d = None
+        d = d if isinstance(d, dict) else {}
+        person = d.get("personId")
+        return (str(person) if isinstance(person, (int, str)) and person else team,
+                _s(d, "firstName") or _s(d, "dsFirstName"), _s(d, "lastName") or _s(d, "dsLastName"))
+
+    def devices(self, team):
+        """The team's devices: name, UDID and Apple's status letter (c: in use)."""
+        return [{"name": _s(d, "name"), "udid": _s(d, "deviceNumber"), "status": _s(d, "status")}
+                for d in _list(self.call("listDevices", team), "devices")]
+
     def ensure_device(self, team, udid, name):
-        """Registers the device unless the team already has it."""
+        """Registers the device unless the team already has it; whether it did."""
         norm = lambda u: u.replace("-", "").lower()
-        if any(norm(_s(d, "deviceNumber")) == norm(udid) for d in _list(self.call("listDevices", team), "devices")):
-            return
+        if any(norm(d["udid"]) == norm(udid) for d in self.devices(team)):
+            return False
         self.call("addDevice", team, {"deviceNumber": udid, "name": name})
+        return True
 
     def certificates(self, team):
         return _list(self.call("listAllDevelopmentCerts", team), "certificates")
@@ -331,6 +404,20 @@ class Portal:
         if not isinstance(r.get("appId"), dict):
             raise PortalError("addAppId answered without an App ID")
         return to_app_id(r["appId"])
+
+    def delete_app_id(self, team, id):
+        self.call("deleteAppId", team, {"appIdId": opaque(id)})
+
+    def groups(self, team):
+        """The team's app groups: Apple's id, identifier and name."""
+        return [{"id": _s(g, "applicationGroup"), "identifier": _s(g, "identifier"), "name": _s(g, "name")}
+                for g in _list(self.call("listApplicationGroups", team), "applicationGroupList")]
+
+    def add_group(self, team, identifier, name):
+        self.call("addApplicationGroup", team, {"identifier": identifier, "name": clean_name(name)})
+
+    def delete_group(self, team, id):
+        self.call("deleteApplicationGroup", team, {"applicationGroup": opaque(id)})
 
     def update_features(self, team, app, features):
         body = dict(features)

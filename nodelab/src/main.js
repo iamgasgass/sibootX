@@ -9,6 +9,7 @@ require('./compat');   // first: what Node.js Lab's vm2 sandbox lacks
 //     node sibootx.js openjit lc APP  open an app inside LiveContainer with JIT
 //     node sibootx.js install IPA     sign and install an IPA (a link or a file)
 //     node sibootx.js install IPA --lc  install it into LiveContainer
+//     node sibootx.js expiry          when the apps expire (--json: as JSON)
 //     node sibootx.js update          update siboot X
 //     node sibootx.js log             print the log
 //     node sibootx.js --version
@@ -57,6 +58,8 @@ node sibootx.js install IPA [--lc]
                          (an https link or
                          a file), or into
                          LiveContainer
+node sibootx.js expiry [--json]
+                         when apps expire
 node sibootx.js update   update siboot X
 node sibootx.js log      print the log
 node sibootx.js --version`;
@@ -137,9 +140,10 @@ async function main(argv = [], { restarted = false, kept = {} } = {}) {
   const command = argv.length ? argv[0] : null;
   if (command === '--version' || command === '-V') { say('siboot X ' + VERSION); return 0; }
   const lc = command === 'openjit' && argv[1] === 'lc';
-  const known = { null: 1, update: 1, log: 1, refresh: 2, openjit: lc ? 4 : 3, install: 3 };
+  const known = { null: 1, update: 1, log: 1, refresh: 2, openjit: lc ? 4 : 3, install: 3, expiry: 2 };
   if (['-h', '--help', 'help'].includes(command) || !(String(command) in known) || argv.length > known[String(command)]
-      || (command === 'openjit' && argv.length < (lc ? 3 : 2)) || (command === 'install' && installArgs(argv.slice(1)) === null)) {
+      || (command === 'openjit' && argv.length < (lc ? 3 : 2)) || (command === 'install' && installArgs(argv.slice(1)) === null)
+      || (command === 'expiry' && argv.length > 1 && argv[1] !== '--json')) {
     say(USAGE);
     return ['-h', '--help', 'help'].includes(command) ? 0 : 2;
   }
@@ -147,6 +151,7 @@ async function main(argv = [], { restarted = false, kept = {} } = {}) {
     say(state.readText('sibootx.log').trimEnd() || "siboot X hasn't run yet.");
     return 0;
   }
+  if (command === 'expiry') return printExpiry(argv.length > 1);
   const running = Running.load();
   const there = running && await running.answers() ? running : null;
   if (command === 'refresh') {
@@ -174,6 +179,16 @@ async function main(argv = [], { restarted = false, kept = {} } = {}) {
     return 0;
   }
   return serve(running, restarted, kept);
+}
+
+/** `node sibootx.js expiry`: the apps siboot X installed, soonest to expire first. */
+function printExpiry(asJson = false) {
+  const expiry = require('./expiry'), install = require('./install');
+  const entries = expiry.listed(install.installed()), now = install.now();
+  if (asJson) say(expiry.asJson(entries, now));
+  else for (const e of entries) say(`${oneLine(e.name)}: ${expiry.left(e.expires, now)}`);
+  if (!entries.length && !asJson) say('No apps.');
+  return 0;
 }
 
 const oneLine = t => String(t).split(/\s+/).filter(Boolean).join(' ');

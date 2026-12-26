@@ -60,7 +60,7 @@ PIECE = 4 << 20
 OPENABLE = ("iloaderx://", "sidestore://", "livecontainer://", "altstore-classic://", "shortcuts://",
             "https://")
 # What the page may save in the Files app's siboot X folder.
-SAVABLE = (".plist", ".p12")
+SAVABLE = (".plist", ".p12", ".mobileprovision", ".ics")
 
 
 class Server(ThreadingHTTPServer):
@@ -629,6 +629,21 @@ def action(app, r, web):
             return ok
         if a == "pair_again":
             return task("pairing", "Pairing", lambda x: x.pair_again())
+        if a == "portal":
+            return task("portal", "Reading the developer portal", lambda x: x.load_portal())
+        if a in ("portal_add_device", "portal_add_app_id", "portal_add_group"):
+            name, value = _s(r, "name"), _s(r, "value")
+            return task("portal", {"portal_add_device": "Registering a device", "portal_add_app_id": "Creating an App ID",
+                                   "portal_add_group": "Creating an app group"}[a],
+                        lambda x: getattr(x, a)(name, value))
+        if a == "portal_delete":
+            kind, id = _s(r, "kind"), _s(r, "id")
+            return task("portal", "Deleting an app group" if kind == "group" else "Deleting an App ID",
+                        lambda x: x.portal_delete(kind, id))
+        if a == "portal_profile":
+            return {"ok": True, "file": app.portal_profile(_s(r, "id"))}
+        if a == "expiry_calendar":
+            return {"ok": True, "file": app.expiry_calendar()}
         if a == "app_ids":
             return task("entitlements", "Reading the App IDs", lambda x: x.load_app_ids())
         if a == "capabilities":
@@ -684,6 +699,9 @@ def action(app, r, web):
                 return {"ok": True, "message": app.add_anisette(url) if a == "anisette_add" else app.set_anisette(url)}
             except app_mod.Failure as e:
                 return {"ok": False, "message": str(e)}
+        if a == "anisette_on_device":
+            message = app.anisette_on_device(r.get("on") is True)
+            return {"ok": True, "message": message, "anisette": anisette.chosen() or ""}
         if a == "anisette_remove":
             app.remove_anisette(_s(r, "url"))
             return ok

@@ -71,14 +71,17 @@ function readText(name, dflt = '') {
 
 // What settings.json may hold, with the defaults (as the a-Shell build's).
 const DEFAULTS = { theme: 'system', oled: false, increased_memory: true, remove_extensions: false,
-  main_profile: true, anisette: '', anisette_servers: [], jit_scripts: {},
+  main_profile: true, anisette: '', anisette_before: '', anisette_servers: [], jit_scripts: {},
   // quick_refresh: a refresh renews profiles only where it can (AltStore's, SideStore's, BariStore 1.5.3's).
   quick_refresh: true,
   // direct_connection: this iPhone reached without a VPN first (device/direct.js).
   direct_connection: true,
   // pause_vpn: an install through the backup connection waits before the sign-in and before installing, for a VPN
   // Apple is only reached through; color, color2: the page's main and secondary color, six hex digits ('' = garnet).
-  pause_vpn: false, color: '', color2: '' };
+  pause_vpn: false, color: '', color2: '',
+  // store_sign_in: a SideStore or AltStore installed here opens signed in (courier.js); store_password: with the
+  // password, for those that take only that. anisette_before: the server to go back to from this iPhone's own engine.
+  store_sign_in: true, store_password: false };
 
 function typeOf(v) { return Array.isArray(v) ? 'array' : v === null ? 'null' : typeof v; }
 

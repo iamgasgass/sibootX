@@ -357,6 +357,7 @@ The same in a-Shell and iSH; in Node.js Lab, `node sibootx.js` in place of `sibo
 | `sibootx openjit lc APP [script]` | Opens an app inside LiveContainer with JIT at once (its identifier, as Tools › JIT › In LiveContainer shows it). |
 | `sibootx install IPA` | Signs and installs an IPA, by its https link or a file, as the Install tab's Custom with the install options kept. |
 | `sibootx install IPA --lc` | Hands the IPA to LiveContainer instead; with siboot X running (in a-Shell, a link works without it). |
+| `sibootx expiry` | Prints when the apps siboot X installed expire, soonest first; `--json` for a Shortcut. |
 | `sibootx update` | Puts the published build in place of this one. |
 | `sibootx log` | Prints siboot X's log, to share when something goes wrong. |
 | `sibootx --version` | Its version. |

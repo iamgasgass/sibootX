@@ -88,16 +88,17 @@ def read_text(name, default=""):
 # the page's theme ("system", "light", "dark") and its black background
 # (OLED), the install defaults (Increased Memory Limit on where it's safe, as
 # siboot X always did), the anisette server chosen ("" = Auto) and
-# the ones the user added, and the JIT script chosen for each app.
+# the one to go back to from this iPhone's own engine, the ones the user added, and the JIT script chosen for each app.
 # main_profile: Use main profile, one App ID for an app and its extensions (BariStore 1.3.4, issues 26-28).
 # quick_refresh: a refresh renews profiles only where it can (AltStore's, SideStore's, BariStore 1.5.3's);
 # full_screen: the page in a view of its own over a-Shell, without a-Shell's bar (BariStore 1.5's own view).
 # pause_vpn: an install through the backup connection waits before the sign-in and before installing, for a VPN Apple
-# is only reached through; color, color2: the page's main and secondary color, six hex digits ("" = garnet).
+# is only reached through; store_sign_in: SideStore and AltStore open signed in, store_password: with the password where
+# a token isn't enough (courier.py); color, color2: the page's main and secondary color, six hex digits ("" = garnet).
 DEFAULTS = {"theme": "system", "oled": False, "increased_memory": True, "remove_extensions": False,
-            "main_profile": True, "anisette": "", "anisette_servers": [], "jit_scripts": {},
+            "main_profile": True, "anisette": "", "anisette_before": "", "anisette_servers": [], "jit_scripts": {},
             "quick_refresh": True, "full_screen": False, "direct_connection": True, "pause_vpn": False,
-            "color": "", "color2": ""}
+            "color": "", "color2": "", "store_sign_in": True, "store_password": False}
 
 _settings_lock = threading.Lock()
 

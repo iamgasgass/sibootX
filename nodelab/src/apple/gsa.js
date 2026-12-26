@@ -38,7 +38,7 @@ class IdentityMismatch extends IdentityRefused {
     this.message = "Apple refused the sign-in before checking your password (error -29004, “possible environment mismatch”). "
       + "It isn't about your Apple ID or your password: Apple didn't accept the device details the anisette server sent. "
       + 'Try again later, or pick another server in Settings › Anisette server.'
-      + (picked ? ' Only the server picked there was tried. Choose Auto to let siboot X try the others when one fails.' : '');
+      + (picked ? ` Only ${anisette.onDevice() ? "this iPhone's own anisette was" : 'the server picked there was'} tried. Choose Auto to let siboot X try the servers when one fails.` : '');
   }
 }
 // How many identities a sign-in offers Apple through one server before it gives up on -29004, and on how many servers:
@@ -583,8 +583,8 @@ async function login(email, password, ask, status, storeClient) {
       if (!mismatched.length) last = new Other(e.message);
       continue;
     }
-    let claims = [...anisette.CLAIMS];
-    if (route && route[0] === server) claims = [route[1], ...claims.filter(c => c !== route[1])];
+    let claims = server === anisette.ON_DEVICE ? [anisette.CURRENT_MAC] : [...anisette.CLAIMS];
+    if (route && route[0] === server && claims.includes(route[1])) claims = [route[1], ...claims.filter(c => c !== route[1])];
     for (const claim of claims) {
       if (refused.filter(c => c === claim).length >= 2 || noCode.includes(claim) || mismatched.includes(server)) continue;
       let gs;
@@ -652,6 +652,9 @@ async function resume() {
   const account = Account.load();
   if (account === null) throw new Error('not signed in');
   if (!account.idmsToken) throw new SessionEnded('its session is over');
+  if (savedRoute() && (savedRoute()[0] === anisette.ON_DEVICE) !== anisette.onDevice()) {
+    throw new Error('it was made with the other anisette engine');
+  }
   const route = savedRoute() || [anisette.chosen() || anisette.SERVERS[0], anisette.ADVERTISED];
   const kept = savedAdvertised();
   const adv = kept || await anisette.advertisedFor(httpClient(), route[0], route[1]);

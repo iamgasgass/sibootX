@@ -77,6 +77,40 @@ function cleanName(name) {
   return trimmed ? trimmed.slice(0, 60) : 'siboot X App';
 }
 
+// What Tools › Developer portal is given to ask, checked before Apple sees it, so that a typo says what's wrong (iLoader
+// X's portal.rs). Each throws PortalError.
+
+/** A UDID as Apple registers it: 40 hexadecimal digits (up to the iPhone X), or 8, a dash and 16 (since the XS),
+ *  however it was typed or pasted. */
+function cleanUdid(raw) {
+  const digits = String(raw).replace(/[\s-]/g, '');
+  if (/[^0-9A-Fa-f]/.test(digits)) throw new PortalError('A UDID has only the digits 0-9 and the letters A-F.');
+  if (digits.length === 40) return digits.toLowerCase();
+  if (digits.length === 24) return (digits.slice(0, 8) + '-' + digits.slice(8)).toUpperCase();
+  throw new PortalError(`A UDID has 24 or 40 digits; this one has ${digits.length}.`);
+}
+
+/** A reverse-DNS identifier as Apple takes it. */
+function cleanIdentifier(raw) {
+  const i = String(raw).trim();
+  if (i.length > 155 || !/^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$/.test(i)) {
+    throw new PortalError(`“${i.slice(0, 80)}” isn't an identifier. Write it like com.example.app.`);
+  }
+  return i;
+}
+
+/** An app group's identifier, with the `group.` Apple wants in front. */
+const cleanGroup = raw => 'group.' + cleanIdentifier(String(raw).trim().replace(/^group\./, ''));
+
+/** A device's name, which Apple refuses when it's empty. */
+// eslint-disable-next-line no-control-regex
+const cleanDeviceName = raw => Array.from(String(raw).trim().replace(/[\u0000-\u001f\u007f-\u009f]/g, '')).slice(0, 50).join('') || 'iPhone';
+
+function opaque(id) {
+  if (!/^[A-Za-z0-9]{1,64}$/.test(id)) throw new PortalError("That isn't one of the portal's ids.");
+  return id;
+}
+
 function spkiMatches(spki, pkcs1Public) { return Buffer.from(spki).indexOf(pkcs1Public) >= 0; }
 
 function loadKey() {
@@ -127,7 +161,7 @@ class Portal {
   }
 
   async call(endpoint, team = null, body = null) {
-    const platform = endpoint === 'listTeams' ? '' : 'ios/';
+    const platform = ['listTeams', 'viewDeveloper'].includes(endpoint) ? '' : 'ios/';
     const url = 'https://developerservices2.apple.com/services/QH65B2/' + platform + endpoint + '.action?clientId=XABBG36SBA';
     body = Object.assign({}, body || {}, { clientId: 'XABBG36SBA', protocolVersion: 'QH65B2', requestId: upperUuid(), userLocale: ['en_US'] });
     if (team) body.teamId = team;
@@ -168,10 +202,40 @@ class Portal {
   }
 
   /** Registers the device unless the team already has it. */
+  /** A team's type as AltSign numbers them: 1 free, 2 an individual's paid one, 3 an organization's. */
+  async teamType(team) {
+    if (team.free) return 1;
+    let kind = team.kind;
+    if (!kind) {
+      try { kind = ((await this.teams()).find(t => t.id === team.id) || {}).kind; } catch (e) {
+        if (!(e instanceof PortalError)) throw e;
+      }
+    }
+    return kind === 'Individual' ? 2 : 3;
+  }
+
+  /** [Apple's id for the account, first name, last name], as AltSign's ALTAccount reads them; the team's id, as
+   *  SideStore does, when Apple doesn't say. */
+  async developer(team) {
+    let d = null;
+    try { d = (await this.call('viewDeveloper', null)).developer; } catch (e) { if (!(e instanceof PortalError)) throw e; }
+    d = isDict(d) ? d : {};
+    const person = ['number', 'bigint', 'string'].includes(typeof d.personId) && d.personId ? String(d.personId) : team;
+    return [person, s(d, 'firstName') || s(d, 'dsFirstName'), s(d, 'lastName') || s(d, 'dsLastName')];
+  }
+
+  /** The team's devices: name, UDID and Apple's status letter (c: in use). */
+  async devices(team) {
+    return list(await this.call('listDevices', team), 'devices')
+      .map(d => ({ name: s(d, 'name'), udid: s(d, 'deviceNumber'), status: s(d, 'status') }));
+  }
+
+  /** Registers the device unless the team already has it; whether it did. */
   async ensureDevice(team, udid, name) {
     const norm = u => u.replace(/-/g, '').toLowerCase();
-    if (list(await this.call('listDevices', team), 'devices').some(d => norm(s(d, 'deviceNumber')) === norm(udid))) return;
+    if ((await this.devices(team)).some(d => norm(d.udid) === norm(udid))) return false;
     await this.call('addDevice', team, { deviceNumber: udid, name });
+    return true;
   }
 
   async certificates(team) { return list(await this.call('listAllDevelopmentCerts', team), 'certificates'); }
@@ -251,6 +315,17 @@ class Portal {
     if (!isDict(r.appId)) throw new PortalError('addAppId answered without an App ID');
     return toAppId(r.appId);
   }
+
+  deleteAppId(team, id) { return this.call('deleteAppId', team, { appIdId: opaque(id) }); }
+
+  /** The team's app groups: Apple's id, identifier and name. */
+  async groups(team) {
+    return list(await this.call('listApplicationGroups', team), 'applicationGroupList')
+      .map(g => ({ id: s(g, 'applicationGroup'), identifier: s(g, 'identifier'), name: s(g, 'name') }));
+  }
+
+  addGroup(team, identifier, name) { return this.call('addApplicationGroup', team, { identifier, name: cleanName(name) }); }
+  deleteGroup(team, id) { return this.call('deleteApplicationGroup', team, { applicationGroup: opaque(id) }); }
 
   async updateFeatures(team, app, features) {
     const r = await this.call('updateAppId', team, Object.assign({}, features, { appIdId: app.id }));
@@ -346,5 +421,5 @@ function useKey(key) {
   state.writePrivate(p, crypto.rsaToDer(key));
 }
 
-module.exports = { MACHINE_NAME, CERTS_FULL, FREE_APP_IDS, PortalError, DevCert, Team, isFree, AppId, toAppId, cleanName,
+module.exports = { cleanUdid, cleanIdentifier, cleanGroup, cleanDeviceName, MACHINE_NAME, CERTS_FULL, FREE_APP_IDS, PortalError, DevCert, Team, isFree, AppId, toAppId, cleanName,
   spkiMatches, loadKey, loadOrCreateKey, buildCsr, CertSummary, iosCertificate, Portal, signsWith, useKey };

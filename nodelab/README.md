@@ -137,6 +137,17 @@ As in a-Shell: siboot X's page is served on the iPhone's loopback (127.0.0.1) un
 only with the way to the page, and only for 10 minutes after siboot X starts (or `app.js` is run
 again) and until the page is opened. Port 80 answers only with the way to siboot X's port.
 
+## Developer portal, stores signed in, anisette on this iPhone (unreleased, the `xtools` branch)
+
+As in a-Shell ([how each works](../ashell/README.md#unreleased-the-xtools-branch)): **Tools › Developer portal**;
+SideStore and AltStore that open signed in; anisette made on this iPhone by macOS's own ADI daemon, beside the servers
+and only when chosen; **My apps › Expiry in Calendar** and `node sibootx.js expiry [--json]`.
+
+The daemon runs in an interpreter written in JavaScript (`src/macadi/`), which gives the same bytes as the Rust one of
+iLoader X. It holds inside vm2, where Node.js Lab runs siboot X: `eval` sees nothing of a module there, and a Buffer is
+a proxy. Without a JIT compiler, on a computer, the first code takes about 2 seconds and the next 0.6; an iPhone may
+take longer. Tested in Node against Apple with no Apple Account; not yet on an iPhone.
+
 ## Direct Connection: no VPN (2.11.0-nodelab.1)
 
 As siboot X 2.11.0 for a-Shell ([details](../ashell/README.md#direct-connection-no-vpn)): with a **Lockdown** pairing

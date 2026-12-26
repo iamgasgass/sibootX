@@ -16,10 +16,12 @@ import hashlib
 import json
 import os
 import plistlib
+import threading
 import time
 import uuid
 
-from .. import http, state
+from .. import http, macadi, state
+from ..macadi.source import SOURCES
 from ..log import line as log
 
 # The servers Settings › Anisette server lists: iLoader X's own list
@@ -60,6 +62,9 @@ NAMES = dict((url, name) for name, url in LIST)
 # hosts are in the order Auto tries them (iLoader X's `macADIOrder`); jkcoxson's
 # run a newer one since December 2026, whose identities the others don't take.
 POOL, MAC, NEWER_MAC, WINDOWS, ANDROID = "pool", "mac", "newermac", "windows", "android"
+# What stands for the engine on this iPhone (OnDevice, below) where a server's
+# address goes: an identity of its own, used only when chosen, never by Auto.
+ON_DEVICE, DEVICE = "adi://macos", "device"
 SHARED = (MAC, NEWER_MAC, WINDOWS)      # libraries several servers run with one identity
 POOL_HOSTS = ("anisette.lillq.me",)
 MAC_ORDER = ("ani.iloader.app", "new.ani.sidestore.io", "ani3.stikstore.app", "ani2.stikstore.app",
@@ -75,6 +80,8 @@ def host_of(url):
 def library(url):
     """The library `url` runs: a known host's, else what iLoader X's list calls
     it ("… (Mac ADI)", "… (Windows ADI)"), else Android's."""
+    if url == ON_DEVICE:
+        return DEVICE
     h = host_of(url)
     if h in POOL_HOSTS:
         return POOL
@@ -153,7 +160,7 @@ def candidates(first=None, down=()):
         for u in [u for u in group if u not in down] + [u for u in group if u in down]:
             if u not in out:
                 out.append(u)
-    if first:
+    if first and first != ON_DEVICE:
         kind = library(first)
         if kind in SHARED:
             add([first] + _by_library(kind))
@@ -208,11 +215,16 @@ def _migrate():
 
 
 def chosen():
-    """The server chosen under Settings › Anisette server, if any: sign-in then
-    uses only it ("Auto" tries them all)."""
+    """The server chosen under Settings › Anisette server, or the engine on
+    this iPhone, if any: sign-in then uses only it ("Auto" tries them all)."""
     _migrate()
     url = str(state.settings().get("anisette") or "").strip().rstrip("/")
-    return url if url.startswith(("https://", "http://")) else None
+    return url if url.startswith(("https://", "http://")) or url == ON_DEVICE else None
+
+
+def on_device():
+    """Whether anisette is made on this iPhone rather than by a server."""
+    return chosen() == ON_DEVICE
 
 
 def added():
@@ -220,15 +232,15 @@ def added():
     _migrate()
     out = [u for u in state.settings().get("anisette_servers") or [] if isinstance(u, str)]
     c = chosen()
-    if c and c not in NAMES and c not in out:
+    if c and c != ON_DEVICE and c not in NAMES and c not in out:
         out.append(c)
     return out
 
 
 def choose(url):
-    """Picks `url` (one of siboot X's servers or the user's), or Auto for ""."""
+    """Picks `url` (one of siboot X's servers or the user's, or ON_DEVICE), or Auto for ""."""
     url = url.strip().rstrip("/")
-    if url and not url.startswith(("https://", "http://")):
+    if url and url != ON_DEVICE and not url.startswith(("https://", "http://")):
         raise ValueError("An anisette server's address starts with https://")
     state.save_settings({"anisette": url})
 
@@ -271,6 +283,8 @@ def claim_info(claim, advertised):
 def advertised(client, server):
     """What `server` advertises (/v3/client_info). Servers on Apple's Android
     library are refused: Apple turns down their token (-80046)."""
+    if server == ON_DEVICE:
+        return claim_info(CURRENT_MAC, None)
     try:
         r = client.get(server + "/v3/client_info", timeout=30)
         if not r.ok:
@@ -341,6 +355,8 @@ class Anisette:
     def for_claim(cls, server, adv, claim):
         """None when the claim does not fit: only a server naming a Mac can
         claim another."""
+        if server == ON_DEVICE:
+            return OnDevice() if claim == CURRENT_MAC else None
         if claim == CURRENT_MAC and mac_version(adv["client_info"]) is None:
             return None
         return cls(server, claim_info(claim, adv))
@@ -487,3 +503,162 @@ class Anisette:
                 ws.send_text(json.dumps(reply))
         finally:
             ws.close()
+
+
+class OnDevice(Anisette):
+    """Anisette made on this iPhone, by the daemon macOS makes it with
+    (../macadi): downloaded once from Apple, checked, and run by siboot X's own
+    interpreter. Only Apple is talked to. Its identity works in no other app."""
+
+    def __init__(self):
+        self.server = self.via = ON_DEVICE
+        self.info = claim_info(CURRENT_MAC, None)
+        self.forget(False)
+        try:
+            with open(self.state_path(), "rb") as f:
+                d = plistlib.load(f)
+            if len(d["identifier"]) == len(d["host"]) == 16 and d["adi_pb"] \
+                    and d["provisioned_as"] == self.info["client_info"]:
+                self.keychain_id, self.host, self.adi_pb = bytes(d["identifier"]), bytes(d["host"]), bytes(d["adi_pb"])
+                self.routing = str(d.get("routing") or "")
+        except (OSError, ValueError, KeyError, TypeError, plistlib.InvalidFileException):
+            pass
+
+    def state_path(self):
+        return state.path("anisette-on-this-device.plist")
+
+    def forget(self, saved=True):
+        self.keychain_id, self.host, self.adi_pb, self.routing = os.urandom(16), os.urandom(16), None, ""
+        if saved:
+            try:
+                os.remove(self.state_path())
+            except OSError:
+                pass
+
+    def _save(self):
+        try:
+            state.write_private(self.state_path(), plistlib.dumps({
+                "identifier": self.keychain_id, "host": self.host, "adi_pb": self.adi_pb, "routing": self.routing,
+                "provisioned_as": self.info["client_info"]}, fmt=plistlib.FMT_XML))
+        except OSError as e:
+            log("anisette: the identity couldn't be kept: %s" % e)
+
+    def headers(self, client, gs, sim=None):
+        """Fresh headers, provisioning first when needed; with `sim`, after
+        the resync GrandSlam asked for with an hsc 434."""
+        daemon = apple_daemon()
+        try:
+            for again in (True, False):
+                if self.adi_pb is None:
+                    self._make(daemon, gs)
+                try:
+                    with macadi.Adi(daemon, self.host, self.adi_pb) as adi:
+                        if sim is not None:
+                            adi.synchronize(base64.b64decode(sim))
+                        machine, password = adi.passwords()
+                        kept = adi.state()
+                    break
+                except macadi.AdiError as e:
+                    if e.status != macadi.NOT_PROVISIONED or not again:
+                        raise
+                    log("anisette: this iPhone's identity is no longer provisioned; making another")
+                    self.forget()
+                    sim = None
+        except (macadi.AdiError, ValueError) as e:
+            raise RuntimeError("anisette on this iPhone: %s" % e) from e
+        if kept and kept != self.adi_pb:
+            self.adi_pb = kept
+            self._save()
+        return Headers(base64.b64encode(machine).decode(), base64.b64encode(password).decode(),
+                       self.routing or "17106176", self.device_id())
+
+    def _make(self, daemon, gs):
+        """Has Apple provision a new identity: the two requests a new Mac
+        makes, with no Apple Account in them."""
+        start, finish = gs.url("midStartProvisioning"), gs.url("midFinishProvisioning")
+        extra = {"X-Apple-I-MD-LU": self.local_user(), "X-Mme-Device-Id": self.device_id()}
+        log("anisette: provisioning this iPhone's identity with Apple")
+        spim = _blob(gs.plist_post(start, {"Header": {}, "Request": {}}, extra), "spim")
+        with macadi.Adi(daemon, self.host) as adi:
+            cpim, session = adi.start_provisioning(spim)
+            cpim = base64.b64encode(cpim).decode()
+            reply = gs.plist_post(finish, {"Header": {}, "Request": {"cpim": cpim}}, extra)
+            adi.finish_provisioning(session, _blob(reply, "ptm"), _blob(reply, "tk"))
+            routing = str(reply.get("X-Apple-I-MD-RINFO") or "")
+            if routing.isascii() and routing.isdigit() and len(routing) < 20:
+                adi.set_routing(int(routing))
+                self.routing = routing
+            adi.passwords()     # checked before it's kept
+            self.adi_pb = adi.state()
+        if not self.adi_pb:
+            raise ValueError("the daemon kept no identity")
+        self._save()
+        log("anisette: provisioned on this iPhone")
+
+
+def _blob(reply, key):
+    try:
+        data = base64.b64decode(reply.get(key) or "", validate=True)
+    except (TypeError, ValueError):
+        data = b""
+    if not data:
+        raise ValueError("Apple's provisioning answer has no %s" % key)
+    return data
+
+
+_daemon = None
+_daemon_lock = threading.Lock()
+
+
+def apple_daemon():
+    """macOS's ADI daemon: the one kept from before, else downloaded from
+    Apple (2 MB, once). RuntimeError when neither works."""
+    global _daemon
+    with _daemon_lock:
+        if _daemon is not None:
+            return _daemon
+        kept = [(s, state.path("anisette-adid-" + s.sha256[:16])) for s in SOURCES]
+        for source, path in kept:
+            try:
+                with open(path, "rb") as f:
+                    data = f.read()
+            except OSError:
+                continue
+            if source.checked(data):
+                _daemon = data
+                return data
+        client, last = http.Client(timeout=60), None
+        for source, path in kept:
+            log("anisette: downloading %s's ADI from Apple (%d KB)" % (source.system, source.length // 1024))
+            try:
+                data = _download(client, source)
+            except (http.HttpError, ValueError) as e:
+                log("anisette: %s: %s" % (source.system, e))
+                last = e
+                continue
+            try:
+                state.write_private(path, data)
+            except OSError as e:
+                log("anisette: Apple's ADI couldn't be kept for next time: %s" % e)
+            _daemon = data
+            return data
+        raise RuntimeError("anisette on this iPhone: couldn't download macOS's ADI from Apple (%s)" % last)
+
+
+def _download(client, source):
+    r = client.get(source.url, headers={"Range": source.range(), "Accept-Encoding": "identity"}, timeout=60)
+    try:
+        # A server that ignored the range would send the whole image.
+        if r.status != 206:
+            raise ValueError("Apple's server didn't send the part asked for (HTTP %d)" % r.status)
+        block = bytearray()
+        while len(block) <= source.length:
+            part = r.chunk()
+            if not part:
+                break
+            block += part
+    finally:
+        r.close()
+    if len(block) != source.length:
+        raise ValueError("Apple's server sent %d bytes of %d" % (len(block), source.length))
+    return source.cut(bytes(block))

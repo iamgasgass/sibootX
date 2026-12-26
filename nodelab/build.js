@@ -35,6 +35,8 @@ function resources() {
   const out = [['web.html', fs.readFileSync(path.join(SRC, 'web.html'))]];
   const { ART } = require('./src/web');
   for (const name of ART) out.push([`assets/${name}.png`, fs.readFileSync(path.join(ASHELL, 'assets', name + '.png'))]);
+  const courier = 'assets/SignInCourier.bin';
+  out.push([courier, fs.readFileSync(path.join(ASHELL, courier))]);
   for (const name of fs.readdirSync(path.join(ASHELL, 'certs')).sort()) {
     if (name.endsWith('.cer')) out.push([`certs/${name}`, fs.readFileSync(path.join(ASHELL, 'certs', name))]);
   }

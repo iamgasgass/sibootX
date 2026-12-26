@@ -7,6 +7,7 @@
 // ashell/sibootx/handoff.py.
 
 const catalog = require('./catalog');
+const courier = require('./courier');
 const plist = require('./plist');
 const services = require('./device/services');
 const { line: log } = require('./log');
@@ -39,15 +40,22 @@ const ILOADERX_PAIRING_NAME = 'siboot X.plist';
 class SignIn {
   constructor(email, adsid, team, token, tokenExpires, p12, p12Password, anisetteIdentifier, anisetteAdiPb, anisetteServers) {
     Object.assign(this, { email, adsid, team, token, tokenExpires, p12, p12Password, anisetteIdentifier, anisetteAdiPb, anisetteServers });
+    // What only a store opening signed in is told (courier.js): the password, when it may have it; the team's name and
+    // its type as AltSign numbers them (1 free, 2 individual, 3 organization); and Apple's id for the account and its
+    // first and last name.
+    Object.assign(this, { password: '', teamName: '', teamType: 0, developer: ['', '', ''] });
   }
 }
 
 /** What a hand-off came to, for the finished install's popup. */
 class Handed { constructor() { this.pairing = false; this.certificate = false; this.signIn = false; this.notes = []; } }
 
-/** What the install signed: the app's Info.plist, and the IPA and its main executable's entry. */
+/** What the install signed: the app's Info.plist, and the IPA and its main executable's entry; whether it carries
+ *  SignInCourier, and takes the token rather than the password; the iPhone's iOS ('' when unknown). */
 class Signed {
-  constructor(info, ipa = null, executable = null) { this.info = info; this.ipa = ipa; this.executable = executable; }
+  constructor(info, ipa = null, executable = null, opensSignedIn = false, takesToken = false, ios = '') {
+    Object.assign(this, { info, ipa, executable, opensSignedIn, takesToken, ios });
+  }
 
   async executableContains(needle) {
     if (!this.ipa || !this.executable) return false;
@@ -166,6 +174,18 @@ async function ignore(p) { try { await p; } catch (e) { if (!isServiceError(e)) 
 async function handOver(session, build, bundleId, record, signed, signIn = null) {
   const handed = new Handed();
   const udid = (session && session.udid) || '';
+  /** The note a store carrying SignInCourier waits for. */
+  const signedIn = async (afc, whole, name) => {
+    const write = async (p, d) => {
+      const where = vended(p, whole);
+      if (where === null) throw new services.ServiceError("its Library can't be reached");
+      await writeChecked(afc, where, plist.dumps(d));
+    };
+    const why = await courier.leave(write, name, build, signed.takesToken, signIn, udid, signed.ios, Math.floor(Date.now() / 1000));
+    handed.signIn = !why;
+    handed.notes.push(why || `Open ${name} now: it takes the sign-in the first time it opens`
+      + `${signed.takesToken ? '' : ', with your password, and then deletes the file it came in'}.`);
+  };
   // The whole pairing file, which each app reads its record of (an imported
   // one may hold a lockdown record besides the RemotePairing one).
   const rp = record.handedOver(udid);
@@ -231,7 +251,8 @@ async function handOver(session, build, bundleId, record, signed, signIn = null)
           handed.notes.push(`Couldn't set SideStore's anisette server (${e.message}). If its sign-in fails, pick “SideStore (New)” in its settings.`);
         }
       }
-      if (signIn && !(await signed.executableContains(PROMPTING_IMPORTER))) {
+      if (signed.opensSignedIn) await signedIn(afc, whole, 'SideStore');
+      else if (signIn && !(await signed.executableContains(PROMPTING_IMPORTER))) {
         try {
           await writeChecked(afc, vended(docs + 'Account.sideconf', whole) || '/Account.sideconf', Buffer.from(accountConfig(signIn), 'utf8'));
           handed.certificate = true;
@@ -246,6 +267,7 @@ async function handOver(session, build, bundleId, record, signed, signIn = null)
     try {
       await writeChecked(afc, vended('Documents/ALTPairingFile.plist', whole), rp);
       handed.pairing = true;
+      if (signed.opensSignedIn) await signedIn(afc, whole, 'AltStore');
       handed.notes.push('In AltStore, set up Remote AltServer: it uses the pairing file siboot X left.');
     } finally { afc.close(); }
   } else if (build === catalog.MADEIRA) {

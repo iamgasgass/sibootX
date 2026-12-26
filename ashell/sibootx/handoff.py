@@ -29,9 +29,10 @@ import base64
 import datetime
 import json
 import plistlib
+import time
 import zipfile
 
-from . import catalog
+from . import catalog, courier
 from .device import services
 from .pairing import flow
 from .sign import bundle
@@ -94,6 +95,11 @@ class SignIn:
     anisette identity it was issued to, with the server the identity is from
     first, then the others of its kind."""
 
+    # What only a store opening signed in is told (courier.py): the password, when it may have it; the team's name and
+    # its type as AltSign numbers them (1 free, 2 individual, 3 organization); and Apple's id for the account and its
+    # first and last name.
+    password, team_name, team_type, developer = "", "", 0, ("", "", "")
+
     def __init__(self, email, adsid, team, token, token_expires, p12, p12_password, anisette_identifier,
                  anisette_adi_pb, anisette_servers):
         self.email, self.adsid, self.team, self.token, self.token_expires = email, adsid, team, token, token_expires
@@ -113,9 +119,12 @@ class Handed:
 class Signed:
     """What the install signed, for the hand-off to read: the app's
     Info.plist, and the IPA and its main executable's entry (SideStore's
-    framework executable for LiveContainer + SideStore)."""
+    framework executable for LiveContainer + SideStore); whether it carries
+    SignInCourier, and takes the token rather than the password."""
 
-    def __init__(self, info, ipa=None, executable=None):
+    def __init__(self, info, ipa=None, executable=None, opens_signed_in=False, takes_token=False, ios=""):
+        self.ios = ios      # the iPhone's iOS, "" when unknown
+        self.opens_signed_in, self.takes_token = opens_signed_in, takes_token
         self.info, self.ipa, self.executable = info, ipa, executable
 
     def executable_contains(self, needle):
@@ -269,6 +278,19 @@ def hand_over(session, build, bundle_id, record, signed, sign_in=None):
     """Gives `build`, just installed as `bundle_id`, what it reads. Failures
     are notes, unless the app can't work without the pairing (SideStore)."""
     handed = Handed()
+
+    def signed_in(afc, whole, name):
+        """The note a store carrying SignInCourier waits for."""
+        def write(path, d):
+            where = vended(path, whole)
+            if where is None:
+                raise services.ServiceError("its Library can't be reached")
+            write_checked(afc, where, plistlib.dumps(d, fmt=plistlib.FMT_XML))
+
+        why = courier.leave(write, name, build, signed.takes_token, sign_in, udid, signed.ios, int(time.time()))
+        handed.sign_in = not why
+        handed.notes.append(why or "Open %s now: it takes the sign-in the first time it opens%s." % (
+            name, "" if signed.takes_token else ", with your password, and then deletes the file it came in"))
     udid = getattr(session, "udid", "") or ""
     # The whole pairing file, which each app reads its record of (an imported
     # one may hold a lockdown record besides the RemotePairing one).
@@ -347,7 +369,9 @@ def hand_over(session, build, bundle_id, record, signed, sign_in=None):
                 except services.ServiceError as e:
                     handed.notes.append("Couldn't set SideStore's anisette server (%s). If its sign-in fails, pick "
                                         "“SideStore (New)” in its settings." % e)
-            if sign_in is not None and not signed.executable_contains(PROMPTING_IMPORTER):
+            if signed.opens_signed_in:
+                signed_in(afc, whole, "SideStore")
+            elif sign_in is not None and not signed.executable_contains(PROMPTING_IMPORTER):
                 try:
                     write_checked(afc, vended(docs + "Account.sideconf", whole) or "/Account.sideconf",
                                   account_config(sign_in).encode())
@@ -364,6 +388,8 @@ def hand_over(session, build, bundle_id, record, signed, sign_in=None):
         try:
             write_checked(afc, vended("Documents/ALTPairingFile.plist", whole), rp)
             handed.pairing = True
+            if signed.opens_signed_in:
+                signed_in(afc, whole, "AltStore")
             handed.notes.append("In AltStore, set up Remote AltServer: it uses the pairing file siboot X left.")
         finally:
             afc.close()

@@ -8,6 +8,7 @@
     sibootx install IPA    sign and install an IPA (a link or a file)
     sibootx install IPA --lc
                            install it into LiveContainer
+    sibootx expiry         when the apps expire (--json: as JSON)
     sibootx update         update siboot X
     sibootx log            print the log
     sibootx --version
@@ -55,6 +56,8 @@ sibootx install IPA [--lc]
                  (an https link or
                  a file), or into
                  LiveContainer
+sibootx expiry [--json]
+                 when apps expire
 sibootx update   update siboot X
 sibootx log      print the log
 sibootx --version"""
@@ -280,16 +283,19 @@ def main(argv, restarted=False, kept=None):
         say("siboot X %s" % VERSION)
         return 0
     known = {None: 1, "update": 1, "log": 1, "refresh": 2, "openjit": 4 if argv[1:2] == ["lc"] else 3,
-             "install": 3}
+             "install": 3, "expiry": 2}
     if command in ("-h", "--help", "help") or command not in known or len(argv) > known[command] or \
             (command == "openjit" and len(argv) < (3 if argv[1:2] == ["lc"] else 2)) or \
-            (command == "install" and install_args(argv[1:]) is None):
+            (command == "install" and install_args(argv[1:]) is None) or \
+            (command == "expiry" and argv[1:] not in ([], ["--json"])):
         say(USAGE)
         return 0 if command in ("-h", "--help", "help") else 2
     if command == "log":
         text = state.read_text("sibootx.log").rstrip()
         say(text or "siboot X hasn't run yet.")
         return 0
+    if command == "expiry":
+        return print_expiry(len(argv) > 1)
     running = Running.load()
     there = running if running and running.answers() else None
     if command == "refresh":
@@ -314,6 +320,19 @@ def main(argv, restarted=False, kept=None):
         show_page(there.url())
         return 0
     return serve(running, restarted, {} if kept is None else kept)
+
+
+def print_expiry(as_json=False):
+    """`sibootx expiry`: the apps siboot X installed, soonest to expire first, for a Shortcut too."""
+    from . import expiry, install
+    entries, now = expiry.listed(install.installed()), int(time.time())
+    if as_json:
+        say(expiry.as_json(entries, now))
+    for e in [] if as_json else entries:
+        say("%s: %s" % (one_line(e.name), expiry.left(e.expires, now)))
+    if not entries and not as_json:
+        say("No apps.")
+    return 0
 
 
 def one_line(text):
