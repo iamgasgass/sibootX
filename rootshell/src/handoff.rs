@@ -34,7 +34,7 @@ use plist::{Dictionary, Value};
 use crate::catalog::Build;
 use crate::device::services::{self, Afc};
 use crate::device::session::Session;
-use crate::logf;
+use crate::{courier, logf};
 use crate::pairing::record::{plist_xml, PairingRecord};
 
 /// Where iLoader X keeps its pairing file, the merged one it builds from it,
@@ -106,11 +106,18 @@ pub struct Signed<'a> {
     pub main_executable: &'a [u8],
     pub sidestore_executable: Option<&'a [u8]>,
     pub info: &'a Dictionary,
+    /// It carries SignInCourier, and takes the token rather than the password
+    /// (courier.rs).
+    pub opens_signed_in: bool,
+    pub takes_token: bool,
+    /// The iPhone's iOS, "" when unknown.
+    pub ios: &'a str,
 }
 
 /// A sign-in to hand over: the certificate as a .p12 (its password is the
 /// certificate's machine id), the Apple ID, the developer-portal token, and
 /// the anisette identity it was issued to.
+#[derive(Default)]
 pub struct SignIn {
     pub email: String,
     pub adsid: String,
@@ -124,6 +131,14 @@ pub struct SignIn {
     pub anisette_adi_pb: Vec<u8>,
     /// The server the identity is from first, then the others of its kind.
     pub anisette_servers: Vec<String>,
+    // What only a store opening signed in is told (courier.rs): the password,
+    // when it may have it; the team's name and its type as AltSign numbers
+    // them (1 free, 2 individual, 3 organization); and Apple's id for the
+    // account and its first and last name.
+    pub password: String,
+    pub team_name: String,
+    pub team_type: u8,
+    pub developer: (String, String, String),
 }
 
 /// What a hand-off came to, for the finished install's popup.
@@ -269,6 +284,30 @@ fn record_xml(record: &PairingRecord, session: &Session) -> Vec<u8> {
     record.handed_over(&session.udid)
 }
 
+/// Leaves the note a store carrying SignInCourier waits for. Only the kind of
+/// what is in it is logged.
+#[allow(clippy::too_many_arguments)]
+async fn leave_sign_in(afc: &mut Afc, whole: bool, name: &str, build: Build, signed: &Signed<'_>,
+                       sign_in: Option<&SignIn>, udid: &str, handed: &mut Handed) {
+    let note = sign_in.and_then(|s| courier::note(build, signed.takes_token, s, udid, signed.ios, crate::install::now()));
+    let Some(note) = note else {
+        handed.notes.push(format!("{name} asks for the Apple ID when it opens: the sign-in to give it was incomplete."));
+        return;
+    };
+    let left = match vended(courier::note_path(build), whole) {
+        Some(path) => write_checked(afc, &path, &plist_xml(&note)).await,
+        None => Err("its Library can't be reached".into()),
+    };
+    if let Err(e) = left {
+        handed.notes.push(format!("Couldn't give {name} the sign-in ({e}). It asks for the Apple ID when it opens."));
+        return;
+    }
+    logf!("handoff: {name} opens signed in, with {}", if signed.takes_token { "a developer-portal token" } else { "the password" });
+    handed.sign_in = true;
+    handed.notes.push(format!("Open {name} now: it takes the sign-in the first time it opens{}.",
+                              if signed.takes_token { "" } else { ", with your password, and then deletes the file it came in" }));
+}
+
 /// Gives `build`, just installed as `bundle_id`, what it reads. Failures
 /// are notes, unless the app can't work without the pairing (SideStore).
 pub async fn hand_over(session: &Session, build: Build, bundle_id: &str, record: &PairingRecord, signed: &Signed<'_>,
@@ -355,6 +394,8 @@ pub async fn hand_over(session: &Session, build: Build, bundle_id: &str, record:
             }
             let executable = signed.sidestore_executable.unwrap_or(signed.main_executable);
             match sign_in {
+                _ if signed.opens_signed_in =>
+                    leave_sign_in(&mut afc, whole, "SideStore", build, signed, sign_in, &session.udid, &mut handed).await,
                 Some(s) if !contains(executable, PROMPTING_IMPORTER) => {
                     let path = vended(&format!("{docs}Account.sideconf"), whole).unwrap_or_default();
                     match write_checked(&mut afc, &path, account_config(s).as_bytes()).await {
@@ -372,6 +413,9 @@ pub async fn hand_over(session: &Session, build: Build, bundle_id: &str, record:
             let path = vended("Documents/ALTPairingFile.plist", whole).unwrap_or_default();
             write_checked(&mut afc, &path, &rp).await?;
             handed.pairing = true;
+            if signed.opens_signed_in {
+                leave_sign_in(&mut afc, whole, "AltStore", build, signed, sign_in, &session.udid, &mut handed).await;
+            }
             handed.notes.push("In AltStore, set up Remote AltServer: it uses the pairing file siboot X left.".into());
         }
         Build::Madeira => {
@@ -472,7 +516,8 @@ pub async fn write_into(session: &Session, target: &Target, bundle_id: &str, rec
     };
     if let Some(build) = build {
         let empty = Dictionary::new();
-        let signed = Signed { main_executable: &[], sidestore_executable: None, info: &empty };
+        let signed = Signed { main_executable: &[], sidestore_executable: None, info: &empty,
+                              opens_signed_in: false, takes_token: false, ios: "" };
         return hand_over(session, build, bundle_id, record, &signed, None).await.map(|_| ());
     }
     let (mut afc, whole) = container(session, bundle_id).await?;
@@ -485,10 +530,9 @@ mod tests {
     use super::*;
 
     fn sign_in() -> SignIn {
-        SignIn { email: "a@b.c".into(), adsid: "000123-45-6789".into(), team: "ABCDE12345".into(), token: "tok".into(),
-                 token_expires: 1_900_000_000, p12: vec![1, 2, 3], p12_password: "MACHINE-ID".into(),
-                 anisette_identifier: [7; 16], anisette_adi_pb: vec![9; 40],
-                 anisette_servers: vec!["https://ani.example".into(), "http://insecure.example".into()] }
+        SignIn { adsid: "000123-45-6789".into(), p12: vec![1, 2, 3],
+                 anisette_servers: vec!["https://ani.example".into(), "http://insecure.example".into()],
+                 ..courier::tests::sign_in("") }
     }
 
     #[test]

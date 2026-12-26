@@ -20,6 +20,10 @@ use std::time::Duration;
 use super::gsa::GrandSlam;
 use crate::{logf, state};
 
+#[path = "on_device.rs"]
+mod on_device;
+pub use on_device::{on_device, ON_DEVICE};
+
 /// The servers Settings › Anisette server lists: iLoader X's own list
 /// (AnisetteServers.swift, `bundledDefaults` + `extras`), names and order as
 /// it has them: SideStore's community list as iLoader X bundles it, then the
@@ -75,7 +79,7 @@ pub const SERVERS: &[&str] = &[
 /// run a newer macOS one since December 2026, whose identities the other
 /// macOS-library servers don't take (nor it theirs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Library { Pool, Mac, NewerMac, Windows, Android }
+pub enum Library { Pool, Mac, NewerMac, Windows, Android, /** On this iPhone (on_device.rs). */ Device }
 
 impl Library {
     /// How the page names it.
@@ -86,6 +90,7 @@ impl Library {
             Library::NewerMac => "newermac",
             Library::Windows => "windows",
             Library::Android => "android",
+            Library::Device => "device",
         }
     }
 
@@ -117,6 +122,9 @@ pub fn name_of(url: &str) -> Option<&'static str> {
 /// The library `url` runs: a known host's, else what iLoader X's list calls
 /// it ("… (Mac ADI)", "… (Windows ADI)"), else Android's.
 pub fn library(url: &str) -> Library {
+    if url == ON_DEVICE {
+        return Library::Device;
+    }
     let h = host_of(url);
     if POOL_HOSTS.contains(&h.as_str()) {
         return Library::Pool;
@@ -185,7 +193,7 @@ pub fn candidates(first: Option<&str>, down: &[String]) -> Vec<String> {
     }
     let of = |kind: Library| SERVERS.iter().copied().filter(|u| library(u) == kind).collect::<Vec<_>>();
     let mut out: Vec<String> = Vec::new();
-    if let Some(first) = first {
+    if let Some(first) = first.filter(|f| *f != ON_DEVICE) {
         let kind = library(first);
         if kind.shared() {
             let mut group = vec![first];
@@ -251,19 +259,19 @@ pub fn listed() -> Vec<String> {
         .collect()).unwrap_or_default()
 }
 
-/// The server picked under Settings › Anisette server, if any: sign-in then
-/// uses only it ("Auto" tries them all).
+/// The server picked under Settings › Anisette server, or the engine on this
+/// iPhone, if any: sign-in then uses only it ("Auto" tries them all).
 pub fn chosen() -> Option<String> {
     migrate();
     let url = state::setting_text("anisette").trim().trim_end_matches('/').to_string();
-    (url.starts_with("https://") || url.starts_with("http://")).then_some(url)
+    (url.starts_with("https://") || url.starts_with("http://") || url == ON_DEVICE).then_some(url)
 }
 
 /// The servers the user added (with one chosen before that list existed).
 pub fn added() -> Vec<String> {
     migrate();
     let mut out = listed();
-    if let Some(c) = chosen() {
+    if let Some(c) = chosen().filter(|c| c != ON_DEVICE) {
         if name_of(&c).is_none() && !out.contains(&c) {
             out.push(c);
         }
@@ -271,10 +279,11 @@ pub fn added() -> Vec<String> {
     out
 }
 
-/// Picks `url` (one of siboot X's servers or the user's), or Auto for "".
+/// Picks `url` (one of siboot X's servers or the user's, or ON_DEVICE), or
+/// Auto for "".
 pub fn choose(url: &str) -> Result<(), String> {
     let url = url.trim().trim_end_matches('/');
-    if !url.is_empty() && !url.starts_with("https://") && !url.starts_with("http://") {
+    if !url.is_empty() && url != ON_DEVICE && !url.starts_with("https://") && !url.starts_with("http://") {
         return Err("An anisette server's address starts with https://".into());
     }
     state::save_settings(&serde_json::json!({"anisette": url}));
@@ -362,6 +371,10 @@ pub struct Anisette {
     pub info: ClientInfo,
     keychain_id: [u8; 16],
     adi_pb: Option<Vec<u8>>,
+    /// The Mac this iPhone's own engine is to ADI, whose file only opens with
+    /// it, and the routing Apple gave it (on_device.rs).
+    host: [u8; 16],
+    routing: String,
 }
 
 #[derive(Clone, Debug)]
@@ -382,6 +395,9 @@ impl Anisette {
     /// What `server` advertises (/v3/client_info). Servers on Apple's
     /// Android library are refused: Apple turns down their token (-80046).
     pub async fn advertised(http: &crate::http::Client, server: &str) -> Result<ClientInfo, String> {
+        if server == ON_DEVICE {
+            return Ok(on_device::current_mac());
+        }
         let advertised: ClientInfo = http.get(format!("{server}/v3/client_info"))
             .timeout(Duration::from_secs(30))
             .send().await.map_err(|e| format!("{server}: {e}"))?
@@ -415,12 +431,15 @@ impl Anisette {
     /// The anisette identity for `server` signing in as `claim`; None when
     /// the claim does not fit: only a server naming a Mac can claim another.
     pub fn new(server: &str, advertised: &ClientInfo, claim: Claim) -> Option<Anisette> {
+        if server == ON_DEVICE {
+            return (claim == Claim::CurrentMac).then(Anisette::of_this_iphone);
+        }
         if claim == Claim::CurrentMac && mac_version(&advertised.client_info).is_none() {
             return None;
         }
         let info = claim.info(advertised);
         let mut a = Anisette { server: server.into(), via: server.into(), info,
-                               keychain_id: rand::random(), adi_pb: None };
+                               keychain_id: rand::random(), adi_pb: None, host: [0; 16], routing: String::new() };
         if let Ok(Value::Dictionary(d)) = plist::from_file::<_, Value>(a.state_path()) {
             if let (Some(id), Some(pb)) = (d.get("keychain_identifier").and_then(Value::as_data),
                                            d.get("adi_pb").and_then(Value::as_data)) {
@@ -452,6 +471,9 @@ impl Anisette {
     }
 
     fn state_path(&self) -> std::path::PathBuf {
+        if self.server == ON_DEVICE {
+            return on_device::state_path();
+        }
         state_path(&self.server, &self.info)
     }
 
@@ -462,6 +484,9 @@ impl Anisette {
     pub fn forget(&mut self) {
         self.keychain_id = rand::random();
         self.adi_pb = None;
+        if self.server == ON_DEVICE {
+            (self.host, self.routing) = (rand::random(), String::new());
+        }
         let _ = std::fs::remove_file(self.state_path());
     }
 
@@ -482,6 +507,9 @@ impl Anisette {
     pub async fn headers(&mut self, http: &crate::http::Client, gs: &GrandSlam, sim: Option<&str>)
         -> Result<Headers, String>
     {
+        if self.server == ON_DEVICE {
+            return self.headers_on_device(gs, sim).await;
+        }
         for _ in 0..3 {
             if self.adi_pb.is_none() {
                 self.provision(gs).await?;

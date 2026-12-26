@@ -191,6 +191,8 @@ pub struct Plan {
     pub info_edits: HashMap<String, Dictionary>,
     /// files to add or replace (path -> bytes)
     pub add_files: Vec<(String, Vec<u8>)>,
+    /// a library its executable is made to load, by bundle dir
+    pub loads: HashMap<String, String>,
 }
 
 fn is_bundle_dir(name: &str) -> Option<Kind> {
@@ -940,7 +942,7 @@ pub fn sign(ipa: &mut Ipa, plan: &Plan, progress: &mut dyn FnMut(usize, usize)) 
                 Some(u) => format!("{name}-{u}"),
                 None => name.to_string(),
             };
-            let target = Target { identifier: &identifier, entitlements: None, info_plist: None, code_resources: None };
+            let target = Target { identifier: &identifier, entitlements: None, info_plist: None, code_resources: None, load: None };
             let signed = codesign::sign_macho(&entry.data, &target, &plan.identity).map_err(|e| format!("{path}: {e}"))?;
             Ok(((*path).clone(), Entry::hashed_now(signed, entry.mode)))
         })?;
@@ -952,7 +954,8 @@ pub fn sign(ipa: &mut Ipa, plan: &Plan, progress: &mut dyn FnMut(usize, usize)) 
             let resources = ipa.code_resources(&b.dir, &b.executable);
             let info = ipa.files.get(&format!("{}/Info.plist", b.dir)).map(|e| e.data.as_slice());
             let target = Target { identifier: &b.id, entitlements: plan.bundles.get(&b.dir).map(|s| &s.entitlements),
-                                  info_plist: info, code_resources: Some(&resources) };
+                                  info_plist: info, code_resources: Some(&resources),
+                                  load: plan.loads.get(&b.dir).map(String::as_str) };
             let main = format!("{}/{}", b.dir, b.executable);
             let signed = codesign::sign_macho(&ipa.files[&main].data, &target, &plan.identity)
                 .map_err(|e| format!("{main}: {e}"))?;
@@ -1219,6 +1222,7 @@ pub fn renamed_strings(data: &[u8], name: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use crate::courier;
     use crate::sign::codesign::tests::{blob_at, identity, macho};
 
     /// An IPA from an unusual archiver: a name in UTF-8 without the flag, an
@@ -1256,7 +1260,7 @@ pub mod tests {
         assert!(names(&input).unwrap().iter().any(|n| n == song));
         jit_requests(&input).unwrap();
         let mut ipa = Ipa::read(&input, &|_, _| {}).unwrap();
-        let plan = Plan { identity: identity(), info_edits: HashMap::new(), add_files: vec![], bundles: HashMap::from([
+        let plan = Plan { identity: identity(), info_edits: HashMap::new(), add_files: vec![], loads: HashMap::new(), bundles: HashMap::from([
             ("Payload/A.app".to_string(), Signing { new_id: "com.a.T".into(), profile: b"p".to_vec(), entitlements: Dictionary::new() })]) };
         sign(&mut ipa, &plan, &mut |_, _| {}).unwrap();
         ipa.write(&output).unwrap();
@@ -1399,6 +1403,7 @@ pub mod tests {
                                     ("Payload/A.app/PlugIns/V.appex".to_string(), signing("com.a.T.v"))]),
             info_edits: HashMap::new(),
             add_files: vec![],
+            loads: HashMap::new(),
         };
         sign(&mut ipa, &plan, &mut |_, _| {}).unwrap();
         ipa.write(&output).unwrap();
@@ -1491,10 +1496,12 @@ pub mod tests {
             bundles: HashMap::from([("Payload/A.app".to_string(),
                                      Signing { new_id: "com.a.T".into(), profile: b"profile".to_vec(), entitlements: ent })]),
             info_edits: HashMap::new(),
-            add_files: vec![],
+            add_files: vec![(format!("Payload/A.app/Frameworks/{}", courier::LIBRARY), courier::BINARY.to_vec())],
+            loads: HashMap::from([("Payload/A.app".to_string(), courier::LOAD_PATH.to_string())]),
         };
         let mut steps = Vec::new();
         sign(&mut ipa, &plan, &mut |n, t| steps.push((n, t))).unwrap();
+        verify(&ipa).unwrap();
         assert_eq!(steps.last(), Some(&(2, 2)));
         let size = ipa.write(&output).unwrap();
         let out = std::fs::read(&output).unwrap();
@@ -1518,6 +1525,11 @@ pub mod tests {
         assert_eq!(hash("res.txt"), Sha256::digest(b"resource".repeat(5000)).to_vec());
         assert_eq!(hash("Frameworks/libx.dylib"), Sha256::digest(read("Payload/A.app/Frameworks/libx.dylib").0).to_vec());
         assert_eq!(hash("Frameworks/F.framework/F"), Sha256::digest(read("Payload/A.app/Frameworks/F.framework/F").0).to_vec());
+        // SignInCourier: loaded by the app alone, signed and sealed as its other libraries.
+        let loads = |b: &[u8]| b.windows(courier::LOAD_PATH.len()).any(|w| w == courier::LOAD_PATH.as_bytes());
+        let (library, name) = (read("Payload/A.app/Frameworks/SignInCourier.dylib").0, "Frameworks/SignInCourier.dylib");
+        assert!(loads(&exe) && !loads(&read("Payload/A.app/Frameworks/F.framework/F").0) && library != courier::BINARY);
+        assert_eq!(hash(name), Sha256::digest(&library).to_vec());
         assert!(blob_at(&exe, 0x10000).is_some());
         assert_eq!(read("Payload/A.app/res.txt").0, b"resource".repeat(5000));
     }

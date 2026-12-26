@@ -852,6 +852,7 @@ const TOOLS = [
   {id: 'jit', title: 'JIT', art: 'JITLogo'},
   {id: 'certs', title: 'Certificates', art: 'CertsLogo'},
   {id: 'entitlements', title: 'Entitlements', art: 'EntitlementsLogo'},
+  {id: 'portal', title: 'Developer portal', art: 'EntitlementsLogo'},
   {id: 'apps', title: 'Sideloaded apps', art: 'AppsLogo'},
   {id: 'profiles', title: 'Profiles', art: 'ProfilesLogo'},
   {id: 'sources', title: 'Sources', art: 'SourcesLogo'},
@@ -1149,7 +1150,7 @@ function render() {
     fill('top', 'back' + targetSig(), () => topBar('Tools', 'tools'));
     fill('header', tool.id, () => brand(tool.art, tool.title));
     fill('body', J([S.task, S.run.running, S.device, S.account, S[dataOf(tool.id)], S.installed, S.sources,
-                    S.suggested, S.catalog, S.updates, S.refreshing, ui.appId, [...ui.caps], S.discovered, ui.devTab,
+                    S.suggested, S.catalog, S.updates, S.refreshing, ui.appId, ui.portalTab, [...ui.caps], S.discovered, ui.devTab,
                     (S.devices || {}).target, S.self_pair, S.lockdown_works, S.this_ios, S.direct, S.settings, ui.importing]), TOOL_BODIES[tool.id]);
   }
   const dirty = jobs.filter(([el, sig]) => el._sig !== sig);
@@ -1161,7 +1162,7 @@ function render() {
   drawSheet();
 }
 
-const dataOf = id => ({apps: 'apps', certs: 'certs', pairing: 'targets', jit: 'jit_apps', entitlements: 'app_ids',
+const dataOf = id => ({apps: 'apps', certs: 'certs', pairing: 'targets', jit: 'jit_apps', entitlements: 'app_ids', portal: 'portal',
                        sources: 'catalog', devices: 'devices', profiles: 'profiles'})[id];
 
 /** A tool's list is read when its page opens, once, when that needs no question. */
@@ -1179,6 +1180,7 @@ function autoload(r) {
   if (r === 'tools/devices') load('apps', S.apps == null && d.paired);
   if (r === 'tools/pairing') load('targets', S.targets == null && d.paired);
   if (r === 'tools/certs') load('certs', S.certs == null && a.email);
+  if (r === 'tools/portal') load('portal', S.portal == null && a.email);
   if (r === 'tools/entitlements') load('app_ids', S.app_ids == null && a.email);
 }
 
@@ -1813,6 +1815,11 @@ function myAppsList() {
         secondary('Reload', () => act('apps'), {disabled: busy()})),
       lasts),
     card(h('div', {class: 'rows'}, mine.map(row))),
+    card(sectionTitle('refresh', 'Expiry in Calendar'),
+      meta('A terminal can’t put a widget on the Home Screen or the Lock Screen, but Calendar can: this file has the date each app ' +
+        'expires, with an alert the day before. Open it, add the events, then add Calendar’s widget. Do it again after a refresh.'),
+      h('div', {class: 'btns'}, secondary('Expiry dates for Calendar', async () => {
+        const j = await act('expiry_calendar'); if (j.ok && j.file) offerFile(j.file); }, {icon: 'share', disabled: busy()}))),
   ];
 }
 
@@ -2320,6 +2327,80 @@ function entitlementsBody() {
   ];
 }
 
+/** Tools › Developer portal, as iLoader X's (PortalView.swift): the team's devices, App IDs and app groups, what adds
+ *  one or deletes one, and an App ID's provisioning profile as a file. */
+function portalBody() {
+  const v = S.portal, tab = ui.portalTab || 'devices';
+  if (!v) {
+    return [taskBox('portal'), card(meta('The devices, App IDs and app groups of your team at developer.apple.com.'),
+      h('div', {class: 'btns'}, primary('Open the portal', () => act('portal'), {icon: 'person', disabled: busy()})))];
+  }
+  const own = (S.device.udid || '').replace(/-/g, '').toLowerCase();
+  const add = (action, title, message, placeholder, other) => () => localPopup({icon: 'plus', title, message, ok: 'Next',
+    input: {placeholder, autocomplete: 'off'}, onok: value => {
+      if (!(value || '').trim()) return toast(placeholder + ' is needed.', true);
+      setTimeout(() => localPopup({icon: 'plus', title, message: value.trim(), ok: 'Add',
+        input: {placeholder: other, autocomplete: 'off'}, onok: name => act(action, {value: value.trim(), name: name || ''})}), 0);
+    }});
+  const del = (kind, x, message) => secondary('Delete', () => localPopup({title: 'Delete ' + x.identifier + '?', ok: 'Delete',
+    danger: true, message, onok: () => act('portal_delete', {kind, id: x.id})}), {small: true, danger: true, disabled: busy()});
+  const row = (key, title, sub, more, ...end) => h('div', {class: 'row', 'data-k': key},
+    h('div', {class: 'grow text'}, h('div', {class: 'strong ellipsis'}, title), h('div', {class: 'meta break'}, sub), more), end);
+  const lists = {
+    devices: () => card(sectionTitle('phone', 'Devices', h('span', {class: 'badge'}, v.devices.length)),
+      v.devices.length ? h('div', {class: 'rows'}, v.devices.map(d => row(d.udid, d.name || 'Unnamed', d.udid,
+        d.udid.replace(/-/g, '').toLowerCase() === own && h('div', {class: 'meta accent'}, 'The iPhone siboot X works on'))))
+        : meta('No devices yet.'),
+      meta('A device can be registered here, not removed: Apple only lets paid teams do that, on its site.'),
+      h('div', {class: 'btns'}, secondary('Register a device', add('portal_add_device', 'Register a device',
+        'Its UDID: 24 or 40 digits. A computer shows it in Finder or iTunes.', 'UDID', 'Name'), {icon: 'plus', disabled: busy()}))),
+    ids: () => card(sectionTitle('seal', 'App IDs', h('span', {class: 'badge'}, v.left == null ? v.app_ids.length : v.left + ' of ' + v.max + ' left')),
+      v.app_ids.length ? h('div', {class: 'rows'}, v.app_ids.map(a => row(a.id, a.name, a.identifier,
+        a.expires > 0 && h('div', {class: 'meta'}, 'until ' + fmtDate(a.expires)),
+        h('div', {class: 'btns col'},
+          secondary('Profile', async () => { const j = await act('portal_profile', {id: a.id}); if (j.ok && j.file) offerFile(j.file); },
+            {small: true, icon: 'file', disabled: busy()}),
+          del('app_id', a, 'The app installed with it keeps opening until it expires, then needs a new App ID.' +
+            (v.free ? ' A free Apple ID gets its place back only when the App ID would have expired.' : '')))))) : meta('No App IDs yet.'),
+      h('div', {class: 'btns'}, secondary('Create an App ID', add('portal_add_app_id', 'Create an App ID',
+        'Its identifier, like com.example.app.', 'Identifier', 'Name (optional)'), {icon: 'plus', disabled: busy()}))),
+    groups: () => card(sectionTitle('link', 'App groups', h('span', {class: 'badge'}, v.groups.length)),
+      v.groups_error ? h('p', {class: 'meta negative'}, v.groups_error)
+        : v.groups.length ? h('div', {class: 'rows'}, v.groups.map(g => row(g.id, g.name || g.identifier, g.identifier, null,
+          del('group', g, 'Apps that share data through it lose the group when they’re signed again.')))) : meta('No app groups yet.'),
+      h('div', {class: 'btns'}, secondary('Create an app group', add('portal_add_group', 'Create an app group',
+        'Its identifier. siboot X puts group. in front.', 'Identifier', 'Name (optional)'), {icon: 'plus', disabled: busy()}))),
+  };
+  return [
+    taskBox('portal'),
+    card(h('div', {class: 'rows'}, kv('Team', v.team_name + ' (' + v.team + ')')),
+      segmented([['devices', 'Devices'], ['ids', 'App IDs'], ['groups', 'App groups']], tab, t => { ui.portalTab = t; render(); }),
+      h('div', {class: 'btns'}, secondary('Reload', () => act('portal'), {disabled: busy()}))),
+    lists[tab](),
+    onDeviceCard(),
+  ];
+}
+
+/** Anisette made on this iPhone by macOS's own ADI, in place of a server: in Settings and in the Developer portal. */
+const ON_DEVICE = 'adi://macos';
+function onDeviceCard() {
+  const on = S.anisette === ON_DEVICE;
+  return card(sectionTitle('lock', 'Anisette on this iPhone'),
+    h('div', {class: 'rows'}, toggleRow('on_device', 'Make anisette on this iPhone', 'The data Apple asks a Mac for at sign-in is ' +
+      'made here with macOS’s own code, and no server sees it. The first sign-in downloads that code from Apple (2 MB) and may ask ' +
+      'for a verification code.', on, async v => {
+        const j = await act('anisette_on_device', {on: v}, true);
+        if (j.ok) {
+          S.anisette = j.anisette;
+          if (j.message) toast(j.message);
+        } else toast(j.message || 'That didn’t work.', true);
+        ui.sheetRedraw = (ui.sheetRedraw || 0) + 1;
+        render();
+      }, busy())),
+    meta(on ? 'It has a sign-in of its own: the one made with the servers comes back when you turn this off. Another app can’t take ' +
+      'this sign-in over: to have SideStore open signed in, use a server.' : 'Off: the servers in Settings are used.'));
+}
+
 function sourcesBody() {
   const addSource = () => {
     const url = ui.sourceUrl.trim();
@@ -2404,7 +2485,7 @@ function sourceAppBody(key) {
 }
 
 const TOOL_BODIES = {apps: appsBody, certs: certsBody, pairing: pairingBody, devices: devicesBody, jit: jitBody,
-                     entitlements: entitlementsBody, sources: sourcesBody, profiles: profilesBody};
+                     entitlements: entitlementsBody, portal: portalBody, sources: sourcesBody, profiles: profilesBody};
 
 // -------------------------------------------------------------------- About
 
@@ -2530,7 +2611,8 @@ function settingsBody() {
           message: 'Installed apps keep working until they expire.', onok: () => act('sign_out')}), {danger: true}))),
     enterpriseCard(),
     switchCard(),
-    card(sectionTitle('lock', 'Anisette server'),
+    onDeviceCard(),
+    S.anisette !== ON_DEVICE && card(sectionTitle('lock', 'Anisette server'),
       meta('Apple asks for device-identity data (anisette) at sign-in. A server makes it from a random identifier: it never sees your Apple ID or password. ' +
            'Auto starts with the server that signed in last, then tries the others, the ones most likely to work first.'),
       h('div', {class: 'rows'}, radio('Auto', !S.anisette, () => pickAnisette('')),
@@ -2586,6 +2668,15 @@ function settingsBody() {
           'BariStore do: nothing is signed or sent again, so every app is done in seconds. An app signed with another ' +
           'certificate, or whose App ID expired, is signed again. Off: every refresh signs each app again from its IPA.',
           (S.settings || {}).quick_refresh !== false, v => { saveSetting({quick_refresh: v}); }))),
+    card(sectionTitle('person', 'SideStore, AltStore'),
+      h('div', {class: 'rows'},
+        toggleRow('store_sign_in', 'Open them signed in', 'SideStore installed with your Apple ID opens already signed in. It gets a ' +
+          'token for Apple’s developer portal and your certificate, not your password. A small library added to it moves them into its ' +
+          'Keychain the first time it opens, then deletes the file they came in: open it right after installing it.',
+          (S.settings || {}).store_sign_in !== false, v => { saveSetting({store_sign_in: v}); }),
+        (S.settings || {}).store_sign_in !== false && toggleRow('store_password', 'Hand over the password too', 'AltStore and older ' +
+          'SideStore builds sign in only with the password. siboot X never saves it: a store gets it if you typed it since siboot X ' +
+          'opened, and asks for it otherwise.', (S.settings || {}).store_password === true, v => { saveSetting({store_password: v}); }))),
     card(sectionTitle('sliders', 'Install options'),
       meta('The defaults for new installs; the Install tab changes them for one.'),
       h('div', {class: 'rows'},

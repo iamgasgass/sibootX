@@ -1,0 +1,11 @@
+[package]
+name = "mac-adi"
+version = "0.1.0"
+edition = "2021"
+description = "Runs Apple's macOS ADI daemon in a small x86-64 interpreter, for anisette data made on the device"
+publish = false
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]

@@ -17,6 +17,7 @@ pub const PAGE: usize = 1 << PAGE_SHIFT;
 const LC_SEGMENT_64: u32 = 0x19;
 const LC_CODE_SIGNATURE: u32 = 0x1D;
 const LC_UUID: u32 = 0x1B;
+const LC_LOAD_WEAK_DYLIB: u32 = 0x8000_0018;
 const MH_EXECUTE: u32 = 2;
 
 const CSMAGIC_REQUIREMENT: u32 = 0xFADE0C00;
@@ -50,6 +51,8 @@ pub struct Target<'a> {
     pub entitlements: Option<&'a Dictionary>,
     pub info_plist: Option<&'a [u8]>,
     pub code_resources: Option<&'a [u8]>,
+    /// A library it's made to load as well (`weak_load`).
+    pub load: Option<&'a str>,
 }
 
 /// Code iOS loads: a program, a library or a bundle, thin or fat, by its
@@ -202,6 +205,29 @@ impl<'a> Thin<'a> {
         d[c + 48..c + 56].copy_from_slice(&size.to_le_bytes());
         Ok(d)
     }
+}
+
+/// `data`, a thin Mach-O, loading the library at `path` too: last, so that no
+/// library already there changes place, and weakly, so that the program still
+/// opens without it. An error when it has no room.
+pub fn weak_load(data: &[u8], path: &str) -> Result<Vec<u8>, String> {
+    let mach = Thin::parse(data)?;
+    let size = (24 + path.len() + 1 + 7) & !7;
+    let at = 32 + mach.sizeofcmds as usize;
+    // Room for a signature's command too, which `patched` may add.
+    let end = at + size + 16;
+    if mach.first_section.is_none_or(|f| (f as usize) < end) || !data.get(at..end).is_some_and(|d| d[..size].iter().all(|b| *b == 0)) {
+        return Err("no room for another library to load".into());
+    }
+    let mut d = data.to_vec();
+    d[16..20].copy_from_slice(&(mach.ncmds + 1).to_le_bytes());
+    d[20..24].copy_from_slice(&(mach.sizeofcmds + size as u32).to_le_bytes());
+    // The name after 24 bytes, a timestamp, and the versions the library has: 1.0 and 1.0.
+    for (i, v) in [LC_LOAD_WEAK_DYLIB, size as u32, 24, 2, 0x10000, 0x10000].iter().enumerate() {
+        d[at + i * 4..at + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    d[at + 24..at + 24 + path.len()].copy_from_slice(path.as_bytes());
+    Ok(d)
 }
 
 pub fn macho_uuid(data: &[u8]) -> Option<String> {
@@ -411,6 +437,14 @@ pub fn cms(code_directory: &[u8], id: &Identity, sign: bool) -> Result<Vec<u8>, 
 /// header that announces it is written first, every page hashed once, and
 /// one RSA signature made (it took up to four rounds, each signed).
 fn sign_thin(data: &[u8], t: &Target, id: &Identity) -> Result<Vec<u8>, String> {
+    let loading;
+    let data = match t.load {
+        Some(path) => {
+            loading = weak_load(data, path)?;
+            &loading[..]
+        }
+        None => data,
+    };
     let mach = Thin::parse(data)?;
     let code_end = mach.code_end()?;
     let dataoff = (code_end + 15) & !15;
@@ -615,12 +649,30 @@ pub mod tests {
     /// One pass gives a signature of the size its load command announces,
     /// page hashes of the final bytes, and a CMS OpenSSL verifies.
     #[test]
+    fn a_library_is_loaded_weakly() {
+        const PATH: &str = "@executable_path/Frameworks/SignInCourier.dylib";
+        let exe = macho(0x8000);
+        let d = weak_load(&exe, PATH).unwrap();
+        assert_eq!(d.len(), exe.len());
+        let (before, after) = (Thin::parse(&exe).unwrap(), Thin::parse(&d).unwrap());
+        assert_eq!((after.ncmds, after.sizeofcmds), (before.ncmds + 1, before.sizeofcmds + 72));
+        let at = 32 + before.sizeofcmds as usize;
+        assert_eq!([0, 4, 8, 12, 16, 20].map(|o| le32(&d, at + o)), [LC_LOAD_WEAK_DYLIB, 72, 24, 2, 0x10000, 0x10000]);
+        assert_eq!(&d[at + 24..at + 24 + PATH.len() + 1], format!("{PATH}\0").as_bytes());
+        assert_eq!((&d[at + 72..], &d[32..at]), (&exe[at + 72..], &exe[32..at]), "nothing else changes");
+        assert!(weak_load(&exe, &"x".repeat(5000)).is_err());
+        let mut full = exe.clone();
+        full[104 + 48..104 + 52].copy_from_slice(&(at as u32 + 40).to_le_bytes()); // the code starts right after
+        assert!(weak_load(&full, PATH).is_err());
+    }
+
+    #[test]
     fn signature_in_one_pass() {
         let id = identity();
         let mut ent = Dictionary::new();
         ent.insert("get-task-allow".into(), Value::Boolean(true));
         let target = Target { identifier: "com.example.test", entitlements: Some(&ent), info_plist: Some(b"info"),
-                              code_resources: Some(b"resources") };
+                              code_resources: Some(b"resources"), load: None };
         let macho = macho(0x4_8000);
         let signed = sign_macho(&macho, &target, &id).unwrap();
         let thin = Thin::parse(&signed).unwrap();

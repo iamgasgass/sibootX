@@ -17,11 +17,13 @@
 mod app;
 mod apple;
 mod catalog;
+mod courier;
 mod der;
 mod device;
 mod devices;
 mod doctor;
 mod enterprise;
+mod expiry;
 mod handoff;
 mod http;
 mod install;
@@ -82,6 +84,8 @@ sibootx install IPA [--lc]
                  (an https link or
                  a file), or into
                  LiveContainer
+sibootx expiry [--json]
+                 when apps expire
 sibootx update   update siboot X
 sibootx log      print the log
 sibootx --version";
@@ -101,6 +105,9 @@ enum Command {
     /// `sibootx install IPA [--lc]`: an IPA, by its link or a file, signed
     /// and installed as the Install tab's Custom, or handed to LiveContainer.
     InstallIpa { target: String, lc: bool },
+    /// `sibootx expiry [--json]`: when the apps siboot X installed expire,
+    /// soonest first, for a Shortcut too.
+    Expiry { json: bool },
     Version,
     Help,
     /// The install line's step (install.sh): the `sibootx` command.
@@ -131,6 +138,8 @@ fn parse(args: &[String]) -> Result<Command, String> {
         ["install"] => Ok(Command::Install),
         ["install", rest @ ..] => install_args(rest).map(|(target, lc)| Command::InstallIpa { target, lc })
             .ok_or_else(|| "install takes an IPA's https link or a file, and --lc to put it in LiveContainer".into()),
+        ["expiry"] => Ok(Command::Expiry { json: false }),
+        ["expiry", "--json"] => Ok(Command::Expiry { json: true }),
         ["-V" | "--version"] => Ok(Command::Version),
         ["-h" | "--help" | "help"] => Ok(Command::Help),
         ["verify", file, sha] => Ok(Command::Verify { file: file.to_string(), sha256: sha.to_ascii_lowercase() }),
@@ -184,6 +193,19 @@ fn main() -> ExitCode {
         }
         Ok(Command::Install) => {
             set_up_command();
+            ExitCode::SUCCESS
+        }
+        Ok(Command::Expiry { json }) => {
+            let (entries, now) = (expiry::listed(install::installed()), install::now());
+            if json {
+                say(&expiry::as_json(&entries, now));
+            } else if entries.is_empty() {
+                say("No apps.");
+            } else {
+                for e in &entries {
+                    say(&format!("{}: {}", one_line(&e.name), expiry::left(e.expires, now)));
+                }
+            }
             ExitCode::SUCCESS
         }
         Ok(Command::Refresh { only }) => rt::block_on(async move {
@@ -891,7 +913,7 @@ fn dev(args: &[String]) -> Result<(), String> {
     let common_name = der::cert_info(&leaf).ok().and_then(|i| der::name_value(i.subject, "2.5.4.3")).unwrap_or_default();
     let plan = Plan {
         identity: sign::codesign::Identity { leaf, chain: vec![], key, team: team.clone(), common_name },
-        bundles: planned, info_edits: Default::default(), add_files: vec![],
+        bundles: planned, info_edits: Default::default(), add_files: vec![], loads: Default::default(),
     };
     bundle::sign(&mut ipa, &plan, &mut |n, t| say(&format!("signed {n} of {t}")))?;
     let size = ipa.write(std::path::Path::new(output))?;
@@ -912,6 +934,8 @@ mod tests {
         assert_eq!(parse(&[]).unwrap(), Command::Open);
         assert_eq!(parse(&line("update")).unwrap(), Command::Update);
         assert_eq!(parse(&line("log")).unwrap(), Command::Log);
+        assert_eq!(parse(&line("expiry --json")).unwrap(), Command::Expiry { json: true });
+        assert!(parse(&line("expiry x")).is_err());
         assert_eq!(parse(&line("verify bin/x.wasm ABC")).unwrap(),
                    Command::Verify { file: "bin/x.wasm".into(), sha256: "abc".into() });
         assert_eq!(parse(&line("refresh")).unwrap(), Command::Refresh { only: None });

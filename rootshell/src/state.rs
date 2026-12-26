@@ -64,7 +64,9 @@ pub fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
 /// builds, so a switch file carries them.
 pub fn defaults() -> serde_json::Value {
     serde_json::json!({"theme": "system", "oled": false, "increased_memory": true, "remove_extensions": false, "main_profile": true,
-                       "anisette": "", "anisette_servers": [], "jit_scripts": {},
+                       "anisette": "",
+                       // The server to go back to from this iPhone's own engine.
+                       "anisette_before": "", "anisette_servers": [], "jit_scripts": {},
                        // A refresh renews profiles only where it can (AltStore's, SideStore's, BariStore 1.5.3's).
                        "quick_refresh": true,
                        // This iPhone reached without a VPN first (device/direct.rs, iSH).
@@ -72,6 +74,8 @@ pub fn defaults() -> serde_json::Value {
                        // An install through the backup connection waits before the sign-in and before installing, for a
                        // VPN Apple is only reached through.
                        "pause_vpn": false,
+                       // SideStore and AltStore open signed in; with the password where a token isn't enough (courier.rs).
+                       "store_sign_in": true, "store_password": false,
                        // The page's main and secondary color, six hex digits ("" is garnet).
                        "color": "", "color2": ""})
 }

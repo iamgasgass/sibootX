@@ -42,6 +42,29 @@ runs Alpine Linux for x86 by emulating it.
 > for rootshell doesn't run in it, so on an iPhone kept up to date iSH is
 > where siboot X runs.
 
+## Unreleased (the `xtools` branch)
+
+As in a-Shell ([how each works](../ashell/README.md#unreleased-the-xtools-branch)), with the same words on the page:
+
+- **Tools › Developer portal**: the team's devices, App IDs and app groups; registers a device, creates and deletes App
+  IDs and app groups, saves an App ID's provisioning profile as a file.
+- **SideStore and AltStore open signed in** (Settings › SideStore, AltStore): with the developer-portal token where the
+  build takes one; with the password only when you allowed it and typed it since siboot X opened.
+- **Anisette made on this iPhone** (Settings › Anisette server), beside the servers and only when chosen: macOS's own
+  ADI daemon, downloaded from Apple and run by `../rootshell/mac-adi`, iLoader X's x86-64 interpreter in Rust. In iSH
+  that's one emulator inside another, on a thread of its own so that the page goes on; how long a code takes on an
+  iPhone hasn't been measured.
+- **My apps › Expiry in Calendar**, and `sibootx expiry [--json]`.
+
+Tested on Linux only: 235 tests, and the engine against Apple with no Apple Account (a daemon downloaded, an identity
+provisioned, one-time passwords made, then again from what was kept). **Not yet tried on an iPhone.**
+
+To try it before it's on `main`, use the branch's own line:
+
+```sh
+wget -qO- https://raw.githubusercontent.com/iamgasgass/sibootX/xtools/ish/install.sh | sh
+```
+
 ## What's different in iSH
 
 | | rootshell (1.0.17 and earlier) | iSH |
@@ -815,6 +838,7 @@ command in `/usr/local/bin`.
 | `sibootx install IPA` | Signs and installs an IPA, by its https link or a file, as the Install tab's Custom with the install options kept; through the running siboot X when there is one, else without the page ([more](#whats-new-in-190)). |
 | `sibootx install IPA --lc` | Hands the IPA to LiveContainer instead (a link or a file). LiveContainer opens from siboot X's page, so siboot X must be running: open it, then run this again. |
 | `sibootx update` | Puts the published build in place of this one (also About › Check for updates). |
+| `sibootx expiry` | Prints when the apps siboot X installed expire, soonest first; `--json` for a Shortcut. |
 | `sibootx log` | Prints siboot X's log. |
 | `sibootx --version` | Its version. |
 

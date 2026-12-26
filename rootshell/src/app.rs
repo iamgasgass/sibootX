@@ -18,7 +18,7 @@ use crate::device::{direct, jit, services, session::{self, OpenError, Session}};
 use crate::handoff::{self, SignIn};
 use crate::install::{self, Installed};
 use crate::pairing::{flow, imported, record::PairingRecord};
-use crate::{devices, lcapps, logf, rt, sources, state};
+use crate::{courier, devices, expiry, lcapps, logf, rt, sources, state};
 
 mod direct_link;
 mod mobile;
@@ -267,6 +267,8 @@ struct Inner {
     app_ids: Option<Vec<Json>>,
     /// A free team's App IDs: {free, left, max}.
     app_ids_info: Option<Json>,
+    /// Tools › Developer portal, once read (`load_portal`).
+    portal: Option<Json>,
     jit_apps: Option<Vec<Json>>,
     /// Tools › JIT › In LiveContainer: LiveContainer's apps, once read.
     lc_apps: Option<Vec<lcapps::LcApp>>,
@@ -294,6 +296,12 @@ struct Inner {
 
 type Apple = (gsa::GrandSlam, gsa::Account);
 
+/// The Apple ID's saved sign-in, and what the other anisette engine's is
+/// called while it waits.
+const SIGN_IN_FILES: [&str; 3] = ["account.plist", "team", "anisette-server"];
+const AWAY: &str = "anisette-away-";
+const BUSY: &str = "siboot X is busy. Try again when it’s done.";
+
 /// Changes with every new catalog (`App::snapshot_having`).
 static CATALOG_REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -302,6 +310,9 @@ pub struct App {
     inner: Arc<Mutex<Inner>>,
     session: Arc<AsyncMutex<Option<Arc<Session>>>>,
     apple: Arc<AsyncMutex<Option<Arc<Apple>>>>,
+    /// The Apple ID and password typed since siboot X opened: only
+    /// `store_password` reads it, and it's nowhere but in memory.
+    typed: Arc<Mutex<Option<(String, String)>>>,
     busy: Arc<AsyncMutex<()>>,
     run_handle: Arc<Mutex<Option<rt::JoinHandle<()>>>>,
     task_handle: Arc<Mutex<Option<rt::JoinHandle<()>>>>,
@@ -396,6 +407,7 @@ impl App {
             inner: Arc::new(Mutex::new(Inner::default())),
             session: Arc::default(),
             apple: Arc::default(),
+            typed: Arc::default(),
             busy: Arc::default(),
             run_handle: Arc::default(),
             task_handle: Arc::default(),
@@ -506,6 +518,7 @@ impl App {
             .map(|(name, url)| json!({"name": name, "url": url, "library": anisette::library(url).key()}))
             .collect();
         out["discovered"] = json!(i.discovered);
+        out["portal"] = json!(i.portal);
         // Below iOS 27 this iPhone takes a pairing file (siboot 2.4.0).
         out["self_pair"] = json!(flow::can_self_pair());
         out["lockdown_works"] = json!(flow::lockdown_works());
@@ -1226,6 +1239,7 @@ impl App {
             e => e.to_string(),
         })?;
         account.save().map_err(|e| format!("Signed in, but the sign-in couldn't be kept: {e}"))?;
+        *lock(&self.typed) = Some((account.email.clone(), password));
         lock(&self.inner).account.email = account.email.clone();
         let pair = Arc::new((gs, account));
         *guard = Some(pair.clone());
@@ -1235,7 +1249,7 @@ impl App {
     /// The team that signs: saved, or asked once when Apple lists several.
     async fn team(&self, apple: &Apple) -> Result<portal::Team, String> {
         if let Some((id, name, Some(free))) = saved_team() {
-            return Ok(portal::Team { id, name, free });
+            return Ok(portal::Team { id, name, free, kind: String::new() });
         }
         self.status("Reading your developer teams");
         let teams = portal::Portal { gs: &apple.0, account: &apple.1 }.teams().await.map_err(|e| e.to_string())?;
@@ -1259,22 +1273,50 @@ impl App {
         Ok(team)
     }
 
-    /// What iLoader X, SideStore and Madeira take over with a sign-in.
-    async fn sign_in_handoff(&self, apple: &Apple, team: &portal::Team, cert: &portal::DevCert) -> Option<SignIn> {
-        let (identifier, adi_pb, server) = {
+    /// The password typed for `email` since siboot X opened, when the user
+    /// lets a store have it (Settings).
+    fn store_password(&self, email: &str) -> String {
+        match lock(&self.typed).as_ref() {
+            Some((who, password)) if who == email && state::settings()["store_password"] == true => password.clone(),
+            _ => String::new(),
+        }
+    }
+
+    /// What iLoader X, SideStore, AltStore and Madeira take over with a
+    /// sign-in; `opens_signed_in`: a store that carries SignInCourier.
+    async fn sign_in_handoff(&self, apple: &Apple, team: &portal::Team, cert: &portal::DevCert, opens_signed_in: bool)
+                             -> Option<SignIn> {
+        let (identity, server) = {
             let a = apple.0.anisette.lock().await;
-            let (id, pb) = a.identity()?;
-            (id, pb, a.server().to_string())
+            (a.identity(), a.server().to_string())
         };
+        // An identity made on this iPhone only works with its own engine: what's left is for a store that takes the
+        // password.
+        let identity = if server == anisette::ON_DEVICE {
+            logf!("handoff: the token stays in siboot X, its anisette is made on this iPhone");
+            None
+        } else {
+            identity
+        };
+        if identity.is_none() && !opens_signed_in {
+            return None;
+        }
+        let (identifier, adi_pb) = identity.unwrap_or_default();
         // The servers that take this identity (iLoader X's sameLibrary).
         let servers = anisette::same_library(&server);
         let p12 = crate::sign::p12::pkcs12(&cert.der, &cert.key, &cert.machine_id, "siboot X").ok()?;
         let now = apple.0.current(&apple.1);
+        let (password, team_type, developer) = if opens_signed_in {
+            let p = portal::Portal { gs: &apple.0, account: &apple.1 };
+            (self.store_password(&apple.1.email), p.team_type(team).await, p.developer(&team.id).await)
+        } else {
+            Default::default()
+        };
         Some(SignIn {
             email: apple.1.email.clone(), adsid: apple.1.adsid.clone(), team: team.id.clone(),
             token: now.xcode_token, token_expires: now.xcode_expiry_ms / 1000, p12,
             p12_password: cert.machine_id.clone(), anisette_identifier: identifier, anisette_adi_pb: adi_pb,
-            anisette_servers: servers,
+            anisette_servers: servers, password, team_name: team.name.clone(), team_type, developer,
         })
     }
 
@@ -1694,6 +1736,10 @@ impl App {
             (None, Some((apple, team))) => self.apple_signer(apple, team).await.map_err(|e| sign_failure(&e))?,
             (None, None) => unreachable!(),
         };
+        if let Signer::Apple { apple, courier, .. } = &mut signer {
+            *courier = Some(courier::Choice { on: state::settings()["store_sign_in"] == true, token: !anisette::on_device(),
+                                              password: !self.store_password(&apple.1.email).is_empty() });
+        }
         let known = custom.as_ref().and_then(|c| c.recognized).or((build != Build::Custom).then_some(build));
         let opts = install_options(&lock(&self.inner).options);
         if let (Build::Custom, Some(c)) = (build, &custom) {
@@ -1732,8 +1778,9 @@ impl App {
         if let (Some(b), Some(record)) = (prepared.build, &record) {
             let sign_in = match &signer {
                 Signer::Apple { apple, team, shared, .. }
-                        if matches!(b, Build::ILoaderX | Build::SideStore | Build::LiveContainer | Build::Madeira) => {
-                    match self.sign_in_handoff(apple, team, &shared.cert).await {
+                        if prepared.opens_signed_in
+                            || matches!(b, Build::ILoaderX | Build::SideStore | Build::LiveContainer | Build::Madeira) => {
+                    match self.sign_in_handoff(apple, team, &shared.cert, prepared.opens_signed_in).await {
                         // iLoader X takes only the certificate, which needs no
                         // anisette identity.
                         None if b == Build::ILoaderX => certificate_only(&team.id, &shared.cert),
@@ -1744,7 +1791,8 @@ impl App {
             };
             let signed = handoff::Signed { main_executable: &prepared.executable,
                                            sidestore_executable: prepared.sidestore_executable.as_deref(),
-                                           info: &prepared.info };
+                                           info: &prepared.info, opens_signed_in: prepared.opens_signed_in,
+                                           takes_token: prepared.takes_token, ios: &ios };
             match handoff::hand_over(&session, b, &prepared.bundle_id, record, &signed, sign_in.as_ref()).await {
                 Ok(handed) => notes.extend(handed.notes),
                 Err(e) if matches!(b, Build::SideStore | Build::LiveContainer) => {
@@ -2003,12 +2051,13 @@ impl App {
                 logf!("refresh: Quick refresh is off: every app is signed again");
                 slow = todo.into_iter().map(|e| (e, "")).collect();
             }
-            Signer::Apple { apple, team, udid, device_name, ask, shared } => {
+            Signer::Apple { apple, team, udid, device_name, ask, shared, .. } => {
                 let (app1, app2, app3) = (self.clone(), self.clone(), self.clone());
                 let status = move |t: String| app1.status(t);
                 let progress = move |t: String, p: u32| app2.progress(t, p);
                 let ctx = install::Context { portal: portal::Portal { gs: &apple.0, account: &apple.1 }, team, udid,
-                                             device_name, ask: ask.as_ref(), status: &status, progress: &progress };
+                                             device_name, ask: ask.as_ref(), status: &status, progress: &progress,
+                                             courier: None };
                 let plans = install::quick_plans(shared, todo, &entitlements);
                 self.status("Getting new profiles");
                 let fetched = install::fetch_quick(&ctx, shared, &plans).await;
@@ -2476,6 +2525,108 @@ impl App {
         Ok(String::new())
     }
 
+    // --- Tools › Developer portal (iLoader X's portal.rs): the team's devices, App IDs and app groups ---
+
+    pub async fn load_portal(&self) -> Result<String, String> {
+        let apple = self.apple().await?;
+        let team = self.team(&apple).await?;
+        self.read_portal(&portal::Portal { gs: &apple.0, account: &apple.1 }, &team).await
+    }
+
+    async fn read_portal(&self, p: &portal::Portal<'_>, team: &portal::Team) -> Result<String, String> {
+        self.status("Reading the developer portal");
+        let devices = p.devices(&team.id).await.map_err(|e| e.to_string())?;
+        let ids = p.app_ids(&team.id).await.map_err(|e| e.to_string())?;
+        // A team Apple refuses app groups to still has devices and App IDs to show.
+        let groups = p.groups(&team.id).await.map_err(|e| e.to_string());
+        lock(&self.inner).portal = Some(portal_view(team, &devices, &ids, groups));
+        Ok(String::new())
+    }
+
+    /// `kind`: device, app_id or group; `value`: its UDID or identifier,
+    /// checked before the sign-in.
+    pub async fn portal_add(&self, kind: &str, name: &str, value: &str) -> Result<String, String> {
+        let value = match kind {
+            "device" => portal::clean_udid(value)?,
+            "app_id" => portal::clean_identifier(value)?,
+            _ => portal::clean_group(value)?,
+        };
+        let apple = self.apple().await?;
+        let team = self.team(&apple).await?;
+        let p = portal::Portal { gs: &apple.0, account: &apple.1 };
+        let name = Some(name.trim()).filter(|n| !n.is_empty()).unwrap_or(&value);
+        let said = match kind {
+            "device" => {
+                self.status("Registering the device");
+                let name = portal::clean_device_name(if name == value { "" } else { name });
+                if !p.ensure_device(&team.id, &value, &name).await.map_err(|e| e.to_string())? {
+                    return Err("This device is registered with the team already.".into());
+                }
+                format!("{name} is registered.")
+            }
+            "app_id" => {
+                self.status("Creating the App ID");
+                p.add_app_id(&team.id, &value, name).await.map_err(|e| e.to_string())?;
+                format!("{value} is on the team.")
+            }
+            _ => {
+                self.status("Creating the app group");
+                p.add_group(&team.id, &value, name).await.map_err(|e| e.to_string())?;
+                format!("{value} is on the team.")
+            }
+        };
+        self.read_portal(&p, &team).await?;
+        self.forget_app_ids();
+        Ok(said)
+    }
+
+    /// `kind`: app_id or group; `id`: Apple's.
+    pub async fn portal_delete(&self, kind: &str, id: &str) -> Result<String, String> {
+        let apple = self.apple().await?;
+        let team = self.team(&apple).await?;
+        let p = portal::Portal { gs: &apple.0, account: &apple.1 };
+        self.status("Deleting it from the team");
+        match kind {
+            "group" => p.delete_group(&team.id, id).await,
+            _ => p.delete_app_id(&team.id, id).await,
+        }.map_err(|e| e.to_string())?;
+        self.read_portal(&p, &team).await?;
+        self.forget_app_ids();
+        Ok("Deleted.".into())
+    }
+
+    /// My Apps › App IDs and Tools › Entitlements read them again.
+    fn forget_app_ids(&self) {
+        lock(&self.inner).app_ids = None;
+    }
+
+    /// The team's profile for one App ID, which Apple makes when it has none,
+    /// as a file.
+    pub async fn portal_profile(&self, id: &str) -> Result<Json, String> {
+        let apple = self.apple().await?;
+        let team = self.team(&apple).await?;
+        let p = portal::Portal { gs: &apple.0, account: &apple.1 };
+        let ids = p.app_ids(&team.id).await.map_err(|e| e.to_string())?;
+        let app = ids.iter().find(|a| a.id == id).ok_or("That App ID is no longer on the team.")?;
+        let data = p.profile(&team.id, app).await.map_err(|e| e.to_string())?;
+        logf!("portal: got the profile of {}", app.identifier);
+        use base64::Engine;
+        // A wildcard App ID's name has a *, which no file name should.
+        Ok(json!({"name": format!("{}.mobileprovision", app.identifier.replace('*', "_")), "type": "application/octet-stream",
+                  "data": base64::engine::general_purpose::STANDARD.encode(data)}))
+    }
+
+    /// My apps › Expiry in Calendar: the dates as a calendar file.
+    pub fn expiry_calendar(&self) -> Result<Json, String> {
+        let entries = expiry::listed(install::installed());
+        if entries.is_empty() {
+            return Err("siboot X has installed no app with an expiry date.".into());
+        }
+        use base64::Engine;
+        Ok(json!({"name": "App expiry.ics", "type": "text/calendar",
+                  "data": base64::engine::general_purpose::STANDARD.encode(expiry::calendar(&entries, install::now()))}))
+    }
+
     /// Tools › Entitlements: capabilities (Apple's ids, INCREASED_MEMORY_LIMIT
     /// and the others the page lists) turned on for an App ID, as GetMoreRam
     /// does. The app takes them when it's signed and installed again.
@@ -2786,14 +2937,22 @@ impl App {
 
     pub async fn sign_out(&self) {
         *self.apple.lock().await = None;
-        for f in ["account.plist", "team", "anisette-server"] {
+        *lock(&self.typed) = None;
+        for f in SIGN_IN_FILES {
             let _ = std::fs::remove_file(state::path(f));
+            let _ = std::fs::remove_file(state::path(&format!("{AWAY}{f}")));
         }
+        self.show_saved_account();
+    }
+
+    /// The account as the saved sign-in has it, and nothing read with another.
+    fn show_saved_account(&self) {
         let mut i = lock(&self.inner);
-        i.account = AccountInfo::default();
+        i.account = account_at_rest();
         i.certs = None;
         i.certs_xcode = 0;
         i.app_ids = None;
+        i.portal = None;
     }
 
     pub fn forget_team(&self) {
@@ -2936,13 +3095,56 @@ impl App {
     pub async fn set_anisette(&self, url: &str) -> Result<String, String> {
         let url = url.trim().trim_end_matches('/');
         if url.is_empty() {
-            anisette::choose("")?;
+            self.choose_engine("").await?;
             return Ok("Auto: siboot X tries the servers in turn, the ones most likely to work first.".into());
         }
         if anisette::name_of(url).is_none() && !anisette::added().iter().any(|s| s == url) {
             return Err("Add the server first.".into());
         }
         self.choose_anisette(url).await
+    }
+
+    /// Settings and Tools › Developer portal › Make anisette on this iPhone;
+    /// off, the server chosen before (or Auto) is again.
+    pub async fn anisette_on_device(&self, on: bool) -> Result<String, String> {
+        if on == anisette::on_device() {
+            return Ok(String::new());
+        }
+        if on {
+            let before = anisette::chosen().unwrap_or_default();
+            self.choose_engine(anisette::ON_DEVICE).await?;
+            state::save_settings(&json!({"anisette_before": before}));
+            return Ok("Anisette is made on this iPhone from the next sign-in.".into());
+        }
+        self.choose_engine(&state::setting_text("anisette_before")).await?;
+        Ok("Anisette comes from the servers again.".into())
+    }
+
+    /// Saves the choice. A sign-in belongs to the identity it was made with,
+    /// so the one made with the servers waits aside while this iPhone makes
+    /// the anisette, and the other way round.
+    async fn choose_engine(&self, url: &str) -> Result<(), String> {
+        if (url == anisette::ON_DEVICE) == anisette::on_device() {
+            return anisette::choose(url);
+        }
+        let _busy = self.busy.try_lock().map_err(|_| BUSY)?;
+        let mut apple = self.apple.lock().await;
+        *apple = None;
+        for name in SIGN_IN_FILES {
+            let (here, away) = (state::path(name), state::path(&format!("{AWAY}{name}")));
+            let kept = (std::fs::read(&here).ok(), std::fs::read(&away).ok());
+            for (path, had, comes) in [(&here, &kept.0, &kept.1), (&away, &kept.1, &kept.0)] {
+                match (had, comes) {
+                    (_, Some(data)) => state::write_private(path, data).map_err(|e| e.to_string())?,
+                    (Some(_), None) => { let _ = std::fs::remove_file(path); }
+                    (None, None) => {}
+                }
+            }
+        }
+        anisette::choose(url)?;
+        self.show_saved_account();
+        logf!("anisette: made {} from now on", if url == anisette::ON_DEVICE { "on this iPhone" } else { "by a server" });
+        Ok(())
     }
 
     /// A server of the user's own (http:// too, after the page's warning):
@@ -2977,7 +3179,7 @@ impl App {
 
     async fn choose_anisette(&self, url: &str) -> Result<String, String> {
         let info = anisette::Anisette::advertised(&gsa::http_client(), url).await?;
-        anisette::choose(url)?;
+        self.choose_engine(url).await?;
         logf!("anisette: chosen {url} ({})", info.client_info);
         Ok(format!("Saved. {} answers as {}.", anisette::name_of(url).unwrap_or_else(|| url.split("://").nth(1).unwrap_or(url)),
                    info.client_info.split('>').next().unwrap_or("").trim_start_matches('<')))
@@ -3032,6 +3234,7 @@ impl App {
     /// the iPhone.
     pub async fn reset(&self) {
         *self.apple.lock().await = None;
+        *lock(&self.typed) = None;
         *self.session.lock().await = None;
         for name in RESET {
             let _ = std::fs::remove_file(state::path(name));
@@ -3231,9 +3434,7 @@ fn steps_for(build: Build) -> Vec<StepView> {
 fn certificate_only(team: &str, cert: &portal::DevCert) -> Option<SignIn> {
     let p12 = crate::sign::p12::pkcs12(&cert.der, &cert.key, &cert.machine_id, "siboot X").ok()?;
     Some(SignIn {
-        email: String::new(), adsid: String::new(), team: team.to_string(), token: String::new(), token_expires: 0, p12,
-        p12_password: cert.machine_id.clone(), anisette_identifier: [0; 16], anisette_adi_pb: Vec::new(),
-        anisette_servers: Vec::new(),
+        team: team.to_string(), p12, p12_password: cert.machine_id.clone(), ..Default::default()
     })
 }
 
@@ -3306,7 +3507,9 @@ pub fn day(unix: u64) -> String {
 /// asks Apple nothing (BariStore's).
 enum Signer {
     Apple { apple: Arc<Apple>, team: portal::Team, udid: String, device_name: String, ask: Box<install::Asker>,
-            shared: install::Shared },
+            shared: install::Shared,
+            /// What an install may do to a store it signs (courier.rs).
+            courier: Option<courier::Choice> },
     Enterprise(crate::enterprise::Enterprise),
 }
 
@@ -3387,10 +3590,11 @@ impl App {
         let progress = move |t: String, p: u32| app2.progress(t, p);
         let shared = {
             let ctx = install::Context { portal: portal::Portal { gs: &apple.0, account: &apple.1 }, team: &team, udid: &udid,
-                                         device_name: &device_name, ask: ask.as_ref(), status: &status, progress: &progress };
+                                         device_name: &device_name, ask: ask.as_ref(), status: &status, progress: &progress,
+                                         courier: None };
             install::shared(&ctx).await?
         };
-        Ok(Signer::Apple { apple, team, udid, device_name, ask, shared })
+        Ok(Signer::Apple { apple, team, udid, device_name, ask, shared, courier: None })
     }
 
     /// How apps are signed now: with the enterprise certificate when one is
@@ -3415,9 +3619,10 @@ impl App {
             Signer::Enterprise(ent) => {
                 rt::block_in_place(|| install::sign_enterprise(ent, path, build, opts, &ios, &status, &progress))
             }
-            Signer::Apple { apple, team, udid, device_name, ask, shared } => {
+            Signer::Apple { apple, team, udid, device_name, ask, shared, courier } => {
                 let ctx = install::Context { portal: portal::Portal { gs: &apple.0, account: &apple.1 }, team, udid,
-                                             device_name, ask: ask.as_ref(), status: &status, progress: &progress };
+                                             device_name, ask: ask.as_ref(), status: &status, progress: &progress,
+                                             courier: *courier };
                 install::sign(&ctx, shared, path, build, flow::load_record().as_ref(), opts, &ios).await
             }
         }
@@ -3767,19 +3972,34 @@ impl App {
 /// What the page shows at the start (and after a switch), from what's kept.
 fn fresh_inner() -> Inner {
     let mut i = Inner { device: device_at_rest(), ..Inner::default() };
-    if let Some(a) = gsa::Account::load() {
-        i.account.email = a.email;
-    }
-    if let Some((id, name, free)) = saved_team() {
-        i.account.team = id;
-        i.account.team_name = name;
-        i.account.free = free;
-    }
+    i.account = account_at_rest();
     i.catalog = sources::cached_catalog(); CATALOG_REV.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     i.sources = sources::sources();
     i.enterprise = crate::enterprise::kept().iter().map(|e| e.json()).collect();
     i.run.steps = steps_for(Build::ILoaderX);
     i
+}
+
+/// What the saved sign-in says of itself.
+fn account_at_rest() -> AccountInfo {
+    let (team, team_name, free) = saved_team().unwrap_or_default();
+    AccountInfo { email: gsa::Account::load().map(|a| a.email).unwrap_or_default(), team, team_name, free }
+}
+
+/// Tools › Developer portal, as the page shows it.
+fn portal_view(team: &portal::Team, devices: &[portal::Device], ids: &[portal::AppId],
+               groups: Result<Vec<portal::Group>, String>) -> Json {
+    let (groups, refused) = match groups {
+        Ok(g) => (g, String::new()),
+        Err(e) => (Vec::new(), e),
+    };
+    json!({
+        "team": team.id, "team_name": team.name, "free": team.free, "devices": devices,
+        "app_ids": ids.iter().map(|a| json!({"id": a.id, "identifier": a.identifier, "name": a.name, "expires": a.expires}))
+            .collect::<Vec<_>>(),
+        "groups": groups, "groups_error": refused, "max": portal::FREE_APP_IDS,
+        "left": team.free.then(|| portal::FREE_APP_IDS.saturating_sub(ids.len())),
+    })
 }
 
 /// What's known of the selected iPhone before a tunnel says more: its
@@ -4251,6 +4471,70 @@ pub fn boot_id() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each anisette engine keeps its own sign-in, the server chosen before
+    /// comes back, and signing out forgets both.
+    #[test]
+    fn each_engine_keeps_its_own_sign_in() {
+        let _home = crate::state::test_home();
+        let _ = std::fs::remove_file(state::path("settings.json"));
+        let app = App::new();
+        let team = || std::fs::read_to_string(state::path("team")).ok();
+        std::fs::write(state::path("team"), "SERVERS123\nA\nfree").unwrap();
+        anisette::choose("https://ani.example").unwrap();
+        assert!(rt::block_on(app.anisette_on_device(true)).unwrap().contains("this iPhone"));
+        assert!(anisette::on_device() && team().is_none());
+        assert_eq!(app.snapshot()["account"]["team"], "");
+        std::fs::write(state::path("team"), "IPHONE1234\nB\npaid").unwrap();
+        rt::block_on(app.anisette_on_device(false)).unwrap();
+        assert_eq!(anisette::chosen().as_deref(), Some("https://ani.example"));
+        assert_eq!(app.snapshot()["account"]["team"], "SERVERS123");
+        {
+            let _task = app.busy.try_lock().unwrap();
+            assert_eq!(rt::block_on(app.anisette_on_device(true)), Err(BUSY.to_string()));
+        }
+        assert!(!anisette::on_device());
+        rt::block_on(app.anisette_on_device(true)).unwrap();
+        assert!(team().unwrap().starts_with("IPHONE1234"));
+        rt::block_on(app.sign_out());
+        rt::block_on(app.anisette_on_device(false)).unwrap();
+        assert!(team().is_none());
+        let _ = std::fs::remove_file(state::path("settings.json"));
+    }
+
+    #[test]
+    fn the_password_goes_nowhere_unless_asked() {
+        let _home = crate::state::test_home();
+        let _ = std::fs::remove_file(state::path("settings.json"));
+        let app = App::new();
+        *lock(&app.typed) = Some(("a@b.c".into(), "hunter2-secret".into()));
+        assert_eq!(app.store_password("a@b.c"), "");
+        state::save_settings(&json!({"store_password": true}));
+        assert_eq!((app.store_password("a@b.c").as_str(), app.store_password("x@y.z").as_str()), ("hunter2-secret", ""));
+        assert!(!app.snapshot().to_string().contains("hunter2"));
+        rt::block_on(app.sign_out());
+        assert_eq!(app.store_password("a@b.c"), "");
+        let _ = std::fs::remove_file(state::path("settings.json"));
+    }
+
+    #[test]
+    fn the_portal_as_the_page_shows_it() {
+        let _home = crate::state::test_home(); // the catalog's count is every App's
+        let team = |free| portal::Team { id: "T".into(), name: "Ann".into(), free, kind: String::new() };
+        let ids = [portal::AppId { id: "A1".into(), identifier: "com.x".into(), name: "X".into(), features: Dictionary::new(), expires: 5 }];
+        let device = portal::Device { name: "Mine".into(), udid: "U".into(), status: "c".into() };
+        let group = portal::Group { id: "G".into(), identifier: "group.x".into(), name: "x".into() };
+        let v = portal_view(&team(true), &[device], &ids, Ok(vec![group]));
+        assert_eq!((&v["left"], &v["app_ids"][0]["id"], &v["devices"][0]["udid"]), (&json!(9), &json!("A1"), &json!("U")));
+        assert_eq!(v["groups"][0], json!({"id": "G", "identifier": "group.x", "name": "x"}));
+        // A team without groups still shows the rest.
+        let v = portal_view(&team(false), &[], &ids, Err("Not for this team.".into()));
+        assert_eq!((&v["left"], &v["groups"], &v["groups_error"]), (&Json::Null, &json!([]), &json!("Not for this team.")));
+        let app = App::new();
+        for (kind, bad) in [("device", "12"), ("app_id", "app"), ("group", "com.a b")] {
+            assert!(rt::block_on(app.portal_add(kind, "x", bad)).is_err(), "asked before Apple is");
+        }
+    }
 
     #[test]
     fn a_refresh_answers_in_one_line() {

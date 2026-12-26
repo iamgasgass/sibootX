@@ -567,6 +567,30 @@ async fn action(app: &App, r: &Value) -> Value {
             json!({"ok": true})
         }
         "pair_again" => reply(app.spawn_task("pairing", "Pairing", |app| async move { app.pair_again().await })),
+        "portal" => reply(app.spawn_task("portal", "Reading the developer portal", |app| async move { app.load_portal().await })),
+        "portal_add_device" | "portal_add_app_id" | "portal_add_group" => {
+            let (name, value) = (s(r, "name"), s(r, "value"));
+            let kind = a.trim_start_matches("portal_add_").to_string();
+            let title = match kind.as_str() {
+                "device" => "Registering a device",
+                "app_id" => "Creating an App ID",
+                _ => "Creating an app group",
+            };
+            reply(app.spawn_task("portal", title, move |app| async move { app.portal_add(&kind, &name, &value).await }))
+        }
+        "portal_delete" => {
+            let (kind, id) = (s(r, "kind"), s(r, "id"));
+            reply(app.spawn_task("portal", if kind == "group" { "Deleting an app group" } else { "Deleting an App ID" },
+                                 move |app| async move { app.portal_delete(&kind, &id).await }))
+        }
+        "portal_profile" => match app.portal_profile(&s(r, "id")).await {
+            Ok(file) => json!({"ok": true, "file": file}),
+            Err(e) => json!({"ok": false, "message": e}),
+        },
+        "expiry_calendar" => match app.expiry_calendar() {
+            Ok(file) => json!({"ok": true, "file": file}),
+            Err(e) => json!({"ok": false, "message": e}),
+        },
         "app_ids" => reply(app.spawn_task("entitlements", "Reading the App IDs", |app| async move { app.load_app_ids().await })),
         "capabilities" => {
             let id = s(r, "app_id");
@@ -621,6 +645,10 @@ async fn action(app: &App, r: &Value) -> Value {
                 Err(e) => json!({"ok": false, "message": e}),
             }
         }
+        "anisette_on_device" => match app.anisette_on_device(r.get("on") == Some(&Value::Bool(true))).await {
+            Ok(m) => json!({"ok": true, "message": m, "anisette": crate::apple::anisette::chosen().unwrap_or_default()}),
+            Err(e) => json!({"ok": false, "message": e}),
+        },
         "anisette_remove" => {
             app.remove_anisette(&s(r, "url"));
             json!({"ok": true})
@@ -848,6 +876,17 @@ mod tests {
         assert!(certificate_link("password=x").is_none());
         assert!(certificate_link("data=%%%").is_none());
         assert_eq!(percent_decode("a%2Bb%zz%4"), b"a+b%zz%4");
+    }
+
+    #[test]
+    fn every_action_the_page_sends_is_answered() {
+        let server = include_str!("web.rs");
+        let sent: Vec<&str> = PAGE.split("act('").skip(1).filter_map(|r| r.split('\'').next())
+            .filter(|a| !a.is_empty() && a.chars().all(|c| c.is_ascii_lowercase() || c == '_')).collect();
+        assert!(sent.contains(&"portal_profile") && sent.contains(&"expiry_calendar"));
+        for a in sent {
+            assert!(server.contains(&format!("\"{a}\"")), "{a}");
+        }
     }
 
     #[test]

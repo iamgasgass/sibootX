@@ -102,10 +102,11 @@ def report(app, checks):
         route = gsa.saved_route()
         servers = [chosen] if chosen else anisette.candidates(route[0] if route else None, anisette.failing())
         for server in servers:
-            add("anisette", "%-32s %s" % (server, reach(server + "/v3/client_info")))
+            add("anisette", "made on this iPhone" if server == anisette.ON_DEVICE else
+                "%-32s %s" % (server, reach(server + "/v3/client_info")))
         # A made-up account through the first (or the chosen) server: tells
         # which client Apple takes from this network today.
-        for claim in anisette.CLAIMS:
+        for claim in (anisette.CURRENT_MAC,) if anisette.on_device() else anisette.CLAIMS:
             add("sign-in", "as %-12s %s" % (claim, gsa.probe(servers[0], claim)))
         add("github", reach("https://api.github.com/repos/iamgasgass/iLoaderX/releases?per_page=1"))
     entries = install.installed()

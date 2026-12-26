@@ -81,8 +81,10 @@ impl std::fmt::Display for LoginError {
                 "Apple refused the sign-in before checking your password (error -29004, “possible environment mismatch”). \
                  It isn't about your Apple ID or your password: Apple didn't accept the device details the anisette \
                  server sent. Try again later, or pick another server in Settings › Anisette server.{}",
-                if *picked { " Only the server picked there was tried. Choose Auto to let siboot X try the others when \
-                               one fails." } else { "" }),
+                if *picked {
+                    format!(" Only {} tried. Choose Auto to let siboot X try the servers when one fails.",
+                            if anisette::on_device() { "this iPhone's own anisette was" } else { "the server picked there was" })
+                } else { String::new() }),
             LoginError::NoCode(why) => write!(f,
                 "Apple asked for a verification code but could not send one ({why}), whichever client siboot X \
                  signed in as. If this Apple ID has no trusted phone number or Apple device (one made without a \
@@ -845,8 +847,8 @@ pub async fn login(email: &str, password: &str, ask: &CodeAsker, status: &dyn Fn
                 continue;
             }
         };
-        let mut claims = Claim::ALL.to_vec();
-        if let Some(r) = saved.as_ref().filter(|r| r.server == server) {
+        let mut claims = if server == anisette::ON_DEVICE { vec![Claim::CurrentMac] } else { Claim::ALL.to_vec() };
+        if let Some(r) = saved.as_ref().filter(|r| r.server == server && claims.contains(&r.claim)) {
             claims.retain(|c| *c != r.claim);
             claims.insert(0, r.claim);
         }
@@ -954,6 +956,9 @@ pub async fn resume() -> Result<(GrandSlam, Account), String> {
         return Err(session_ended("its session is over"));
     }
     let saved = Route::saved();
+    if saved.as_ref().is_some_and(|r| (r.server == anisette::ON_DEVICE) != anisette::on_device()) {
+        return Err("it was made with the other anisette engine".into());
+    }
     let route = saved.clone().unwrap_or_else(|| Route {
         server: anisette::chosen().unwrap_or_else(|| SERVERS[0].into()), claim: Claim::Advertised,
     });
@@ -1053,7 +1058,7 @@ mod tests {
         assert!(matches!(run(1, -20101), (Err(LoginError::WrongPassword(_)), 1, 0)));
         assert!(!LoginError::IdentityMismatch(false).to_string().contains("Choose Auto"));
         let picked = LoginError::IdentityMismatch(true).to_string();
-        assert!(picked.contains("It isn't about your Apple ID") && picked.ends_with("Choose Auto to let siboot X try the others when one fails."), "{picked}");
+        assert!(picked.contains("It isn't about your Apple ID") && picked.ends_with("Choose Auto to let siboot X try the servers when one fails."), "{picked}");
     }
 
     /// The route keeps what the server advertises, in the lines the other

@@ -18,6 +18,8 @@ path = "src/main.rs"
 # THIRD_PARTY_NOTICES.md), which runs the same way in rootshell, and so do
 # these dependencies, at the versions in Cargo.lock.
 [dependencies]
+# Runs macOS's ADI daemon for anisette made on this iPhone (iLoader X's crate, no dependencies).
+mac-adi = { path = "mac-adi" }
 # Only its I/O traits, channels and locks: the runtime is our own (src/rt),
 # on the one thread rootshell gives a WebAssembly program.
 tokio = { version = "1", default-features = false, features = ["io-util", "sync", "macros"] }

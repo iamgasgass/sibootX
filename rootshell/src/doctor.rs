@@ -107,11 +107,18 @@ pub async fn report(checks: bool) -> String {
                                                  &apple::anisette::failing()),
         };
         for server in &servers {
+            if server == apple::anisette::ON_DEVICE {
+                add!("anisette", "made on this iPhone".into());
+                continue;
+            }
             add!("anisette", format!("{server:<32} {}", reach(&format!("{server}/v3/client_info")).await));
         }
         // A made-up account through the first (or the chosen) server: tells
         // which client Apple takes from this network today.
         for claim in apple::anisette::Claim::ALL {
+            if apple::anisette::on_device() && claim != apple::anisette::Claim::CurrentMac {
+                continue;
+            }
             add!("sign-in", format!("as {:<12} {}", claim.name(), apple::gsa::probe(&servers[0], claim).await));
         }
         add!("github", reach("https://api.github.com/repos/iamgasgass/iLoaderX/releases?per_page=1").await);

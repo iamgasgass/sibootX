@@ -109,6 +109,84 @@ pub struct Team {
     /// 10 App IDs a week, 7-day profiles, 3 apps on a device. Paid teams
     /// (the Apple Developer Program) have none of these limits.
     pub free: bool,
+    /// Apple's word for what it is ("Individual", "Company/Organization"…);
+    /// "" for a team saved before.
+    pub kind: String,
+}
+
+/// A device of the team: Apple's status letter is c while it's in use.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct Device {
+    pub name: String,
+    pub udid: String,
+    pub status: String,
+}
+
+/// An app group: Apple's id for it, its identifier and its name.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct Group {
+    pub id: String,
+    pub identifier: String,
+    pub name: String,
+}
+
+// What Tools › Developer portal is given to ask, checked before Apple sees it,
+// so that a typo says what's wrong (iLoader X's portal.rs).
+
+/// A UDID as Apple registers it: 40 hexadecimal digits (up to the iPhone X),
+/// or 8, a dash and 16 (since the XS), however it was typed or pasted.
+pub fn clean_udid(raw: &str) -> Result<String, String> {
+    let digits: String = raw.chars().filter(|c| !c.is_whitespace() && *c != '-').collect();
+    if !digits.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("A UDID has only the digits 0-9 and the letters A-F.".into());
+    }
+    match digits.len() {
+        40 => Ok(digits.to_ascii_lowercase()),
+        24 => Ok(format!("{}-{}", &digits[..8], &digits[8..]).to_ascii_uppercase()),
+        n => Err(format!("A UDID has 24 or 40 digits; this one has {n}.")),
+    }
+}
+
+/// A reverse-DNS identifier as Apple takes it.
+pub fn clean_identifier(raw: &str) -> Result<String, String> {
+    let id = raw.trim();
+    let part = |p: &str| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    if id.len() > 155 || !id.contains('.') || !id.split('.').all(part) {
+        return Err(format!("“{}” isn't an identifier. Write it like com.example.app.", id.chars().take(80).collect::<String>()));
+    }
+    Ok(id.into())
+}
+
+/// An app group's identifier, with the `group.` Apple wants in front.
+pub fn clean_group(raw: &str) -> Result<String, String> {
+    let raw = raw.trim();
+    Ok(format!("group.{}", clean_identifier(raw.strip_prefix("group.").unwrap_or(raw))?))
+}
+
+/// A device's name, which Apple refuses when it's empty.
+pub fn clean_device_name(raw: &str) -> String {
+    let name: String = raw.trim().chars().filter(|c| !c.is_control()).take(50).collect();
+    if name.is_empty() { "iPhone".into() } else { name }
+}
+
+fn opaque(id: &str) -> Result<Value, PortalError> {
+    if id.is_empty() || id.len() > 64 || !id.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Err(err("That isn't one of the portal's ids."));
+    }
+    Ok(Value::String(id.into()))
+}
+
+/// Who `viewDeveloper` says the account is; `team` when it doesn't.
+fn developer_of(reply: Option<&Dictionary>, team: &str) -> (String, String, String) {
+    let empty = Dictionary::new();
+    let d = reply.and_then(|r| r.get("developer")).and_then(Value::as_dictionary).unwrap_or(&empty);
+    let id = match d.get("personId") {
+        Some(Value::Integer(n)) => n.to_string(),
+        Some(Value::String(t)) => t.clone(),
+        _ => String::new(),
+    };
+    let either = |a: &str, b: &str| [s(d, a), s(d, b)].into_iter().find(|n| !n.is_empty()).unwrap_or_default();
+    (if id.is_empty() || id == "0" { team.into() } else { id }, either("firstName", "dsFirstName"), either("lastName", "dsLastName"))
 }
 
 /// The team's certificates (only iOS ones when `ios_only`), newest expiry
@@ -192,7 +270,7 @@ impl Portal<'_> {
     }
 
     pub async fn call(&self, endpoint: &str, team: Option<&str>, mut body: Dictionary) -> Result<Dictionary, PortalError> {
-        let platform = if endpoint == "listTeams" { "" } else { "ios/" };
+        let platform = if matches!(endpoint, "listTeams" | "viewDeveloper") { "" } else { "ios/" };
         let url = format!("https://developerservices2.apple.com/services/QH65B2/{platform}{endpoint}.action?clientId=XABBG36SBA");
         body.insert("clientId".into(), Value::String("XABBG36SBA".into()));
         body.insert("protocolVersion".into(), Value::String("QH65B2".into()));
@@ -236,20 +314,46 @@ impl Portal<'_> {
     pub async fn teams(&self) -> Result<Vec<Team>, PortalError> {
         let r = self.call("listTeams", None, Dictionary::new()).await?;
         Ok(list(&r, "teams").into_iter()
-            .map(|t| Team { id: s(t, "teamId"), name: s(t, "name"), free: is_free(t) }).collect())
+            .map(|t| Team { id: s(t, "teamId"), name: s(t, "name"), free: is_free(t), kind: s(t, "type") }).collect())
     }
 
-    /// Registers the device unless the team already has it.
-    pub async fn ensure_device(&self, team: &str, udid: &str, name: &str) -> Result<(), PortalError> {
+    /// A team's type as AltSign numbers them: 1 free, 2 an individual's paid
+    /// one, 3 an organization's.
+    pub async fn team_type(&self, team: &Team) -> u8 {
+        if team.free {
+            return 1;
+        }
+        let mut kind = team.kind.clone();
+        if kind.is_empty() {
+            kind = self.teams().await.ok().and_then(|l| l.into_iter().find(|t| t.id == team.id)).map(|t| t.kind)
+                .unwrap_or_default();
+        }
+        if kind == "Individual" { 2 } else { 3 }
+    }
+
+    /// (Apple's id for the account, first name, last name), as AltSign's
+    /// ALTAccount reads them; the team's id, as SideStore does, when Apple
+    /// doesn't say.
+    pub async fn developer(&self, team: &str) -> (String, String, String) {
+        developer_of(self.call("viewDeveloper", None, Dictionary::new()).await.ok().as_ref(), team)
+    }
+
+    pub async fn devices(&self, team: &str) -> Result<Vec<Device>, PortalError> {
         let r = self.call("listDevices", Some(team), Dictionary::new()).await?;
+        Ok(list(&r, "devices").into_iter()
+            .map(|d| Device { name: s(d, "name"), udid: s(d, "deviceNumber"), status: s(d, "status") }).collect())
+    }
+
+    /// Registers the device unless the team already has it; whether it did.
+    pub async fn ensure_device(&self, team: &str, udid: &str, name: &str) -> Result<bool, PortalError> {
         let norm = |u: &str| u.replace('-', "").to_lowercase();
-        if list(&r, "devices").iter().any(|d| norm(&s(d, "deviceNumber")) == norm(udid)) {
-            return Ok(());
+        if self.devices(team).await?.iter().any(|d| norm(&d.udid) == norm(udid)) {
+            return Ok(false);
         }
         let mut body = Dictionary::new();
         body.insert("deviceNumber".into(), Value::String(udid.into()));
         body.insert("name".into(), Value::String(name.into()));
-        self.call("addDevice", Some(team), body).await.map(|_| ())
+        self.call("addDevice", Some(team), body).await.map(|_| true)
     }
 
     pub async fn certificates(&self, team: &str) -> Result<Vec<Dictionary>, PortalError> {
@@ -342,6 +446,31 @@ impl Portal<'_> {
         body.insert("name".into(), Value::String(clean_name(name)));
         let r = self.call("addAppId", Some(team), body).await?;
         r.get("appId").and_then(Value::as_dictionary).map(to_app_id).ok_or_else(|| err("addAppId answered without an App ID"))
+    }
+
+    pub async fn delete_app_id(&self, team: &str, id: &str) -> Result<(), PortalError> {
+        let mut body = Dictionary::new();
+        body.insert("appIdId".into(), opaque(id)?);
+        self.call("deleteAppId", Some(team), body).await.map(|_| ())
+    }
+
+    pub async fn groups(&self, team: &str) -> Result<Vec<Group>, PortalError> {
+        let r = self.call("listApplicationGroups", Some(team), Dictionary::new()).await?;
+        Ok(list(&r, "applicationGroupList").into_iter()
+            .map(|g| Group { id: s(g, "applicationGroup"), identifier: s(g, "identifier"), name: s(g, "name") }).collect())
+    }
+
+    pub async fn add_group(&self, team: &str, identifier: &str, name: &str) -> Result<(), PortalError> {
+        let mut body = Dictionary::new();
+        body.insert("identifier".into(), Value::String(identifier.into()));
+        body.insert("name".into(), Value::String(clean_name(name)));
+        self.call("addApplicationGroup", Some(team), body).await.map(|_| ())
+    }
+
+    pub async fn delete_group(&self, team: &str, id: &str) -> Result<(), PortalError> {
+        let mut body = Dictionary::new();
+        body.insert("applicationGroup".into(), opaque(id)?);
+        self.call("deleteApplicationGroup", Some(team), body).await.map(|_| ())
     }
 
     pub async fn update_features(&self, team: &str, app: &AppId, features: Dictionary) -> Result<AppId, PortalError> {
@@ -642,6 +771,35 @@ mod tests {
         let at = |s: &str| super::super::anisette::SERVERS.iter().position(|x| *x == s).unwrap();
         assert!(at("https://ani.iloader.app") < at("https://ani3.stikstore.app"));
         assert!(at("https://ani2.iloader.app") < at("https://ani.jkcoxson.com"));
+    }
+
+    #[test]
+    fn what_the_portal_is_asked_is_checked_first() {
+        assert_eq!(clean_udid("0000814000fa1234 0000001c").as_deref(), Ok("00008140-00FA12340000001C"));
+        assert_eq!(clean_udid(&"AB".repeat(20)), Ok("ab".repeat(20)));
+        for bad in ["", "12", &"z".repeat(40), &"0".repeat(41), "è"] {
+            assert!(clean_udid(bad).is_err(), "{bad}");
+        }
+        assert_eq!(clean_identifier(" com.example.app-2 ").as_deref(), Ok("com.example.app-2"));
+        for bad in ["app", "com..x", "com.a b", "com.x/../y", "", "com.è", "group."] {
+            assert!(clean_identifier(bad).is_err() && clean_group(bad).is_err(), "{bad}");
+        }
+        assert_eq!(clean_group("group.com.x").as_deref(), Ok("group.com.x"));
+        assert_eq!(clean_group("com.x").as_deref(), Ok("group.com.x"));
+        assert_eq!((clean_device_name(" Ann's iPhone "), clean_device_name("\n")), ("Ann's iPhone".into(), "iPhone".into()));
+        assert!(opaque("AB12").is_ok() && opaque("../x").is_err() && opaque("").is_err());
+    }
+
+    #[test]
+    fn who_the_developer_is() {
+        let mut person = Dictionary::new();
+        person.insert("personId".into(), Value::Integer(42.into()));
+        person.insert("dsFirstName".into(), Value::String("Ann".into()));
+        person.insert("lastName".into(), Value::String("Bee".into()));
+        let mut reply = Dictionary::new();
+        reply.insert("developer".into(), Value::Dictionary(person));
+        assert_eq!(developer_of(Some(&reply), "TEAM"), ("42".into(), "Ann".into(), "Bee".into()));
+        assert_eq!(developer_of(None, "TEAM"), ("TEAM".into(), String::new(), String::new()));
     }
 
     #[test]
