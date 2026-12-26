@@ -275,7 +275,7 @@ impl Portal<'_> {
         body.insert("clientId".into(), Value::String("XABBG36SBA".into()));
         body.insert("protocolVersion".into(), Value::String("QH65B2".into()));
         body.insert("requestId".into(), Value::String(uuid::Uuid::new_v4().to_string().to_uppercase()));
-        body.insert("userLocale".into(), Value::Array(vec![Value::String("en_US".into())]));
+        body.insert("userLocale".into(), Value::Array(vec![Value::String(self.gs.info.locale().into())]));
         if let Some(team) = team {
             body.insert("teamId".into(), Value::String(team.into()));
         }

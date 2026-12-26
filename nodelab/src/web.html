@@ -171,6 +171,12 @@ a { color: var(--accent); text-decoration: none; }
 .input { font-size: 17px; outline: none; -webkit-appearance: none; appearance: none; }
 a.btn { text-decoration: none; color: inherit; }
 .input.area { display: block; width: 100%; min-height: 110px; resize: vertical; font: inherit; margin-top: 8px; line-height: 1.35; }
+.input.area.small { min-height: 76px; }
+.cfg { padding: 10px 0; }
+.cfg .input { width: 100%; margin-top: 8px; }
+.cfg code, .rows .meta code { font-size: 12px; }
+.mono, .cfgjson { font: 13px/1.45 ui-monospace, Menlo, monospace !important; }
+.cfgjson { white-space: pre-wrap; overflow-wrap: anywhere; margin: 8px 0; padding: 12px; border-radius: 12px; background: var(--control); }
 .card > .input { display: block; width: 100%; }
 .input::placeholder { color: var(--muted); }
 .input:focus { border-color: color-mix(in srgb, var(--accent) 55%, transparent); background: var(--hairline); }
@@ -861,7 +867,7 @@ const TOOLS = [
   {id: 'jit', title: 'JIT', art: 'JITLogo'},
   {id: 'certs', title: 'Certificates', art: 'CertsLogo'},
   {id: 'entitlements', title: 'Entitlements', art: 'EntitlementsLogo'},
-  {id: 'portal', title: 'Developer portal', art: 'EntitlementsLogo'},
+  {id: 'portal', title: 'Developer portal', art: 'PortalLogo'},
   {id: 'apps', title: 'Sideloaded apps', art: 'AppsLogo'},
   {id: 'profiles', title: 'Profiles', art: 'ProfilesLogo'},
   {id: 'sources', title: 'Sources', art: 'SourcesLogo'},
@@ -1236,7 +1242,7 @@ function readHash() {
   let r = decodeURIComponent(location.hash.slice(1)) || 'install';
   if (r === 'certs') r = 'tools/certs';
   const ok = ['install', 'myapps', 'tools', 'about'].includes(r) || TOOLS.some(t => r === 'tools/' + t.id)
-             || r.startsWith('tools/sources/');
+             || r.startsWith('tools/sources/') || r === CLIENT_ROUTE;
   ui.route = ok ? r : 'install';
   ui.picker = false;
 }
@@ -1325,6 +1331,10 @@ function render() {
     fill('top', 'back' + targetSig(), () => topBar('Sources', 'tools/sources'));
     fill('header', J([key, S.catalog.some(a => a.key === key)]), () => sourceAppHeader(key));
     fill('body', J([key, S.catalog, S.installed, S.task, S.device.ios, S.this_ios, busy()]), () => sourceAppBody(key));
+  } else if (r === CLIENT_ROUTE) {
+    fill('top', 'back' + targetSig(), () => topBar('Developer portal', 'tools/portal'));
+    fill('header', 'client', () => brand('PortalLogo', 'Client configuration'));
+    fill('body', J([S.anisette, S.anisette_client, ui.client && [ui.client.tab, ui.client.n], busy()]), clientBody);
   } else {
     const tool = TOOLS.find(t => r === 'tools/' + t.id);
     fill('top', 'back' + targetSig(), () => topBar('Tools', 'tools'));
@@ -2549,7 +2559,8 @@ function portalBody() {
   const v = S.portal, tab = ui.portalTab || 'devices';
   if (!v) {
     return [taskBox('portal'), card(meta('The devices, App IDs and app groups of your team at developer.apple.com.'),
-      h('div', {class: 'btns'}, primary('Open the portal', () => act('portal'), {icon: 'person', disabled: busy()})))];
+      h('div', {class: 'btns'}, primary('Open the portal', () => act('portal'), {icon: 'person', disabled: busy()}))),
+      onDeviceCard()];
   }
   const own = (S.device.udid || '').replace(/-/g, '').toLowerCase();
   const add = (action, title, message, placeholder, other) => () => localPopup({icon: 'plus', title, message, ok: 'Next',
@@ -2614,7 +2625,120 @@ function onDeviceCard() {
         render();
       }, busy())),
     meta(on ? 'It has a sign-in of its own: the one made with the servers comes back when you turn this off. Another app can’t take ' +
-      'this sign-in over: to have SideStore open signed in, use a server.' : 'Off: the servers in Settings are used.'));
+      'this sign-in over: to have SideStore open signed in, use a server.' : 'Off: the servers in Settings are used.'),
+    h('div', {class: 'btns'}, secondary('Client configuration', () => { ui.settings = false; go(CLIENT_ROUTE); }, {icon: 'gear'})));
+}
+
+/** Developer portal › Anisette on this iPhone › Client configuration: SideStore's page of that name. What this iPhone's
+ *  own engine tells Apple it is, by hand, as JSON, from a file or as a server says it. Left out, a value is siboot X's. */
+const CLIENT_ROUTE = 'tools/portal/anisette';
+const CLIENT_FIELDS = [
+  ['Primary client headers', 'person', [
+    ['clientInfo', 'Client Info', 'X-Mme-Client-Info', '', 'area'],
+    ['userAgent', 'User Agent', 'User-Agent', '', 'area']]],
+  ['Device & identity', 'phone', [
+    ['customDeviceID', 'Device Identifier', 'X-Mme-Device-Id', 'Made with the identity'],
+    ['customLocalUserID', 'Local User ID', 'X-Apple-I-MD-LU', 'Made with the identity'],
+    ['customSerialNumber', 'Serial Number', 'X-Apple-I-SRL-NO', 'Not sent (SideStore: 0)'],
+    ['customRoutingInfo', 'Routing Info', 'X-Apple-I-MD-RINFO', 'As Apple gives it (17106176)', 'numeric']]],
+  ['Environment & localization', 'gear', [
+    ['customLocale', 'Locale', 'X-Apple-Locale', 'en_US'],
+    ['customTimeZone', 'Time Zone', 'X-Apple-I-TimeZone', 'Not sent, e.g. UTC, EDT'],
+    ['customXcodeVersion', 'Xcode Version', 'X-Xcode-Version', '']]],
+];
+/** What's being typed: the saved values, siboot X's own where the page always shows one. */
+function clientDraft() {
+  const c = S.anisette_client, d = ui.client || (ui.client = {tab: 'fields'});
+  if (d.from !== c.json) {
+    d.from = c.json;
+    d.raw = c.json;
+    d.values = Object.assign({}, c.values);
+    for (const k of ['clientInfo', 'userAgent']) d.values[k] = c.values[k] || c.defaults[k];
+  }
+  return d;
+}
+function clientBody() {
+  const c = S.anisette_client, d = clientDraft(), own = !Object.keys(c.values).length;
+  const redraw = () => { d.n = (d.n || 0) + 1; render(); };
+  // What was typed is read again from what siboot X kept, once it says it's saved.
+  const send = async (action, args) => {
+    const j = await act(action, args);
+    if (!j.ok) return;
+    if (j.message) toast(j.message);
+    if (j.client) S.anisette_client = j.client;
+    d.from = null; d.server = null;
+    redraw();
+  };
+  const input = ([key, title, header, hint, kind]) => h('div', {class: 'cfg', 'data-k': key},
+    h('div', {class: 'strong'}, title), h('div', {class: 'meta'}, h('code', null, header)),
+    h(kind === 'area' ? 'textarea' : 'input', Object.assign({class: 'field input' + (kind === 'area' ? ' area small' : ''),
+      'data-key': 'cfg-' + key, 'aria-label': title, placeholder: hint || c.defaults[key], value: d.values[key] || '',
+      autocapitalize: 'off', autocorrect: 'off', autocomplete: 'off', spellcheck: 'false',
+      oninput: e => { d.values[key] = e.target.value; }}, kind === 'area' ? {rows: 3} : {type: 'text', inputmode: kind || 'text'})));
+  const importFile = () => {
+    const file = h('input', {type: 'file', accept: '.json,application/json', style: 'display:none'});
+    file.onchange = () => {
+      const f = file.files && file.files[0];
+      file.remove();
+      if (!f) return;
+      if (f.size > 1 << 16) return toast('That file is too big for a client configuration.', true);
+      const r = new FileReader();
+      r.onload = () => send('anisette_client_json', {text: String(r.result)});
+      r.onerror = () => toast('Couldn’t read that file.', true);
+      r.readAsText(f);
+    };
+    document.body.append(file);
+    file.click();
+  };
+  const token = (title, header, text) => h('div', {class: 'row', 'data-k': header}, h('div', {class: 'grow text'},
+    h('div', {class: 'strong'}, title), h('div', {class: 'meta'}, h('code', null, header)), h('div', {class: 'meta'}, text)));
+  return [
+    card(meta(S.anisette === ON_DEVICE ? 'What this iPhone tells Apple it is when it makes the anisette.'
+        : 'Used only while “Make anisette on this iPhone” is on: a server says itself what it is.'),
+      meta(own ? 'siboot X’s own values are in use.' : 'Changed: ' + CLIENT_FIELDS.flatMap(g => g[2]).filter(f => c.values[f[0]])
+        .map(f => f[1]).join(', ') + '.'),
+      segmented([['fields', 'Interactive'], ['raw', 'Raw JSON']], d.tab, t => { d.tab = t; redraw(); })),
+    ...(d.tab === 'raw' ? [card(sectionTitle('list', 'Raw JSON'),
+        h('textarea', {class: 'field input area mono', 'data-key': 'cfg-raw', 'aria-label': 'Client configuration as JSON', rows: 12,
+          value: d.raw, autocapitalize: 'off', autocorrect: 'off', spellcheck: 'false', oninput: e => { d.raw = e.target.value; }}),
+        h('div', {class: 'btns'}, primary('Save Raw JSON', () => send('anisette_client_json', {text: d.raw}), {disabled: busy()})))]
+      : [...CLIENT_FIELDS.map(([title, ic, fields]) => card(sectionTitle(ic, title), h('div', {'data-k': title}, fields.map(input)))),
+         card(meta('An empty field goes back to siboot X’s own value. Another client info, device identifier or local user ID is another Mac ' +
+           'to Apple: it gets an identity of its own and a new sign-in, and the one of before comes back with its values.'),
+           h('div', {class: 'btns'}, primary('Save overrides', () => {
+             if (!d.values.clientInfo.trim() || !d.values.userAgent.trim()) return toast('Client Info and User Agent are needed.', true);
+             return send('anisette_client', {values: d.values});
+           }, {disabled: busy()})))]),
+    card(sectionTitle('lock', 'Dynamic cryptographic tokens'), h('div', {class: 'rows'},
+      token('One-Time Password', 'X-Apple-I-MD', 'Made here for each request. It can’t be set.'),
+      token('Machine ID', 'X-Apple-I-MD-M', 'This iPhone’s identity, as Apple made it. It can’t be set.'),
+      token('Client Time', 'X-Apple-I-Client-Time', 'The time of the request, sent along with a time zone.'))),
+    card(sectionTitle('refresh', 'Remote server sync'),
+      meta('What your anisette server says it is, or the first of siboot X’s that answers.'),
+      d.server && [meta(d.server.server), h('pre', {class: 'cfgjson'}, d.server.json)],
+      h('div', {class: 'btns'},
+        secondary(d.fetching ? 'Asking the server…' : 'Fetch from the server', async () => {
+          d.fetching = true; redraw();
+          const j = await act('anisette_client_fetch');
+          d.fetching = false;
+          if (j.ok) d.server = {server: j.server, json: j.json};
+          redraw();
+        }, {icon: 'refresh', disabled: !!d.fetching}),
+        d.server && secondary('Copy', () => copyText(d.server.json)),
+        d.server && secondary('Save as overrides', () => send('anisette_client_json', {text: d.server.json, add: true}), {disabled: busy()}))),
+    card(sectionTitle('file', 'Actions'), h('div', {class: 'btns'},
+      secondary('Import config JSON', importFile, {icon: 'file', disabled: busy()}),
+      secondary('Export config JSON', async () => { const j = await act('anisette_client_export'); if (j.ok && j.file) offerFile(j.file); }, {icon: 'share'}),
+      !own && secondary('Reset to defaults', () => localPopup({title: 'Reset to defaults?', ok: 'Reset', danger: true,
+        message: 'Every value goes back to siboot X’s own.', onok: () => send('anisette_client', {values: {}})}), {danger: true, disabled: busy()}))),
+    card(sectionTitle('warn', 'Reset this iPhone’s identity'),
+      meta('SideStore’s “Reset adi.pb”: deletes the anisette identity made on this iPhone and signs out of the Apple ID used with it. The next ' +
+        'sign-in makes another and may ask for a verification code. Your certificate, your apps and the servers’ sign-in stay.'),
+      h('div', {class: 'rows'}, toggleRow('cfg-keep', 'Keep this configuration', null, d.keep !== false, v => { d.keep = v; redraw(); })),
+      h('div', {class: 'btns'}, secondary('Reset & sign out', () => localPopup({title: 'Reset this iPhone’s identity?', ok: 'Reset & sign out',
+        danger: true, message: 'The next sign-in on this iPhone’s anisette starts over.' + (d.keep !== false ? '' : ' The client configuration goes too.'),
+        onok: () => send('anisette_identity_reset', {keep: d.keep !== false})}), {danger: true, disabled: busy()}))),
+  ];
 }
 
 function sourcesBody() {

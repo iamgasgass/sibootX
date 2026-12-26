@@ -54,9 +54,11 @@ As in a-Shell ([how each works](../ashell/README.md#unreleased-the-xtools-branch
   ADI daemon, downloaded from Apple and run by `../rootshell/mac-adi`, iLoader X's x86-64 interpreter in Rust. In iSH
   that's one emulator inside another, on a thread of its own so that the page goes on; how long a code takes on an
   iPhone hasn't been measured.
+- **Client configuration** (Tools › Developer portal): SideStore's page of that name, for this iPhone's own anisette.
+- **SideInstaller 2.7.1**: sign-in past error -20970, up to 20 anisette identities on each server, a clearer message.
 - **My apps › Expiry in Calendar**, and `sibootx expiry [--json]`.
 
-Tested on Linux only: 235 tests, and the engine against Apple with no Apple Account (a daemon downloaded, an identity
+Tested on Linux only: 240 tests, and the engine against Apple with no Apple Account (a daemon downloaded, an identity
 provisioned, one-time passwords made, then again from what was kept). **Not yet tried on an iPhone.**
 
 To try it before it's on `main`, use the branch's own line:

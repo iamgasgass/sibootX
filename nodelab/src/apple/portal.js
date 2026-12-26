@@ -163,7 +163,7 @@ class Portal {
   async call(endpoint, team = null, body = null) {
     const platform = ['listTeams', 'viewDeveloper'].includes(endpoint) ? '' : 'ios/';
     const url = 'https://developerservices2.apple.com/services/QH65B2/' + platform + endpoint + '.action?clientId=XABBG36SBA';
-    body = Object.assign({}, body || {}, { clientId: 'XABBG36SBA', protocolVersion: 'QH65B2', requestId: upperUuid(), userLocale: ['en_US'] });
+    body = Object.assign({}, body || {}, { clientId: 'XABBG36SBA', protocolVersion: 'QH65B2', requestId: upperUuid(), userLocale: [this.gs.info && this.gs.info.locale || 'en_US'] });
     if (team) body.teamId = team;
     let r, text, reply;
     for (const again of [true, false]) {

@@ -13,6 +13,7 @@ const state = require('../state');
 const { line: log } = require('../log');
 const { sleep, Lock } = require('../util');
 const anisette = require('./anisette');
+const clientconfig = require('./clientconfig');
 
 const URL_BAG = 'https://gsa.apple.com/grandslam/GsService2/lookup';
 const SERVER_LIST = 'https://servers.sidestore.io/servers.json';
@@ -24,7 +25,13 @@ class LoginError extends Error {
   constructor(detail, message) { super(message === undefined ? detail : message); this.detail = detail; }
 }
 class WrongPassword extends LoginError {
-  constructor(d) { super(d, 'Apple rejected the email or password (' + d + '). If they are right, Apple may be limiting sign-ins: wait a while'); }
+  /** -20970 answers the first request, which carries the address and not the password (SideInstaller 2.7.1). */
+  constructor(d) {
+    super(d, d.startsWith('-20970')
+      ? `Apple turned this sign-in down before checking the password (${d}). Check the Apple ID's email address for a typo. `
+        + "If it's right, the cause is most likely on Apple's side: a new password or more attempts won't help, and too many can lock the account. Try again later"
+      : 'Apple rejected the email or password (' + d + '). If they are right, Apple may be limiting sign-ins: wait a while');
+  }
 }
 class IdentityRefused extends LoginError {
   constructor(d) { super(d, 'Apple refused the sign-in identity (' + d + ')'); }
@@ -42,9 +49,13 @@ class IdentityMismatch extends IdentityRefused {
   }
 }
 // How many identities a sign-in offers Apple through one server before it gives up on -29004, and on how many servers:
-// with half of them refused, six fail together about once in 60 sign-ins.
-const MAX_IDENTITIES = 6;
+// Apple took one new identity in twelve on 2026-12-25 (one in two the day before), so twenty on each of two servers all
+// fail about once in 30 sign-ins (SideInstaller 2.7.1). Each takes 3 to 4 seconds.
+const MAX_IDENTITIES = 20;
 const MAX_MISMATCHED = 2;
+/** The app the password exchange (`init`, `complete`) says it comes from: since 2026-12-25 Apple answers an `init` that
+ *  names none with -20970, whatever the address (SideInstaller 2.7.1). The other requests are read without a name. */
+const APP_HEADERS = { 'X-Apple-I-Client-Bundle-Id': 'com.iamgasgass.sibootx', 'X-Apple-Client-App-Name': 'siboot X' };
 /** gsa.apple.com didn't answer its first request, which uses no anisette data: every server would fail it the same way. */
 class AppleUnreachable extends Error {}
 class ServiceRefused extends LoginError {
@@ -120,7 +131,7 @@ class GrandSlam {
   baseHeaders(asJson) {
     const kind = asJson ? 'application/json' : 'text/x-xml-plist';
     return new http.Headers([['Content-Type', kind], ['Accept', kind], ['X-Mme-Client-Info', this.info.client_info],
-      ['User-Agent', this.info.user_agent], ['X-Xcode-Version', '14.2 (14C18)'], ['X-Apple-App-Info', 'com.apple.gs.xcode.auth']]);
+      ['User-Agent', this.info.user_agent], ['X-Xcode-Version', this.info.xcode || clientconfig.XCODE], ['X-Apple-App-Info', 'com.apple.gs.xcode.auth']]);
   }
 
   url(key) {
@@ -228,8 +239,8 @@ function resyncSim(response) {
   return null;
 }
 
-async function post(gs, url, body) {
-  try { return await gs.plistPost(url, body); } catch (e) {
+async function post(gs, url, body, extra = null) {
+  try { return await gs.plistPost(url, body, extra); } catch (e) {
     if (e instanceof LoginError) throw e;
     throw gsaFailure(e);
   }
@@ -249,12 +260,12 @@ async function srpLogin(gs, email, password) {
   const client = new srp.Client(srp.GRANDSLAM);
   const init = h => requestBody({ A2k: client.public(), cpd: h.cpd(), o: 'init', ps: ['s2k', 's2k_fo'], u: email });
 
-  let r1 = await post(gs, url, init(headers));
+  let r1 = await post(gs, url, init(headers), APP_HEADERS);
   const sim = resyncSim(r1);
   if (sim !== null) {
     log('gsa: Apple asked for an anisette resync (hsc 434)');
     headers = await other(() => gs.resync(sim));
-    r1 = await post(gs, url, init(headers));
+    r1 = await post(gs, url, init(headers), APP_HEADERS);
   }
   check(r1);
   const data = (d, k) => {
@@ -274,7 +285,7 @@ async function srpLogin(gs, email, password) {
   const x = srp.xWithoutUser(srp.GRANDSLAM, salt, derived);
   const session = await other(() => client.process(Buffer.from(email, 'utf8'), salt, bPub, x));
 
-  const r2 = await post(gs, url, requestBody({ M1: session.clientProof, c, cpd: headers.cpd(), o: 'complete', u: email }));
+  const r2 = await post(gs, url, requestBody({ M1: session.clientProof, c, cpd: headers.cpd(), o: 'complete', u: email }), APP_HEADERS);
   check(r2);
   if (!srp.same(data(r2, 'M2'), session.serverProof)) throw new Other("Apple's server proof did not verify");
   const sealed = data(r2, 'spd');
@@ -539,7 +550,9 @@ function savedAdvertised() {
   try {
     const adv = JSON.parse(state.readText('anisette-server').split(/\r?\n/)[2]);
     if (typeof adv.client_info === 'string' && adv.client_info && typeof adv.user_agent === 'string') {
-      return { client_info: adv.client_info, user_agent: adv.user_agent };
+      const kept = { client_info: adv.client_info, user_agent: adv.user_agent };
+      if (typeof adv.identity === 'string') kept.identity = adv.identity;
+      return kept;
     }
   } catch (e) { /* not kept */ }
   return null;
@@ -603,7 +616,7 @@ async function login(email, password, ask, status, storeClient) {
       status(attempts === 1 ? 'Signing in to Apple' : 'Signing in to Apple (attempt ' + attempts + ')');
       log('gsa: trying ' + hostName + ' as ' + claim + ' (' + gs.info.client_info + ')');
       try {
-        const account = await loginPastMismatch(gs, email, password, ask, hostName);
+        const account = await loginPastMismatch(gs, email, password, ask, hostName, status);
         anisette.noteAnswer(server, true);
         saveRoute(server, claim, adv);
         return [gs, account];
@@ -632,7 +645,7 @@ async function login(email, password, ask, status, storeClient) {
 
 /** loginOn, with another anisette identity each time Apple turns one down with -29004. The last one is given up as
  *  well, so the next sign-in doesn't start with it. */
-async function loginPastMismatch(gs, email, password, ask, hostName) {
+async function loginPastMismatch(gs, email, password, ask, hostName, status) {
   for (let n = 1; ; n++) {
     try { return await module.exports.loginOn(gs, email, password, ask); } catch (e) {
       if (!(e instanceof IdentityMismatch)) throw e;
@@ -642,6 +655,7 @@ async function loginPastMismatch(gs, email, password, ask, hostName) {
         throw e;
       }
       log(`gsa: Apple refused this anisette identity (-29004); trying another (${n + 1} of ${MAX_IDENTITIES})`);
+      status(`Apple refused an anisette identity; trying another (${n + 1} of ${MAX_IDENTITIES})`);
     }
   }
 }
@@ -654,6 +668,9 @@ async function resume() {
   if (!account.idmsToken) throw new SessionEnded('its session is over');
   if (savedRoute() && (savedRoute()[0] === anisette.ON_DEVICE) !== anisette.onDevice()) {
     throw new Error('it was made with the other anisette engine');
+  }
+  if (anisette.onDevice() && ((savedAdvertised() || {}).identity || '') !== clientconfig.identity(clientconfig.current())) {
+    throw new Error('it was made with another client configuration');
   }
   const route = savedRoute() || [anisette.chosen() || anisette.SERVERS[0], anisette.ADVERTISED];
   const kept = savedAdvertised();

@@ -94,11 +94,12 @@ def read_text(name, default=""):
 # full_screen: the page in a view of its own over a-Shell, without a-Shell's bar (BariStore 1.5's own view).
 # pause_vpn: an install through the backup connection waits before the sign-in and before installing, for a VPN Apple
 # is only reached through; store_sign_in: SideStore and AltStore open signed in, store_password: with the password where
-# a token isn't enough (courier.py); color, color2: the page's main and secondary color, six hex digits ("" = garnet).
+# a token isn't enough (courier.py); anisette_client: what this iPhone's own anisette engine says it is
+# (apple/clientconfig.py); color, color2: the page's main and secondary color, six hex digits ("" = garnet).
 DEFAULTS = {"theme": "system", "oled": False, "increased_memory": True, "remove_extensions": False,
             "main_profile": True, "anisette": "", "anisette_before": "", "anisette_servers": [], "jit_scripts": {},
             "quick_refresh": True, "full_screen": False, "direct_connection": True, "pause_vpn": False,
-            "color": "", "color2": "", "store_sign_in": True, "store_password": False}
+            "color": "", "color2": "", "store_sign_in": True, "store_password": False, "anisette_client": {}}
 
 _settings_lock = threading.Lock()
 

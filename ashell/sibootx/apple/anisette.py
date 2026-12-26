@@ -20,6 +20,7 @@ import threading
 import time
 import uuid
 
+from . import clientconfig
 from .. import http, macadi, state
 from ..macadi.source import SOURCES
 from ..log import line as log
@@ -284,7 +285,7 @@ def advertised(client, server):
     """What `server` advertises (/v3/client_info). Servers on Apple's Android
     library are refused: Apple turns down their token (-80046)."""
     if server == ON_DEVICE:
-        return claim_info(CURRENT_MAC, None)
+        return on_device_info(clientconfig.current())
     try:
         r = client.get(server + "/v3/client_info", timeout=30)
         if not r.ok:
@@ -320,15 +321,17 @@ def advertised_for(client, server, claim):
 
 
 class Headers:
-    def __init__(self, machine_id, otp, routing_info, device_id):
+    def __init__(self, machine_id, otp, routing_info, device_id, extra=(), locale=clientconfig.LOCALE):
         self.machine_id, self.otp, self.routing_info, self.device_id = machine_id, otp, routing_info, device_id
+        self.extra, self.locale = list(extra), locale       # the client configuration's (clientconfig.py)
 
     def pairs(self):
-        return [("X-Mme-Device-Id", self.device_id), ("X-Apple-I-MD", self.otp), ("X-Apple-I-MD-M", self.machine_id)]
+        return [("X-Mme-Device-Id", self.device_id), ("X-Apple-I-MD", self.otp),
+                ("X-Apple-I-MD-M", self.machine_id)] + self.extra
 
     def cpd(self):
         """The cpd ("client provided data") dictionary GrandSlam requests carry."""
-        d = {"bootstrap": "true", "icscrec": "true", "loc": "en_US", "pbe": "false", "prkgen": "true",
+        d = {"bootstrap": "true", "icscrec": "true", "loc": self.locale, "pbe": "false", "prkgen": "true",
              "svct": "iCloud"}
         d.update(dict(self.pairs()))
         return d
@@ -505,14 +508,47 @@ class Anisette:
             ws.close()
 
 
+def on_device_info(config):
+    """What this iPhone's own engine signs in as: siboot X's Mac, or the client configuration's."""
+    info = claim_info(CURRENT_MAC, None)
+    own = {"client_info": config.get("clientInfo"), "user_agent": config.get("userAgent"),
+           "xcode": config.get("customXcodeVersion"), "locale": config.get("customLocale"),
+           "identity": clientconfig.identity(config)}
+    info.update((k, v) for k, v in own.items() if v)
+    return info
+
+
+def configured_headers(config, now=None):
+    """The headers sent only when the client configuration sets them. A time zone goes with the time it's said in."""
+    out = [(header, config[key]) for key, header in (
+        ("customLocalUserID", "X-Apple-I-MD-LU"), ("customSerialNumber", "X-Apple-I-SRL-NO"),
+        ("customRoutingInfo", "X-Apple-I-MD-RINFO"), ("customLocale", "X-Apple-Locale"),
+        ("customTimeZone", "X-Apple-I-TimeZone")) if key in config]
+    if "customTimeZone" in config:
+        out.append(("X-Apple-I-Client-Time", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))))
+    return out
+
+
+def forget_on_device():
+    """Deletes every identity made on this iPhone, whatever configuration it was made with."""
+    for name in os.listdir(state.home()):
+        if name.startswith(ON_DEVICE_STATE):
+            os.remove(state.path(name))
+
+
+ON_DEVICE_STATE = "anisette-on-this-device"
+
+
 class OnDevice(Anisette):
     """Anisette made on this iPhone, by the daemon macOS makes it with
     (../macadi): downloaded once from Apple, checked, and run by siboot X's own
-    interpreter. Only Apple is talked to. Its identity works in no other app."""
+    interpreter. Only Apple is talked to. Its identity works in no other app.
+    The client configuration says which Mac it is (clientconfig.py)."""
 
     def __init__(self):
         self.server = self.via = ON_DEVICE
-        self.info = claim_info(CURRENT_MAC, None)
+        self.config = clientconfig.current()
+        self.info = on_device_info(self.config)
         self.forget(False)
         try:
             with open(self.state_path(), "rb") as f:
@@ -525,7 +561,14 @@ class OnDevice(Anisette):
             pass
 
     def state_path(self):
-        return state.path("anisette-on-this-device.plist")
+        other = self.info.get("identity")
+        return state.path(ON_DEVICE_STATE + ("-" + other if other else "") + ".plist")
+
+    def device_id(self):
+        return self.config.get("customDeviceID") or super().device_id()
+
+    def local_user(self):
+        return self.config.get("customLocalUserID") or super().local_user()
 
     def forget(self, saved=True):
         self.keychain_id, self.host, self.adi_pb, self.routing = os.urandom(16), os.urandom(16), None, ""
@@ -570,7 +613,8 @@ class OnDevice(Anisette):
             self.adi_pb = kept
             self._save()
         return Headers(base64.b64encode(machine).decode(), base64.b64encode(password).decode(),
-                       self.routing or "17106176", self.device_id())
+                       self.config.get("customRoutingInfo") or self.routing or "17106176", self.device_id(),
+                       configured_headers(self.config), self.config.get("customLocale") or clientconfig.LOCALE)
 
     def _make(self, daemon, gs):
         """Has Apple provision a new identity: the two requests a new Mac

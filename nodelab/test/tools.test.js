@@ -10,6 +10,8 @@ const path = require('path');
 const { App, Failure } = require('../src/app');
 const anisette = require('../src/apple/anisette');
 const bundle = require('../src/sign/bundle');
+const clientconfig = require('../src/apple/clientconfig');
+const gsa = require('../src/apple/gsa');
 const catalog = require('../src/catalog');
 const codesign = require('../src/sign/codesign');
 const courier = require('../src/courier');
@@ -28,7 +30,8 @@ const patch = (owner, name, value) => { undo.push([owner, name, owner[name]]); o
 test.afterEach(() => {
   for (const [owner, name, value] of undo.reverse()) owner[name] = value;
   undo = [];
-  state.saveSettings({ anisette: '', anisette_before: '', store_sign_in: true, store_password: false });
+  state.saveSettings({ anisette: '', anisette_before: '', store_sign_in: true, store_password: false, anisette_client: {} });
+  anisette.forgetOnDevice();
 });
 
 test('each anisette engine keeps its own sign-in, and Auto never picks this iPhone', async () => {
@@ -53,6 +56,110 @@ test('each anisette engine keeps its own sign-in, and Auto never picks this iPho
   app.signOut();
   await app.anisetteOnDevice(false);
   assert.strictEqual(read(), null, 'signing out forgets both');
+});
+
+const MAC = '<Mac15,3> <Mac OS X;15.1;24B83> <com.apple.AuthKit/1 (com.apple.dt.Xcode/3594.4.19)>';
+
+test('client configuration: left out, nothing changes', () => {
+  assert.deepStrictEqual(clientconfig.current(), {});
+  const engine = new anisette.OnDevice();
+  assert.deepStrictEqual(engine.info, anisette.claimInfo(anisette.CURRENT_MAC, null));
+  assert.ok(engine.statePath().endsWith('anisette-on-this-device.plist'));
+  assert.deepStrictEqual(anisette.configuredHeaders({}), []);
+  const own = new anisette.Headers('m', 'o', '1', 'd');
+  assert.deepStrictEqual([own.cpd().loc, own.pairs().length], ['en_US', 3]);
+  assert.deepStrictEqual(clientconfig.clean(clientconfig.defaults()), {});
+});
+
+test('client configuration: every value goes where Apple reads it', async () => {
+  const app = new App(), device = '01234567-89AB-CDEF-0123-456789ABCDEF';
+  await app.setAnisetteClient({ clientInfo: MAC.replace('Mac OS X', 'macOS'), userAgent: 'akd/9', customDeviceID: device,
+    customLocalUserID: '0', customSerialNumber: 'C02X', customRoutingInfo: '42', customLocale: 'it_IT', customTimeZone: 'CET',
+    customXcodeVersion: '26.0 (26A242)', other: 'x' });
+  const engine = new anisette.OnDevice();
+  assert.deepStrictEqual([engine.info.client_info, engine.info.user_agent, engine.info.xcode, engine.info.locale],
+    [MAC, 'akd/9', '26.0 (26A242)', 'it_IT']);
+  assert.deepStrictEqual([engine.deviceId(), engine.localUser()], [device, '0']);
+  assert.deepStrictEqual(anisette.configuredHeaders(engine.config, 0), [['X-Apple-I-MD-LU', '0'], ['X-Apple-I-SRL-NO', 'C02X'],
+    ['X-Apple-I-MD-RINFO', '42'], ['X-Apple-Locale', 'it_IT'], ['X-Apple-I-TimeZone', 'CET'], ['X-Apple-I-Client-Time', '1970-01-01T00:00:00Z']]);
+  const h = gsa.GrandSlam.prototype.baseHeaders.call({ info: engine.info }, false);
+  assert.deepStrictEqual([h.get('X-Mme-Client-Info'), h.get('User-Agent'), h.get('X-Xcode-Version')], [MAC, 'akd/9', '26.0 (26A242)']);
+  const cpd = new anisette.Headers('m', 'o', '42', device, [['X-Apple-I-SRL-NO', 'C02X']], 'it_IT').cpd();
+  assert.deepStrictEqual([cpd.loc, cpd['X-Apple-I-SRL-NO']], ['it_IT', 'C02X']);
+  assert.ok(!('other' in clientconfig.current()));
+  assert.ok(!('xcode' in anisette.claimInfo(anisette.CURRENT_MAC, null)), 'a server keeps what it says');
+});
+
+test('client configuration: what could not be sent is refused', async () => {
+  const app = new App();
+  for (const values of [{ clientInfo: 'a Mac' }, { userAgent: 'akd\r\nX: y' }, { customDeviceID: '123' }, { customRoutingInfo: 'abc' },
+    { customLocale: 'it IT' }, { customSerialNumber: 'é' }, { customTimeZone: 'UTC\nX: y' }, { customXcodeVersion: 26 }]) {
+    await assert.rejects(app.setAnisetteClient(values), Failure, JSON.stringify(values));
+  }
+  assert.deepStrictEqual(clientconfig.current(), {});
+  state.saveSettings({ anisette_client: { customLocale: 'it\nIT', customTimeZone: 'UTC' } });
+  assert.deepStrictEqual(clientconfig.current(), { customTimeZone: 'UTC' });
+});
+
+test('client configuration: files and servers', async () => {
+  const app = new App();
+  await app.setAnisetteClientJson(JSON.stringify({ clientInfo: MAC, userAgent: 'akd/9', customLocale: 'it_IT' }));
+  const exported = JSON.parse(Buffer.from(app.exportAnisetteClient().data, 'base64'));
+  assert.deepStrictEqual(exported, { clientInfo: MAC, userAgent: 'akd/9', customLocale: 'it_IT' });
+  await app.setAnisetteClientJson(JSON.stringify({ client_info: MAC.replace('15,3', '16,1'), user_agent: 'akd/8' }), true);
+  assert.deepStrictEqual(clientconfig.current(), { clientInfo: MAC.replace('15,3', '16,1'), userAgent: 'akd/8', customLocale: 'it_IT' });
+  await app.setAnisetteClientJson(JSON.stringify({ client_info: anisette.CURRENT_MAC_CLIENT_INFO }), true);
+  assert.ok(!('clientInfo' in clientconfig.current()));
+  await app.setAnisetteClientJson('{"serialNumber": "0", "X-Apple-I-MD-LU": "7"}');
+  assert.deepStrictEqual(clientconfig.current(), { customSerialNumber: '0', customLocalUserID: '7' });
+  for (const text of ['nonsense', '[]', '{"some": "file"}', '{"locale": 3}']) await assert.rejects(app.setAnisetteClientJson(text), Failure, text);
+  await app.setAnisetteClientJson('{}');
+  assert.deepStrictEqual(clientconfig.current(), {});
+
+  const asked = [];
+  const client = { get: async url => { asked.push(url); return { ok: true, status: 200,
+    read: async () => Buffer.from(url.includes('one') ? '<html>' : '{"client_info": "<a> <b;1;2> <c>", "user_agent": "akd"}') }; } };
+  const [server, text] = await clientconfig.fetch(client, ['https://one', 'https://two', 'https://three']);
+  assert.deepStrictEqual([server, JSON.parse(text).user_agent, asked.length], ['https://two', 'akd', 2]);
+  await assert.rejects(clientconfig.fetch(client, ['https://one']));
+});
+
+test('client configuration: another Mac has an identity and a sign-in of its own', async () => {
+  const app = new App();
+  await app.anisetteOnDevice(true);
+  const first = new anisette.OnDevice();
+  first.adiPb = Buffer.from('state');
+  first.save();
+  gsa.saveRoute(anisette.ON_DEVICE, anisette.CURRENT_MAC, await anisette.advertised(null, anisette.ON_DEVICE));
+  const account = Object.assign(new gsa.Account(), { email: 'a@b.c', adsid: '1', idmsToken: 't' });
+  account.save();
+  app.applePair = 'open';
+  assert.match(await app.setAnisetteClient({ clientInfo: MAC }), /another Mac/);
+  assert.strictEqual(app.applePair, null);
+  assert.strictEqual(new anisette.OnDevice().adiPb, null);
+  await assert.rejects(gsa.resume(), /another client configuration/);
+  assert.ok(gsa.Account.load().idmsToken, "the sign-in of before isn't ended");
+  assert.match(await app.setAnisetteClient({ clientInfo: MAC, customTimeZone: 'UTC' }), /next request/);
+  await app.setAnisetteClient({ customXcodeVersion: '26.0 (26A242)' });
+  assert.ok(new anisette.OnDevice().keychainId.equals(first.keychainId), "back to siboot X's Mac");
+  app.working = true;
+  await assert.rejects(app.setAnisetteClient({}), Failure);
+  await assert.rejects(app.resetAnisetteIdentity(false), Failure);
+  app.working = false;
+  await app.resetAnisetteIdentity(true);
+  assert.strictEqual(new anisette.OnDevice().adiPb, null);
+  assert.strictEqual(gsa.Account.load(), null);
+  assert.ok(Object.keys(clientconfig.current()).length);
+  await app.resetAnisetteIdentity(false);
+  assert.deepStrictEqual(clientconfig.current(), {});
+  // Off, the reset leaves the servers' sign-in alone.
+  account.save();
+  await app.anisetteOnDevice(false);
+  Object.assign(new gsa.Account(), { email: 'server@b.c', adsid: '1', idmsToken: 't' }).save();
+  await app.resetAnisetteIdentity(true);
+  assert.strictEqual(gsa.Account.load().email, 'server@b.c');
+  await app.anisetteOnDevice(true);
+  assert.strictEqual(gsa.Account.load(), null);
 });
 
 const signIn = more => Object.assign(new handoff.SignIn('a@b.c', '000123', 'ABCDE12345', 'tok', 1900000000, Buffer.from([1, 2]), 'MACHINE-ID',

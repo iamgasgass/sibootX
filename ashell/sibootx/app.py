@@ -20,7 +20,7 @@ import traceback
 from . import VERSION, ashell, catalog, courier, devices, enterprise, expiry, handoff, held, install, lcapps, loopback, mobiledata, sources, \
     state, \
     switch
-from .apple import anisette, gsa, portal as portal_mod
+from .apple import anisette, clientconfig, gsa, portal as portal_mod
 from .device import direct, jit, lockdown, services, session as session_mod, tcp, tls_psk, xpc
 from .log import line as log
 from .pairing import flow, identity, imported, netinfo
@@ -486,6 +486,7 @@ class App:
                 "settings": state.settings(), "options": self.install_options().json(),
                 "anisette": anisette.chosen() or "",
                 "anisette_servers": [{"name": n, "url": u, "library": anisette.library(u)} for n, u in anisette.LIST],
+                "anisette_client": self.anisette_client(),
                 "anisette_added": anisette.added(), "enterprise": i["enterprise"],
                 "self_update": i["self_update"], "mobile": dict(i["mobile"]), "loopback": loopback.info(),
                 "self_pair": flow.can_self_pair(), "lockdown_works": flow.lockdown_works(),
@@ -3606,6 +3607,96 @@ class App:
             return "Anisette is made on this iPhone from the next sign-in."
         self._choose_engine(state.settings()["anisette_before"])
         return "Anisette comes from the servers again."
+
+    # --- Developer portal › Anisette on this iPhone › Client configuration (SideStore's) ---------
+
+    @staticmethod
+    def anisette_client():
+        """What the page shows: the values set, siboot X's own, and the configuration as JSON."""
+        values = clientconfig.current()
+        return {"values": values, "defaults": clientconfig.defaults(), "json": clientconfig.as_json(values)}
+
+    def set_anisette_client(self, values):
+        """`values` in place of the configuration. Which Mac this iPhone says it is belongs to its identity and its
+        sign-in: with another, both are made again, and those of before wait for the values to come back."""
+        try:
+            values = clientconfig.clean(values)
+        except ValueError as e:
+            raise Failure(str(e))
+        before = clientconfig.current()
+        if values == before:
+            return "Nothing changed."
+        if not self.busy_lock.acquire(blocking=False):
+            raise Failure(BUSY)
+        try:
+            with self.apple_lock:
+                state.save_settings({"anisette_client": values})
+                if anisette.on_device():
+                    self.apple_pair = None      # opened again with the new values
+        finally:
+            self.busy_lock.release()
+        log("anisette: client configuration: %s" % (", ".join(values) or "siboot X's own"))
+        if not anisette.on_device():
+            return "Saved. Used when this iPhone makes the anisette."
+        if clientconfig.identity(values) != clientconfig.identity(before):
+            return "Saved. Apple sees another Mac now: the next sign-in on this iPhone’s anisette may ask for the password " \
+                   "and a verification code."
+        return "Saved. Used from the next request on."
+
+    def set_anisette_client_json(self, text, add=False):
+        """A configuration as JSON: typed, a file's, or with `add` a server's answer put over the values set."""
+        try:
+            values = clientconfig.parse(text)
+        except ValueError as e:
+            raise Failure(str(e))
+        if add:
+            kept = {k: v for k, v in clientconfig.current().items() if k not in clientconfig.named(text)}
+            values = dict(kept, **values)
+        return self.set_anisette_client(values)
+
+    @staticmethod
+    def fetch_anisette_client():
+        """What the user's anisette server says it is (/v3/client_info), or the first of Auto's that answers."""
+        own = anisette.chosen() if not anisette.on_device() else state.settings()["anisette_before"]
+        servers = [own] if own else anisette.SERVERS[:4]
+        try:
+            server, text = clientconfig.fetch(gsa.http_client(), servers)
+        except RuntimeError as e:
+            raise Failure(str(e))
+        return {"server": anisette.NAMES.get(server) or server.split("://", 1)[-1], "json": text}
+
+    @staticmethod
+    def export_anisette_client():
+        return {"name": "anisette-config.json", "type": "application/json",
+                "data": base64.b64encode(clientconfig.as_json(clientconfig.current()).encode()).decode()}
+
+    def reset_anisette_identity(self, keep):
+        """SideStore's Reset adi.pb: the identities made on this iPhone go, and the sign-in made with one. The
+        signing certificate stays. Without `keep` the client configuration goes too."""
+        if not self.busy_lock.acquire(blocking=False):
+            raise Failure(BUSY)
+        try:
+            with self.apple_lock:
+                here = anisette.on_device()
+                if here:
+                    self.apple_pair = None
+                for name in SIGN_IN_FILES:
+                    try:
+                        os.remove(state.path(name if here else AWAY + name))
+                    except OSError:
+                        pass
+                try:
+                    anisette.forget_on_device()
+                except OSError as e:
+                    raise Failure("The identity couldn't be deleted: %s" % e)
+                if not keep:
+                    state.save_settings({"anisette_client": {}})
+            if here:
+                self._forget_account_view()
+        finally:
+            self.busy_lock.release()
+        log("anisette: this iPhone's identity was reset%s" % ("" if keep else ", and its client configuration"))
+        return "Reset. The next sign-in on this iPhone’s anisette makes another identity."
 
     def add_anisette(self, url):
         """A server of the user's own (http:// too, after the page's warning):

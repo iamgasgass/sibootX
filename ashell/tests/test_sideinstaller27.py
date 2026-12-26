@@ -69,13 +69,19 @@ class Mismatch(Patched):
         self.assertEqual(self.login()[1], "account")
         self.assertEqual(self.identities, [("https://a", n) for n in range(4)])
 
-    def test_six_on_each_of_two_servers_and_no_more(self):
+    def test_twenty_on_each_of_two_servers_and_no_more(self):
         self.refused = 99
         with self.assertRaises(gsa.IdentityMismatch) as e:
             self.login()
-        self.assertEqual([s for s, _ in self.identities], ["https://a"] * 6 + ["https://b"] * 6)
+        self.assertEqual([s for s, _ in self.identities], ["https://a"] * 20 + ["https://b"] * 20)
         self.assertIn("It isn't about your Apple ID", str(e.exception))
         self.assertNotIn("Choose Auto", str(e.exception))
+
+    def test_20970_doesnt_blame_the_password(self):
+        with self.assertRaises(gsa.WrongPassword) as e:
+            gsa.check({"Status": {"ec": -20970, "em": "Your account information was entered incorrectly."}})
+        self.assertIn("before checking the password", str(e.exception))
+        self.assertIn("rejected the email or password", str(gsa.WrongPassword("-22406 x")))
 
     def test_a_server_picked_points_to_auto(self):
         self.refused = 99
@@ -83,7 +89,7 @@ class Mismatch(Patched):
         self.patch(gsa, "candidate_servers", lambda client: ["https://a"])
         with self.assertRaises(gsa.IdentityMismatch) as e:
             self.login()
-        self.assertEqual(len(self.identities), 6)
+        self.assertEqual(len(self.identities), 20)
         self.assertIn("Choose Auto", str(e.exception))
 
     def test_apple_out_of_reach_says_why_after_two_servers(self):

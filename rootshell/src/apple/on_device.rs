@@ -9,24 +9,59 @@ use mac_adi::source::{Source, BLOCK, SOURCES};
 use mac_adi::Adi;
 
 use super::*;
+use crate::apple::clientconfig::{self, Config};
 
 /// What stands for this engine where a server's address goes: an identity of
 /// its own, used only when chosen, never by Auto.
 pub const ON_DEVICE: &str = "adi://macos";
-const STATE: &str = "anisette-on-this-device.plist";
+const STATE: &str = "anisette-on-this-device";
 
 /// Whether anisette is made on this iPhone rather than by a server.
 pub fn on_device() -> bool {
     chosen().as_deref() == Some(ON_DEVICE)
 }
 
-/// What it signs in as: the current Mac, and nothing else.
-pub(super) fn current_mac() -> ClientInfo {
-    ClientInfo { client_info: CURRENT_MAC_CLIENT_INFO.into(), user_agent: CURRENT_MAC_USER_AGENT.into() }
+/// What it signs in as: the current Mac, or the client configuration's.
+pub(super) fn info(config: &Config) -> ClientInfo {
+    let of = |key: &str, own: &str| config.get(key).cloned().unwrap_or_else(|| own.into());
+    ClientInfo {
+        client_info: of("clientInfo", CURRENT_MAC_CLIENT_INFO),
+        user_agent: of("userAgent", CURRENT_MAC_USER_AGENT),
+        xcode: of("customXcodeVersion", ""),
+        locale: of("customLocale", ""),
+        identity: clientconfig::identity(config),
+    }
 }
 
-pub(super) fn state_path() -> std::path::PathBuf {
-    state::path(STATE)
+pub(super) fn state_path(info: &ClientInfo) -> std::path::PathBuf {
+    let dash = if info.identity.is_empty() { "" } else { "-" };
+    state::path(&format!("{STATE}{dash}{}.plist", info.identity))
+}
+
+/// Deletes every identity made on this iPhone, whatever configuration it was
+/// made with.
+pub fn forget_all() -> std::io::Result<()> {
+    for e in std::fs::read_dir(state::path(""))?.flatten() {
+        if e.file_name().to_string_lossy().starts_with(STATE) {
+            std::fs::remove_file(e.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// The headers sent only when the client configuration sets them. A time zone
+/// goes with the time it's said in.
+fn configured_headers(config: &Config, now: std::time::SystemTime) -> Vec<(&'static str, String)> {
+    let mut out: Vec<_> = [("customLocalUserID", "X-Apple-I-MD-LU"), ("customSerialNumber", "X-Apple-I-SRL-NO"),
+        ("customRoutingInfo", "X-Apple-I-MD-RINFO"), ("customLocale", "X-Apple-Locale"),
+        ("customTimeZone", "X-Apple-I-TimeZone")].into_iter()
+        .filter_map(|(key, header)| Some((header, config.get(key)?.clone()))).collect();
+    if config.contains_key("customTimeZone") {
+        let whole = std::time::UNIX_EPOCH
+            + Duration::from_secs(now.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs());
+        out.push(("X-Apple-I-Client-Time", plist::Date::from(whole).to_xml_format()));
+    }
+    out
 }
 
 fn now() -> (u64, u32) {
@@ -47,10 +82,11 @@ fn blob(reply: &Dictionary, key: &str) -> Result<Vec<u8>, String> {
 impl Anisette {
     /// The engine on this iPhone, with the identity it kept.
     pub(super) fn of_this_iphone() -> Anisette {
-        let info = current_mac();
+        let config = clientconfig::current();
+        let info = info(&config);
         let mut a = Anisette { server: ON_DEVICE.into(), via: ON_DEVICE.into(), keychain_id: rand::random(),
-                               host: rand::random(), routing: String::new(), adi_pb: None, info };
-        let Ok(Value::Dictionary(d)) = plist::from_file::<_, Value>(state_path()) else { return a };
+                               host: rand::random(), routing: String::new(), adi_pb: None, info, config };
+        let Ok(Value::Dictionary(d)) = plist::from_file::<_, Value>(a.state_path()) else { return a };
         let data = |k: &str| d.get(k).and_then(Value::as_data);
         let text = |k: &str| d.get(k).and_then(Value::as_string).unwrap_or("");
         let sixteen = |k: &str| data(k).and_then(|b| <[u8; 16]>::try_from(b).ok());
@@ -70,7 +106,7 @@ impl Anisette {
         d.insert("adi_pb".into(), Value::Data(self.adi_pb.clone().unwrap_or_default()));
         d.insert("routing".into(), Value::String(self.routing.clone()));
         d.insert("provisioned_as".into(), Value::String(self.info.client_info.clone()));
-        if let Err(e) = state::write_private(&state_path(), &crate::pairing::record::plist_xml(&d)) {
+        if let Err(e) = state::write_private(&self.state_path(), &crate::pairing::record::plist_xml(&d)) {
             logf!("anisette: the identity couldn't be kept: {e}");
         }
     }
@@ -111,8 +147,11 @@ impl Anisette {
         Ok(Headers {
             machine_id: B64.encode(passwords.machine),
             otp: B64.encode(passwords.one_time),
-            routing_info: if self.routing.is_empty() { "17106176".into() } else { self.routing.clone() },
+            routing_info: self.config.get("customRoutingInfo").or(Some(&self.routing).filter(|r| !r.is_empty()))
+                .cloned().unwrap_or_else(|| "17106176".into()),
             device_id: self.device_id(),
+            extra: configured_headers(&self.config, std::time::SystemTime::now()),
+            locale: self.info.locale().into(),
         })
     }
 
@@ -253,7 +292,7 @@ mod tests {
         assert_eq!((library(ON_DEVICE).key(), same_library(ON_DEVICE)), ("device", vec![ON_DEVICE.to_string()]));
         assert_eq!(candidates(Some(ON_DEVICE), &[]), SERVERS, "Auto never picks it");
         choose("").unwrap();
-        let info = current_mac();
+        let info = info(&Config::new());
         assert!(Anisette::new(ON_DEVICE, &info, Claim::CurrentMac).is_some());
         assert!(Anisette::new(ON_DEVICE, &info, Claim::Advertised).is_none());
     }
@@ -261,7 +300,7 @@ mod tests {
     #[test]
     fn its_identity_is_kept_until_forgotten() {
         let _home = crate::state::test_home();
-        let _ = std::fs::remove_file(state_path());
+        let _ = std::fs::remove_file(state_path(&info(&Config::new())));
         let mut a = Anisette::of_this_iphone();
         assert!(a.identity().is_none());
         (a.adi_pb, a.routing) = (Some(b"state".to_vec()), "17106176".into());
@@ -274,7 +313,48 @@ mod tests {
         a.save_on_device();
         assert!(Anisette::of_this_iphone().identity().is_none());
         a.forget();
-        assert!(!state_path().exists());
+        assert!(!a.state_path().exists());
+    }
+
+    /// The client configuration: every value goes where Apple reads it, and
+    /// another Mac has an identity of its own.
+    #[test]
+    fn its_client_configuration() {
+        let _home = crate::state::test_home();
+        let _ = std::fs::remove_file(state::path("settings.json"));
+        let mut own = Anisette::of_this_iphone();
+        assert!(own.config.is_empty() && own.state_path().ends_with("anisette-on-this-device.plist"));
+        assert!(configured_headers(&own.config, std::time::UNIX_EPOCH).is_empty());
+        own.adi_pb = Some(b"state".to_vec());
+        own.save_on_device();
+        let (mac, device) = ("<Mac15,3> <Mac OS X;15.1;24B83> <x>", "01234567-89AB-CDEF-0123-456789ABCDEF");
+        clientconfig::save(&clientconfig::clean(&serde_json::json!({
+            "clientInfo": mac, "userAgent": "akd/9", "customDeviceID": device, "customLocalUserID": "0",
+            "customSerialNumber": "C02X", "customRoutingInfo": "42", "customLocale": "it_IT", "customTimeZone": "CET",
+            "customXcodeVersion": "26.0 (26A242)"})).unwrap());
+        let a = Anisette::of_this_iphone();
+        assert_eq!((a.info.client_info.as_str(), a.info.user_agent.as_str(), a.info.xcode(), a.info.locale()),
+                   (mac, "akd/9", "26.0 (26A242)", "it_IT"));
+        assert!(a.adi_pb.is_none() && a.state_path() != own.state_path());
+        assert_eq!((a.device_id().as_str(), a.local_user().as_str()), (device, "0"));
+        let extra = configured_headers(&a.config, std::time::UNIX_EPOCH + Duration::from_millis(1500));
+        assert_eq!(extra.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>(), [
+            "X-Apple-I-MD-LU: 0", "X-Apple-I-SRL-NO: C02X", "X-Apple-I-MD-RINFO: 42", "X-Apple-Locale: it_IT",
+            "X-Apple-I-TimeZone: CET", "X-Apple-I-Client-Time: 1970-01-01T00:00:01Z"]);
+        let h = Headers { machine_id: "m".into(), otp: "o".into(), routing_info: "42".into(), device_id: device.into(),
+                          extra, locale: a.info.locale().into() };
+        let cpd = h.cpd();
+        assert_eq!((cpd["loc"].as_string(), cpd["X-Apple-I-SRL-NO"].as_string()), (Some("it_IT"), Some("C02X")));
+        // A server keeps saying what it says itself, and can't set the rest.
+        let adv = ClientInfo { client_info: mac.into(), user_agent: "akd".into(), xcode: "9".into(), ..Default::default() };
+        assert_eq!(Claim::Advertised.info(&adv).xcode(), clientconfig::XCODE);
+        assert_eq!(Claim::CurrentMac.info(&adv), info(&Config::new()));
+        // What Apple isn't told when the identity is made leaves it.
+        clientconfig::save(&Config::from([("customTimeZone", "UTC".into())]));
+        assert_eq!(Anisette::of_this_iphone().device_id(), own.device_id(), "back to siboot X's Mac");
+        forget_all().unwrap();
+        assert!(!own.state_path().exists());
+        let _ = std::fs::remove_file(state::path("settings.json"));
     }
 
     #[test]
@@ -302,7 +382,7 @@ mod tests {
     fn on_this_iphone_against_apple() {
         let _home = crate::state::test_home();
         let run = || crate::rt::block_on(async {
-            let gs = GrandSlam::connect(ON_DEVICE, &current_mac(), Claim::CurrentMac).await.unwrap();
+            let gs = GrandSlam::connect(ON_DEVICE, &info(&Config::new()), Claim::CurrentMac).await.unwrap();
             let started = std::time::Instant::now();
             let h = gs.headers().await.unwrap();
             eprintln!("{:.2} s", started.elapsed().as_secs_f64());

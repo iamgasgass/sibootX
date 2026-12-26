@@ -50,7 +50,8 @@ CSP = ("default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline
        "frame-ancestors 'none'")
 # iLoader X's art.
 ART = ("SibootLogo", "AppLogo", "SideStoreLogo", "LiveContainerLogo", "MadeiraLogo", "AltStoreLogo", "AppsLogo",
-       "CertsLogo", "EntitlementsLogo", "JITLogo", "PairingLogo", "SourcesLogo", "DownloadsLogo", "DevicesLogo", "ProfilesLogo")
+       "CertsLogo", "EntitlementsLogo", "JITLogo", "PairingLogo", "SourcesLogo", "DownloadsLogo", "DevicesLogo", "ProfilesLogo",
+       "PortalLogo")
 HEAD_WAIT = 15      # a request's head must come this soon (browsers open connections ahead of need)
 BODY_WAIT = 60      # an upload that sends nothing for this long has stopped
 PIECE = 4 << 20
@@ -702,6 +703,20 @@ def action(app, r, web):
         if a == "anisette_on_device":
             message = app.anisette_on_device(r.get("on") is True)
             return {"ok": True, "message": message, "anisette": anisette.chosen() or ""}
+        if a == "anisette_client":
+            values = r.get("values")
+            return {"ok": True, "message": app.set_anisette_client(values if isinstance(values, dict) else {}),
+                    "client": app.anisette_client()}
+        if a == "anisette_client_json":
+            return {"ok": True, "message": app.set_anisette_client_json(_s(r, "text"), r.get("add") is True),
+                    "client": app.anisette_client()}
+        if a == "anisette_client_fetch":
+            return dict(app.fetch_anisette_client(), ok=True)
+        if a == "anisette_client_export":
+            return {"ok": True, "file": app.export_anisette_client()}
+        if a == "anisette_identity_reset":
+            return {"ok": True, "message": app.reset_anisette_identity(r.get("keep") is True),
+                    "client": app.anisette_client()}
         if a == "anisette_remove":
             app.remove_anisette(_s(r, "url"))
             return ok

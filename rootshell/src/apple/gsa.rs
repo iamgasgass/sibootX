@@ -13,6 +13,7 @@ use std::future::Future;
 use std::pin::Pin;
 
 use super::anisette::{self, Anisette, Claim, ClientInfo, Headers, SERVERS};
+use super::clientconfig;
 use crate::{logf, srp, state};
 
 const URL_BAG: &str = "https://gsa.apple.com/grandslam/GsService2/lookup";
@@ -33,7 +34,9 @@ pub fn http_client() -> crate::http::Client {
 #[derive(Debug)]
 pub enum LoginError {
     /// -20101 / -20970 / -22406, with Apple's own words. -22406 can also mean
-    /// Apple is throttling, or did not believe the anisette identity.
+    /// Apple is throttling, or did not believe the anisette identity. -20970
+    /// answers the first request, which carries the address and not the
+    /// password (SideInstaller 2.7.1).
     WrongPassword(String),
     /// Apple refused this anisette identity (-80045/-80046/-23782): try another server.
     IdentityRefused(String),
@@ -56,9 +59,11 @@ pub enum LoginError {
 }
 
 /// How many identities a sign-in offers Apple through one server before it
-/// gives up on -29004, and on how many servers: with half of them refused,
-/// six fail together about once in 60 sign-ins.
-const MAX_IDENTITIES: u32 = 6;
+/// gives up on -29004, and on how many servers: Apple took one new identity
+/// in twelve on 2026-12-25 (one in two the day before), so twenty on each of
+/// two servers all fail about once in 30 sign-ins (SideInstaller 2.7.1). Each
+/// takes 3 to 4 seconds.
+const MAX_IDENTITIES: u32 = 20;
 const MAX_MISMATCHED: usize = 2;
 /// What an answer gsa.apple.com didn't give starts with.
 const NO_APPLE: &str = "gsa.apple.com: ";
@@ -71,6 +76,10 @@ fn session_ended(why: &str) -> String {
 impl std::fmt::Display for LoginError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            LoginError::WrongPassword(why) if why.starts_with("-20970") => write!(f,
+                "Apple turned this sign-in down before checking the password ({why}). Check the Apple ID's email \
+                 address for a typo. If it's right, the cause is most likely on Apple's side: a new password or more \
+                 attempts won't help, and too many can lock the account. Try again later"),
             LoginError::WrongPassword(why) => write!(f,
                 "Apple rejected the email or password ({why}). If you are sure they are right, Apple may be \
                  limiting sign-ins: wait a while before trying again"),
@@ -145,6 +154,17 @@ fn check(response: &Dictionary) -> Result<(), LoginError> {
     })
 }
 
+/// The app the password exchange (`init`, `complete`) says it comes from:
+/// since 2026-12-25 Apple answers an `init` that names none with -20970,
+/// whatever the address (SideInstaller 2.7.1). The other requests are read
+/// without a name.
+fn app_headers() -> crate::http::HeaderMap {
+    let mut h = crate::http::HeaderMap::new();
+    h.insert("X-Apple-I-Client-Bundle-Id", "com.iamgasgass.sibootx");
+    h.insert("X-Apple-Client-App-Name", "siboot X");
+    h
+}
+
 impl GrandSlam {
     pub fn base_headers(&self, json: bool) -> crate::http::HeaderMap {
         let mut h = crate::http::HeaderMap::new();
@@ -153,7 +173,7 @@ impl GrandSlam {
         h.insert("Accept", kind);
         h.insert("X-Mme-Client-Info", self.info.client_info.clone());
         h.insert("User-Agent", self.info.user_agent.clone());
-        h.insert("X-Xcode-Version", "14.2 (14C18)");
+        h.insert("X-Xcode-Version", self.info.xcode());
         h.insert("X-Apple-App-Info", "com.apple.gs.xcode.auth");
         h
     }
@@ -372,14 +392,14 @@ async fn srp_login(gs: &GrandSlam, email: &str, password: &str) -> Result<Stage,
         init.insert("u".into(), Value::String(email.into()));
         request_body(init)
     };
-    let mut r1 = gs.plist_post(&url, &init(&headers), None).await.map_err(gsa_failure)?;
+    let mut r1 = gs.plist_post(&url, &init(&headers), Some(app_headers())).await.map_err(gsa_failure)?;
     // Windows-library servers get hsc 434 (-22421) on a machine's first
     // sign-in, with resync data for ADI; once applied, the same request works.
     let mut headers = headers;
     if let Some(sim) = resync_sim(&r1) {
         logf!("gsa: Apple asked for an anisette resync (hsc 434)");
         headers = gs.resync(&sim).await.map_err(other)?;
-        r1 = gs.plist_post(&url, &init(&headers), None).await.map_err(gsa_failure)?;
+        r1 = gs.plist_post(&url, &init(&headers), Some(app_headers())).await.map_err(gsa_failure)?;
     }
     check(&r1)?;
     let data = |d: &Dictionary, k: &str| d.get(k).and_then(Value::as_data).map(<[u8]>::to_vec)
@@ -405,7 +425,7 @@ async fn srp_login(gs: &GrandSlam, email: &str, password: &str) -> Result<Stage,
     complete.insert("cpd".into(), Value::Dictionary(headers.cpd()));
     complete.insert("o".into(), Value::String("complete".into()));
     complete.insert("u".into(), Value::String(email.into()));
-    let r2 = gs.plist_post(&url, &request_body(complete), None).await.map_err(gsa_failure)?;
+    let r2 = gs.plist_post(&url, &request_body(complete), Some(app_headers())).await.map_err(gsa_failure)?;
     check(&r2)?;
     if !session.verify_server(&data(&r2, "M2")?) {
         return Err(other("Apple's server proof did not verify"));
@@ -878,7 +898,7 @@ pub async fn login(email: &str, password: &str, ask: &CodeAsker, status: &dyn Fn
                    else { format!("Signing in to Apple (attempt {attempts})") });
             logf!("gsa: trying {host} as {} ({})", claim.name(), gs.info.client_info);
             let signed_in = past_mismatch(host, || login_on(&gs, &email, password, ask),
-                                          || async { gs.anisette.lock().await.forget() }).await;
+                                          || async { gs.anisette.lock().await.forget() }, status).await;
             match signed_in {
                 Ok(account) => {
                     anisette::note_answer(&server, true);
@@ -927,14 +947,15 @@ pub async fn login(email: &str, password: &str, ask: &CodeAsker, status: &dyn Fn
 /// `once` (a sign-in), with another anisette identity (`forget`) each time
 /// Apple turns one down with -29004. The last one is given up as well, so the
 /// next sign-in doesn't start with it.
-async fn past_mismatch<T, A, B>(host: &str, mut once: impl FnMut() -> A, mut forget: impl FnMut() -> B)
-                                -> Result<T, LoginError>
+async fn past_mismatch<T, A, B>(host: &str, mut once: impl FnMut() -> A, mut forget: impl FnMut() -> B,
+                                status: &dyn Fn(String)) -> Result<T, LoginError>
 where A: Future<Output = Result<T, LoginError>>, B: Future<Output = ()> {
     for n in 1.. {
         match once().await {
             Err(LoginError::IdentityMismatch(_)) if n < MAX_IDENTITIES => {
                 forget().await;
                 logf!("gsa: Apple refused this anisette identity (-29004); trying another ({} of {MAX_IDENTITIES})", n + 1);
+                status(format!("Apple refused an anisette identity; trying another ({} of {MAX_IDENTITIES})", n + 1));
             }
             Err(e @ LoginError::IdentityMismatch(_)) => {
                 forget().await;
@@ -958,6 +979,10 @@ pub async fn resume() -> Result<(GrandSlam, Account), String> {
     let saved = Route::saved();
     if saved.as_ref().is_some_and(|r| (r.server == anisette::ON_DEVICE) != anisette::on_device()) {
         return Err("it was made with the other anisette engine".into());
+    }
+    if anisette::on_device()
+        && Route::saved_advertised().unwrap_or_default().identity != clientconfig::identity(&clientconfig::current()) {
+        return Err("it was made with another client configuration".into());
     }
     let route = saved.clone().unwrap_or_else(|| Route {
         server: anisette::chosen().unwrap_or_else(|| SERVERS[0].into()), claim: Claim::Advertised,
@@ -1033,7 +1058,7 @@ pub async fn probe(server: &str, claim: Claim) -> String {
 mod tests {
     use super::*;
 
-    /// -29004: another identity each time, six at most; the last is given up too.
+    /// -29004: another identity each time, MAX_IDENTITIES at most; the last is given up too.
     #[test]
     fn a_refused_identity_is_replaced() {
         let answer = |ec: i64| {
@@ -1050,12 +1075,14 @@ mod tests {
             }, || {
                 forgot.set(forgot.get() + 1);
                 async {}
-            }));
+            }, &|_| {}));
             (r, tried.get(), forgot.get())
         };
         assert!(matches!(run(3, -29004), (Ok(()), 4, 3)));
-        assert!(matches!(run(99, -29004), (Err(LoginError::IdentityMismatch(false)), 6, 6)));
+        assert!(matches!(run(99, -29004), (Err(LoginError::IdentityMismatch(false)), MAX_IDENTITIES, MAX_IDENTITIES)));
         assert!(matches!(run(1, -20101), (Err(LoginError::WrongPassword(_)), 1, 0)));
+        assert!(LoginError::WrongPassword("-20970 x".into()).to_string().contains("before checking the password"));
+        assert!(LoginError::WrongPassword("-22406 x".into()).to_string().contains("rejected the email or password"));
         assert!(!LoginError::IdentityMismatch(false).to_string().contains("Choose Auto"));
         let picked = LoginError::IdentityMismatch(true).to_string();
         assert!(picked.contains("It isn't about your Apple ID") && picked.ends_with("Choose Auto to let siboot X try the servers when one fails."), "{picked}");
@@ -1066,7 +1093,7 @@ mod tests {
     #[test]
     fn the_route_keeps_what_the_server_advertises() {
         let _home = crate::state::test_home();
-        let adv = ClientInfo { client_info: "<MacBookPro18,3> <Mac OS X;26.6;25F84> <x>".into(), user_agent: "akd".into() };
+        let adv = ClientInfo { client_info: "<MacBookPro18,3> <Mac OS X;26.6;25F84> <x>".into(), user_agent: "akd".into(), ..Default::default() };
         let route = Route { server: "https://a.example".into(), claim: Claim::CurrentMac };
         route.save(&adv);
         assert_eq!((Route::saved(), Route::saved_advertised()), (Some(route.clone()), Some(adv.clone())));
@@ -1083,7 +1110,7 @@ mod tests {
     #[test]
     fn a_renewed_or_ended_sign_in() {
         let _home = crate::state::test_home();
-        let adv = ClientInfo { client_info: "<MacBookPro18,3> <Mac OS X;26.6;25F84> <x>".into(), user_agent: "akd".into() };
+        let adv = ClientInfo { client_info: "<MacBookPro18,3> <Mac OS X;26.6;25F84> <x>".into(), user_agent: "akd".into(), ..Default::default() };
         let anisette = Anisette::new("https://a.example", &adv, Claim::Advertised).unwrap();
         let gs = GrandSlam { http: http_client(), info: anisette.info.clone(), anisette: tokio::sync::Mutex::new(anisette),
             bag: Dictionary::new(), recent: Default::default(), renewed: Default::default(), renewing: Default::default() };

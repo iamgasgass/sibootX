@@ -8,6 +8,7 @@ portal; and the apps' expiry dates.
 
 MACOS_ADI=<Apple's adid, x86-64 slice> also starts the daemon itself."""
 
+import base64
 import gzip
 import json
 import os
@@ -24,7 +25,7 @@ sys.path.insert(0, HERE)
 import helpers  # noqa: E402
 from helpers import identity, macho, make_ipa, scratch  # noqa: E402
 from sibootx import app as app_mod, catalog, courier, expiry, handoff, install, main, state, web  # noqa: E402
-from sibootx.apple import anisette, portal  # noqa: E402
+from sibootx.apple import anisette, clientconfig, gsa, portal  # noqa: E402
 from sibootx.device import services  # noqa: E402
 from sibootx.macadi import Adi, AdiError, NOT_PROVISIONED, x86  # noqa: E402
 from sibootx.sign import bundle, codesign  # noqa: E402
@@ -180,6 +181,151 @@ class OnThisIPhone(Patched):
         app.sign_out()
         app.anisette_on_device(False)
         self.assertIsNone(read(), "signing out forgets both")
+
+
+class ClientConfiguration(Patched):
+    MAC = "<Mac15,3> <Mac OS X;15.1;24B83> <com.apple.AuthKit/1 (com.apple.dt.Xcode/3594.4.19)>"
+
+    def tearDown(self):
+        state.save_settings({"anisette_client": {}})
+        anisette.forget_on_device()
+        super().tearDown()
+
+    def test_left_out_nothing_changes(self):
+        self.assertEqual(clientconfig.current(), {})
+        engine = anisette.OnDevice()
+        self.assertEqual(engine.info, anisette.claim_info(anisette.CURRENT_MAC, None))
+        self.assertTrue(engine.state_path().endswith("anisette-on-this-device.plist"))
+        self.assertEqual(anisette.configured_headers({}), [])
+        own = anisette.Headers("m", "o", "1", "d")
+        self.assertEqual((own.cpd()["loc"], len(own.pairs())), ("en_US", 3))
+        self.assertEqual(clientconfig.clean(clientconfig.defaults()), {}, "siboot X's own values count as left out")
+
+    def test_every_value_goes_where_apple_reads_it(self):
+        app = app_mod.App()
+        device = "01234567-89AB-CDEF-0123-456789ABCDEF"
+        app.set_anisette_client({
+            "clientInfo": self.MAC.replace("Mac OS X", "macOS"), "userAgent": "akd/9", "customDeviceID": device,
+            "customLocalUserID": "0", "customSerialNumber": "C02X", "customRoutingInfo": "42", "customLocale": "it_IT",
+            "customTimeZone": "CET", "customXcodeVersion": "26.0 (26A242)", "other": "x"})
+        engine = anisette.OnDevice()
+        self.assertEqual((engine.info["client_info"], engine.info["user_agent"], engine.info["xcode"], engine.info["locale"]),
+                         (self.MAC, "akd/9", "26.0 (26A242)", "it_IT"))
+        self.assertEqual((engine.device_id(), engine.local_user()), (device, "0"))
+        self.assertEqual(anisette.configured_headers(engine.config, 0), [
+            ("X-Apple-I-MD-LU", "0"), ("X-Apple-I-SRL-NO", "C02X"), ("X-Apple-I-MD-RINFO", "42"),
+            ("X-Apple-Locale", "it_IT"), ("X-Apple-I-TimeZone", "CET"), ("X-Apple-I-Client-Time", "1970-01-01T00:00:00Z")])
+        gs = gsa.GrandSlam.__new__(gsa.GrandSlam)
+        gs.info = engine.info
+        h = gs.base_headers(False)
+        self.assertEqual((h.get("X-Mme-Client-Info"), h.get("User-Agent"), h.get("X-Xcode-Version")),
+                         (self.MAC, "akd/9", "26.0 (26A242)"))
+        cpd = anisette.Headers("m", "o", "42", device, [("X-Apple-I-SRL-NO", "C02X")], "it_IT").cpd()
+        self.assertEqual((cpd["loc"], cpd["X-Apple-I-SRL-NO"]), ("it_IT", "C02X"))
+        self.assertNotIn("other", clientconfig.current())
+        # A server keeps saying what it says itself.
+        adv = {"client_info": "<MacBookPro18,3> <Mac OS X;26.6;25F84> <x>", "user_agent": "akd"}
+        self.assertEqual(anisette.Anisette("https://ani.example", anisette.claim_info(anisette.CURRENT_MAC, adv)).info,
+                         anisette.claim_info(anisette.CURRENT_MAC, None))
+
+    def test_what_couldnt_be_sent_is_refused(self):
+        app = app_mod.App()
+        for values in ({"clientInfo": "a Mac"}, {"userAgent": "akd\r\nX: y"}, {"customDeviceID": "123"},
+                       {"customRoutingInfo": "abc"}, {"customLocale": "it IT"}, {"customSerialNumber": "é"},
+                       {"customTimeZone": "UTC\nX: y"}, {"customXcodeVersion": 26}):
+            with self.assertRaises(app_mod.Failure, msg=values):
+                app.set_anisette_client(values)
+        self.assertEqual(clientconfig.current(), {})
+        # The settings' file is read leniently: the rest of it still counts.
+        state.save_settings({"anisette_client": {"customLocale": "it\nIT", "customTimeZone": "UTC"}})
+        self.assertEqual(clientconfig.current(), {"customTimeZone": "UTC"})
+
+    def test_files_and_servers(self):
+        app = app_mod.App()
+        app.set_anisette_client_json(json.dumps({"clientInfo": self.MAC, "userAgent": "akd/9", "customLocale": "it_IT"}))
+        self.assertEqual(clientconfig.current(), {"clientInfo": self.MAC, "userAgent": "akd/9", "customLocale": "it_IT"})
+        exported = json.loads(base64.b64decode(app.export_anisette_client()["data"]))
+        self.assertEqual(exported, {"clientInfo": self.MAC, "userAgent": "akd/9", "customLocale": "it_IT"})
+        # A server's answer goes over what it names, and leaves the rest.
+        app.set_anisette_client_json(json.dumps({"client_info": self.MAC.replace("15,3", "16,1"), "user_agent": "akd/8"}), True)
+        self.assertEqual(clientconfig.current(), {"clientInfo": self.MAC.replace("15,3", "16,1"), "userAgent": "akd/8",
+                                                  "customLocale": "it_IT"})
+        app.set_anisette_client_json(json.dumps({"client_info": anisette.CURRENT_MAC_CLIENT_INFO}), True)
+        self.assertNotIn("clientInfo", clientconfig.current(), "siboot X's own value takes the place of one set")
+        app.set_anisette_client_json('{"serialNumber": "0", "X-Apple-I-MD-LU": "7"}')
+        self.assertEqual(clientconfig.current(), {"customSerialNumber": "0", "customLocalUserID": "7"})
+        for text in ("nonsense", "[]", '{"some": "file"}', '{"locale": 3}'):
+            with self.assertRaises(app_mod.Failure, msg=text):
+                app.set_anisette_client_json(text)
+        app.set_anisette_client_json("{}")
+        self.assertEqual(clientconfig.current(), {})
+        self.assertEqual(set(json.loads(clientconfig.as_json({}))), {"clientInfo", "userAgent"})
+
+    def test_a_server_is_asked_what_it_says(self):
+        asked = []
+
+        class Answer:
+            ok, status = True, 200
+
+            def __init__(self, body):
+                self.read = lambda: body
+
+        class Client:
+            def get(self, url, timeout=0):
+                asked.append(url)
+                return Answer(b"<html>" if "one" in url else b'{"client_info": "<a> <b;1;2> <c>", "user_agent": "akd"}')
+
+        server, text = clientconfig.fetch(Client(), ["https://one", "https://two", "https://three"])
+        self.assertEqual((server, json.loads(text)["user_agent"]), ("https://two", "akd"))
+        self.assertEqual(asked, ["https://one/v3/client_info", "https://two/v3/client_info"])
+        with self.assertRaises(RuntimeError):
+            clientconfig.fetch(Client(), ["https://one"])
+
+    def test_another_mac_has_an_identity_and_a_sign_in_of_its_own(self):
+        app = app_mod.App()
+        app.anisette_on_device(True)
+        first = anisette.OnDevice()
+        first.adi_pb = b"state"
+        first._save()
+        gsa._save_route(anisette.ON_DEVICE, anisette.CURRENT_MAC, anisette.advertised(None, anisette.ON_DEVICE))
+        gsa.Account("a@b.c", "1", "t").save()
+        app.apple_pair = "open"
+        self.assertIn("another Mac", app.set_anisette_client({"clientInfo": self.MAC}))
+        self.assertIsNone(app.apple_pair)
+        self.assertIsNone(anisette.OnDevice().adi_pb)
+        with self.assertRaisesRegex(RuntimeError, "another client configuration"):
+            gsa.resume()
+        self.assertTrue(gsa.Account.load().idms_token, "the sign-in of before isn't ended")
+        # A value Apple isn't told when the identity is made keeps it.
+        self.assertIn("next request", app.set_anisette_client({"clientInfo": self.MAC, "customTimeZone": "UTC"}))
+        app.set_anisette_client({"customXcodeVersion": "26.0 (26A242)"})
+        self.assertEqual(anisette.OnDevice().keychain_id, first.keychain_id, "back to siboot X's Mac")
+        self.assertEqual(gsa.saved_advertised().get("identity", ""), "")
+
+        app.busy_lock.acquire()
+        with self.assertRaises(app_mod.Failure):
+            app.set_anisette_client({})
+        with self.assertRaises(app_mod.Failure):
+            app.reset_anisette_identity(False)
+        app.busy_lock.release()
+
+        app.reset_anisette_identity(True)
+        self.assertIsNone(anisette.OnDevice().adi_pb)
+        self.assertIsNone(gsa.Account.load())
+        self.assertTrue(clientconfig.current())
+        app.reset_anisette_identity(False)
+        self.assertEqual(clientconfig.current(), {})
+
+    def test_a_reset_leaves_the_servers_sign_in(self):
+        app = app_mod.App()
+        app.anisette_on_device(True)
+        gsa.Account("own@b.c", "1", "t").save()
+        app.anisette_on_device(False)
+        gsa.Account("server@b.c", "1", "t").save()
+        app.reset_anisette_identity(True)
+        self.assertEqual(gsa.Account.load().email, "server@b.c")
+        app.anisette_on_device(True)
+        self.assertIsNone(gsa.Account.load())
 
 
 def sign_in(**more):

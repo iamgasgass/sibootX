@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{oneshot, Mutex as AsyncMutex};
 
-use crate::apple::{anisette, gsa, portal};
+use crate::apple::{anisette, clientconfig, gsa, portal};
 use crate::catalog::{self, Build, Channel, Release};
 use crate::device::{direct, jit, services, session::{self, OpenError, Session}};
 use crate::handoff::{self, SignIn};
@@ -296,6 +296,13 @@ struct Inner {
 
 type Apple = (gsa::GrandSlam, gsa::Account);
 
+/// What Developer portal › Client configuration shows: the values set, siboot
+/// X's own, and the configuration as JSON.
+pub fn anisette_client() -> Json {
+    let values = clientconfig::current();
+    json!({"values": values, "defaults": clientconfig::defaults(), "json": clientconfig::as_json(&values)})
+}
+
 /// The Apple ID's saved sign-in, and what the other anisette engine's is
 /// called while it waits.
 const SIGN_IN_FILES: [&str; 3] = ["account.plist", "team", "anisette-server"];
@@ -508,6 +515,7 @@ impl App {
             "downloads": downloads,
             "anisette": anisette::chosen().unwrap_or_default(),
             "anisette_added": anisette::added(),
+            "anisette_client": anisette_client(),
             "settings": state::settings(),
             "options": install_options(&i.options),
         });
@@ -3147,6 +3155,78 @@ impl App {
         Ok(())
     }
 
+    // --- Developer portal › Anisette on this iPhone › Client configuration (SideStore's) ---
+
+    /// `values` in place of the configuration. Which Mac this iPhone says it is
+    /// belongs to its identity and its sign-in: with another, both are made
+    /// again, and those of before wait for the values to come back.
+    pub async fn set_anisette_client(&self, values: clientconfig::Config) -> Result<String, String> {
+        let before = clientconfig::current();
+        if values == before {
+            return Ok("Nothing changed.".into());
+        }
+        let _busy = self.busy.try_lock().map_err(|_| BUSY)?;
+        let mut apple = self.apple.lock().await;
+        clientconfig::save(&values);
+        let names: Vec<&str> = values.keys().copied().collect();
+        logf!("anisette: client configuration: {}", if names.is_empty() { "siboot X's own".into() } else { names.join(", ") });
+        if !anisette::on_device() {
+            return Ok("Saved. Used when this iPhone makes the anisette.".into());
+        }
+        *apple = None; // opened again with the new values
+        Ok(if clientconfig::identity(&values) != clientconfig::identity(&before) {
+            "Saved. Apple sees another Mac now: the next sign-in on this iPhone’s anisette may ask for the password and a \
+             verification code."
+        } else {
+            "Saved. Used from the next request on."
+        }.into())
+    }
+
+    /// A configuration as JSON: typed, a file's, or with `add` a server's
+    /// answer put over the values set.
+    pub async fn set_anisette_client_json(&self, text: &str, add: bool) -> Result<String, String> {
+        let values = if add { clientconfig::parse_over(text, clientconfig::current())? } else { clientconfig::parse(text)? };
+        self.set_anisette_client(values).await
+    }
+
+    /// What the user's anisette server says it is (/v3/client_info), or the
+    /// first of Auto's that answers.
+    pub async fn fetch_anisette_client(&self) -> Result<(String, String), String> {
+        let own = if anisette::on_device() { state::setting_text("anisette_before") } else { anisette::chosen().unwrap_or_default() };
+        let servers = if own.is_empty() { anisette::SERVERS.iter().take(4).map(|s| s.to_string()).collect() } else { vec![own] };
+        let (server, text) = clientconfig::fetch(&gsa::http_client(), &servers).await?;
+        let name = anisette::name_of(&server).unwrap_or_else(|| server.split("://").last().unwrap_or(&server));
+        Ok((name.to_string(), text))
+    }
+
+    pub fn export_anisette_client(&self) -> Json {
+        use base64::Engine;
+        json!({"name": "anisette-config.json", "type": "application/json",
+               "data": base64::engine::general_purpose::STANDARD.encode(clientconfig::as_json(&clientconfig::current()))})
+    }
+
+    /// SideStore's Reset adi.pb: the identities made on this iPhone go, and the
+    /// sign-in made with one. The signing certificate stays. Without `keep`
+    /// the client configuration goes too.
+    pub async fn reset_anisette_identity(&self, keep: bool) -> Result<String, String> {
+        let _busy = self.busy.try_lock().map_err(|_| BUSY)?;
+        let mut apple = self.apple.lock().await;
+        let here = anisette::on_device();
+        for name in SIGN_IN_FILES {
+            let _ = std::fs::remove_file(state::path(&if here { name.to_string() } else { format!("{AWAY}{name}") }));
+        }
+        anisette::forget_on_device().map_err(|e| format!("The identity couldn't be deleted: {e}"))?;
+        if !keep {
+            clientconfig::save(&clientconfig::Config::new());
+        }
+        if here {
+            *apple = None;
+            self.show_saved_account();
+        }
+        logf!("anisette: this iPhone's identity was reset{}", if keep { "" } else { ", and its client configuration" });
+        Ok("Reset. The next sign-in on this iPhone’s anisette makes another identity.".into())
+    }
+
     /// A server of the user's own (http:// too, after the page's warning):
     /// checked, kept in the list and chosen.
     pub async fn add_anisette(&self, url: &str) -> Result<String, String> {
@@ -4499,6 +4579,38 @@ mod tests {
         rt::block_on(app.sign_out());
         rt::block_on(app.anisette_on_device(false)).unwrap();
         assert!(team().is_none());
+        let _ = std::fs::remove_file(state::path("settings.json"));
+    }
+
+    /// Another client configuration asks for a sign-in of its own without
+    /// ending the one of before, and a reset forgets this iPhone's alone.
+    #[test]
+    fn a_client_configuration_and_a_reset() {
+        let _home = crate::state::test_home();
+        let _ = std::fs::remove_file(state::path("settings.json"));
+        let app = App::new();
+        let team = || std::fs::read_to_string(state::path("team")).ok();
+        std::fs::write(state::path("team"), "SERVERS123\nA\nfree").unwrap();
+        rt::block_on(app.anisette_on_device(true)).unwrap();
+        std::fs::write(state::path("team"), "IPHONE1234\nB\npaid").unwrap();
+        let set = |v: Json| rt::block_on(app.set_anisette_client(clientconfig::clean(&v).unwrap())).unwrap();
+        assert!(set(json!({"customLocalUserID": "7"})).contains("another Mac"));
+        assert!(set(json!({"customLocalUserID": "7", "customTimeZone": "UTC"})).contains("next request"));
+        assert_eq!(set(json!({"customLocalUserID": "7", "customTimeZone": "UTC"})), "Nothing changed.");
+        assert_eq!(app.snapshot()["anisette_client"]["values"], json!({"customLocalUserID": "7", "customTimeZone": "UTC"}));
+        {
+            let _task = app.busy.try_lock().unwrap();
+            assert_eq!(rt::block_on(app.set_anisette_client(Default::default())), Err(BUSY.to_string()));
+            assert_eq!(rt::block_on(app.reset_anisette_identity(false)), Err(BUSY.to_string()));
+        }
+        assert!(team().is_some());
+        rt::block_on(app.reset_anisette_identity(true)).unwrap();
+        assert!(team().is_none() && !clientconfig::current().is_empty());
+        rt::block_on(app.anisette_on_device(false)).unwrap();
+        assert!(team().unwrap().starts_with("SERVERS123"));
+        rt::block_on(app.reset_anisette_identity(false)).unwrap();
+        assert!(team().is_some() && clientconfig::current().is_empty());
+        rt::block_on(app.sign_out());
         let _ = std::fs::remove_file(state::path("settings.json"));
     }
 

@@ -46,18 +46,24 @@ test('-29004: another identity is made on the same server', async t => {
   assert.strictEqual(m.identities.filter(x => x === 'forgot').length, 3);
 });
 
-test('-29004: six on each of two servers, and no more', async t => {
+test('-29004: twenty on each of two servers, and no more', async t => {
   const m = mismatch(t, 99);
   await assert.rejects(m.login(), e => e instanceof gsa.IdentityMismatch && /It isn't about your Apple ID/.test(e.message)
     && !/Choose Auto/.test(e.message));
   assert.deepStrictEqual(m.identities.filter(x => x !== 'forgot'),
-    [...Array(6).fill(anisette.SERVERS[0]), ...Array(6).fill(anisette.SERVERS[1])]);
+    [...Array(20).fill(anisette.SERVERS[0]), ...Array(20).fill(anisette.SERVERS[1])]);
+});
+
+test('-20970 does not blame the password', () => {
+  assert.throws(() => gsa.check({ Status: { ec: -20970, em: 'Your account information was entered incorrectly.' } }),
+    e => e instanceof gsa.WrongPassword && /before checking the password/.test(e.message));
+  assert.match(new gsa.WrongPassword('-22406 x').message, /rejected the email or password/);
 });
 
 test('-29004 with a server picked points to Auto', async t => {
   const m = mismatch(t, 99, 'https://ani2.iloader.app');
   await assert.rejects(m.login(), /Choose Auto/);
-  assert.strictEqual(m.identities.filter(x => x !== 'forgot').length, 6);
+  assert.strictEqual(m.identities.filter(x => x !== 'forgot').length, 20);
 });
 
 test('Apple out of reach says why after two servers', async t => {

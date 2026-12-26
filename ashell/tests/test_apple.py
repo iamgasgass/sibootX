@@ -70,8 +70,11 @@ class Apple:
     def base_headers(self, as_json):
         return {}
 
-    def plist_post(self, url, body):
+    def plist_post(self, url, body, extra=None):
         r = body["Request"]
+        # As Apple since 2026-12-25: without an app's name the account isn't looked up.
+        if not (extra or {}).get("X-Apple-Client-App-Name"):
+            return {"Status": {"ec": -20970, "em": "Your account information was entered incorrectly."}}
         if r["o"] == "init":
             self.email = r["u"]
             self.salt, iterations = os.urandom(16), 1000

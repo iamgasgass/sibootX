@@ -230,7 +230,7 @@ class Portal:
             platform, endpoint)
         body = dict(body or {})
         body.update({"clientId": "XABBG36SBA", "protocolVersion": "QH65B2",
-                     "requestId": str(uuid.uuid4()).upper(), "userLocale": ["en_US"]})
+                     "requestId": str(uuid.uuid4()).upper(), "userLocale": [self.gs.info.get("locale") or "en_US"]})
         if team:
             body["teamId"] = team
         for again in (True, False):

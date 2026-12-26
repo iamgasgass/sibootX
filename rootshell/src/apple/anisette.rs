@@ -22,7 +22,7 @@ use crate::{logf, state};
 
 #[path = "on_device.rs"]
 mod on_device;
-pub use on_device::{on_device, ON_DEVICE};
+pub use on_device::{forget_all as forget_on_device, on_device, ON_DEVICE};
 
 /// The servers Settings › Anisette server lists: iLoader X's own list
 /// (AnisetteServers.swift, `bundledDefaults` + `extras`), names and order as
@@ -231,8 +231,8 @@ const AKD_USER_AGENT: &str = "akd/1.0 CFNetwork/808.1.4";
 /// with `<macOS;` with HTTP 503 (iloader #1203/#1205; 1.1.1's current Mac
 /// did, checked again 2026-11-27), the same Mac as `<Mac OS X;26.6;25F84>`
 /// is taken.
-const CURRENT_MAC_CLIENT_INFO: &str = "<MacBookPro18,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
-const CURRENT_MAC_USER_AGENT: &str = "AuthKit/1 (Macintosh; OS X 26.6) (com.apple.akd/1.0)";
+pub const CURRENT_MAC_CLIENT_INFO: &str = "<MacBookPro18,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
+pub const CURRENT_MAC_USER_AGENT: &str = "AuthKit/1 (Macintosh; OS X 26.6) (com.apple.akd/1.0)";
 /// Stock client infos of anisette-v3-server/omnisette: every public server
 /// that still hands them out runs Apple's Android library.
 const STOCK_CLIENTS: [&str; 2] = ["<MacBookPro13,2> <macOS;13.1;22C65>", "<MacBookPro15,1> <Mac OS X;10.15.2;19C57>"];
@@ -290,10 +290,29 @@ pub fn choose(url: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ClientInfo {
     pub client_info: String,
     pub user_agent: String,
+    /// The client configuration's (clientconfig.rs), for this iPhone's own
+    /// engine alone: the Xcode version, the language, and what tells its
+    /// identity from siboot X's Mac's. `Claim::info` drops a server's.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub xcode: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub locale: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub identity: String,
+}
+
+impl ClientInfo {
+    pub fn xcode(&self) -> &str {
+        if self.xcode.is_empty() { super::clientconfig::XCODE } else { &self.xcode }
+    }
+
+    pub fn locale(&self) -> &str {
+        if self.locale.is_empty() { super::clientconfig::LOCALE } else { &self.locale }
+    }
 }
 
 /// Whether a server advertising `info` runs Apple's Android ADI library.
@@ -354,9 +373,10 @@ impl Claim {
                 let ua = advertised.user_agent.trim();
                 // jkcoxson's servers name a Mac in the spelling Apple answers with HTTP 503 (CURRENT_MAC_CLIENT_INFO).
                 ClientInfo { client_info: advertised.client_info.trim().replacen("<macOS;", "<Mac OS X;", 1),
-                             user_agent: if ua.is_empty() { AKD_USER_AGENT } else { ua }.into() }
+                             user_agent: if ua.is_empty() { AKD_USER_AGENT } else { ua }.into(), ..Default::default() }
             }
-            Claim::CurrentMac => ClientInfo { client_info: CURRENT_MAC_CLIENT_INFO.into(), user_agent: CURRENT_MAC_USER_AGENT.into() },
+            Claim::CurrentMac => ClientInfo { client_info: CURRENT_MAC_CLIENT_INFO.into(), user_agent: CURRENT_MAC_USER_AGENT.into(),
+                                              ..Default::default() },
         }
     }
 }
@@ -375,6 +395,8 @@ pub struct Anisette {
     /// it, and the routing Apple gave it (on_device.rs).
     host: [u8; 16],
     routing: String,
+    /// The client configuration it was opened with; a server's has none.
+    config: super::clientconfig::Config,
 }
 
 #[derive(Clone, Debug)]
@@ -383,6 +405,10 @@ pub struct Headers {
     pub otp: String,
     pub routing_info: String,
     pub device_id: String,
+    /// The client configuration's (clientconfig.rs): headers sent besides
+    /// these, and the cpd's language.
+    pub extra: Vec<(&'static str, String)>,
+    pub locale: String,
 }
 
 fn state_path(server: &str, info: &ClientInfo) -> std::path::PathBuf {
@@ -396,7 +422,7 @@ impl Anisette {
     /// Android library are refused: Apple turns down their token (-80046).
     pub async fn advertised(http: &crate::http::Client, server: &str) -> Result<ClientInfo, String> {
         if server == ON_DEVICE {
-            return Ok(on_device::current_mac());
+            return Ok(on_device::info(&super::clientconfig::current()));
         }
         let advertised: ClientInfo = http.get(format!("{server}/v3/client_info"))
             .timeout(Duration::from_secs(30))
@@ -439,7 +465,7 @@ impl Anisette {
         }
         let info = claim.info(advertised);
         let mut a = Anisette { server: server.into(), via: server.into(), info,
-                               keychain_id: rand::random(), adi_pb: None, host: [0; 16], routing: String::new() };
+                               keychain_id: rand::random(), adi_pb: None, host: [0; 16], routing: String::new(), config: Default::default() };
         if let Ok(Value::Dictionary(d)) = plist::from_file::<_, Value>(a.state_path()) {
             if let (Some(id), Some(pb)) = (d.get("keychain_identifier").and_then(Value::as_data),
                                            d.get("adi_pb").and_then(Value::as_data)) {
@@ -467,18 +493,19 @@ impl Anisette {
     }
 
     pub fn device_id(&self) -> String {
-        uuid::Uuid::from_bytes(self.keychain_id).to_string()
+        self.config.get("customDeviceID").cloned()
+            .unwrap_or_else(|| uuid::Uuid::from_bytes(self.keychain_id).to_string())
     }
 
     fn state_path(&self) -> std::path::PathBuf {
         if self.server == ON_DEVICE {
-            return on_device::state_path();
+            return on_device::state_path(&self.info);
         }
         state_path(&self.server, &self.info)
     }
 
     fn local_user(&self) -> String {
-        hex::encode(Sha256::digest(self.keychain_id))
+        self.config.get("customLocalUserID").cloned().unwrap_or_else(|| hex::encode(Sha256::digest(self.keychain_id)))
     }
 
     pub fn forget(&mut self) {
@@ -531,6 +558,8 @@ impl Anisette {
                     otp: text("X-Apple-I-MD").unwrap_or_default(),
                     routing_info: text("X-Apple-I-MD-RINFO").unwrap_or_else(|| "17106176".into()),
                     device_id: self.device_id(),
+                    extra: Vec::new(),
+                    locale: self.info.locale().into(),
                 }),
                 _ => {
                     let message = text("message").unwrap_or_else(|| reply.to_string());
@@ -668,7 +697,7 @@ impl Headers {
     /// The cpd ("client provided data") dictionary GrandSlam requests carry.
     pub fn cpd(&self) -> Dictionary {
         let mut d = Dictionary::new();
-        for (k, v) in [("bootstrap", "true"), ("icscrec", "true"), ("loc", "en_US"),
+        for (k, v) in [("bootstrap", "true"), ("icscrec", "true"), ("loc", &self.locale),
                        ("pbe", "false"), ("prkgen", "true"), ("svct", "iCloud")] {
             d.insert(k.into(), Value::String(v.into()));
         }
@@ -679,11 +708,13 @@ impl Headers {
     }
 
     pub fn pairs(&self) -> Vec<(&'static str, String)> {
-        vec![
+        let mut pairs = vec![
             ("X-Mme-Device-Id", self.device_id.clone()),
             ("X-Apple-I-MD", self.otp.clone()),
             ("X-Apple-I-MD-M", self.machine_id.clone()),
-        ]
+        ];
+        pairs.extend(self.extra.iter().cloned());
+        pairs
     }
 }
 
@@ -700,7 +731,7 @@ mod tests {
         let _ = std::fs::remove_file(state::path("settings.json"));
         const MAC: &str = "https://new.ani.sidestore.io";
         const OTHER: &str = "https://ani.iloader.app";
-        let adv = ClientInfo { client_info: "<MacBookPro18,3> <Mac OS X;26.6;25F84> <x>".into(), user_agent: "akd".into() };
+        let adv = ClientInfo { client_info: "<MacBookPro18,3> <Mac OS X;26.6;25F84> <x>".into(), user_agent: "akd".into(), ..Default::default() };
         let mut a = Anisette::new(MAC, &adv, Claim::Advertised).unwrap();
         a.adi_pb = Some(b"adi".to_vec());
         a.save();
@@ -802,7 +833,7 @@ mod tests {
     }
 
     fn info(c: &str, ua: &str) -> ClientInfo {
-        ClientInfo { client_info: c.into(), user_agent: ua.into() }
+        ClientInfo { client_info: c.into(), user_agent: ua.into(), ..Default::default() }
     }
 
     const OLD_MAC: &str = "<MacBookPro13,3> <Mac OS X;10.12.6;16G29> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";

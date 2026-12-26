@@ -48,7 +48,8 @@ const CSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-i
   "frame-ancestors 'none'";
 // iLoader X's art.
 const ART = ['SibootLogo', 'AppLogo', 'SideStoreLogo', 'LiveContainerLogo', 'MadeiraLogo', 'AltStoreLogo', 'AppsLogo',
-  'CertsLogo', 'EntitlementsLogo', 'JITLogo', 'PairingLogo', 'SourcesLogo', 'DownloadsLogo', 'DevicesLogo', 'ProfilesLogo'];
+  'CertsLogo', 'EntitlementsLogo', 'JITLogo', 'PairingLogo', 'SourcesLogo', 'DownloadsLogo', 'DevicesLogo', 'ProfilesLogo',
+  'PortalLogo'];
 const HEAD_WAIT = 15;       // a request's head must come this soon (browsers open connections ahead of need)
 const BODY_WAIT = 60;       // an upload that sends nothing for this long has stopped
 // Links siboot X may hand to iOS (`open_url`): the apps it installs and hands over to, Shortcuts and web pages
@@ -318,6 +319,16 @@ async function action(app, r, web) {
         const message = await app.anisetteOnDevice(r.on === true);
         return { ok: true, message, anisette: anisette.chosen() || '' };
       }
+      case 'anisette_client': {
+        const values = r.values && typeof r.values === 'object' && !Array.isArray(r.values) ? r.values : {};
+        return { ok: true, message: await app.setAnisetteClient(values), client: appMod.App.anisetteClient() };
+      }
+      case 'anisette_client_json':
+        return { ok: true, message: await app.setAnisetteClientJson(str(r, 'text'), r.add === true), client: appMod.App.anisetteClient() };
+      case 'anisette_client_fetch': return { ok: true, ...await app.fetchAnisetteClient() };
+      case 'anisette_client_export': return { ok: true, file: app.exportAnisetteClient() };
+      case 'anisette_identity_reset':
+        return { ok: true, message: await app.resetAnisetteIdentity(r.keep === true), client: appMod.App.anisetteClient() };
       case 'anisette_remove': app.removeAnisette(str(r, 'url')); return ok;
       case 'delete_download': catalog.deleteKept(str(r, 'file')); return ok;
       case 'devmode_show': case 'devmode_on': {

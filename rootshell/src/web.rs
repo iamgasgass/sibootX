@@ -54,6 +54,7 @@ const ART: &[(&str, &[u8])] = &[
     ("DownloadsLogo", include_bytes!("../assets/art/DownloadsLogo.png")),
     ("DevicesLogo", include_bytes!("../assets/art/DevicesLogo.png")),
     ("ProfilesLogo", include_bytes!("../assets/art/ProfilesLogo.png")),
+    ("PortalLogo", include_bytes!("../assets/art/PortalLogo.png")),
 ];
 /// A request's head must come this soon (Safari opens connections ahead of
 /// need and may never use them).
@@ -649,6 +650,26 @@ async fn action(app: &App, r: &Value) -> Value {
             Ok(m) => json!({"ok": true, "message": m, "anisette": crate::apple::anisette::chosen().unwrap_or_default()}),
             Err(e) => json!({"ok": false, "message": e}),
         },
+        "anisette_client" | "anisette_client_json" | "anisette_identity_reset" => {
+            let yes = |k: &str| r.get(k) == Some(&Value::Bool(true));
+            let result = match a.as_str() {
+                "anisette_client" => match crate::apple::clientconfig::clean(r.get("values").unwrap_or(&Value::Null)) {
+                    Ok(values) => app.set_anisette_client(values).await,
+                    Err(e) => Err(e),
+                },
+                "anisette_client_json" => app.set_anisette_client_json(&s(r, "text"), yes("add")).await,
+                _ => app.reset_anisette_identity(yes("keep")).await,
+            };
+            match result {
+                Ok(m) => json!({"ok": true, "message": m, "client": crate::app::anisette_client()}),
+                Err(e) => json!({"ok": false, "message": e}),
+            }
+        }
+        "anisette_client_fetch" => match app.fetch_anisette_client().await {
+            Ok((server, text)) => json!({"ok": true, "server": server, "json": text}),
+            Err(e) => json!({"ok": false, "message": e}),
+        },
+        "anisette_client_export" => json!({"ok": true, "file": app.export_anisette_client()}),
         "anisette_remove" => {
             app.remove_anisette(&s(r, "url"));
             json!({"ok": true})

@@ -194,7 +194,7 @@ class SavedSignIn(unittest.TestCase):
 class EndedToken(unittest.TestCase):
     def portal(self, *answers):
         answers = list(answers)
-        gs = mock.Mock()
+        gs = mock.Mock(info={})
         gs.base_headers.return_value = http.Headers()
         gs.portal_headers.return_value = anisette.Headers("m", "o", "r", "d")
         self.tokens = []

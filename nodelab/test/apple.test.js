@@ -34,8 +34,10 @@ class Apple {
   url(key) { return 'https://gsa.example/' + key; }
   async headers() { return new FakeHeaders(); }
   baseHeaders() { return new http.Headers(); }
-  async plistPost(url, body) {
+  async plistPost(url, body, extra = null) {
     const r = body.Request;
+    // As Apple since 2026-12-25: without an app's name the account isn't looked up.
+    if (!(extra || {})['X-Apple-Client-App-Name']) return { Status: { ec: -20970, em: 'Your account information was entered incorrectly.' } };
     if (r.o === 'init') {
       this.email = r.u;
       this.salt = nodeCrypto.randomBytes(16);

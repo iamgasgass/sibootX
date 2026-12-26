@@ -32,6 +32,7 @@ const sources = require('./sources');
 const state = require('./state');
 const switchMod = require('./switch');
 const anisette = require('./apple/anisette');
+const clientconfig = require('./apple/clientconfig');
 const gsa = require('./apple/gsa');
 const portalMod = require('./apple/portal');
 const direct = require('./device/direct');
@@ -461,7 +462,7 @@ class App {
       catalog: i.catalog, refreshing: i.refreshing, updates: sourcesUpdates(i.catalog, entries, this.ios()), tracks: trackOf,
       installed: entries.map(e => e.json()), downloads, settings: state.settings(), options: this.installOptions().json(),
       anisette: anisette.chosen() || '', anisette_servers: anisette.LIST.map(([name, url]) => ({ name, url, library: anisette.library(url) })),
-      anisette_added: anisette.added(),
+      anisette_client: App.anisetteClient(), anisette_added: anisette.added(),
       enterprise: i.enterprise, self_update: i.self_update, keep_awake: require('./awake').held(),
       mobile: { ...i.mobile }, loopback: loopback.info(),
       direct: this.directView(), self_pair: flow.canSelfPair(), lockdown_works: flow.lockdownWorks(), this_ios: host.iosText(),
@@ -3245,6 +3246,81 @@ class App {
     }
     await this.chooseEngine(state.settings().anisette_before);
     return 'Anisette comes from the servers again.';
+  }
+
+  // --- Developer portal › Anisette on this iPhone › Client configuration (SideStore's) ---
+
+  /** What the page shows: the values set, siboot X's own, and the configuration as JSON. */
+  static anisetteClient() {
+    const values = clientconfig.current();
+    return { values, defaults: clientconfig.defaults(), json: clientconfig.asJson(values) };
+  }
+
+  /** `values` in place of the configuration. Which Mac this iPhone says it is belongs to its identity and its sign-in:
+   *  with another, both are made again, and those of before wait for the values to come back. */
+  async setAnisetteClient(values) {
+    try { values = clientconfig.clean(values); } catch (e) { throw new Failure(e.message); }
+    const before = clientconfig.current();
+    if (JSON.stringify(values) === JSON.stringify(before)) return 'Nothing changed.';
+    if (this.working) throw new Failure(BUSY);
+    this.working = true;
+    try {
+      await this.appleLock.run(async () => {
+        state.saveSettings({ anisette_client: values });
+        if (anisette.onDevice()) this.applePair = null;      // opened again with the new values
+      });
+    } finally { this.working = false; }
+    log('anisette: client configuration: ' + (Object.keys(values).join(', ') || "siboot X's own"));
+    if (!anisette.onDevice()) return 'Saved. Used when this iPhone makes the anisette.';
+    if (clientconfig.identity(values) !== clientconfig.identity(before)) {
+      return 'Saved. Apple sees another Mac now: the next sign-in on this iPhone’s anisette may ask for the password and a verification code.';
+    }
+    return 'Saved. Used from the next request on.';
+  }
+
+  /** A configuration as JSON: typed, a file's, or with `add` a server's answer put over the values set. */
+  async setAnisetteClientJson(text, add = false) {
+    let values;
+    try {
+      values = clientconfig.parse(text);
+      if (add) {
+        const named = clientconfig.named(text);
+        values = Object.assign(Object.fromEntries(Object.entries(clientconfig.current()).filter(([k]) => !named.includes(k))), values);
+      }
+    } catch (e) { throw new Failure(e.message); }
+    return this.setAnisetteClient(values);
+  }
+
+  /** What the user's anisette server says it is (/v3/client_info), or the first of Auto's that answers. */
+  async fetchAnisetteClient() {
+    const own = anisette.onDevice() ? state.settings().anisette_before : anisette.chosen();
+    let got;
+    try { got = await clientconfig.fetch(gsa.httpClient(), own ? [own] : anisette.SERVERS.slice(0, 4)); } catch (e) { throw new Failure(e.message); }
+    return { server: anisette.NAMES.get(got[0]) || got[0].replace(/^https?:\/\//, ''), json: got[1] };
+  }
+
+  exportAnisetteClient() {
+    return { name: 'anisette-config.json', type: 'application/json',
+      data: Buffer.from(clientconfig.asJson(clientconfig.current()), 'utf8').toString('base64') };
+  }
+
+  /** SideStore's Reset adi.pb: the identities made on this iPhone go, and the sign-in made with one. The signing
+   *  certificate stays. Without `keep` the client configuration goes too. */
+  async resetAnisetteIdentity(keep) {
+    if (this.working) throw new Failure(BUSY);
+    this.working = true;
+    try {
+      const here = anisette.onDevice();
+      await this.appleLock.run(async () => {
+        if (here) this.applePair = null;
+        for (const name of SIGN_IN_FILES) remove(state.path(here ? name : AWAY + name));
+        try { anisette.forgetOnDevice(); } catch (e) { throw new Failure("The identity couldn't be deleted: " + e.message); }
+        if (!keep) state.saveSettings({ anisette_client: {} });
+      });
+      if (here) this.forgetAccountView();
+    } finally { this.working = false; }
+    log("anisette: this iPhone's identity was reset" + (keep ? '' : ', and its client configuration'));
+    return 'Reset. The next sign-in on this iPhone’s anisette makes another identity.';
   }
 
   /** A server of the user's own: checked, kept in the list and chosen. */

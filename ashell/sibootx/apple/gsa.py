@@ -15,7 +15,7 @@ import time
 
 from .. import crypto, http, srp, state
 from ..log import line as log
-from . import anisette
+from . import anisette, clientconfig
 
 URL_BAG = "https://gsa.apple.com/grandslam/GsService2/lookup"
 # The anisette server list SideStore and iloader read.
@@ -35,9 +35,15 @@ class LoginError(Exception):
 
 class WrongPassword(LoginError):
     """-20101 / -20970 / -22406, with Apple's own words. -22406 can also mean
-    Apple is throttling, or did not believe the anisette identity."""
+    Apple is throttling, or did not believe the anisette identity. -20970
+    answers the first request, which carries the address and not the
+    password (SideInstaller 2.7.1)."""
 
     def __str__(self):
+        if self.args[0].startswith("-20970"):
+            return ("Apple turned this sign-in down before checking the password (%s). Check the Apple ID's email "
+                    "address for a typo. If it's right, the cause is most likely on Apple's side: a new password or "
+                    "more attempts won't help, and too many can lock the account. Try again later" % self.args[0])
         return ("Apple rejected the email or password (%s). If they are right, Apple may be limiting sign-ins: "
                 "wait a while" % self.args[0])
 
@@ -66,9 +72,13 @@ class IdentityMismatch(IdentityRefused):
 
 
 # How many identities a sign-in offers Apple through one server before it gives up on -29004, and on how many
-# servers: with half of them refused, six fail together about once in 60 sign-ins.
-MAX_IDENTITIES = 6
+# servers: Apple took one new identity in twelve on 2026-12-25 (one in two the day before), so twenty on each of two
+# servers all fail about once in 30 sign-ins (SideInstaller 2.7.1). Each takes 3 to 4 seconds.
+MAX_IDENTITIES = 20
 MAX_MISMATCHED = 2
+# The app the password exchange (`init`, `complete`) says it comes from: since 2026-12-25 Apple answers an `init` that
+# names none with -20970, whatever the address (SideInstaller 2.7.1). The other requests are read without a name.
+APP_HEADERS = {"X-Apple-I-Client-Bundle-Id": "com.iamgasgass.sibootx", "X-Apple-Client-App-Name": "siboot X"}
 
 
 class AppleUnreachable(RuntimeError):
@@ -181,7 +191,7 @@ class GrandSlam:
         return http.Headers([("Content-Type", kind), ("Accept", kind),
                              ("X-Mme-Client-Info", self.info["client_info"]),
                              ("User-Agent", self.info["user_agent"]),
-                             ("X-Xcode-Version", "14.2 (14C18)"),
+                             ("X-Xcode-Version", self.info.get("xcode") or clientconfig.XCODE),
                              ("X-Apple-App-Info", "com.apple.gs.xcode.auth")])
 
     def url(self, key):
@@ -313,9 +323,9 @@ def _resync_sim(response):
     return None
 
 
-def _post(gs, url, body):
+def _post(gs, url, body, extra=None):
     try:
-        return gs.plist_post(url, body)
+        return gs.plist_post(url, body, extra)
     except RuntimeError as e:
         raise _gsa_failure(e) from e
 
@@ -341,14 +351,14 @@ def srp_login(gs, email, password):
         return request_body({"A2k": client.public(), "cpd": h.cpd(), "o": "init", "ps": ["s2k", "s2k_fo"],
                              "u": email})
 
-    r1 = _post(gs, url, init(headers))
+    r1 = _post(gs, url, init(headers), APP_HEADERS)
     # Windows-library servers get hsc 434 (-22421) on a machine's first
     # sign-in, with resync data for ADI; once applied, the same request works.
     sim = _resync_sim(r1)
     if sim is not None:
         log("gsa: Apple asked for an anisette resync (hsc 434)")
         headers = _other(gs.resync, sim)
-        r1 = _post(gs, url, init(headers))
+        r1 = _post(gs, url, init(headers), APP_HEADERS)
     check(r1)
 
     def data(d, k):
@@ -373,7 +383,7 @@ def srp_login(gs, email, password):
     session = _other(client.process, email.encode(), salt, b_pub, x)
 
     r2 = _post(gs, url, request_body({"M1": session.client_proof, "c": c, "cpd": headers.cpd(), "o": "complete",
-                                      "u": email}))
+                                      "u": email}), APP_HEADERS)
     check(r2)
     if not srp.same(data(r2, "M2"), session.server_proof):
         raise Other("Apple's server proof did not verify")
@@ -713,7 +723,7 @@ def saved_advertised():
     try:
         adv = json.loads(lines[2])
         if all(isinstance(adv[k], str) for k in ("client_info", "user_agent")) and adv["client_info"]:
-            return {"client_info": adv["client_info"], "user_agent": adv["user_agent"]}
+            return {k: adv[k] for k in ("client_info", "user_agent", "identity") if isinstance(adv.get(k), str)}
     except (IndexError, KeyError, TypeError, ValueError):
         pass
     return None
@@ -750,7 +760,7 @@ def login(email, password, ask, status, store_client):
       server is tried. A claim refused with 503 on two servers is skipped
       after that (iLoader X's AppleRefusals).
     * -29004: Apple refused that identity alone. Another is made on the same
-      server, up to six, then on one more server.
+      server, up to MAX_IDENTITIES, then on one more server.
     * No code (NoCode): the other claim is tried; that claim is not tried
       again on other servers (Apple decides it by the client).
     * -20101/-20970/-22406 (credentials) stop at once: more attempts with the
@@ -793,7 +803,7 @@ def login(email, password, ask, status, store_client):
             status("Signing in to Apple" if attempts == 1 else "Signing in to Apple (attempt %d)" % attempts)
             log("gsa: trying %s as %s (%s)" % (host, claim, gs.info["client_info"]))
             try:
-                account = _login_past_mismatch(gs, email, password, ask, host)
+                account = _login_past_mismatch(gs, email, password, ask, host, status)
                 anisette.note_answer(server, True)
                 _save_route(server, claim, adv)
                 return gs, account
@@ -826,7 +836,7 @@ def login(email, password, ask, status, store_client):
     raise last
 
 
-def _login_past_mismatch(gs, email, password, ask, host):
+def _login_past_mismatch(gs, email, password, ask, host, status):
     """login_on, with another anisette identity each time Apple turns one
     down with -29004. The last one is given up as well, so the next sign-in
     doesn't start with it."""
@@ -840,6 +850,7 @@ def _login_past_mismatch(gs, email, password, ask, host):
                 log("gsa: %s: Apple refused %d anisette identities (-29004)" % (host, n))
                 raise
             log("gsa: Apple refused this anisette identity (-29004); trying another (%d of %d)" % (n + 1, MAX_IDENTITIES))
+            status("Apple refused an anisette identity; trying another (%d of %d)" % (n + 1, MAX_IDENTITIES))
 
 
 def resume():
@@ -854,6 +865,8 @@ def resume():
         raise SessionEnded("its session is over")
     if saved_route() and (saved_route()[0] == anisette.ON_DEVICE) != anisette.on_device():
         raise RuntimeError("it was made with the other anisette engine")
+    if anisette.on_device() and (saved_advertised() or {}).get("identity", "") != clientconfig.identity(clientconfig.current()):
+        raise RuntimeError("it was made with another client configuration")
     route = saved_route() or (anisette.chosen() or anisette.SERVERS[0], anisette.ADVERTISED)
     kept = saved_advertised()
     adv = kept or anisette.advertised_for(http_client(), *route)

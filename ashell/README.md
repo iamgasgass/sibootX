@@ -313,6 +313,30 @@ next about one.
 - **Its identity works in no other app.** With it, a token can't be handed to SideStore, AltStore or Madeira: they sign
   in by themselves, or with the password if you allowed it.
 
+### Client configuration
+
+**Tools › Developer portal › Client configuration** (also from Settings › Anisette server) is SideStore's page of that
+name: what this iPhone's own engine tells Apple it is.
+
+- **Every value SideStore's has**: client info, user agent, device identifier, local user ID, serial number, routing info,
+  locale, time zone, Xcode version. By hand (**Interactive**) or as **Raw JSON**. One left empty is siboot X's own, and
+  one Apple couldn't take is refused before it's saved.
+- **Import and export** in SideStore's file format, so a file goes from one to the other, and to iLoader X.
+- **Fetch from the server** shows what your anisette server says it is, and can save that over your values.
+- **Reset to defaults**, and **Reset & sign out**: SideStore's “Reset adi.pb”. It deletes the identity made on this
+  iPhone and the sign-in made with it; the certificate and the servers' sign-in stay.
+- **Another client info, device identifier or local user ID is another Mac to Apple**: it gets an identity and a sign-in
+  of its own, so the next one may ask for a code. With the values of before, those of before come back.
+- A server says itself what it is: **none of this reaches a sign-in made through one**.
+
+### SideInstaller 2.7.1
+
+- **Sign-in gets past error -20970.** Since 25 December 2026 Apple turns down, for Apple IDs that are right too and
+  before the password is checked, a sign-in that doesn't say which app it comes from. siboot X now names itself.
+- **Up to 20 anisette identities** on each of two servers, up from six: Apple refuses eleven in twelve new ones with
+  -29004. A first sign-in can take up to two and a half minutes; the page says which one it's at.
+- **The message for -20970** no longer says the password is wrong: look for a typo in the address, and don't keep trying.
+
 ### When the apps expire, outside siboot X
 
 A terminal can't put a widget on the Home Screen or the Lock Screen. **My apps › Expiry in Calendar** makes a calendar
@@ -323,7 +347,7 @@ refresh; the dates move. `sibootx expiry` prints the days left, soonest first (`
 
 The interpreter against 41,944 outcomes of a real x86-64 processor (4,000 of them in `tests/x86-vectors.bin.gz`), and
 Apple's daemon in it: provisioned with Apple with no Apple Account, it makes one-time passwords. The portal, the note
-and the calendar with stand-ins. **Not yet tried on an iPhone**, nor a whole sign-in with this iPhone's own anisette.
+and the calendar with stand-ins; the client configuration too, on the page in Chromium. **Not yet tried on an iPhone**, nor a whole sign-in with this iPhone's own anisette.
 
 ## What's new in 2.11.0
 

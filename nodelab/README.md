@@ -141,7 +141,8 @@ again) and until the page is opened. Port 80 answers only with the way to siboot
 
 As in a-Shell ([how each works](../ashell/README.md#unreleased-the-xtools-branch)): **Tools › Developer portal**;
 SideStore and AltStore that open signed in; anisette made on this iPhone by macOS's own ADI daemon, beside the servers
-and only when chosen; **My apps › Expiry in Calendar** and `node sibootx.js expiry [--json]`.
+and only when chosen, with SideStore's **Client configuration** for it; **SideInstaller 2.7.1**'s sign-in, past error
+-20970; **My apps › Expiry in Calendar** and `node sibootx.js expiry [--json]`.
 
 The daemon runs in an interpreter written in JavaScript (`src/macadi/`), which gives the same bytes as the Rust one of
 iLoader X. It holds inside vm2, where Node.js Lab runs siboot X: `eval` sees nothing of a module there, and a Buffer is

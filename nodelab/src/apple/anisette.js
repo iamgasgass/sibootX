@@ -12,6 +12,7 @@ const plist = require('../plist');
 const macadi = require('../macadi');
 const { SOURCES } = require('../macadi/source');
 const state = require('../state');
+const clientconfig = require('./clientconfig');
 const { line: log } = require('../log');
 const { sleep } = require('../util');
 
@@ -212,7 +213,7 @@ function claimInfo(claim, adv) {
 
 /** What `server` advertises (/v3/client_info); Android-library servers are refused. */
 async function advertised(client, server) {
-  if (server === ON_DEVICE) return claimInfo(CURRENT_MAC, null);
+  if (server === ON_DEVICE) return onDeviceInfo(clientconfig.current());
   let info;
   try {
     const r = await client.get(server + '/v3/client_info', { timeout: 30000 });
@@ -248,14 +249,40 @@ async function advertisedFor(client, server, claim) {
   throw first;
 }
 
+const ON_DEVICE_STATE = 'anisette-on-this-device';
+
+/** What this iPhone's own engine signs in as: siboot X's Mac, or the client configuration's. */
+function onDeviceInfo(config) {
+  const info = claimInfo(CURRENT_MAC, null);
+  const own = { client_info: config.clientInfo, user_agent: config.userAgent, xcode: config.customXcodeVersion,
+    locale: config.customLocale, identity: clientconfig.identity(config) };
+  for (const [k, v] of Object.entries(own)) if (v) info[k] = v;
+  return info;
+}
+
+/** The headers sent only when the client configuration sets them. A time zone goes with the time it's said in. */
+function configuredHeaders(config, now = Date.now()) {
+  const out = [['customLocalUserID', 'X-Apple-I-MD-LU'], ['customSerialNumber', 'X-Apple-I-SRL-NO'], ['customRoutingInfo', 'X-Apple-I-MD-RINFO'],
+    ['customLocale', 'X-Apple-Locale'], ['customTimeZone', 'X-Apple-I-TimeZone']].filter(([k]) => config[k]).map(([k, header]) => [header, config[k]]);
+  if (config.customTimeZone) out.push(['X-Apple-I-Client-Time', new Date(now).toISOString().replace(/\.\d+Z$/, 'Z')]);
+  return out;
+}
+
+/** Deletes every identity made on this iPhone, whatever configuration it was made with. */
+function forgetOnDevice() {
+  for (const name of fs.readdirSync(state.home())) if (name.startsWith(ON_DEVICE_STATE)) fs.unlinkSync(state.path(name));
+}
+
 class Headers {
-  constructor(machineId, otp, routingInfo, deviceId) {
+  /** `extra`, `locale`: the client configuration's (clientconfig.js). */
+  constructor(machineId, otp, routingInfo, deviceId, extra = [], locale = clientconfig.LOCALE) {
     this.machineId = machineId; this.otp = otp; this.routingInfo = routingInfo; this.deviceId = deviceId;
+    this.extra = extra; this.locale = locale;
   }
-  pairs() { return [['X-Mme-Device-Id', this.deviceId], ['X-Apple-I-MD', this.otp], ['X-Apple-I-MD-M', this.machineId]]; }
+  pairs() { return [['X-Mme-Device-Id', this.deviceId], ['X-Apple-I-MD', this.otp], ['X-Apple-I-MD-M', this.machineId], ...this.extra]; }
   /** The cpd ("client provided data") dictionary GrandSlam requests carry. */
   cpd() {
-    const d = { bootstrap: 'true', icscrec: 'true', loc: 'en_US', pbe: 'false', prkgen: 'true', svct: 'iCloud' };
+    const d = { bootstrap: 'true', icscrec: 'true', loc: this.locale, pbe: 'false', prkgen: 'true', svct: 'iCloud' };
     for (const [k, v] of this.pairs()) d[k] = v;
     return d;
   }
@@ -434,7 +461,8 @@ class OnDevice extends Anisette {
   constructor() {
     super(ON_DEVICE);
     this.server = this.via = ON_DEVICE;
-    this.info = claimInfo(CURRENT_MAC, null);
+    this.config = clientconfig.current();
+    this.info = onDeviceInfo(this.config);
     this.renew();
     try {
       const d = plist.loads(fs.readFileSync(this.statePath()));
@@ -446,7 +474,10 @@ class OnDevice extends Anisette {
     } catch (e) { /* a new identity */ }
   }
 
-  statePath() { return state.path('anisette-on-this-device.plist'); }
+  statePath() { return state.path(ON_DEVICE_STATE + (this.info.identity ? '-' + this.info.identity : '') + '.plist'); }
+
+  deviceId() { return this.config.customDeviceID || super.deviceId(); }
+  localUser() { return this.config.customLocalUserID || super.localUser(); }
 
   renew() { this.keychainId = crypto.randomBytes(16); this.host = crypto.randomBytes(16); this.adiPb = null; this.routing = ''; }
 
@@ -482,7 +513,9 @@ class OnDevice extends Anisette {
       }
     }
     if (made.kept && !made.kept.equals(this.adiPb)) { this.adiPb = made.kept; this.save(); }
-    return new Headers(made.machine.toString('base64'), made.otp.toString('base64'), this.routing || '17106176', this.deviceId());
+    return new Headers(made.machine.toString('base64'), made.otp.toString('base64'),
+      this.config.customRoutingInfo || this.routing || '17106176', this.deviceId(), configuredHeaders(this.config),
+      this.config.customLocale || clientconfig.LOCALE);
   }
 
   /** Has Apple provision a new identity: the two requests a new Mac makes, with no Apple Account in them. */
@@ -565,5 +598,5 @@ async function download(client, source) {
   return source.cut(Buffer.concat(parts));
 }
 
-module.exports = { ON_DEVICE, DEVICE, onDevice, OnDevice, appleDaemon, LIST, NAMES, SERVERS, POOL, MAC, NEWER_MAC, WINDOWS, ANDROID, FAILED_FOR, failing, noteAnswer, library, candidates, sameLibrary, AKD_USER_AGENT, CURRENT_MAC_CLIENT_INFO, CURRENT_MAC_USER_AGENT, STOCK_CLIENTS, chosen, added, choose,
+module.exports = { onDeviceInfo, configuredHeaders, forgetOnDevice, ON_DEVICE, DEVICE, onDevice, OnDevice, appleDaemon, LIST, NAMES, SERVERS, POOL, MAC, NEWER_MAC, WINDOWS, ANDROID, FAILED_FOR, failing, noteAnswer, library, candidates, sameLibrary, AKD_USER_AGENT, CURRENT_MAC_CLIENT_INFO, CURRENT_MAC_USER_AGENT, STOCK_CLIENTS, chosen, added, choose,
   androidAdi, macVersion, CURRENT_MAC, ADVERTISED, CLAIMS, claimInfo, siblings, advertised, advertisedFor, Headers, Anisette };
