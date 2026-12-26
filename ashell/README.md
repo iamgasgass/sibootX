@@ -277,7 +277,14 @@ uses, and LiveContainer2/3 copies from it).
   is never sent back to the page, and the log never holds an email, a password,
   a code or the page's key.
 
-## Unreleased (the `xtools` branch)
+## What's new in 2.11.1
+
+A developer portal, stores that open signed in, anisette made on this iPhone, and a sign-in that gets past Apple's
+latest refusals. It's on branch `xtools`; until it's on `main`, install it with the branch's own line:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/iamgasgass/sibootX/xtools/ashell/install.sh | sh
+```
 
 ### Developer portal
 
@@ -1041,6 +1048,9 @@ cd ashell && python3 -c "import sys; sys.path.insert(0, '.'); from sibootx impor
 
 ## What's been tested
 
+- **siboot X 2.11.1** (26 December 2026): on Linux, every test, and the page in Chromium. With this iPhone's own
+  anisette, a sign-in against Apple with a made-up address: Apple took the 37th identity and went on to the account, in
+  two minutes. What's left to see on an iPhone is [above](#how-it-was-tested).
 - **siboot X 2.11.0** (25 December 2026): confirmed working on an iPhone. On Linux: every test, with `tests/test_sideinstaller27.py` for what's new
   (-29004 with a stand-in for Apple, the servers' order, the log, links in an IPA, the iOS an app needs, a Wi-Fi with
   IPv6 alone, the VPN switch, a connection lost and back), and the page in Chromium.

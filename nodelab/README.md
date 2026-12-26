@@ -1,6 +1,6 @@
 # siboot X for Node.js Lab
 
-siboot X 2.11.0 (`2.11.0-nodelab.1`) for [Node.js Lab](https://apps.apple.com/app/id1550710789),
+siboot X 2.11.1 (`2.11.1-nodelab.1`) for [Node.js Lab](https://apps.apple.com/app/id1550710789),
 free on the App Store: siboot X for a-Shell ([`../ashell`](../ashell#readme)) written again in
 JavaScript for Node.js Lab's Node 18, module for module, with the same page (iLoader X's tabs) in
 Node.js Lab's browser. Nothing from npm: one file, `sibootx.js`, and Node's own modules.
@@ -137,17 +137,23 @@ As in a-Shell: siboot X's page is served on the iPhone's loopback (127.0.0.1) un
 only with the way to the page, and only for 10 minutes after siboot X starts (or `app.js` is run
 again) and until the page is opened. Port 80 answers only with the way to siboot X's port.
 
-## Developer portal, stores signed in, anisette on this iPhone (unreleased, the `xtools` branch)
+## Developer portal, stores signed in, anisette on this iPhone (2.11.1-nodelab.1)
 
-As in a-Shell ([how each works](../ashell/README.md#unreleased-the-xtools-branch)): **Tools › Developer portal**;
+As siboot X 2.11.1 for a-Shell ([how each works](../ashell/README.md#whats-new-in-2111)): **Tools › Developer portal**;
 SideStore and AltStore that open signed in; anisette made on this iPhone by macOS's own ADI daemon, beside the servers
 and only when chosen, with SideStore's **Client configuration** for it; **SideInstaller 2.7.1**'s sign-in, past error
--20970; **My apps › Expiry in Calendar** and `node sibootx.js expiry [--json]`.
+-20970, with up to 100 identities on this iPhone's own engine ([why](../ashell/README.md#sideinstaller-271));
+**My apps › Expiry in Calendar** and `node sibootx.js expiry [--json]`.
 
 The daemon runs in an interpreter written in JavaScript (`src/macadi/`), which gives the same bytes as the Rust one of
 iLoader X. It holds inside vm2, where Node.js Lab runs siboot X: `eval` sees nothing of a module there, and a Buffer is
 a proxy. Without a JIT compiler, on a computer, the first code takes about 2 seconds and the next 0.6; an iPhone may
-take longer. Tested in Node against Apple with no Apple Account; not yet on an iPhone.
+take longer. Tested in Node against Apple with no Apple Account, a sign-in with a made-up address included (Apple
+took the seventh identity and went on to the account); not yet on an iPhone.
+
+It's on branch `xtools`, and `app.js` downloads from `main`: until it's there, save the branch's
+[`sibootx.js`](https://raw.githubusercontent.com/iamgasgass/sibootX/xtools/nodelab/bin/sibootx.js) beside `app.js` in Node.js
+Lab's root folder (in place of the one there), then run `app.js`: it starts the newest build it finds.
 
 ## Direct Connection: no VPN (2.11.0-nodelab.1)
 

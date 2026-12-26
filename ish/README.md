@@ -18,7 +18,8 @@
 > screen as a Home Screen web app and keeps the other iPhones steadier ([below](#whats-new-in-191)), 1.9.2
 > keeps several certificates of your own and has Mobile Data Mode through Clash Meta apps that take every
 > route, quicker and after a restart too ([below](#whats-new-in-192)), 1.10.0 reaches the iPhone without a
-> VPN with a Lockdown pairing file and has SideInstaller 2.7.0's changes ([below](#whats-new-in-1100)), and it
+> VPN with a Lockdown pairing file and has SideInstaller 2.7.0's changes ([below](#whats-new-in-1100)), 1.10.1 has a developer portal and makes
+> anisette on the iPhone itself ([below](#whats-new-in-1101)), and it
 > keeps the iPhone through an install (a tunnel that goes is opened again and the upload goes on where it
 > stopped), with iLoader X 1.6's JIT ([below](#whats-new-in-140)).
 
@@ -42,9 +43,9 @@ runs Alpine Linux for x86 by emulating it.
 > for rootshell doesn't run in it, so on an iPhone kept up to date iSH is
 > where siboot X runs.
 
-## Unreleased (the `xtools` branch)
+## What's new in 1.10.1
 
-As in a-Shell ([how each works](../ashell/README.md#unreleased-the-xtools-branch)), with the same words on the page:
+As siboot X 2.11.1 for a-Shell ([how each works](../ashell/README.md#whats-new-in-2111)), with the same words on the page:
 
 - **Tools › Developer portal**: the team's devices, App IDs and app groups; registers a device, creates and deletes App
   IDs and app groups, saves an App ID's provisioning profile as a file.
@@ -60,10 +61,11 @@ As in a-Shell ([how each works](../ashell/README.md#unreleased-the-xtools-branch
   up to 100 on this iPhone's own engine ([why](../ashell/README.md#sideinstaller-271)), a clearer message.
 - **My apps › Expiry in Calendar**, and `sibootx expiry [--json]`.
 
-Tested on Linux only: 240 tests, and the engine against Apple with no Apple Account (a daemon downloaded, an identity
-provisioned, one-time passwords made, then again from what was kept). **Not yet tried on an iPhone.**
+Tested on Linux only: 240 tests, the page in Chromium, and the engine against Apple with no Apple Account (a daemon
+downloaded, an identity provisioned, one-time passwords made, then again from what was kept; and a sign-in with a made-up
+address, where Apple took the fourth identity and went on to the account). **Not yet tried on an iPhone.**
 
-To try it before it's on `main`, use the branch's own line:
+It's on branch `xtools`; until it's on `main`, install it with the branch's own line:
 
 ```sh
 wget -qO- https://raw.githubusercontent.com/iamgasgass/sibootX/xtools/ish/install.sh | sh
@@ -934,6 +936,7 @@ cd root && ../ish/build/ish -r . /bin/sh -c '/bin/siboot-tests --test-threads=1 
 
 ## What's been tested
 
+- **siboot X 1.10.1 for iSH** (26 December 2026): on Linux only, as said [above](#whats-new-in-1101).
 - **siboot X 1.10.0 for iSH** (25 December 2026): confirmed working on an iPhone, Direct Connection included. On
   Linux: 219 tests with `ish`, with stand-ins for lockdownd (one whose list of services is more than TLS holds) and
   for Apple (-29004); 198 without it; the IPv6 connection on a machine with IPv6; the page in Chromium, served by the
