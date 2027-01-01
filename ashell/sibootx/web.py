@@ -740,6 +740,8 @@ def action(app, r, web):
             return {"ok": True, "message": said}
         if a == "check_direct":
             return task("pairing", "Checking Direct Connection", lambda x: x.check_direct())
+        if a == "make_remote":
+            return task("pairing", "Making a Remote pairing record", lambda x: x.make_remote())
         if a == "forget_direct":
             if app.busy():
                 return {"ok": False, "message": app_mod.BUSY}

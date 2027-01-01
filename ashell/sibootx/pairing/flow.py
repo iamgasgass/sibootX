@@ -109,7 +109,7 @@ def forget():
     Direct Connection's."""
     from ..device import direct
     direct.clear()
-    for f in (record_path(""), state.path("device-port")):
+    for f in (record_path(""), state.path("device-port"), state.path("direct-remote"), state.path("direct-remote-port")):
         try:
             os.remove(f)
         except OSError:

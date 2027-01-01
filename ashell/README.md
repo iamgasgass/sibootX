@@ -495,10 +495,11 @@ Loopback is used when it isn't available, and stays the way for everyone without
 - **It needs a Lockdown pairing file**, made once on a computer: in
   [idevice_pair](https://github.com/jkcoxson/idevice_pair) choose **Lockdown**, **Create**, **Save to file…**, then
   Tools › Pairing › **Import Lockdown pairing file**. In Finder, iTunes or Apple Devices, **Show this iPhone when
-  on Wi-Fi** must be on. iOS lets no app make one by itself, and the pairing made in
-  Settings (Pair with siboot X) and remote pairing files don't open it.
+  on Wi-Fi** must be on. iOS lets no app make one by itself. The pairing made in
+  Settings (Pair with siboot X) has [a way of its own](#direct-connection-with-the-remote-pairing-file-to-try),
+  which iOS has been seen to close.
 - **Import Lockdown pairing file** is Direct Connection's own button, with the steps to make the file and a link to
-  idevice_pair. It takes a file with a lockdown record only, and says so of a remote pairing file. **Replace Lockdown
+  idevice_pair. A remote pairing file is taken there only while siboot X has none. **Replace Lockdown
   pairing file** puts another in its place. After an import siboot X looks at once whether the iPhone answers.
 - **The pairing siboot X already has stays**, from iOS 26.4 on: the Lockdown file is kept beside it, for Direct
   Connection alone. Loopback and the apps siboot X hands a pairing to go on with the other one. Without a pairing
@@ -519,6 +520,28 @@ Loopback is used when it isn't available, and stays the way for everyone without
 
 Confirmed working on an iPhone in a-Shell (December 2026). iLoader X's own Direct Connection, whose socket this is, is
 set up in the same place: its Tools › Pairing.
+
+### Direct Connection with the Remote pairing file, to try
+
+On the `xtools` branch, in a-Shell only, as iLoader X's `xtools` has it. Three ways to try, all in Tools › Pairing ›
+Direct Connection:
+
+1. **The Remote pairing file siboot X made** (Pair with siboot X, or a remote pairing file imported). **Check Direct
+   Connection** dials this iPhone's pairing service at its own address, on the same socket as lockdownd, and goes on to
+   the tunnel: pair-verify, createListener, TLS-PSK. The port is the one known, the one this iPhone advertises, or
+   else looked for among them all. If it opens, it goes first from then on, until it stops opening or another pairing
+   takes its place; until then nothing changes. **iOS has always been seen to close this connection at the first message, before it reads
+   the file**, when it comes from the iPhone itself: the check says so, and the file works through Loopback as ever
+   (`device/direct_remote.py`).
+2. **The Lockdown file**, as above. A check tries both files, and says how far each one got.
+3. **A Remote pairing record made from the Lockdown file** (**Make a Remote pairing record**), over the tunnel the Lockdown
+   file opens, as a computer makes one over the cable. It's offered where the pairing file holds a lockdown record alone,
+   and done by itself when such a file is handed to an app. The file then holds both records, and works through
+   Loopback and for SideStore and StikDebug too. The pairing siboot X made in Settings is never replaced by it
+   (`device/remote_record.py`).
+
+`sibootx doctor` has `direct` lines for it. On Linux: `tests/test_direct.py`, with stand-ins for the pairing service and for the service
+that makes the record. **Not run on an iPhone yet.**
 
 ### SideInstaller 2.7.0's changes
 

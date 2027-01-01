@@ -137,6 +137,12 @@ def override_endpoint():
 # service's (host, port).
 # `direct`: `host` is this iPhone's own address, dialled as direct.py does.
 LockdownAt = collections.namedtuple("LockdownAt", "host port direct", defaults=(False,))
+# The RemotePairing service at one of this iPhone's own addresses, without a
+# VPN (direct_remote.py): dialled as direct.py does, there and on the tunnel's
+# port.
+PairingAt = collections.namedtuple("PairingAt", "host port")
+# How long the tunnel's TLS may take there: nothing leaves the iPhone.
+NEAR_TLS_WAIT = 10
 
 
 def lockdown_endpoint():
@@ -260,6 +266,9 @@ def route():
 
 
 ANSWERED, CLOSED, SILENT = "answered", "closed", "silent"
+# What `ask` tells apart in a CLOSED: nothing listens there, or it took the
+# connection and hung up before it answered.
+REFUSED, HUNG_UP = "refused", "hung up"
 
 
 def knock(host, port, answer):
@@ -271,11 +280,22 @@ def knock(host, port, answer):
     connects to itself and reads its own handshake: not an answer (1.3.2
     took one for the service, saved its port and never connected again: a
     user's log, port 49943)."""
+    said = ask(host, port, answer)
+    return CLOSED if said in (REFUSED, HUNG_UP) else said
+
+
+def ask(host, port, answer, dial=None):
+    """`knock`, with REFUSED and HUNG_UP told apart from the other CLOSED.
+    `dial`: what connects, in socket.create_connection's place."""
     try:
-        s = socket.create_connection((host, port), timeout=3)
-    except (ConnectionRefusedError, ConnectionResetError):
-        return CLOSED
-    except OSError:
+        s = (dial or socket.create_connection)((host, port), timeout=3)
+    except ConnectionRefusedError:
+        return REFUSED
+    except ConnectionResetError:
+        return HUNG_UP
+    except OSError as e:
+        if dial is not None and not isinstance(e, socket.timeout):
+            log("device: %s:%d: %s" % (host, port, e))      # what iOS said of a connection to itself
         return SILENT
     try:
         if s.getsockname()[1] == port:
@@ -288,7 +308,9 @@ def knock(host, port, answer):
             return CLOSED
         reply = json.loads(rppairing.read_exact(s, int.from_bytes(head[9:], "big")))
         return ANSWERED if rppairing.answers_handshake(reply) else CLOSED
-    except (OSError, ValueError, rppairing.VerifyError):
+    except (ConnectionResetError, BrokenPipeError, rppairing.VerifyError):
+        return HUNG_UP
+    except (OSError, ValueError):
         return CLOSED
     finally:
         s.close()
@@ -859,7 +881,7 @@ def searching():
     return s.pct if s is not None and not s.done.is_set() else None
 
 
-def _sweep(ports, progress, window=64, rate=250, wait=2.0, host=None):
+def _sweep(ports, progress, window=64, rate=250, wait=2.0, host=None, asked=None):
     """The first of `ports` (on `host`: 10.7.0.1, or another iPhone's address) that answers as the RemotePairing
     service, or None. Connections are opened without waiting for each,
     `window` at a time and at most `rate` a second (iOS answers at most a few
@@ -868,15 +890,17 @@ def _sweep(ports, progress, window=64, rate=250, wait=2.0, host=None):
     tried again at the end, slower. Raises NoRoute when no port answered at
     all. 1.3.2 waited for 32 at a time, gave up after 90 s and so never saw
     most of them (a user's log: the search ended with "Join Wi-Fi and connect
-    LocalDevVPN" though both were on)."""
+    LocalDevVPN" though both were on). `asked`: what is asked of a port that
+    accepts, in knock's place, over direct.py's socket: `host` is then one of
+    this iPhone's own addresses."""
     total, answered = len(ports), [False]
     host = host or loopback_ip()
 
     def accepted(batch, window, rate, offset):
         silent = []
         for port in _connects(batch, window, rate, wait, silent, answered,
-                              lambda n: progress(min(99, (offset + n) * 100 // max(total, 1))), host):
-            if knock(host, port, 3) == ANSWERED:
+                              lambda n: progress(min(99, (offset + n) * 100 // max(total, 1))), host, asked is not None):
+            if (asked(port) if asked else knock(host, port, 3)) == ANSWERED:
                 return port, silent
         return None, silent
 
@@ -889,10 +913,11 @@ def _sweep(ports, progress, window=64, rate=250, wait=2.0, host=None):
     return found
 
 
-def _connects(ports, window, rate, wait, silent, answered, done, host=None):
+def _connects(ports, window, rate, wait, silent, answered, done, host=None, near=False):
     """Yields the ports that accept a connection; `silent` gets those that
-    did not answer, `answered[0]` turns True when any did."""
-    host = host or loopback_ip()
+    did not answer, `answered[0]` turns True when any did. `near`: over
+    direct.py's socket."""
+    host = direct.mapped(host) if near else host or loopback_ip()
     sel = selectors.DefaultSelector()
     pending = {}
     left = iter(ports)
@@ -907,7 +932,7 @@ def _connects(ports, window, rate, wait, silent, answered, done, host=None):
                     more = False
                     break
                 started += 1
-                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                s = direct.unconnected() if near else socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                 s.setblocking(False)
                 err = s.connect_ex((host, port))
                 if err not in (0, errno.EINPROGRESS, errno.EAGAIN, errno.EWOULDBLOCK):
@@ -1013,36 +1038,61 @@ class Tunnel:
         if record.host is None:
             raise OpenError("this pairing has no RemotePairing record")
         host, pairing_port = where
+        near = isinstance(where, PairingAt)
         try:
-            self.control = rppairing.Control.open(host, pairing_port, record)
+            self.control = rppairing.Control.open(host, pairing_port, record, *([direct.dial] if near else []))
         except rppairing.NotPaired:
             raise NotPaired()
         except rppairing.Refused as e:
             # It answered a moment ago (endpoint): the next time it is looked for again.
             log("device: %s" % e)
+            if near:
+                raise OpenError("%s" % e)
             _forget_port()
             raise OpenError(MOVED)
         except rppairing.VerifyError as e:
+            if near:
+                raise OpenError("pair-verify: %s" % str(e).replace(" (%s)" % rppairing.NO_ANSWER, ""))
             if rppairing.NO_ANSWER in str(e):
                 log("device: %s" % e)
                 raise NoRoute(NO_ROUTE)
             raise OpenError("pair-verify: %s" % e)
         log("device: pair-verify ok")
-        try:
-            port = self.control.create_tcp_listener()
-        except rppairing.VerifyError as e:
-            self.control.close()
-            raise OpenError("tunnel listener: %s" % e)
-        try:
-            self.sock = socket.create_connection((host, port), timeout=15)
-            self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            self.sock.settimeout(None)
-            reader, writer = tls_psk.connect(self.sock, self.control.psk)
-        except (OSError, tls_psk.TlsError) as e:
-            self.control.close()
-            raise OpenError("tunnel port %d: %s" % (port, e))
+        for last in ((False, True) if near else (True,)):
+            # At this iPhone's own address a second listener is asked for when the first one fails (iLoader X's).
+            try:
+                port = self.control.create_tcp_listener()
+            except rppairing.VerifyError as e:
+                self.control.close()
+                raise OpenError("tunnel listener: %s" % e)
+            self.sock = None
+            try:
+                self.sock = self._dial_near(host, port) if near else socket.create_connection((host, port), timeout=15)
+                self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                self.sock.settimeout(NEAR_TLS_WAIT if near else None)
+                reader, writer = tls_psk.connect(self.sock, self.control.psk)
+                self.sock.settimeout(None)
+                break
+            except (OSError, tls_psk.TlsError) as e:
+                if near and self.sock is not None:
+                    self.sock.close()
+                if last:
+                    self.control.close()
+                    raise OpenError("tunnel port %d: %s" % (port, e))
+                log("device: tunnel port %d: %s; asking for another" % (port, e))
         log("device: TLS-PSK tunnel up on port %d" % port)
         return reader, writer
+
+    @staticmethod
+    def _dial_near(host, port):
+        """The tunnel's port at this iPhone's own address: dialled again for a
+        second while nothing listens there yet."""
+        for _ in range(5):
+            try:
+                return direct.dial((host, port), timeout=15)
+            except ConnectionRefusedError:
+                time.sleep(0.2)
+        return direct.dial((host, port), timeout=15)
 
     def _start(self, reader, writer):
         """The CDTunnel handshake on the stream, then our TCP stack on it."""
@@ -1167,7 +1217,7 @@ class Session:
         # startDebugHeartbeat).
         self.on_lockdown = self.tunnel.route == "lockdown"
         # This iPhone's own address when it opened there, without a VPN (direct.py).
-        self.direct = where.host if isinstance(where, LockdownAt) and where.direct else ""
+        self.direct = where.host if isinstance(where, PairingAt) or isinstance(where, LockdownAt) and where.direct else ""
         try:
             self.discover()
         except OpenError:

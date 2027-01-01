@@ -15,7 +15,7 @@ import urllib.parse
 from . import VERSION, ashell, install, sources, state
 from .apple import anisette, gsa
 from .log import scrub
-from .device import direct, services, session
+from .device import direct, direct_remote, services, session
 from .pairing import flow, netinfo
 
 
@@ -60,6 +60,16 @@ def report(app, checks):
     reached = why is None
     add("connection", "Wi-Fi and LocalDevVPN" if why is None else why)
     lockdown = direct.record()
+    main = flow.load_record("")
+    if main is not None and main.host is not None:
+        add("direct", "Remote pairing file: %s" % ("opened it at the last check" if direct_remote.opens(main)
+                                                   else "not opened by a check (Tools › Pairing)"))
+        if checks:
+            for host in direct.hosts():
+                port, said = direct_remote.find(host)
+                add("direct", "%s: pairing service %s" % (host, "answers on %d" % port if port else said))
+                if port and direct_remote.opens(main) and direct.enabled():
+                    reached = True
     if lockdown is None:
         add("direct", "no Lockdown file")
     elif not direct.enabled():

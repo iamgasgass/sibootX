@@ -12,6 +12,7 @@ import binascii
 import contextlib
 import json
 import os
+import plistlib
 import re
 import secrets
 import threading
@@ -21,7 +22,8 @@ import traceback
 from . import VERSION, ashell, catalog, courier, crashes, customize, devices, enterprise, expiry, handoff, held, http, install, lcapps, location, loopback, maps, \
     mobiledata, planner, routes, sounds, sources, state, switch
 from .apple import accounts, anisette, clientconfig, gsa, portal as portal_mod, storelogin
-from .device import direct, dvt, jit, lockdown, services, session as session_mod, tcp, tls_psk, xpc
+from .device import direct, direct_remote, dvt, jit, lockdown, remote_record, rppairing, services, session as session_mod, \
+    tcp, tls_psk, xpc
 from .log import line as log
 from .pairing import flow, identity, imported, netinfo
 from .sign import bundle, p12
@@ -784,11 +786,17 @@ class App:
 
     def direct_usable(self):
         """Whether Direct Connection goes first: for this iPhone alone, not
-        turned off, with a lockdown record, and not left out because it just
-        didn't open (direct.held)."""
+        turned off, with a file that opens it, and not left out because it
+        just didn't open (direct.held)."""
         if session_mod.remote() is not None or (session_mod.override_endpoint() and not direct.mocked()):
             return False
-        return direct.enabled() and direct.record() is not None and not direct.held()
+        return direct.enabled() and self.direct_set_up() and not direct.held()
+
+    @staticmethod
+    def direct_set_up():
+        """Whether a file opens Direct Connection: a lockdown record, or the
+        RemotePairing one in use once a check opened it (direct_remote.py)."""
+        return direct.record() is not None or direct_remote.opens(flow.load_record(""))
 
     def note_direct(self, host, why=""):
         with self.lock:
@@ -797,15 +805,20 @@ class App:
         return changed
 
     def look_direct(self):
-        """This iPhone's address where lockdownd answers without a VPN, for
-        the page's header and Install tab; "" when it doesn't."""
+        """This iPhone's address where it answers without a VPN (lockdownd, or
+        its pairing service), for the page's header and Install tab; "" when
+        it doesn't."""
         if not self.direct_usable():
-            there = session_mod.remote() is None and direct.enabled() and direct.record() is not None
+            there = session_mod.remote() is None and direct.enabled() and self.direct_set_up()
             self.note_direct("" if there else None, direct.held() if there else "")
             return ""
         at, host, silent = direct.hosts(), "", ""
+        pairing, lockdownd = direct_remote.opens(flow.load_record("")), direct.record() is not None
         for h in at:
-            why = direct.look(h)
+            if pairing and direct_remote.find(h)[0]:
+                host = h
+                break
+            why = direct.look(h) if lockdownd else "no answer"
             if why is None:
                 host = h
                 break
@@ -825,6 +838,53 @@ class App:
                 not direct.enabled():
             return None
         alone = main is not None and main.host is None and not flow.lockdown_works()
+        outcome = note = ""
+        if direct_remote.opens(main) and not direct.held():
+            s, outcome, note = self._dial_pairing(main, direct.hosts())
+            if s is not None:
+                return s
+        s = self._open_lockdown(main, alone)
+        if outcome in direct_remote.STOPPED:
+            # Its service answered, and a tunnel a check had opened didn't open.
+            if s is not None:
+                log("direct: the Remote pairing file is left out until a check opens with it again")
+                direct_remote.forget()
+            elif not direct.held():
+                # Nor anything else: no action stops at it again for a while.
+                if direct.record() is None:
+                    self.note_direct("", note)
+                direct.hold_off(direct.hosts(), note)
+        return s
+
+    def _dial_pairing(self, record, at, search=None):
+        """(session, outcome, note) with the RemotePairing record, at the
+        first of this iPhone's addresses `at` that opens one; without one,
+        how far the one that got furthest went (direct_remote.py). `search`:
+        a check's, which looks for the service's port too."""
+        best = (None, direct_remote.NOT_REACHED, direct_remote.note(direct_remote.NOT_REACHED))
+        for host in at:
+            port, said = direct_remote.find(host, search, knock=host == at[0], follow=True)
+            if port is None:
+                outcome, why = direct_remote.TURNED_AWAY if said == session_mod.HUNG_UP else \
+                    direct_remote.NOT_REACHED, ""
+            else:
+                try:
+                    s = _bounded(lambda: session_mod.Session(record, session_mod.PairingAt(host, port)), 45,
+                                 "no answer in 45 s")
+                except session_mod.OpenError as e:
+                    outcome, why = direct_remote.outcome_of(e)
+                else:
+                    log("direct: tunnel open at %s with the Remote pairing file, without a VPN" % host)
+                    direct.go_ahead()
+                    self.note_direct(host)
+                    return s, direct_remote.OPENED, direct_remote.note(direct_remote.OPENED)
+            log("direct: the Remote pairing file at %s: %s%s" % (host, outcome, " (%s)" % why if why else ""))
+            if direct_remote.further(outcome, best[1]):
+                best = None, outcome, direct_remote.note(outcome, why)
+        return best
+
+    def _open_lockdown(self, main, alone):
+        """`_open_direct` with the Lockdown file."""
         record = direct.record()
         if record is None:
             if alone and direct.is_refused(main):
@@ -886,15 +946,49 @@ class App:
         VPN (its session is kept), so nothing asks for Loopback. Raises why
         not when Loopback couldn't either."""
         if session_mod.remote() is not None or flow.load_record() is None or \
-                (direct.record() is None and not record_alone()):
+                (not self.direct_set_up() and not record_alone()):
             return False
         return self.device(direct_only=True) is not None
 
     def check_direct(self):
         """Tools › Pairing › Direct Connection › Check: a tunnel of its own
-        with the Lockdown file, closed again."""
+        with each file there is, closed again: the RemotePairing one siboot X
+        made with Settings, and the Lockdown file. The first is used from then
+        on if it opened, and left out if it didn't; how far it got is said
+        whatever the other did."""
         if session_mod.remote() is not None:
             raise Failure(direct.THIS_IPHONE)
+        main, opened, note = flow.load_record(""), "", ""
+        if main is not None and main.host is not None:
+            at = direct.hosts()
+            if not at:
+                raise Failure(direct.NO_ADDRESS)
+            self.status("Trying the Remote pairing file")
+            s, outcome, note = self._dial_pairing(main, at, lambda pct: self.progress(
+                "Looking for this iPhone's pairing service", pct))
+            if s is not None:
+                opened = s.direct
+                s.close()
+                direct_remote.remember(main)
+            elif outcome in direct_remote.STOPPED:
+                direct_remote.forget()
+        lockdown_file = direct.record() is not None
+        try:
+            said = self._check_lockdown()
+        except Cancelled:
+            raise
+        except Failure as e:
+            if not opened:
+                raise Failure("%s %s" % (e, note) if note else str(e))
+            # The Lockdown file's trouble doesn't keep the other one out.
+            direct.go_ahead()
+            self.note_direct(opened)
+            works = direct_remote.WORKS % opened
+            return "%s The Lockdown file didn't: %s" % (works, e) if lockdown_file else works
+        return "%s %s" % (said, note) if note else said
+
+    def _check_lockdown(self):
+        """`check_direct` with the Lockdown file."""
         record = direct.record()
         if record is None:
             at = direct.hosts()
@@ -914,12 +1008,16 @@ class App:
         return direct.WORKS % (record.imported, host)
 
     def direct_view(self):
-        """Direct Connection as the page shows it. `alone`: the pairing in
+        """Direct Connection as the page shows it. `pairing`: the pairing in
+        use has a RemotePairing record, which a check tries too;
+        `pairing_opens`: one opened with it. `alone`: the pairing in
         use goes nowhere through Loopback (a lockdown record, iOS 26.4 on)."""
         record = direct.record()
         main = flow.load_record("")
+        pairing = direct_remote.opens(main)
         return {"on": direct.enabled(), "file": record.imported if record else "",
-                "held": bool(record) and bool(direct.held()),
+                "pairing": main is not None and main.host is not None, "pairing_opens": pairing,
+                "held": (bool(record) or pairing) and bool(direct.held()),
                 "alone": main is not None and main.host is None and not flow.lockdown_works()}
 
     def note_route(self, why):
@@ -2152,6 +2250,8 @@ class App:
                 # iLoader X takes only the certificate, which needs no
                 # anisette identity.
                 sign_in = certificate_only(team.id, sh.cert)
+            if prepared.build != catalog.ILOADERX:
+                record = self.with_remote_record(session, record)       # iLoader X takes a lockdown record alone
             signed = handoff.Signed(prepared.info, prepared.source,
                                     prepared.sidestore_executable or prepared.executable,
                                     prepared.opens_signed_in, prepared.takes_token, self.ios(), prepared.carries_library)
@@ -3188,6 +3288,7 @@ class App:
         record = flow.load_record()
         if record is None:
             raise Failure(not_paired())
+        record = self.with_remote_record(s, record)
         written = []
         for target, bid, shown in handoff.match_targets(services.installed_apps(s)):
             if only is not None and bid != only:
@@ -3201,6 +3302,58 @@ class App:
         if not written:
             raise Failure("None of your apps uses a pairing file.")
         return "Written to %s. Reopen it to use it." % ", ".join(written)
+
+    def with_remote_record(self, session, record):
+        """The pairing handed to apps. One that holds a lockdown record alone
+        gets a RemotePairing one beside it where it can be made: from iOS 26.4
+        on apps connect with that kind only."""
+        if record.host is not None or flow.lockdown_works() or not getattr(session, "on_lockdown", False) or \
+                session_mod.remote() is not None:
+            return record
+        try:
+            return self.add_remote_record(session) or record
+        except (session_mod.OpenError, rppairing.VerifyError, OSError, ValueError) as e:
+            log("direct: no Remote pairing record could be made (%s)" % e)
+            self.status("Handing over the pairing")
+            return record
+
+    def add_remote_record(self, session):
+        """This iPhone's pairing file, which holds a lockdown record alone,
+        with a RemotePairing record made beside it over `session`
+        (remote_record.py): it's the pairing siboot X uses from then on,
+        through Loopback too. A RemotePairing record there already, siboot X's
+        own pairing first of all, is never replaced."""
+        self.status("Asking this iPhone for a Remote pairing record")
+        made = _bounded(lambda: remote_record.make(session), 60, "this iPhone didn't answer")
+        main = flow.load_record("")
+        if main is None or main.host is not None or main.raw is None:
+            return main             # paired, or forgotten, meanwhile
+        d = imported.parse(main.raw)
+        d.update(made.host.base_dict())
+        if made.peer.udid and not d.get("UDID"):
+            d["UDID"] = made.peer.udid
+        imported.save(plistlib.dumps(d, fmt=plistlib.FMT_XML), main.imported)
+        log("direct: the pairing file holds both records now")
+        return flow.load_record("")
+
+    def make_remote(self):
+        """Tools › Pairing › Direct Connection › Make a Remote pairing record:
+        `add_remote_record` by hand."""
+        if session_mod.remote() is not None:
+            raise Failure(direct.THIS_IPHONE)
+        main = flow.load_record("")
+        if main is None:
+            raise Failure(direct.NEEDS_FILE)
+        if main.host is not None:
+            raise Failure(direct_remote.HAS_ONE)
+        s = self.device()
+        try:
+            record = self.add_remote_record(s)
+        except (session_mod.OpenError, rppairing.VerifyError, OSError, ValueError) as e:
+            raise Failure("This iPhone made no Remote pairing record (%s). The Lockdown file works as before." % e)
+        if record is None or record.host is None:
+            raise Failure("The pairing file was removed meanwhile.")
+        return direct_remote.MADE
 
     def export_pairing(self):
         with self.lock:
@@ -3252,7 +3405,8 @@ class App:
 
         `for_direct` (Direct Connection's own Import Lockdown pairing file):
         it must hold a lockdown record, and the pairing in use stays whatever
-        the iOS; without one, the file is this iPhone's pairing too."""
+        the iOS; without one, the file is this iPhone's pairing too. A remote
+        pairing file is taken there only where there's none yet."""
         if not isinstance(data_b64, str) or len(data_b64) > self.PAIRING_FILE_B64 + 16:
             raise Failure("That file couldn't be read.")
         try:
@@ -3268,7 +3422,8 @@ class App:
         if for_direct:
             if other is not None:
                 raise Failure(direct.THIS_IPHONE)
-            if not k.lockdown:
+            main = flow.load_record("")
+            if not k.lockdown and main is not None and main.host is not None:
                 log("direct: %s holds no lockdown record" % filename)
                 raise Failure(direct.NOT_LOCKDOWN % filename)
         if other is not None:

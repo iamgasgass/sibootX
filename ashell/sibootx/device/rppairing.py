@@ -116,10 +116,11 @@ class Control:
             raise VerifyError(str(e)) from e
 
     @classmethod
-    def open(cls, host, port, record):
-        """Raises NotPaired, Refused (nothing listens there) or VerifyError."""
+    def open(cls, host, port, record, dial=None):
+        """Raises NotPaired, Refused (nothing listens there) or VerifyError.
+        `dial`: what connects, in socket.create_connection's place."""
         try:
-            sock = socket.create_connection((host, port), timeout=8)
+            sock = (dial or socket.create_connection)((host, port), timeout=8)
         except socket.timeout:
             raise VerifyError("%s:%d did not answer (%s)" % (host, port, NO_ANSWER))
         except ConnectionRefusedError:
