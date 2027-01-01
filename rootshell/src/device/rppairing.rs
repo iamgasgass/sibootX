@@ -2,6 +2,9 @@
 //! iPhone for a TCP tunnel listener. Message shapes and key derivation follow
 //! jkcoxson/idevice (wire version 19, one sequence counter for plain and
 //! encrypted messages, the X25519 secret as TLS-PSK).
+//!
+//! The same messages go as RemoteXPC objects to the service that makes a new
+//! record over a tunnel (remote_record.rs): `Wire` is where the two differ.
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
@@ -14,18 +17,73 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use crate::net::TcpStream;
 use x25519_dalek::{EphemeralSecret, PublicKey};
 
+use super::xpc::{RemoteXpc, Xpc};
 use crate::pairing::{record::PairingRecord, tlv8};
 
 pub const WIRE_VERSION: u64 = 19;
 
+/// What carries the messages.
+enum Wire {
+    /// The pairing service: "RPPairing" frames of JSON, bytes in base64.
+    Frames(TcpStream),
+    /// RemoteXPC: the same dictionaries, bytes as they are.
+    Xpc(Box<RemoteXpc>),
+}
+
+/// The Swift type RemoteXPC's messages name.
+const ENVELOPE: &str = "RemotePairing.ControlChannelMessageEnvelope";
+
+/// A message as RemoteXPC has it. `key`: the one `value` is under: "data" is
+/// bytes, and the protocol's version a signed number, as idevice sends it.
+fn to_xpc(value: &Json, key: &str) -> Xpc {
+    match value {
+        Json::Null => Xpc::Null,
+        Json::Bool(b) => Xpc::Bool(*b),
+        Json::Number(n) => match (n.as_u64(), n.as_i64()) {
+            (_, Some(i)) if key == "wireProtocolVersion" || i < 0 => Xpc::Int(i),
+            (Some(u), _) => Xpc::Uint(u),
+            _ => Xpc::Double(n.as_f64().unwrap_or_default()),
+        },
+        Json::String(s) => match B64.decode(s) {
+            Ok(data) if key == "data" => Xpc::Data(data),
+            _ => Xpc::String(s.clone()),
+        },
+        Json::Array(items) => Xpc::Array(items.iter().map(|v| to_xpc(v, "")).collect()),
+        Json::Object(map) => Xpc::Dict(map.iter().map(|(k, v)| (k.clone(), to_xpc(v, k))).collect()),
+    }
+}
+
+/// A RemoteXPC message as the pairing service would have sent it.
+fn from_xpc(value: &Xpc) -> Json {
+    match value {
+        Xpc::Null | Xpc::FileTransfer { .. } => Json::Null,
+        Xpc::Bool(b) => json!(b),
+        Xpc::Int(i) => json!(i),
+        Xpc::Uint(u) | Xpc::Date(u) => json!(u),
+        Xpc::Double(d) => json!(d),
+        Xpc::Data(data) => json!(B64.encode(data)),
+        Xpc::String(s) => json!(s),
+        Xpc::Uuid(u) => json!(hex::encode(u)),
+        Xpc::Array(items) => Json::Array(items.iter().map(from_xpc).collect()),
+        Xpc::Dict(entries) => Json::Object(entries.iter().map(|(k, v)| (k.clone(), from_xpc(v))).collect()),
+    }
+}
+
+/// Whether `reply` answers the handshake.
+pub fn answers_handshake(reply: &Json) -> bool {
+    reply.pointer("/message/plain/_0/response").is_some_and(Json::is_object)
+}
+
 pub struct Control {
-    stream: TcpStream,
+    wire: Wire,
     sequence: u64,
     encrypted_sequence: u64,
     client: Option<ChaCha20Poly1305>,
     server: Option<ChaCha20Poly1305>,
     pub psk: Vec<u8>,
     pub peer_info: Json,
+    /// The device was told that pair-verify failed.
+    pub(super) told_failed: bool,
 }
 
 #[derive(Debug)]
@@ -44,7 +102,7 @@ impl std::fmt::Display for VerifyError {
     }
 }
 
-fn other(e: impl std::fmt::Display) -> VerifyError {
+pub(super) fn other(e: impl std::fmt::Display) -> VerifyError {
     VerifyError::Other(e.to_string())
 }
 
@@ -52,25 +110,40 @@ impl Control {
     async fn send_raw(&mut self, message: Json) -> Result<(), VerifyError> {
         let envelope = json!({"message": message, "originatedBy": "host", "sequenceNumber": self.sequence});
         self.sequence += 1;
+        let stream = match &mut self.wire {
+            Wire::Frames(stream) => stream,
+            Wire::Xpc(x) => {
+                let message = Xpc::Dict(vec![("mangledTypeName".into(), Xpc::String(ENVELOPE.into())),
+                                             ("value".into(), to_xpc(&envelope, ""))]);
+                return x.send(&message, true).await.map_err(other);
+            }
+        };
         let body = serde_json::to_vec(&envelope).map_err(other)?;
         let mut frame = b"RPPairing".to_vec();
         frame.extend_from_slice(&(body.len() as u16).to_be_bytes());
         frame.extend_from_slice(&body);
-        self.stream.write_all(&frame).await.map_err(other)
+        stream.write_all(&frame).await.map_err(other)
     }
 
-    async fn send_plain(&mut self, value: Json) -> Result<(), VerifyError> {
+    pub(super) async fn send_plain(&mut self, value: Json) -> Result<(), VerifyError> {
         self.send_raw(json!({"plain": {"_0": value}})).await
     }
 
-    async fn recv(&mut self) -> Result<Json, VerifyError> {
+    pub(super) async fn recv(&mut self) -> Result<Json, VerifyError> {
+        let stream = match &mut self.wire {
+            Wire::Frames(stream) => stream,
+            Wire::Xpc(x) => {
+                let reply = from_xpc(&x.recv().await.map_err(other)?);
+                return reply.get("value").filter(|v| v.is_object()).cloned().ok_or_else(|| other("an answer without a value"));
+            }
+        };
         let mut head = [0u8; 11];
-        self.stream.read_exact(&mut head).await.map_err(other)?;
+        stream.read_exact(&mut head).await.map_err(other)?;
         if &head[..9] != b"RPPairing" {
             return Err(other("the device did not answer with RPPairing framing"));
         }
         let mut body = vec![0u8; u16::from_be_bytes([head[9], head[10]]) as usize];
-        self.stream.read_exact(&mut body).await.map_err(other)?;
+        stream.read_exact(&mut body).await.map_err(other)?;
         serde_json::from_slice(&body).map_err(other)
     }
 
@@ -93,10 +166,7 @@ impl Control {
             .await
             .map_err(|_| other(format!("{host}:{port} did not answer ({})", super::session::NO_ANSWER)))?
             .map_err(|e| other(format!("{host}:{port}: {e} ({})", super::session::NO_ANSWER)))?;
-        let mut c = Control {
-            stream, sequence: 0, encrypted_sequence: 0, client: None, server: None,
-            psk: Vec::new(), peer_info: Json::Null,
-        };
+        let mut c = Control::new(Wire::Frames(stream));
         c.send_plain(json!({"request": {"_0": {"handshake": {"_0": {
             "hostOptions": {"attemptPairVerify": true}, "wireProtocolVersion": WIRE_VERSION}}}}})).await?;
         let reply = c.recv().await?;
@@ -106,7 +176,19 @@ impl Control {
         Ok(c)
     }
 
-    async fn verify(&mut self, record: &PairingRecord) -> Result<(), VerifyError> {
+    fn new(wire: Wire) -> Control {
+        Control { wire, sequence: 0, encrypted_sequence: 0, client: None, server: None, psk: Vec::new(),
+                  peer_info: Json::Null, told_failed: false }
+    }
+
+    /// The channel over RemoteXPC, whose service says hello first.
+    pub(super) async fn over_xpc(conn: super::tcp::TcpConn) -> Result<Control, VerifyError> {
+        let mut x = RemoteXpc::connect(conn).await.map_err(other)?;
+        x.recv().await.map_err(other)?;
+        Ok(Control::new(Wire::Xpc(Box::new(x))))
+    }
+
+    pub(super) async fn verify(&mut self, record: &PairingRecord) -> Result<(), VerifyError> {
         let host = record.remote().map_err(other)?;
         let secret = EphemeralSecret::random_from_rng(rand::rngs::OsRng);
         let public = PublicKey::from(&secret);
@@ -138,6 +220,7 @@ impl Control {
         let m4 = self.recv_pairing_data().await?;
         if m4.contains_key(&tlv8::ERROR) {
             let _ = self.send_plain(json!({"event": {"_0": {"pairVerifyFailed": {}}}})).await;
+            self.told_failed = true;
             return Err(VerifyError::NotPaired);
         }
         let derive = |info: &[u8]| {

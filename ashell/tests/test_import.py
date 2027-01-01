@@ -283,7 +283,7 @@ class Ios(unittest.TestCase):
         u = lambda release: mock.patch.object(os, "uname", return_value=os.uname_result(
             ("Darwin", "iPhone", release, "", "iPhone14,2")))
         for release, want in (("23.4.0", (17, 4)), ("24.5.0", (18, 5)), ("25.3.0", (26, 3)), ("25.4.0", (26, 4)),
-                              ("26.1.0", (27, 1))):
+                              ("26.1.0", (27, 1)), ("27.0.0", (27, 0)), ("28.1.0", (28, 1))):
             with u(release):
                 self.assertEqual(ashell.ios_version(), want, release)
         with mock.patch.object(os, "uname", return_value=os.uname_result(("Linux", "h", "6.1", "", "x"))):

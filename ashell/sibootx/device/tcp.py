@@ -8,7 +8,7 @@ fixed at 64 KiB (window scale option with shift 0), the peer's window scaled
 as its SYN-ACK says (RFC 7323), MSS from the tunnel MTU (at most 8192 - 60,
 as idevice's jktcp sets it) and the SYN-ACK.
 
-On iOS 28 a tunnel can stop for good after a megabyte sent at once: it stays
+On iOS 27 a tunnel can stop for good after a megabyte sent at once: it stays
 open, and nothing comes back, whatever is sent again (most
 installs, December 2026; the same stack against a kernel's TCP never stopped). So
 at most 64 KiB are in flight, and a tunnel that says nothing for 10 s while

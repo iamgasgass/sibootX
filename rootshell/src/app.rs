@@ -1849,6 +1849,11 @@ impl App {
         self.set_step("finish", StepState::Active);
         self.status("Handing over the pairing");
         let mut notes: Vec<String> = Some(lock(&self.store_note).clone()).filter(|n| !n.is_empty()).into_iter().collect();
+        let record = match record {
+            // iLoader X takes a lockdown record alone.
+            Some(r) if prepared.build.is_some_and(|b| b != Build::ILoaderX) => Some(self.with_remote_record(&session, r).await),
+            record => record,
+        };
         if let (Some(b), Some(record)) = (prepared.build, &record) {
             let sign_in = match &signer {
                 Signer::Apple { apple, team, shared, courier, .. }
@@ -2440,7 +2445,7 @@ impl App {
 
     pub async fn write_pairing(&self, bundle_id: Option<String>) -> Result<String, String> {
         let s = self.device_for_tool().await?;
-        let record = flow::load_record().ok_or_else(not_paired)?;
+        let record = self.with_remote_record(&s, flow::load_record().ok_or_else(not_paired)?).await;
         let apps = services::installed_apps(&s).await?;
         let targets = handoff::match_targets(&apps);
         let mut written = Vec::new();
@@ -2514,7 +2519,7 @@ impl App {
             if other.is_some() {
                 return Err(direct::THIS_IPHONE.into());
             }
-            if !k.lockdown {
+            if !k.lockdown && flow::load_record_for("").is_some_and(|r| r.host.is_some()) {
                 logf!("direct: {filename} holds no lockdown record");
                 return Err(direct::not_lockdown(&filename));
             }

@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use crate::crashes::Report;
 #[cfg(feature = "ish")]
-use crate::device::direct;
+use crate::device::{direct, direct_remote};
 use crate::{apple, device::{services, session}, install, pairing::flow, rt, state};
 
 fn short(s: &str, keep: usize) -> String {
@@ -49,7 +49,21 @@ pub async fn report(checks: bool) -> String {
         said
     };
     #[cfg(feature = "ish")]
-    let straight = direct.iter().any(|(_, said)| said.is_ok());
+    let paired = flow::load_record_for("").filter(|r| r.host.is_some()).map(|r| direct_remote::opens(&r));
+    #[cfg(feature = "ish")]
+    let pairing: Vec<(String, Result<u16, session::Said>)> = {
+        let mut said = Vec::new();
+        if checks && paired.is_some() {
+            for host in direct::hosts() {
+                let answer = direct_remote::find(&host, Default::default()).await;
+                said.push((host, answer));
+            }
+        }
+        said
+    };
+    #[cfg(feature = "ish")]
+    let straight = direct.iter().any(|(_, said)| said.is_ok())
+        || (paired == Some(true) && direct::enabled() && pairing.iter().any(|(_, said)| said.is_ok()));
     #[cfg(not(feature = "ish"))]
     let straight = false;
     let route = session::route().await;
@@ -63,6 +77,16 @@ pub async fn report(checks: bool) -> String {
     add!("device port", port.unwrap_or_else(|| format!("{} (none saved)", session::PAIRING_PORT)));
     #[allow(unused_mut)] // iSH's alone
     let mut vpn = route.is_ok();
+    #[cfg(feature = "ish")]
+    if let Some(opens) = paired {
+        vpn |= straight;
+        add!("direct", format!("Remote pairing file: {}", if opens { "opened it at the last check" }
+                                                          else { "not opened by a check (Tools › Pairing)" }));
+        for (host, said) in pairing {
+            add!("direct", format!("{host}: pairing service {}",
+                                   said.map_or_else(|said| said.to_string(), |port| format!("answers on {port}"))));
+        }
+    }
     #[cfg(feature = "ish")]
     match direct::record() {
         None => add!("direct", "no Lockdown file".into()),

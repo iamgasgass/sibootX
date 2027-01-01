@@ -3,8 +3,10 @@
 
 pub mod jit;
 pub mod direct;
+pub mod direct_remote;
 pub mod dvt;
 pub mod lockdown;
+pub mod remote_record;
 pub mod rppairing;
 pub mod services;
 pub mod session;

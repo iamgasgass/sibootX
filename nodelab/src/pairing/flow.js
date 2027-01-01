@@ -92,7 +92,7 @@ function importFile(data, name) {
  *  Direct Connection's. */
 function forget() {
   require('../device/direct').clear();
-  for (const f of [recordPath(''), state.path('device-port')]) { try { fs.unlinkSync(f); } catch (e) { /* none */ } }
+  for (const f of [recordPath(''), state.path('device-port'), state.path('direct-remote'), state.path('direct-remote-port')]) { try { fs.unlinkSync(f); } catch (e) { /* none */ } }
   imported.clear();
 }
 

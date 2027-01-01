@@ -12,12 +12,14 @@ const os = require('os');
 const path = require('path');
 const net = require('net');
 const tls = require('tls');
-const { execFileSync } = require('child_process');
+const { execFileSync, spawn, spawnSync } = require('child_process');
 
 require('./helpers');   // a scratch SIBOOTX_HOME
 const state = require('../src/state');
 const devices = require('../src/devices');
 const plist = require('../src/plist');
+const sock = require('../src/sock');
+const tlv8 = require('../src/pairing/tlv8');
 const host = require('../src/host');
 const appMod = require('../src/app');
 const web = require('../src/web');
@@ -25,7 +27,10 @@ const flow = require('../src/pairing/flow');
 const identity = require('../src/pairing/identity');
 const imported = require('../src/pairing/imported');
 const direct = require('../src/device/direct');
+const directRemote = require('../src/device/direct_remote');
 const lockdown = require('../src/device/lockdown');
+const remoteRecord = require('../src/device/remote_record');
+const rppairing = require('../src/device/rppairing');
 const session = require('../src/device/session');
 const jit = require('../src/device/jit');
 const handoff = require('../src/handoff');
@@ -675,6 +680,10 @@ function directTest(name, { k = KEYS, own = true } = {}, f) {
     session.route = session.vpnUp = async () => { throw new Error("Loopback isn't asked for"); };
     const opened = [];
     siboot.dial = async record => { opened.push(record); return { udid: 'U', properties: {}, services: {}, direct: '', close() {} }; };
+    // Nothing of this machine's own is asked for a pairing service: port 1 takes no connection.
+    const known = [directRemote.ports, session.advertisedPorts];
+    directRemote.ports = () => [1];
+    session.advertisedPorts = async () => [1];
     let host_ = null;
     if (own) {
       const r = new identity.PairingRecord(identity.HostIdentity.generate(), new identity.Peer(UDID, 'ID', 'Mine', 'iPhone13,2'));
@@ -683,6 +692,7 @@ function directTest(name, { k = KEYS, own = true } = {}, f) {
     }
     try { await f({ siboot, d, opened, own: host_ }); } finally {
       await siboot.dropSession();
+      [directRemote.ports, session.advertisedPorts] = known;
       [session.Session.prototype.discover, services.deviceValues, services.developerMode, session.route, session.vpnUp] = was;
       delete process.env.SIBOOTX_DIRECT;
       state.saveSettings({ direct_connection: true });
@@ -699,7 +709,7 @@ directTest('the Lockdown file is kept next to the pairing in use', { k: null }, 
   assert.strictEqual(record.host.identifier, own.identifier);
   assert.strictEqual(flow.loadRecord('').host.identifier, own.identifier, 'the pairing in use stays');
   assert.deepStrictEqual([direct.record().imported, direct.record().lockdown.HostID, direct.record().host], ['lock.plist', KEYS.hostId, null]);
-  assert.deepStrictEqual(siboot.snapshot().direct, { on: true, file: 'lock.plist', held: false, alone: false });
+  assert.deepStrictEqual(siboot.snapshot().direct, { on: true, file: 'lock.plist', pairing: true, pairing_opens: false, held: false, alone: false });
   await siboot.forgetDirect();
   assert.strictEqual(direct.record(), null);
   assert.strictEqual(flow.loadRecord('').host.identifier, own.identifier);
@@ -768,11 +778,11 @@ directTest('the tunnel, every port dialled the same', {}, async ({ siboot, d, op
   assert.strictEqual(flow.loadRecord('').host.identifier, own.identifier, 'what apps are given');
   assert.strictEqual(await siboot.device(), s, 'kept');
   assert.strictEqual(await siboot.directOpens(), true);
-  assert.strictEqual(await siboot.checkDirect(), direct.works('lock.plist', '127.0.0.1'));
+  assert.strictEqual(await siboot.checkDirect(), `${direct.works('lock.plist', '127.0.0.1')} ${directRemote.note(directRemote.NOT_REACHED)}`);
 });
 
 directTest('the check without a file, and for another iPhone', {}, async ({ siboot }) => {
-  await assert.rejects(siboot.checkDirect(), e => e.message === direct.NEEDS_FILE);
+  await assert.rejects(siboot.checkDirect(), e => e.message === `${direct.NEEDS_FILE} ${directRemote.note(directRemote.NOT_REACHED)}`);
   pick(siboot);
   const remote = session.remote;
   session.remote = () => ({ udid: OTHER, name: 'Other', ip: '192.168.1.9' });
@@ -864,4 +874,294 @@ directTest('the header check asks nothing of Loopback', {}, async ({ siboot }) =
   siboot.checkNetwork();
   for (let i = 0; i < 100 && siboot.i.device.vpn === null; i++) await new Promise(r => setTimeout(r, 20));
   assert.deepStrictEqual([siboot.i.device.direct, siboot.i.device.vpn, asked], ['127.0.0.1', false, [[1, true]]]);
+});
+
+// --- Direct Connection with the RemotePairing record (device/direct_remote.js) -----------------
+
+const PY = process.env.SIBOOTX_PYTHON || 'python3';
+const canPy = spawnSync(PY, ['-c', 'import cryptography,ssl,sys; sys.exit(0 if hasattr(ssl.SSLContext,"set_psk_server_callback") else 1)']).status === 0;
+
+/** A stand-in of test/peers/direct_remote.py: its port, and the lines it prints. */
+async function peer(...args) {
+  const p = spawn(PY, [path.join(__dirname, 'peers', 'direct_remote.py'), ...args], { stdio: ['pipe', 'pipe', 'inherit'] });
+  const lines = require('readline').createInterface({ input: p.stdout })[Symbol.asyncIterator]();
+  const line = async () => (await lines.next()).value;
+  return { port: parseInt(await line(), 10), line, stop() { p.stdin.end(); p.kill(); } };
+}
+
+/** iOS's pairing service, for a connection from the iPhone itself: closed at the first message. */
+async function hangsUp() {
+  const s = net.createServer(c => { h.taken += 1; c.on('error', () => {}); c.once('data', () => c.destroy()); });
+  const h = { taken: 0, stop: () => s.close() };
+  await new Promise(r => s.listen(0, '127.0.0.1', r));
+  h.port = s.address().port;
+  return h;
+}
+
+/** A RemotePairing service that answers the handshake and no more. */
+async function answers(reply = { message: { plain: { _0: { response: { _1: { handshake: { _0: {} } } } } } } }) {
+  const s = net.createServer(c => { c.on('error', () => {}); c.once('data', () => c.write(rppairing.frame(reply))); });
+  await new Promise(r => s.listen(0, '127.0.0.1', r));
+  return { port: s.address().port, stop: () => s.close() };
+}
+
+async function freePort() {
+  const s = net.createServer();
+  await new Promise(r => s.listen(0, '127.0.0.1', r));
+  const { port } = s.address();
+  await new Promise(r => s.close(r));
+  return port;
+}
+
+/** `directTest`, with the RemotePairing service known at `ports` only, and advertised nowhere else. */
+function remoteTest(name, opts, f) {
+  directTest('Remote pairing file: ' + name, opts, async t => {
+    const was = [directRemote.ports, session.advertisedPorts], ends = [];
+    const nobody = await freePort();
+    const at = (ports, advertised = [1]) => {
+      directRemote.ports = () => ports;
+      session.advertisedPorts = async () => advertised;
+    };
+    at([nobody]);
+    if (!process.env.SIBOOTX_DIRECT) process.env.SIBOOTX_DIRECT = `127.0.0.1:${nobody}`;
+    const use = async p => { const d = await p; ends.push(d); return d; };
+    const service = async known => { const d = await use(peer('pairing', known.publicKey().toString('hex'))); at([d.port]); return d; };
+    const hangs = async () => { const d = await use(hangsUp()); at([d.port]); return d; };
+    try { await f({ ...t, at, use, service, hangs, nobody }); } finally {
+      [directRemote.ports, session.advertisedPorts] = was;
+      for (const d of ends) d.stop();
+    }
+  });
+}
+const hung = directRemote.note(directRemote.TURNED_AWAY);
+
+remoteTest('used only once a check opened it', { k: null }, async ({ siboot, opened, own, service, hangs }) => {
+  if (!canPy) return;
+  const d = await service(own);
+  const before = fs.readFileSync(flow.recordPath(''));
+  assert.strictEqual(await siboot.directOpens(), false, 'as before the check');
+  await siboot.device();
+  assert.strictEqual(opened.length, 1, 'Loopback');
+  await siboot.dropSession();
+  assert.strictEqual(await siboot.checkDirect(), directRemote.works('127.0.0.1'));
+  assert.ok(siboot.snapshot().direct.pairing_opens);
+  const real = direct.dial, dialled = [];
+  direct.dial = (h, port, ms) => { dialled.push(port === d.port); return real(h, port, ms); };
+  try { assert.strictEqual(await siboot.directOpens(), true); } finally { direct.dial = real; }
+  const s = await siboot.device();
+  assert.deepStrictEqual([s.direct, s.onLockdown, s.tunnel.route, opened.length], ['127.0.0.1', false, 'RemotePairing', 1]);
+  assert.deepStrictEqual(dialled, [true, true, false], "the look, the service, the tunnel's port");
+  assert.strictEqual(siboot.snapshotDevice().direct, '127.0.0.1');
+  assert.strictEqual(await siboot.lookDirect(), '127.0.0.1');
+  assert.deepStrictEqual(fs.readFileSync(flow.recordPath('')), before, "the pairing file isn't touched");
+  // It stops opening, with Loopback behind: tried once, then left out for a while.
+  await siboot.dropSession();
+  const h = await hangs();
+  await siboot.device();
+  await siboot.dropSession();
+  await siboot.device();
+  assert.deepStrictEqual([opened.length, h.taken, siboot.snapshotDevice().direct_why, siboot.snapshot().direct.held], [3, 1, hung, true]);
+  assert.strictEqual(flow.loadRecord('').host.identifier, own.identifier, 'Loopback goes on with it');
+  // Another record is checked anew, and no pairing leaves nothing behind.
+  state.writePrivate(flow.recordPath(''), new identity.PairingRecord(identity.HostIdentity.generate(), new identity.Peer(UDID)).toXml());
+  assert.strictEqual(directRemote.opens(flow.loadRecord('')), false);
+  flow.forget();
+  assert.deepStrictEqual(['direct-remote', 'direct-remote-port'].map(n => fs.existsSync(state.path(n))), [false, false]);
+});
+
+remoteTest('iOS hangs up on it, and nothing changes', { k: null }, async ({ siboot, hangs }) => {
+  const h = await hangs();
+  await assert.rejects(siboot.checkDirect(), e => e instanceof appMod.Failure && e.message.includes(hung));
+  assert.strictEqual(siboot.snapshot().direct.pairing_opens, false);
+  const d = await new MockLockdownd(KEYS).listen();
+  process.env.SIBOOTX_DIRECT = '127.0.0.1:' + d.port;
+  try {
+    pick(siboot);
+    assert.strictEqual(await siboot.checkDirect(), `${direct.works('lock.plist', '127.0.0.1')} ${hung}`, 'both are said');
+    assert.strictEqual(direct.held(), '');
+    const { taken } = h;
+    assert.strictEqual((await siboot.device()).tunnel.route, 'lockdown');
+    assert.strictEqual(h.taken, taken, 'not knocked on outside a check');
+  } finally { await siboot.dropSession(); d.stop(); }
+});
+
+remoteTest('with the Lockdown file', {}, async ({ siboot, own, service, hangs }) => {
+  if (!canPy) return;
+  await service(own);
+  pick(siboot);
+  assert.strictEqual(await siboot.checkDirect(), `${direct.works('lock.plist', '127.0.0.1')} ${directRemote.note(directRemote.OPENED)}`);
+  assert.strictEqual((await siboot.device()).tunnel.route, 'RemotePairing', 'it goes first');
+  // A Lockdown file that fails doesn't keep it out.
+  await siboot.dropSession();
+  const open = session.Session.open;
+  session.Session.open = (r, where) => (where instanceof session.LockdownAt ? Promise.reject(new session.OpenError('lockdown: no')) : open(r, where));
+  let said;
+  try { said = await siboot.checkDirect(); } finally { session.Session.open = open; }
+  assert.ok(said.startsWith(directRemote.works('127.0.0.1') + " The Lockdown file didn't: "), said);
+  assert.deepStrictEqual([direct.held(), siboot.snapshotDevice().direct], ['', '127.0.0.1']);
+  // Removing the Lockdown file keeps it; once it stops opening, the Lockdown one goes on alone.
+  const h = await hangs();
+  assert.strictEqual((await siboot.device()).tunnel.route, 'lockdown');
+  assert.deepStrictEqual([directRemote.opens(flow.loadRecord('')), h.taken], [false, 1]);
+  directRemote.remember(flow.loadRecord(''));
+  await siboot.forgetDirect();
+  assert.strictEqual(directRemote.opens(flow.loadRecord('')), true);
+});
+
+remoteTest("one this iPhone doesn't know stays the pairing", { k: null }, async ({ siboot, opened, own, service, at, nobody }) => {
+  if (!canPy) return;
+  await service(identity.HostIdentity.generate());
+  await assert.rejects(siboot.checkDirect(), e => e.message.includes(directRemote.note(directRemote.NOT_ACCEPTED)));
+  assert.strictEqual(flow.loadRecord('').host.identifier, own.identifier);
+  // Nobody listens: looked for again the next time.
+  directRemote.remember(flow.loadRecord(''));
+  at([nobody]);
+  await siboot.device();
+  assert.deepStrictEqual([opened.length, direct.held(), directRemote.opens(flow.loadRecord(''))], [1, '', true]);
+  state.saveSettings({ direct_connection: false });
+  assert.strictEqual(await siboot.openDirect(flow.loadRecord('')), null);
+});
+
+remoteTest('a second listener when the first fails', { k: null }, async ({ own, service, nobody }) => {
+  if (!canPy) return;
+  const d = await service(own), real = rppairing.Control.prototype.createTcpListener;
+  let n = 0;
+  rppairing.Control.prototype.createTcpListener = function () { n += 1; return n === 1 ? Promise.resolve(nobody) : real.call(this); };
+  let s;
+  try { s = await session.Session.open(flow.loadRecord(''), new session.PairingAt('127.0.0.1', d.port)); } finally {
+    rppairing.Control.prototype.createTcpListener = real;
+  }
+  assert.deepStrictEqual([n, s.direct], [2, '127.0.0.1']);
+  s.close();
+});
+
+remoteTest('a cancelled check ends', {}, async ({ siboot, hangs }) => {
+  await hangs();
+  pick(siboot);
+  siboot.status = text => { if (/Opening/.test(text)) throw new appMod.Cancelled('Cancelled.'); };
+  await assert.rejects(siboot.checkDirect(), appMod.Cancelled);
+});
+
+remoteTest('where the service listens', { k: null }, async ({ at, use, nobody }) => {
+  const there = await use(answers()), other = await use(hangsUp()), search = { search: () => {} };
+  const found = [there.port, session.ANSWERED];
+  at([nobody], [there.port]);
+  directRemote.askAgain();
+  assert.deepStrictEqual(await directRemote.find('127.0.0.1'), [null, session.REFUSED]);
+  assert.deepStrictEqual(await directRemote.find('127.0.0.1', { follow: true }), found);
+  assert.deepStrictEqual([directRemote.savedPort(), session.savedPort('')], [there.port, null], "Loopback's own stays as it was");
+  assert.deepStrictEqual(await directRemote.find('127.0.0.1', { follow: true }), [null, session.REFUSED], 'asked once a minute');
+  assert.deepStrictEqual(await directRemote.find('127.0.0.1', search), found);
+  // Nothing says where: every port is knocked on.
+  at([other.port], []);
+  const sweep = session.sweep, mapped = direct.mapped;
+  let swept = 0;
+  session.sweep = (ports, ...rest) => { swept = ports.length; return sweep([nobody, there.port], ...rest); };
+  if (!IPV6) direct.mapped = h => h;
+  try {
+    assert.deepStrictEqual(await directRemote.find('127.0.0.1', { ...search, knock: false }), [null, session.HUNG_UP]);
+    assert.strictEqual(swept, 0);
+    assert.deepStrictEqual(await directRemote.find('127.0.0.1', search), found);
+    assert.ok(swept > 16000);
+    // A cancelled search ends at once.
+    assert.deepStrictEqual(await directRemote.find('127.0.0.1', { ...search, stop: { on: true } }), [null, session.HUNG_UP]);
+  } finally { session.sweep = sweep; direct.mapped = mapped; }
+});
+
+test('What a pairing port says', async () => {
+  const hangs = await hangsUp(), there = await answers(), echo = net.createServer(c => { c.on('error', () => {}); c.pipe(c); }), gone = await freePort();
+  await new Promise(r => echo.listen(0, '127.0.0.1', r));
+  const ports = [hangs.port, gone, there.port, echo.address().port];
+  const each = f => Promise.all(ports.map(p => f('127.0.0.1', p, 2)));
+  try {
+    assert.deepStrictEqual(await each(session.ask), [session.HUNG_UP, session.REFUSED, session.ANSWERED, session.CLOSED]);
+    assert.deepStrictEqual(await each(session.knock), [session.CLOSED, session.CLOSED, session.ANSWERED, session.CLOSED], 'as Loopback has it');
+    const refused = async () => { throw Object.assign(new Error('Operation not permitted'), { code: 'EPERM' }); };
+    assert.strictEqual(await session.ask('127.0.0.1', 1, 2, refused), session.SILENT);
+  } finally { hangs.stop(); there.stop(); echo.close(); }
+});
+
+/** session.Session.connect answered by the tunnel service's stand-in, over a socket with a tcp.js stream's methods. */
+async function tunnelService(use, ...opts) {
+  const d = await use(peer('tunnel', ...opts));
+  session.Session.prototype.connect = async names => {
+    assert.deepStrictEqual(names, [remoteRecord.SERVICE]);
+    const c = await sock.connect('127.0.0.1', d.port, 5000);
+    return { writeAll: data => c.write(data), readExact: n => c.readExact(n, 10000), close: () => c.close() };
+  };
+  return d;
+}
+
+remoteTest('made over the Lockdown file', { own: false }, async ({ siboot, use }) => {
+  if (!canPy) return;
+  const real = session.Session.prototype.connect, make = remoteRecord.make;
+  try {
+    // Refused, or a code asked for: the file stays as it was, and apps get it so.
+    for (const [opt, why] of [['refuse', /Not now/], ['code', /M3/]]) {
+      pick(siboot);
+      const before = flow.loadRecord('').raw;
+      await tunnelService(use, opt);
+      await assert.rejects(siboot.makeRemote(), e => e instanceof appMod.Failure && why.test(e.message));
+      assert.deepStrictEqual(flow.loadRecord('').raw, before);
+    }
+    await tunnelService(use, 'refuse');
+    let record = flow.loadRecord('');
+    assert.strictEqual(await siboot.withRemoteRecord(await siboot.device(), record), record);
+    for (const opt of [[], ['noconsent']]) {
+      await siboot.dropSession();
+      flow.forget();
+      pick(siboot, KEYS.record(null));
+      const d = await tunnelService(use, ...opt);
+      assert.strictEqual(await siboot.makeRemote(), directRemote.MADE);
+      const told = JSON.parse(await d.line()), r = flow.loadRecord('');
+      assert.strictEqual(told.error, null);
+      assert.deepStrictEqual([Buffer.from(r.host.identifier).toString('hex'), r.host.publicKey().toString('hex'), r.host.altIrk.toString('hex')],
+        [told.host[tlv8.IDENTIFIER], told.host[tlv8.PUBLIC_KEY], told.irk], 'the one this iPhone was given');
+      assert.deepStrictEqual(told.sequence, told.sequence.map((_, i) => i));
+      assert.deepStrictEqual([r.peer.udid, r.imported, r.lockdown.HostID, r.lockdown.HostPrivateKey],
+        ['00008120-TEST', 'lock.plist', KEYS.hostId, KEYS.record().HostPrivateKey]);
+      const k = imported.kindOf(r.handedOver());
+      assert.ok(k.remote && k.lockdown && direct.record());
+      assert.strictEqual(siboot.snapshot().direct.alone, false, 'Loopback works now');
+    }
+    // Never where there's one already, nor where it's not needed.
+    await assert.rejects(siboot.makeRemote(), e => e.message === directRemote.HAS_ONE);
+    remoteRecord.make = async () => { throw new Error('not needed'); };
+    record = flow.loadRecord('');
+    const s = await siboot.device(), alone = new identity.PairingRecord(null, new identity.Peer(), { lockdown: {} });
+    assert.strictEqual(await siboot.withRemoteRecord(s, record), record);
+    assert.strictEqual(await siboot.withRemoteRecord({ onLockdown: false }, alone), alone);
+    await withIosAsync('18.5', async () => assert.strictEqual(await siboot.withRemoteRecord(s, alone), alone));
+    // Paired with Settings while it was made: that one stays.
+    flow.forget();
+    pick(siboot);
+    const own = new identity.PairingRecord(identity.HostIdentity.generate(), new identity.Peer(UDID));
+    remoteRecord.make = async () => {
+      state.writePrivate(flow.recordPath(''), own.toXml());
+      return new identity.PairingRecord(identity.HostIdentity.generate(), new identity.Peer());
+    };
+    assert.strictEqual((await siboot.addRemoteRecord(null)).host.identifier, own.host.identifier);
+    assert.strictEqual(flow.loadRecord('').host.identifier, own.host.identifier);
+  } finally { session.Session.prototype.connect = real; remoteRecord.make = make; }
+});
+
+remoteTest("an iPhone without the service for it", { own: false }, async ({ siboot }) => {
+  pick(siboot);
+  await assert.rejects(siboot.makeRemote(), e => e instanceof appMod.Failure && /does not offer/.test(e.message));
+});
+
+test('iOS from the kernel Node.js Lab runs on', () => {
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform'), release = os.release, set = process.env.SIBOOTX_IOS;
+  delete process.env.SIBOOTX_IOS;
+  Object.defineProperty(process, 'platform', { ...platform, value: 'ios' });
+  try {
+    for (const [r, want] of [['23.4.0', [17, 4]], ['24.5.0', [18, 5]], ['25.4.0', [26, 4]], ['26.1.0', [27, 1]], ['27.0.0', [27, 0]], ['28.1.0', [28, 1]]]) {
+      os.release = () => r;
+      assert.deepStrictEqual(host.iosVersion(), want, r);
+    }
+  } finally {
+    Object.defineProperty(process, 'platform', platform);
+    os.release = release;
+    if (set !== undefined) process.env.SIBOOTX_IOS = set;
+  }
 });

@@ -138,7 +138,7 @@ test('TCP: an idle stack does not tick', async () => {
 // An iPhone whose tunnel drops what doesn't fit its queue of `cap` packets,
 // and answers each MiB. `shut`: after that many bytes it takes nothing more,
 // and the word that it does again is lost. `mute`: after that many it stays
-// open and says nothing, as an iOS 28 tunnel does.
+// open and says nothing, as an iOS 27 tunnel does.
 class SmallQueue {
   constructor(cap, shut = 0, mute = 0) {
     this.mute = mute; this.cap = cap; this.shut = shut; this.queue = []; this.dropped = 0; this.got = []; this.n = 0; this.answered = 0;

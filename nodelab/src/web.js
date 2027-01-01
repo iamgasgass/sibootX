@@ -322,6 +322,7 @@ async function action(app, r, web) {
         return { ok: true, message: said };
       }
       case 'check_direct': return task('pairing', 'Checking Direct Connection', x => x.checkDirect());
+      case 'make_remote': return task('pairing', 'Making a Remote pairing record', x => x.makeRemote());
       case 'forget_direct':
         if (app.busy()) return { ok: false, message: appMod.BUSY };
         await app.forgetDirect();

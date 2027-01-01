@@ -118,7 +118,7 @@ class Segments(unittest.TestCase):
 
 class SmallQueue:
     """An iPhone whose tunnel drops what doesn't fit its queue of `cap` packets, and answers each `piece` bytes.
-    `mute`: after that many bytes it stays open and says nothing, as an iOS 28 tunnel does.
+    `mute`: after that many bytes it stays open and says nothing, as an iOS 27 tunnel does.
     `shut`: after that many bytes it takes nothing more, and the word that it does again is lost."""
 
     def __init__(self, cap, piece, shut=None, mute=None):
@@ -173,7 +173,7 @@ class SmallQueue:
 
 class OnePacketAWrite(unittest.TestCase):
     def test_packets_are_never_joined(self):
-        """As idevice sends them: joined, iOS 28's tunnel stopped at the end of a megabyte."""
+        """As idevice sends them: joined, iOS 27's tunnel stopped at the end of a megabyte."""
         from sibootx.device import session
         t = session.Tunnel.__new__(session.Tunnel)
         t.outgoing, t.closed, wrote = queue.Queue(), False, []
@@ -194,7 +194,7 @@ class OnePacketAWrite(unittest.TestCase):
 
 
 class Losses(unittest.TestCase):
-    """An upload to an iPhone that drops what doesn't fit: iOS 28 dropped half of each megabyte, and each lost segment
+    """An upload to an iPhone that drops what doesn't fit: iOS 27 dropped half of each megabyte, and each lost segment
     took 0.4 s to go again, so a write wasn't answered in the minute it has."""
 
     def upload(self, pieces, **peer):

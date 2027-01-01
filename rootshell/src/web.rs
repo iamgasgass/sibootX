@@ -628,6 +628,7 @@ async fn action(app: &App, r: &Value) -> Value {
             Err(e) => json!({"ok": false, "message": e}),
         },
         "check_direct" => reply(app.spawn_task("pairing", "Checking Direct Connection", |app| async move { app.check_direct().await })),
+        "make_remote" => reply(app.spawn_task("pairing", "Making a Remote pairing record", |app| async move { app.make_remote().await })),
         "forget_direct" if app.busy() => json!({"ok": false, "message": "siboot X is busy. Try again when it’s done."}),
         "forget_direct" => {
             app.forget_direct().await;

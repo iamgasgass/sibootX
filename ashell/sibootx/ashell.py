@@ -41,8 +41,8 @@ def app_name():
 def ios_version():
     """This iPhone's iOS as (major, minor), from the Darwin kernel a-Shell
     runs on (`os.uname`): Darwin 23 is iOS 17, 24 is 18, 25 is 26 (Apple
-    skipped 19 to 25) and 26 is 27; its minor is iOS's (Darwin 25.4.0 is
-    iOS 26.4). `$SIBOOTX_IOS` ("26.3") stands in for it in tests. None when
+    skipped 19 to 25), and from 27 on they're the same number: iOS 27.0.1's
+    is Darwin 27.0. Its minor is iOS's (Darwin 25.4.0 is iOS 26.4). `$SIBOOTX_IOS` ("26.3") stands in for it in tests. None when
     it can't be told."""
     text = os.environ.get("SIBOOTX_IOS")
     try:
@@ -56,7 +56,7 @@ def ios_version():
     except (ValueError, OSError, AttributeError):
         return None
     major, minor = parts[0], parts[1] if len(parts) > 1 else 0
-    return (major - 6 if major <= 24 else major + 1), minor
+    return (major - 6 if major <= 24 else major + 1 if major <= 26 else major), minor
 
 
 def ios_text():

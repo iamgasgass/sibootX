@@ -372,6 +372,64 @@ pub fn knock_frame() -> Vec<u8> {
     frame
 }
 
+/// What `ask` tells apart in a `Knock::Closed`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Said {
+    /// The RemotePairing service answered its handshake.
+    Answered,
+    /// Nothing listens there.
+    Refused,
+    /// It took the connection and hung up before it answered.
+    HungUp,
+    /// Something else took the connection.
+    Closed,
+    Silent,
+}
+
+impl std::fmt::Display for Said {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", match self {
+            Said::Answered => "answered",
+            Said::Refused => "refused",
+            Said::HungUp => "hung up",
+            Said::Closed => "closed",
+            Said::Silent => "silent",
+        })
+    }
+}
+
+/// `knock` at one of this iPhone's own addresses, without a VPN
+/// (direct_remote.rs), its answer read whole.
+pub async fn ask(host: &str, port: u16, answer: Duration) -> Said {
+    use std::io::ErrorKind;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut s = match rt::time::timeout(Duration::from_secs(3), TcpStream::connect(&super::direct::mapped(host), port)).await {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => return match e.kind() {
+            ErrorKind::ConnectionRefused => Said::Refused,
+            ErrorKind::ConnectionReset => Said::HungUp,
+            _ => {
+                logf!("device: {host}:{port}: {e}"); // what iOS said of a connection to itself
+                Said::Silent
+            }
+        },
+        Err(_) => return Said::Silent,
+    };
+    let asked = async {
+        s.write_all(&knock_frame()).await?;
+        let mut head = [0u8; 11];
+        s.read_exact(&mut head).await?;
+        let mut body = vec![0u8; if head.starts_with(b"RPPairing") { u16::from_be_bytes([head[9], head[10]]) as usize } else { 0 }];
+        s.read_exact(&mut body).await?;
+        Ok::<_, std::io::Error>(body)
+    };
+    match rt::time::timeout(answer, asked).await {
+        Ok(Ok(body)) if serde_json::from_slice(&body).is_ok_and(|reply| super::rppairing::answers_handshake(&reply)) => Said::Answered,
+        Ok(Err(e)) if matches!(e.kind(), ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset | ErrorKind::BrokenPipe) => Said::HungUp,
+        _ => Said::Closed,
+    }
+}
+
 async fn knock(host: &str, port: u16, answer: Duration) -> Knock {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut s = match TcpStream::connect(host, port).await {
@@ -693,7 +751,7 @@ pub async fn endpoint_dial(progress: &dyn Fn(u32), stop_at_refusal: bool, airpla
 }
 
 /// `udid`'s saved port ("" is this iPhone), when it wasn't 49152.
-fn saved_port(udid: &str) -> Option<u16> {
+pub(super) fn saved_port(udid: &str) -> Option<u16> {
     std::fs::read_to_string(crate::devices::path_for("device-port", udid)).ok()
         .and_then(|s| s.trim().parse::<u16>().ok()).filter(|p| *p != PAIRING_PORT)
 }
@@ -898,12 +956,30 @@ impl Writing {
 
 /// Which way a tunnel opens: the RemotePairing service at (host, port), as
 /// `endpoint` found it; lockdownd at (host, port), `lockdown_endpoint`; or
-/// lockdownd at this iPhone's own address, without a VPN (direct.rs).
+/// lockdownd at this iPhone's own address, without a VPN (direct.rs); or its
+/// RemotePairing service there (direct_remote.rs).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Where {
     RemotePairing(String, u16),
     Lockdown(String, u16),
     Direct(String, u16),
+    DirectPairing(String, u16),
+}
+
+/// How long the tunnel's TLS may take at this iPhone's own address: nothing
+/// leaves it.
+const NEAR_TLS_WAIT: Duration = Duration::from_secs(10);
+
+/// The tunnel's port at this iPhone's own address: dialled again for a second
+/// while nothing listens there yet.
+async fn dial_near(host: &str, port: u16) -> std::io::Result<TcpStream> {
+    for _ in 0..5 {
+        match TcpStream::connect(host, port).await {
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => rt::time::sleep(Duration::from_millis(200)).await,
+            dialled => return dialled,
+        }
+    }
+    TcpStream::connect(host, port).await
 }
 
 /// The iPhone refused the light TLS suite once: both are offered since.
@@ -920,6 +996,7 @@ impl Tunnel {
             Where::RemotePairing(host, port) => Tunnel::open_at(record, host, *port).await,
             Where::Lockdown(host, port) => Tunnel::open_lockdown(record, host, *port, false).await,
             Where::Direct(host, port) => Tunnel::open_lockdown(record, &super::direct::mapped(host), *port, true).await,
+            Where::DirectPairing(host, port) => Tunnel::open_near(record, host, *port).await,
         }
     }
 
@@ -987,6 +1064,56 @@ impl Tunnel {
             }
             opened => opened,
         }
+    }
+
+    /// `open_at` with the pairing service at this iPhone's own address `host`:
+    /// what fails says nothing of the loopback, and a second listener is asked
+    /// for when the first one fails (iLoader X's).
+    async fn open_near(record: &PairingRecord, host: &str, pairing_port: u16) -> Result<Tunnel, OpenError> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if record.host.is_none() {
+            return Err(OpenError::Failed("this pairing has no RemotePairing record".into()));
+        }
+        let host = super::direct::mapped(host);
+        let failed = |what: &str, e: &dyn std::fmt::Display|
+            OpenError::Failed(format!("{what}: {}", super::direct::plain(&e.to_string()).replace(&format!(" ({NO_ANSWER})"), "")));
+        let mut control = match Control::open(&host, pairing_port, record).await {
+            Ok(c) => c,
+            Err(VerifyError::NotPaired) => return Err(OpenError::NotPaired),
+            Err(VerifyError::Other(why)) => return Err(failed("pair-verify", &why)),
+        };
+        logf!("device: pair-verify ok");
+        let light = cfg!(feature = "ish") && !LIGHT_REFUSED.load(Relaxed);
+        let mut last = None;
+        for suites in [if light { tls_psk::LIGHT } else { tls_psk::BOTH }, tls_psk::BOTH] {
+            let port = control.create_tcp_listener().await.map_err(|e| failed("tunnel listener", &e))?;
+            let tried = match dial_near(&host, port).await {
+                Ok(tunnel) => {
+                    let (r, w) = tunnel.into_split();
+                    match rt::time::timeout(NEAR_TLS_WAIT, tls_psk::connect(r, w, &control.psk, suites)).await {
+                        Ok(tried) => tried.map_err(|e| (true, e.to_string())),
+                        Err(_) => Err((false, "no answer to the TLS handshake".into())),
+                    }
+                }
+                Err(e) => Err((false, e.to_string())),
+            };
+            match tried {
+                Ok((reader, writer)) => {
+                    if light && last == Some(true) {
+                        LIGHT_REFUSED.store(true, Relaxed); // remembered, as through the loopback
+                    }
+                    logf!("device: TLS-PSK tunnel up on port {port} ({})", writer.suite_name());
+                    let (stack, rsd_port) = Tunnel::start(Reading::Psk(reader), Writing::Psk(writer)).await?;
+                    return Ok(Tunnel { keep: Keep::Control(control), stack, rsd_port });
+                }
+                Err((_, why)) if last.is_some() => return Err(failed(&format!("tunnel port {port}"), &why)),
+                Err((tls, why)) => {
+                    logf!("device: tunnel port {port}: {}; asking for another", super::direct::plain(&why));
+                    last = Some(tls);
+                }
+            }
+        }
+        unreachable!("the second listener returns")
     }
 
     async fn open_once(record: &PairingRecord, host: &str, pairing_port: u16) -> Result<Tunnel, OpenError> {
@@ -1084,7 +1211,7 @@ impl Tunnel {
         });
         rt::spawn(async move {
             // One packet a write, so one a TLS record, as idevice and iOS's own tools send them. Joined, packets were
-            // cut where a record ended, and iOS 28's tunnel stopped for good at the end of a megabyte.
+            // cut where a record ended, and iOS 27's tunnel stopped for good at the end of a megabyte.
             while let Some(packet) = outgoing.recv().await {
                 if let Err(e) = writer.write(&packet).await {
                     logf!("device: the tunnel stopped sending: {e}");
@@ -1112,7 +1239,7 @@ impl Session {
     /// A session by either route (`Where`).
     pub async fn open_where(record: &PairingRecord, at: &Where) -> Result<Session, OpenError> {
         let on_lockdown = matches!(at, Where::Lockdown(..) | Where::Direct(..));
-        let direct = match at { Where::Direct(host, _) => host.clone(), _ => String::new() };
+        let direct = match at { Where::Direct(host, _) | Where::DirectPairing(host, _) => host.clone(), _ => String::new() };
         let Tunnel { keep, stack, rsd_port, .. } = Tunnel::open_where(record, at).await?;
         #[cfg(test)]
         if !direct.is_empty() {
@@ -1151,10 +1278,18 @@ impl Session {
     }
 
     pub async fn connect(&self, names: &[&str]) -> Result<TcpConn, String> {
+        #[cfg(test)]
+        if let Some(port) = FAKE_SERVICE.lock().unwrap_or_else(|e| e.into_inner()).filter(|_| names == [super::remote_record::SERVICE]) {
+            return Ok(TcpConn::over(TcpStream::connect("127.0.0.1", port).await.map_err(|e| e.to_string())?));
+        }
         let port = self.port(names)?;
         self.stack.connect(port).await
     }
 }
+
+/// Tests: where the service that makes a RemotePairing record stands in.
+#[cfg(test)]
+pub static FAKE_SERVICE: std::sync::Mutex<Option<u16>> = std::sync::Mutex::new(None);
 
 #[cfg(test)]
 mod clash_mi {

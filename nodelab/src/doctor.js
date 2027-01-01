@@ -14,6 +14,7 @@ const state = require('./state');
 const anisette = require('./apple/anisette');
 const gsa = require('./apple/gsa');
 const direct = require('./device/direct');
+const directRemote = require('./device/direct_remote');
 const services = require('./device/services');
 const session = require('./device/session');
 const flow = require('./pairing/flow');
@@ -52,6 +53,16 @@ async function report(app, checks) {
   const why = await session.route();
   let reached = why === null;
   add('connection', why === null ? 'Wi-Fi and LocalDevVPN' : why);
+  const main = flow.loadRecord('');
+  if (main !== null && main.host) {
+    const opens = directRemote.opens(main);
+    add('direct', `Remote pairing file: ${opens ? 'opened it at the last check' : 'not opened by a check (Tools › Pairing)'}`);
+    for (const h of checks ? direct.hosts() : []) {
+      const [port, said] = await directRemote.find(h);
+      add('direct', `${h}: pairing service ${port ? 'answers on ' + port : said}`);
+      if (port && opens && direct.enabled()) reached = true;
+    }
+  }
   const lock = direct.record();
   if (lock === null) add('direct', 'no Lockdown file');
   else if (!direct.enabled()) add('direct', `off (Lockdown file ${lock.imported})`);

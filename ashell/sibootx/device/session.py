@@ -1174,7 +1174,7 @@ class Tunnel:
 
     def _write(self, writer):
         """One packet a write, so one a TLS record, as idevice and iOS's own tools send them. Joined, packets were cut
-        where a record ended, and iOS 28's tunnel stopped for good at the end of a megabyte."""
+        where a record ended, and iOS 27's tunnel stopped for good at the end of a megabyte."""
         while True:
             packet = self.outgoing.get()
             if packet is None:

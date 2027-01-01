@@ -8,7 +8,7 @@
 //! as its SYN-ACK says (RFC 7323), MSS from the
 //! tunnel MTU (at most 8192 - 60, as idevice's jktcp sets it) and the SYN-ACK.
 //!
-//! On iOS 28 a tunnel can stop for good after a megabyte sent at once: it
+//! On iOS 27 a tunnel can stop for good after a megabyte sent at once: it
 //! stays open, and nothing comes back, whatever is sent again (December 2026).
 //! So at most 64 KiB are in flight, and a tunnel that says nothing for 10 s
 //! while something is awaited is given up: the next one sends less, in the
@@ -614,6 +614,30 @@ impl TcpConn {
         wait.await.map_err(|_| broken("the tunnel is closed"))?.map_err(broken)
     }
 
+    /// A stand-in service's socket as a connection of the tunnel's.
+    #[cfg(test)]
+    pub fn over(stream: crate::net::TcpStream) -> TcpConn {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (cmd, mut told) = mpsc::unbounded_channel();
+        let (say, rx) = mpsc::unbounded_channel();
+        let (mut r, mut w) = stream.into_split();
+        crate::rt::spawn(async move {
+            while let Some(Cmd::Write { data, done, .. }) = told.recv().await {
+                let _ = done.send(w.write_all(&data).await.map_err(|e| e.to_string()));
+            }
+        });
+        crate::rt::spawn(async move {
+            let mut buf = vec![0u8; 65536];
+            while let Ok(n @ 1..) = r.read(&mut buf).await {
+                if say.send(Incoming::Data(buf[..n].to_vec())).is_err() {
+                    return;
+                }
+            }
+            let _ = say.send(Incoming::Eof);
+        });
+        TcpConn { id: 0, cmd, rx, buf: Vec::new(), eof: false }
+    }
+
     async fn fill(&mut self) -> std::io::Result<()> {
         if self.eof {
             return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "the device closed the connection"));
@@ -797,7 +821,7 @@ mod tests {
     }
 
     /// An iPhone whose tunnel drops what doesn't fit its queue of `cap`
-    /// packets, and answers each MiB: iOS 28 dropped half of each, and each
+    /// packets, and answers each MiB: iOS 27 dropped half of each, and each
     /// lost segment took 0.4 s to go again. `shut`: after that many bytes it
     /// takes nothing more, and the word that it does again is lost. How many
     /// packets it dropped, and how long 4 MiB took.
@@ -806,7 +830,7 @@ mod tests {
     }
 
     /// `upload`, by a tunnel of this pace; `mute`: after that many bytes it
-    /// stays open and says nothing, as an iOS 28 tunnel does.
+    /// stays open and says nothing, as an iOS 27 tunnel does.
     async fn phone(cap: usize, mut shut: usize, mute: usize, pace: (usize, usize)) -> std::io::Result<(usize, Duration)> {
         let (a, b) = (Ipv6Addr::from([1u8; 16]), Ipv6Addr::from([2u8; 16]));
         let (stack, mut link) = Stack::start_at(a, b, 16000, pace, Duration::from_secs(1));

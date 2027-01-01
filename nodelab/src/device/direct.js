@@ -16,10 +16,12 @@
 //   bound: iOS let such a socket reach another of its own ports on the same
 //   iPhone; lockdownd's hasn't been seen yet.
 // * It takes a pairing file with a lockdown record, which a computer makes:
-//   iOS lets no app make one (PairingProhibitedOverThisConnection), and the
-//   RemotePairing listener hangs up on this iPhone's own address. The record
-//   is kept apart (`keep`), so a pairing with Settings or a remote pairing
-//   file imported later doesn't lose it.
+//   iOS lets no app make one (PairingProhibitedOverThisConnection). The
+//   record is kept apart (`keep`), so a pairing with Settings or a remote
+//   pairing file imported later doesn't lose it.
+// * The pairing siboot X makes with Settings, a RemotePairing one, has a way
+//   of its own (direct_remote.js). iOS has been seen to hang up on it at this
+//   iPhone's own address, so it's used only once a check has opened it.
 // * It goes first, for this iPhone only. Where it isn't there (no address,
 //   nothing answers) or doesn't open, everything goes through Loopback as
 //   before; one that answered without opening is left out for a while
@@ -50,8 +52,9 @@ const unknownFile = name => `This iPhone doesn't know the Lockdown file ${name}:
   "erased or its computers' trust reset since. Make a new one on a computer and import it.";
 const LOCKED = 'This iPhone is locked. Unlock it, then try again.';
 const works = (name, host) => `Direct Connection works with the Lockdown file ${name}: siboot X reached this iPhone without a VPN, at ${host}.`;
-const notLockdown = name => `${name} is a remote pairing file, and Direct Connection takes a Lockdown one: on a computer, open ` +
-  'idevice_pair, choose “Lockdown”, click “Create”, then “Save to file…”. Import pairing file takes this one, for Loopback.';
+const notLockdown = name => `${name} is a remote pairing file, and siboot X has one already, which Check Direct Connection tries. ` +
+  'To use this one in its place, tap Import pairing file. Here goes a Lockdown one: on a computer, open idevice_pair, choose ' +
+  '“Lockdown”, click “Create”, then “Save to file…”.';
 const THIS_IPHONE = 'Direct Connection is for this iPhone: another one is reached over Wi-Fi.';
 const NEEDS_FILE = 'This iPhone answers without a VPN. Now it needs a Lockdown pairing file: on a computer, open ' +
   'idevice_pair, choose “Lockdown”, click “Create”, then “Save to file…”, and import that file here.';

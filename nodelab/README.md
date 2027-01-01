@@ -1,6 +1,6 @@
 # siboot X for Node.js Lab
 
-siboot X 2.11.2 (`2.11.2-nodelab.1`) for [Node.js Lab](https://apps.apple.com/app/id1550710789),
+siboot X 2.11.2 (`2.11.2-nodelab.2`) for [Node.js Lab](https://apps.apple.com/app/id1550710789),
 free on the App Store: siboot X for a-Shell ([`../ashell`](../ashell#readme)) written again in
 JavaScript for Node.js Lab's Node 18, module for module, with the same page (iLoader X's tabs) in
 Node.js Lab's browser. Nothing from npm: one file, `sibootx.js`, and Node's own modules.
@@ -161,7 +161,7 @@ Tested on Linux only: **not run on an iPhone in Node.js Lab yet**.
 - **Very large sources**: a source with thousands of apps (11,000 in SideInstaller's #280) froze the page. It now shows 60
   apps at first, with **Show more** and a search, and asks for the list only when it changed, no longer every second (ten
   megabytes each time with that source; now a few kilobytes).
-- **Installs over Direct Connection on iOS 28** no longer stop: one packet in each TLS record, at most 64 KB on its way,
+- **Installs over Direct Connection on iOS 27** no longer stop: one packet in each TLS record, at most 64 KB on its way,
   and a tunnel that falls silent is given up after 10 seconds, the upload going on over a new one from what the iPhone
   has. Confirmed on an iPhone in the a-Shell version.
 - **Customize** (Install tab, a build › Customize): an app's name, icon, version, tweaks and what it declares, changed
@@ -212,6 +212,21 @@ turns it off and removes its file.
 One difference: Node can't bind a socket to the loopback interface, as a-Shell and iLoader X do, so here the
 connection goes to `::ffff:` and the iPhone's address without that (`src/device/direct.js`).
 Confirmed working on an iPhone (December 2026); on Linux, tested with a stand-in lockdownd, the IPv6 connection included.
+
+### With the Remote pairing file, to try
+
+On the `xtools` branch (2.11.2-nodelab.2), as
+[in a-Shell](../ashell/README.md#direct-connection-with-the-remote-pairing-file-to-try): **Check Direct Connection** tries
+the Remote pairing file siboot X already has too, and uses it first from then on if it opens; and **Make a Remote pairing
+record** adds one to a pairing file that holds a lockdown record alone, over the tunnel that file opens. Until a check
+opens it nothing changes, and the pairing siboot X made in Settings is never replaced. iOS has been seen to close that
+connection before it reads the file (iOS 27.0.1, in a-Shell and iLoader X): the check says so.
+`src/device/direct_remote.js` and `remote_record.js`; tested on Linux with stand-ins, **not run in Node.js Lab on an
+iPhone yet**.
+
+To run it, save `xtools`'s
+[`sibootx.js`](https://raw.githubusercontent.com/iamgasgass/sibootX/xtools/nodelab/bin/sibootx.js) in Node.js Lab's root
+folder, beside `app.js` and in place of the `sibootx.js` there, and run `app.js`: it runs the newest of the builds it has.
 
 ## SideInstaller 2.7.0's changes (2.11.0-nodelab.1)
 

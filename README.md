@@ -244,7 +244,7 @@ New in the a-Shell version 2.11.2, the Node.js Lab version 2.11.2 and the iSH ve
 [in Node.js Lab](nodelab/README.md#whats-new-in-2112-nodelab1)):
 
 - A **sign-in Apple takes the first time** (iloader's fix for -29004), and installs over Direct Connection that no longer
-  stop with "the device did not answer in time" on iOS 28.
+  stop with "the device did not answer in time" on iOS 27.
 - **Customize** (an app's name, icon and tweaks before it's signed), **Side by Side** (sets up someone else's iPhone step by
   step), **Tools › Location**, **several Apple IDs**, **sounds**, and the **crash logs** of the apps siboot X installs.
 - Downloads that go on where they stopped, more commands for Shortcuts, LiveContainer copies that share its apps, 64-bit
@@ -255,7 +255,7 @@ New in the a-Shell version 2.11.2, the Node.js Lab version 2.11.2 and the iSH ve
 - In iSH, installs with far less work for the iPhone, a page that answers while an app is signed, and a watch on whether
   iOS keeps iSH running while you're in Safari, which says what to turn on when it doesn't.
 
-Installs over Direct Connection are confirmed on an iPhone: in a-Shell with iOS 28 (28 MB sent in 0.4 seconds) and in iSH
+Installs over Direct Connection are confirmed on an iPhone: in a-Shell with iOS 27 (28 MB sent in 0.4 seconds) and in iSH
 with iOS 27 (27 MB at 3.9 MB/s). So is SideStore inside LiveContainer, installed from a-Shell with its pairing file and
 opened signed in. Much of the rest is tested on Linux only
 ([what, in a-Shell](ashell/README.md#whats-been-tested), [in iSH](ish/README.md#whats-been-tested)).

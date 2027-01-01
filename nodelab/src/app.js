@@ -43,6 +43,9 @@ const gsa = require('./apple/gsa');
 const portalMod = require('./apple/portal');
 const storelogin = require('./apple/storelogin');
 const direct = require('./device/direct');
+const directRemote = require('./device/direct_remote');
+const remoteRecord = require('./device/remote_record');
+const rppairing = require('./device/rppairing');
 const dvt = require('./device/dvt');
 const jit = require('./device/jit');
 const lockdown = require('./device/lockdown');
@@ -150,6 +153,9 @@ class Failure extends Error {
 }
 class Cancelled extends Failure {}
 class NotPairedYet extends Error {}
+
+/** Whether `e` says no RemotePairing record could be made (remote_record.js), or saved. */
+const noRemoteRecord = e => e instanceof sessionMod.OpenError || e instanceof rppairing.VerifyError || Boolean(e.syscall);
 
 // How long the iPhone is asked whether an app landed after iOS's answer was
 // lost: at least `least` ms, and a second more every `rate` bytes, every `every` ms.
@@ -717,15 +723,22 @@ class App {
     return changed;
   }
 
-  /** This iPhone's address where lockdownd answers without a VPN, for the
-   *  page's header and Install tab; "" when it doesn't. */
+  /** Whether a file opens Direct Connection: a lockdown record, or the
+   *  RemotePairing one in use once a check opened it (direct_remote.js). */
+  static directSetUp() { return direct.record() !== null || directRemote.opens(flow.loadRecord('')); }
+
+  /** This iPhone's address where it answers without a VPN (lockdownd, or its
+   *  pairing service), for the page's header and Install tab; "" when it
+   *  doesn't. */
   async lookDirect() {
-    if (!App.directAllowed() || direct.record() === null) { this.noteDirect(null); return ''; }
+    if (!App.directAllowed() || !App.directSetUp()) { this.noteDirect(null); return ''; }
     if (direct.held()) { this.noteDirect('', direct.held()); return ''; }
     const at = direct.hosts();
     let found = '', silent = '';
+    const pairing = directRemote.opens(flow.loadRecord('')), lockdownd = direct.record() !== null;
     for (const h of at) {
-      const why = await direct.look(h);
+      if (pairing && (await directRemote.find(h))[0]) { found = h; break; }
+      const why = lockdownd ? await direct.look(h) : 'no answer';
       if (why === null) { found = h; break; }
       silent = silent || why;
     }
@@ -744,6 +757,61 @@ class App {
   async openDirect(main = null) {
     if (!App.directAllowed()) return null;
     const alone = main !== null && !main.host && !flow.lockdownWorks();
+    let outcome = '', note = '';
+    if (directRemote.opens(main) && !direct.held()) {
+      let s;
+      [s, outcome, note] = await this.dialPairing(main, direct.hosts());
+      if (s) return s;
+    }
+    const s = await this.openLockdown(main, alone);
+    if (directRemote.STOPPED.includes(outcome)) {
+      // Its service answered, and a tunnel a check had opened didn't open.
+      if (s) {
+        log('direct: the Remote pairing file is left out until a check opens with it again');
+        directRemote.forget();
+      } else if (!direct.held()) {
+        // Nor anything else: no action stops at it again for a while.
+        if (direct.record() === null) this.noteDirect('', note);
+        direct.holdOff(direct.hosts(), note);
+      }
+    }
+    return s;
+  }
+
+  /** [session, outcome, note] with the RemotePairing record, at the first of
+   *  this iPhone's addresses `at` that opens one; without one, how far the one
+   *  that got furthest went (direct_remote.js). `search`: a check's, which
+   *  looks for the service's port too. */
+  async dialPairing(record, at, search = null) {
+    let best = [null, directRemote.NOT_REACHED, directRemote.note(directRemote.NOT_REACHED)];
+    for (const h of at) {
+      // A cancelled check stops the knocking, and ends below.
+      const stop = { on: false };
+      const progress = search && (pct => { try { search(pct); } catch (e) { stop.on = true; } });
+      const [port, said] = await directRemote.find(h, { search: progress, knock: h === at[0], follow: true, stop });
+      this.checkCancel();
+      let outcome, why = '';
+      if (port === null) outcome = said === sessionMod.HUNG_UP ? directRemote.TURNED_AWAY : directRemote.NOT_REACHED;
+      else {
+        try {
+          const s = await bounded(() => sessionMod.Session.open(record, new sessionMod.PairingAt(h, port)), 45, 'no answer in 45 s');
+          log(`direct: tunnel open at ${h} with the Remote pairing file, without a VPN`);
+          direct.goAhead();
+          this.noteDirect(h);
+          return [s, directRemote.OPENED, directRemote.note(directRemote.OPENED)];
+        } catch (e) {
+          if (!(e instanceof sessionMod.OpenError)) throw e;
+          [outcome, why] = directRemote.outcomeOf(e);
+        }
+      }
+      log(`direct: the Remote pairing file at ${h}: ${outcome}${why ? ` (${why})` : ''}`);
+      if (directRemote.further(outcome, best[1])) best = [null, outcome, directRemote.note(outcome, why)];
+    }
+    return best;
+  }
+
+  /** `openDirect` with the Lockdown file. */
+  async openLockdown(main, alone) {
     const record = direct.record();
     if (record === null) {
       if (alone && direct.isRefused(main)) throw new sessionMod.NotPaired();
@@ -816,14 +884,47 @@ class App {
    *  (its session is kept), so nothing asks for Loopback. Throws why not when
    *  Loopback couldn't either. */
   async directOpens() {
-    if (sessionMod.remote() !== null || flow.loadRecord() === null || (direct.record() === null && !recordAlone())) return false;
+    if (sessionMod.remote() !== null || flow.loadRecord() === null || (!App.directSetUp() && !recordAlone())) return false;
     return await this.device(true, true) !== null;
   }
 
   /** Tools › Pairing › Direct Connection › Check: a tunnel of its own with
-   *  the Lockdown file, closed again. */
+   *  each file there is, closed again: the RemotePairing one siboot X made
+   *  with Settings, and the Lockdown file. The first is used from then on if it
+   *  opened, and left out if it didn't; how far it got is said whatever the
+   *  other did. */
   async checkDirect() {
     if (sessionMod.remote() !== null) throw new Failure(direct.THIS_IPHONE);
+    const main = flow.loadRecord('');
+    let opened = '', note = '';
+    if (main !== null && main.host) {
+      const at = direct.hosts();
+      if (!at.length) throw new Failure(direct.NO_ADDRESS);
+      this.status('Trying the Remote pairing file');
+      let s, outcome;
+      [s, outcome, note] = await this.dialPairing(main, at, pct => this.progress("Looking for this iPhone's pairing service", pct));
+      if (s) {
+        opened = s.direct;
+        s.close();
+        directRemote.remember(main);
+      } else if (directRemote.STOPPED.includes(outcome)) directRemote.forget();
+    }
+    const lockdownFile = direct.record() !== null;
+    let said;
+    try { said = await this.checkLockdown(); } catch (e) {
+      if (e instanceof Cancelled || !(e instanceof Failure)) throw e;
+      if (!opened) throw new Failure(note ? `${e.message} ${note}` : e.message);
+      // The Lockdown file's trouble doesn't keep the other one out.
+      direct.goAhead();
+      this.noteDirect(opened);
+      const works = directRemote.works(opened);
+      return lockdownFile ? `${works} The Lockdown file didn't: ${e.message}` : works;
+    }
+    return note ? `${said} ${note}` : said;
+  }
+
+  /** `checkDirect` with the Lockdown file. */
+  async checkLockdown() {
     const record = direct.record();
     if (record === null) {
       const at = direct.hosts();
@@ -843,11 +944,14 @@ class App {
     return direct.works(record.imported, s.direct);
   }
 
-  /** Direct Connection as the page shows it. `alone`: the pairing in use goes
-   *  nowhere through Loopback (a lockdown record, iOS 26.4 on). */
+  /** Direct Connection as the page shows it. `pairing`: the pairing in use
+   *  has a RemotePairing record, which a check tries too; `pairing_opens`: one
+   *  opened with it. `alone`: the pairing in use goes nowhere through Loopback
+   *  (a lockdown record, iOS 26.4 on). */
   directView() {
-    const record = direct.record(), main = flow.loadRecord('');
-    return { on: direct.enabled(), file: record ? record.imported : '', held: record !== null && direct.held() !== '',
+    const record = direct.record(), main = flow.loadRecord(''), opens = directRemote.opens(main);
+    return { on: direct.enabled(), file: record ? record.imported : '', pairing: main !== null && Boolean(main.host),
+      pairing_opens: opens, held: (record !== null || opens) && direct.held() !== '',
       alone: main !== null && !main.host && !flow.lockdownWorks() };
   }
 
@@ -1974,7 +2078,7 @@ class App {
 
     // 6 · Sign the app.
     this.setStep('sign', ACTIVE);
-    const record = flow.loadRecord();
+    let record = flow.loadRecord();
     const known = build === catalog.CUSTOM ? (custom || {}).recognized || null : build;
     let ctx = null, given = null;
     this.storeNote = '';
@@ -2039,6 +2143,8 @@ class App {
         // iLoader X takes only the certificate, which needs no anisette identity.
         signIn = certificateOnly(team.id, sh.cert);
       }
+      // iLoader X takes a lockdown record alone.
+      if (prepared.build !== catalog.ILOADERX) record = await this.withRemoteRecord(session, record);
       const what = new handoff.Signed(prepared.info, prepared.source, prepared.sidestoreExecutable || prepared.executable,
         prepared.opensSignedIn, prepared.takesToken, this.ios(), prepared.carriesLibrary);
       try {
@@ -2902,8 +3008,9 @@ class App {
 
   async writePairing(only = null) {
     const s = await this.deviceForTool();
-    const record = flow.loadRecord();
+    let record = flow.loadRecord();
     if (record === null) throw new Failure(notPaired());
+    record = await this.withRemoteRecord(s, record);
     const written = [];
     for (const [target, bid, shown] of handoff.matchTargets(await services.installedApps(s))) {
       if (only !== null && bid !== only) continue;
@@ -2913,6 +3020,53 @@ class App {
     }
     if (!written.length) throw new Failure('None of your apps uses a pairing file.');
     return `Written to ${written.join(', ')}. Reopen it to use it.`;
+  }
+
+  /** The pairing handed to apps. One that holds a lockdown record alone gets a
+   *  RemotePairing one beside it where it can be made: from iOS 26.4 on apps
+   *  connect with that kind only. */
+  async withRemoteRecord(session, record) {
+    if (record.host || flow.lockdownWorks() || !session.onLockdown || sessionMod.remote() !== null) return record;
+    try { return await this.addRemoteRecord(session) || record; } catch (e) {
+      if (!noRemoteRecord(e)) throw e;
+      log(`direct: no Remote pairing record could be made (${e.message})`);
+      this.status('Handing over the pairing');
+      return record;
+    }
+  }
+
+  /** This iPhone's pairing file, which holds a lockdown record alone, with a
+   *  RemotePairing record made beside it over `session` (remote_record.js):
+   *  it's the pairing siboot X uses from then on, through Loopback too. A
+   *  RemotePairing record there already, siboot X's own pairing first of all,
+   *  is never replaced. */
+  async addRemoteRecord(session) {
+    this.status('Asking this iPhone for a Remote pairing record');
+    const made = await bounded(() => remoteRecord.make(session), 60, "this iPhone didn't answer");
+    const main = flow.loadRecord('');
+    if (main === null || main.host || !main.raw) return main;       // paired, or forgotten, meanwhile
+    const d = Object.assign({}, imported.parse(main.raw), made.host.baseDict());
+    if (made.peer.udid && !d.UDID) d.UDID = made.peer.udid;
+    imported.save(plist.dumps(d), main.imported);
+    log('direct: the pairing file holds both records now');
+    return flow.loadRecord('');
+  }
+
+  /** Tools › Pairing › Direct Connection › Make a Remote pairing record:
+   *  `addRemoteRecord` by hand. */
+  async makeRemote() {
+    if (sessionMod.remote() !== null) throw new Failure(direct.THIS_IPHONE);
+    const main = flow.loadRecord('');
+    if (main === null) throw new Failure(direct.NEEDS_FILE);
+    if (main.host) throw new Failure(directRemote.HAS_ONE);
+    const s = await this.device();
+    let record;
+    try { record = await this.addRemoteRecord(s); } catch (e) {
+      if (!noRemoteRecord(e)) throw e;
+      throw new Failure(`This iPhone made no Remote pairing record (${e.message}). The Lockdown file works as before.`);
+    }
+    if (record === null || !record.host) throw new Failure('The pairing file was removed meanwhile.');
+    return directRemote.MADE;
   }
 
   /** The pairing file as apps get it: siboot X's own RemotePairing record, or the file imported, under its own
@@ -2954,7 +3108,8 @@ class App {
    *  (Tools › Devices) is reached over Wi-Fi by RemotePairing only: its file needs that record, kept as its
    *  pairing.plist. */
   /** `forDirect` (Direct Connection's own Import Lockdown pairing file): it must hold a lockdown record, and the
-   *  pairing in use stays whatever the iOS; without one, the file is this iPhone's pairing too. */
+   *  pairing in use stays whatever the iOS; without one, the file is this iPhone's pairing too. A remote pairing file
+   *  is taken there only where there's none yet. */
   importPairing(dataB64, name = '', forDirect = false) {
     if (typeof dataB64 !== 'string' || dataB64.length > PAIRING_FILE_B64 + 16) throw new Failure("That file couldn't be read.");
     const compact = dataB64.replace(/\s+/g, '');
@@ -2970,7 +3125,8 @@ class App {
     let record, directToo = false;
     if (forDirect) {
       if (other !== null) throw new Failure(direct.THIS_IPHONE);
-      if (!k.lockdown) {
+      const main = flow.loadRecord('');
+      if (!k.lockdown && main !== null && main.host) {
         log(`direct: ${filename} holds no lockdown record`);
         throw new Failure(direct.notLockdown(filename));
       }

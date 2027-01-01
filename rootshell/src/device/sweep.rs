@@ -13,11 +13,12 @@
 //! one search serves everyone who asks while it runs.
 
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use super::session::Said;
 use crate::logf;
 
 /// What a search found: the port, none (every port refused), or no route
@@ -36,6 +37,8 @@ pub struct Search {
     result: Mutex<Option<Found>>,
     /// Ended before its ports ran out (`end`).
     ended: AtomicBool,
+    /// A port took the connection and hung up at the handshake.
+    hung: AtomicBool,
 }
 
 impl Search {
@@ -48,6 +51,10 @@ impl Search {
             return None;
         }
         *self.result.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn hung_up(&self) -> bool {
+        self.hung.load(Ordering::Acquire)
     }
 
     /// Ends the search with `found`, for everyone who waits for it.
@@ -76,15 +83,26 @@ pub fn start(host: [u8; 4], ports: Vec<u16>) -> Arc<Search> {
     if let Some(s) = slot.as_ref().filter(|s| !s.done.load(Ordering::Acquire)) {
         return s.clone();
     }
-    let search = Arc::new(Search { pct: AtomicU32::new(0), done: AtomicBool::new(false), result: Mutex::new(None),
-                                   ended: AtomicBool::new(false) });
+    let search = run(host.into(), ports);
     *slot = Some(search.clone());
+    search
+}
+
+/// A search of its own, at one of this iPhone's own addresses
+/// (direct_remote.rs).
+pub fn near(host: IpAddr, ports: Vec<u16>) -> Arc<Search> {
+    run(host, ports)
+}
+
+fn run(host: IpAddr, ports: Vec<u16>) -> Arc<Search> {
+    let search = Arc::new(Search { pct: AtomicU32::new(0), done: AtomicBool::new(false), result: Mutex::new(None),
+                                   ended: AtomicBool::new(false), hung: AtomicBool::new(false) });
     let s = search.clone();
     std::thread::spawn(move || {
         let started = Instant::now();
         let n = ports.len();
         let found = sweep(host, &ports, 64, 250.0, Duration::from_secs(2),
-                          &|pct| s.pct.store(pct, Ordering::Relaxed), &s.ended);
+                          &|pct| s.pct.store(pct, Ordering::Relaxed), &s.ended, &s.hung);
         if !s.ended.load(Ordering::Acquire) {
             logf!("device: searched {n} ports in {:.0} s", started.elapsed().as_secs_f64());
         }
@@ -95,12 +113,13 @@ pub fn start(host: [u8; 4], ports: Vec<u16>) -> Arc<Search> {
 
 /// The handshake that tells the RemotePairing service from another
 /// listener: it answers "RPPairing".
-pub fn knock(addr: SocketAddr, frame: &[u8], wait: Duration) -> bool {
-    let Ok(mut s) = TcpStream::connect_timeout(&addr, wait) else { return false };
+fn ask(addr: SocketAddr, frame: &[u8], wait: Duration) -> Said {
+    use std::io::ErrorKind;
+    let Ok(mut s) = TcpStream::connect_timeout(&addr, wait) else { return Said::Silent };
     let _ = s.set_read_timeout(Some(wait));
     let mut magic = [0u8; 9];
     if s.write_all(frame).is_err() {
-        return false;
+        return Said::HungUp;
     }
     // iSH can't put a time limit on a socket (rootshell/native.rs
     // `readable`): a listener that takes the connection and says nothing
@@ -110,36 +129,40 @@ pub fn knock(addr: SocketAddr, frame: &[u8], wait: Duration) -> bool {
     while have < magic.len() {
         #[cfg(feature = "ish")]
         if crate::rootshell::readable(&s, Some(until.saturating_duration_since(std::time::Instant::now()))).is_err() {
-            return false;
+            return Said::Closed;
         }
         match s.read(&mut magic[have..]) {
-            Ok(0) | Err(_) => return false,
+            Ok(0) => return Said::HungUp,
+            Err(e) if matches!(e.kind(), ErrorKind::ConnectionReset | ErrorKind::BrokenPipe) => return Said::HungUp,
+            Err(_) => return Said::Closed,
             Ok(n) => have += n,
         }
         if std::time::Instant::now() > until && have < magic.len() {
-            return false;
+            return Said::Closed;
         }
     }
-    &magic == b"RPPairing"
+    if &magic == b"RPPairing" { Said::Answered } else { Said::Closed }
 }
 
 /// The first of `ports` on `host` that answers as the RemotePairing
-/// service. `ended` gives it up.
-pub fn sweep(host: [u8; 4], ports: &[u16], window: usize, rate: f64, wait: Duration, progress: &(dyn Fn(u32) + Sync),
-             ended: &AtomicBool) -> Found {
+/// service. `ended` gives it up; `hung` turns true when one hung up at the
+/// handshake.
+#[allow(clippy::too_many_arguments)]
+pub fn sweep(host: IpAddr, ports: &[u16], window: usize, rate: f64, wait: Duration, progress: &(dyn Fn(u32) + Sync),
+             ended: &AtomicBool, hung: &AtomicBool) -> Found {
     let total = ports.len().max(1);
     let answered = AtomicBool::new(false);
     // The first pass is 0–90 %, the second (the ports that didn't answer in
     // time) 90–99 %, so it moves on to the end instead of waiting at 99 %.
     let (found, silent) = pass(host, ports, window, rate, wait, &answered, &|n| progress((n * 90 / total).min(90) as u32),
-                               ended);
+                               ended, hung);
     let found = match found {
         Some(p) => Some(p),
         None if !silent.is_empty() && !ended.load(Ordering::Acquire) => {
             logf!("device: {} ports did not answer; trying them again", silent.len());
             let again = silent.len();
             pass(host, &silent, (window / 2).max(1), rate / 2.5, wait, &answered,
-                 &|n| progress((90 + n * 9 / again).min(99) as u32), ended).0
+                 &|n| progress((90 + n * 9 / again).min(99) as u32), ended, hung).0
         }
         None => None,
     };
@@ -152,8 +175,9 @@ pub fn sweep(host: [u8; 4], ports: &[u16], window: usize, rate: f64, wait: Durat
 }
 
 /// One pass: (the port found, the ports that didn't answer in `wait`).
-fn pass(host: [u8; 4], ports: &[u16], window: usize, rate: f64, wait: Duration, answered: &AtomicBool,
-        done: &(dyn Fn(usize) + Sync), ended: &AtomicBool) -> (Option<u16>, Vec<u16>) {
+#[allow(clippy::too_many_arguments)]
+fn pass(host: IpAddr, ports: &[u16], window: usize, rate: f64, wait: Duration, answered: &AtomicBool,
+        done: &(dyn Fn(usize) + Sync), ended: &AtomicBool, hung: &AtomicBool) -> (Option<u16>, Vec<u16>) {
     let frame = crate::device::session::knock_frame();
     let next = AtomicUsize::new(0);
     let finished = AtomicUsize::new(0);
@@ -173,14 +197,16 @@ fn pass(host: [u8; 4], ports: &[u16], window: usize, rate: f64, wait: Duration, 
                 if let Some(left) = due.checked_duration_since(Instant::now()) {
                     crate::rootshell::nap(left);
                 }
-                let addr = SocketAddr::from((host, port));
+                let addr = SocketAddr::new(host, port);
                 match TcpStream::connect_timeout(&addr, wait) {
                     Ok(s) => {
                         answered.store(true, Ordering::Relaxed);
                         let itself = s.local_addr().map(|a| a.port() == port).unwrap_or(true);
                         drop(s);
-                        if !itself && knock(addr, &frame, Duration::from_secs(3)) {
-                            *found.lock().unwrap_or_else(|e| e.into_inner()) = Some(port);
+                        match if itself { Said::Closed } else { ask(addr, &frame, Duration::from_secs(3)) } {
+                            Said::Answered => *found.lock().unwrap_or_else(|e| e.into_inner()) = Some(port),
+                            Said::HungUp => hung.store(true, Ordering::Release),
+                            _ => {}
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => answered.store(true, Ordering::Relaxed),
@@ -226,11 +252,15 @@ mod tests {
         ports.insert(17, other_port);
         ports.insert(30, port);
         let last = AtomicU32::new(0);
-        let found = sweep([127, 0, 0, 1], &ports, 8, 1000.0, Duration::from_secs(1), &|p| last.store(p, Ordering::Relaxed),
-                          &AtomicBool::new(false));
+        let (here, hung) = (IpAddr::from([127, 0, 0, 1]), AtomicBool::new(false));
+        let found = sweep(here, &ports, 8, 1000.0, Duration::from_secs(1), &|p| last.store(p, Ordering::Relaxed),
+                          &AtomicBool::new(false), &hung);
         assert_eq!(found, Found::Port(port));
         assert_eq!(last.load(Ordering::Relaxed), 100);
         let refused: Vec<u16> = ports.iter().copied().filter(|p| *p != port && *p != other_port).collect();
-        assert_eq!(sweep([127, 0, 0, 1], &refused, 8, 1000.0, Duration::from_secs(1), &|_| {}, &AtomicBool::new(false)), Found::Nothing);
+        hung.store(false, Ordering::Relaxed);
+        let left = |ports: &[u16]| sweep(here, ports, 8, 1000.0, Duration::from_secs(1), &|_| {}, &AtomicBool::new(false), &hung);
+        assert_eq!((left(&refused), hung.load(Ordering::Relaxed)), (Found::Nothing, false));
+        assert_eq!((left(&[other_port]), hung.load(Ordering::Relaxed)), (Found::Nothing, true), "it took the connection and hung up");
     }
 }

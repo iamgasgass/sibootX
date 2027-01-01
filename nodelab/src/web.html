@@ -1724,7 +1724,7 @@ function switchTab(t) {
 // ------------------------------------------------------------- Install tab
 
 /** Whether Direct Connection is set up here: Loopback is then the backup, named only once this iPhone doesn't answer. */
-const directSetUp = () => !selectedOther() && S.direct.on && !!S.direct.file;
+const directSetUp = () => !selectedOther() && S.direct.on && (!!S.direct.file || !!S.direct.pairing_opens);
 
 function installHeader() {
   const d = S.device;
@@ -1845,7 +1845,7 @@ function requirement() {
     h('div', {class: 'btns'}, importPairingButton({small: true})))));
   // Without a VPN: nothing to turn on. Where only Direct Connection could work, Loopback wouldn't help.
   if (S.device.direct) return pairing || null;
-  const why = S.direct.on && S.direct.file && S.device.direct_why;
+  const why = directSetUp() && S.device.direct_why;
   if (why && S.direct.alone) {
     return [pairing, card(h('div', {class: 'req'}, icon('wifi', 'negative'), h('div', {class: 'text'},
       h('div', {class: 'strong'}, 'Couldn’t connect to this iPhone'), meta(why),
@@ -2802,11 +2802,14 @@ const IDEVICE_PAIR = 'https://github.com/jkcoxson/idevice_pair/releases/latest';
 function directCard() {
   if (selectedOther()) return null;
   const D = Object.assign({}, S.direct, {on: (S.settings || {}).direct_connection !== false}), d = S.device;
-  const state = !D.file ? 'Needs a Lockdown file' : !D.on ? 'Off' : d.direct ? 'Answers at ' + d.direct
+  const ready = D.file || D.pairing_opens;
+  const state = !ready ? 'Needs a Lockdown file' : !D.on ? 'Off' : d.direct ? 'Answers at ' + d.direct
     : D.held ? 'Didn’t open; tried again in a few minutes' : d.direct === '' ? 'Not available now' : 'Not checked';
   return card(sectionTitle('wifi', 'Direct Connection'),
     meta('Reaches this iPhone without a VPN, on Wi-Fi, or on mobile data with Personal Hotspot on and Wi-Fi left on. It takes ' +
          'a Lockdown pairing file, made once on a computer. Loopback is used when it isn’t available.'),
+    D.pairing && !D.pairing_opens && meta('Check Direct Connection tries the Remote pairing file siboot X already has too. iOS usually ' +
+      'closes that one when the iPhone connects to itself; if it opens, it’s used first.'),
     !D.file && steps([
       'Connect this iPhone to a computer with a cable and tap Trust. In Finder, iTunes or Apple Devices, turn on “Show this ' +
         'iPhone when on Wi-Fi” and click Apply.',
@@ -2814,6 +2817,7 @@ function directCard() {
         'pairing file exported from iLoader works too.',
       'Send the file to this iPhone, then import it here.' + (d.paired ? ' The pairing siboot X uses now stays.' : '')]),
     h('div', {class: 'rows'}, kv('State', state), kv('Lockdown file', D.file),
+        D.pairing && kv('Remote pairing file', D.pairing_opens ? 'Opens it, goes first' : 'Not opened by a check'),
       toggleRow('direct_connection', 'Use Direct Connection', 'Tried first, before Loopback.', D.on,
         v => { saveSetting({direct_connection: v}); })),
     D.on && d.direct === '' && d.direct_why && meta(d.direct_why),
@@ -2821,6 +2825,7 @@ function directCard() {
       importPairingButton({direct: true, primary: !D.file, label: D.file ? 'Replace Lockdown pairing file' : 'Import Lockdown pairing file'}),
       !D.file && secondary('Get idevice_pair', () => openLink(IDEVICE_PAIR), {icon: 'out'}),
       secondary('Check Direct Connection', () => act('check_direct'), {disabled: busy()}),
+      D.file && !D.pairing && !S.lockdown_works && secondary('Make a Remote pairing record', () => act('make_remote'), {disabled: busy()}),
       D.file && secondary('Remove Lockdown file', () => localPopup({title: 'Remove the Lockdown file?', ok: 'Remove', danger: true,
         message: D.alone ? 'It’s the pairing siboot X uses: this iPhone has to be paired again.' : 'siboot X goes through Loopback until another one is imported.',
         onok: () => act('forget_direct')}), {danger: true, disabled: busy()})));
@@ -4233,7 +4238,7 @@ function settingsBody() {
       h('div', {class: 'rows'},
         kv('Paired', d.paired ? d.name || d.imported || 'Yes' : 'No'),
         selectedOther() ? kv('Reached', d.vpn == null ? 'Over Wi-Fi · not checked' : d.vpn ? 'Over Wi-Fi' : 'Not on this Wi-Fi')
-          : S.direct.on && kv('Direct Connection', d.direct ? 'Answers at ' + d.direct : !S.direct.file ? 'Needs a Lockdown file' : d.direct_why ? 'Doesn’t answer' : 'Not checked'),
+          : S.direct.on && kv('Direct Connection', d.direct ? 'Answers at ' + d.direct : !directSetUp() ? 'Needs a Lockdown file' : d.direct_why ? 'Doesn’t answer' : 'Not checked'),
         (d.mobile || S.mobile.on) && kv('Mobile Data Mode', S.mobile.on ? 'On (beta)' : 'Offered when you start something'),
         kv('Developer Mode', d.devmode == null ? 'Not checked' : d.devmode ? 'On' : 'Off')),
       taskBox('settings'),

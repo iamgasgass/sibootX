@@ -3,7 +3,7 @@
 //! file in Tools › Pairing. As the a-Shell build's app.py.
 
 use super::*;
-use crate::device::direct;
+use crate::device::{direct, direct_remote::{self, Outcome}, remote_record};
 use crate::pairing::imported::Kind;
 
 const NO_DIRECT: &str = "This build has no Direct Connection.";
@@ -40,10 +40,21 @@ impl App {
         changed
     }
 
-    /// This iPhone's address where lockdownd answers without a VPN, for the
-    /// page's header and Install tab; "" when it doesn't.
+    /// Whether a file opens Direct Connection: a lockdown record, or the
+    /// RemotePairing one in use once a check opened it (direct_remote.rs).
+    fn direct_set_up() -> bool {
+        direct::record().is_some() || App::pairing_opens()
+    }
+
+    fn pairing_opens() -> bool {
+        flow::load_record_for("").is_some_and(|r| direct_remote::opens(&r))
+    }
+
+    /// This iPhone's address where it answers without a VPN (lockdownd, or its
+    /// pairing service), for the page's header and Install tab; "" when it
+    /// doesn't.
     pub(super) async fn look_direct(&self) -> String {
-        if !App::direct_allowed() || direct::record().is_none() {
+        if !App::direct_allowed() || !App::direct_set_up() {
             self.note_direct(None, "");
             return String::new();
         }
@@ -53,8 +64,16 @@ impl App {
         }
         let (mut found, mut why) = (String::new(), direct::NO_ADDRESS.to_string());
         let mut silent = None;
+        let (pairing, lockdownd) = (App::pairing_opens(), direct::record().is_some());
         for host in direct::hosts() {
-            match direct::look(&host).await {
+            let answers = if pairing && direct_remote::find(&host, Default::default()).await.is_ok() {
+                Ok(())
+            } else if lockdownd {
+                direct::look(&host).await
+            } else {
+                Err("no answer".into())
+            };
+            match answers {
                 Ok(()) => {
                     (found, why) = (host, String::new());
                     break;
@@ -80,6 +99,65 @@ impl App {
         if !App::direct_allowed() {
             return Ok(None);
         }
+        let mut stopped = None;
+        if direct_remote::opens(main) && direct::held().is_none() {
+            match self.dial_pairing(main, &direct::hosts(), None).await {
+                Ok(s) => return Ok(Some(s)),
+                Err(outcome) => stopped = Some(outcome).filter(Outcome::stopped),
+            }
+        }
+        let opened = self.open_lockdown(main).await;
+        if let Some(outcome) = stopped {
+            // Its service answered, and a tunnel a check had opened didn't open.
+            if matches!(opened, Ok(Some(_))) {
+                logf!("direct: the Remote pairing file is left out until a check opens with it again");
+                direct_remote::forget();
+            } else if direct::held().is_none() {
+                // Nor anything else: no action stops at it again for a while.
+                if direct::record().is_none() {
+                    self.note_direct(Some(""), &outcome.note());
+                }
+                direct::hold_off(direct::hosts(), outcome.note());
+            }
+        }
+        opened
+    }
+
+    /// A session with the RemotePairing record, at the first of this iPhone's
+    /// addresses `at` that opens one; without one, how far the one that got
+    /// furthest went (direct_remote.rs). `search`: a check's, which looks for
+    /// the service's port too.
+    async fn dial_pairing(&self, record: &PairingRecord, at: &[String], search: Option<&dyn Fn(u32)>) -> Result<Session, Outcome> {
+        let mut best = Outcome::NotReached;
+        for (n, host) in at.iter().enumerate() {
+            let outcome = match direct_remote::find(host, direct_remote::Look { search, searched: n > 0, follow: true }).await {
+                Err(session::Said::HungUp) => Outcome::TurnedAway,
+                Err(_) => Outcome::NotReached,
+                Ok(port) => {
+                    let way = session::Where::DirectPairing(host.clone(), port);
+                    let opened = rt::time::timeout(Duration::from_secs(45), Session::open_where(record, &way)).await
+                        .unwrap_or_else(|_| Err(OpenError::Failed("no answer in 45 s".into())));
+                    match opened {
+                        Ok(s) => {
+                            logf!("direct: tunnel open at {host} with the Remote pairing file, without a VPN");
+                            direct::go_ahead();
+                            self.note_direct(Some(host), "");
+                            return Ok(s);
+                        }
+                        Err(e) => Outcome::of(&e),
+                    }
+                }
+            };
+            logf!("direct: the Remote pairing file at {host}: {outcome}");
+            if outcome.further(&best) {
+                best = outcome;
+            }
+        }
+        Err(best)
+    }
+
+    /// `open_direct` with the Lockdown file.
+    async fn open_lockdown(&self, main: &PairingRecord) -> Result<Option<Session>, OpenError> {
         let alone = closed_to_loopback(main);
         let Some(record) = direct::record() else {
             return if alone && direct::is_refused(main) { Err(OpenError::NotPaired) } else { Ok(None) };
@@ -156,7 +234,7 @@ impl App {
     /// (its session is kept), so nothing asks for Loopback. Why not when
     /// Loopback couldn't either.
     pub(super) async fn direct_opens(&self) -> Result<bool, OpenError> {
-        if !App::direct_allowed() || flow::load_record().is_none() || (direct::record().is_none() && !record_alone()) {
+        if !App::direct_allowed() || flow::load_record().is_none() || (!App::direct_set_up() && !record_alone()) {
             return Ok(false);
         }
         Ok(self.device_by(true).await?.is_some())
@@ -339,7 +417,10 @@ impl App {
     }
 
     /// Tools › Pairing › Direct Connection › Check: a tunnel of its own with
-    /// the Lockdown file, closed again.
+    /// each file there is, closed again: the RemotePairing one siboot X made
+    /// with Settings, and the Lockdown file. The first is used from then on if
+    /// it opened, and left out if it didn't; how far it got is said whatever
+    /// the other did.
     pub async fn check_direct(&self) -> Result<String, String> {
         if !direct::SUPPORTED {
             return Err(NO_DIRECT.into());
@@ -347,6 +428,48 @@ impl App {
         if session::remote().is_some() {
             return Err(direct::THIS_IPHONE.into());
         }
+        let (mut opened, mut note) = (None, None);
+        if let Some(main) = flow::load_record_for("").filter(|r| r.host.is_some()) {
+            let at = direct::hosts();
+            if at.is_empty() {
+                return Err(direct::NO_ADDRESS.into());
+            }
+            self.status("Trying the Remote pairing file");
+            let search = |pct| self.progress(format!("Looking for this iPhone's pairing service ({pct}%)."), pct);
+            match self.dial_pairing(&main, &at, Some(&search)).await {
+                Ok(s) => {
+                    direct_remote::remember(&main);
+                    (opened, note) = (Some(s.direct.clone()), Some(direct_remote::OPENED.to_string()));
+                }
+                Err(outcome) => {
+                    if outcome.stopped() {
+                        direct_remote::forget();
+                    }
+                    note = Some(outcome.note());
+                }
+            }
+        }
+        let file = direct::record().is_some();
+        let said = self.check_lockdown().await;
+        let with_note = |said: String| match &note {
+            Some(note) => format!("{said} {note}"),
+            None => said,
+        };
+        match (said, opened) {
+            (Ok(said), _) => Ok(with_note(said)),
+            (Err(why), None) => Err(with_note(why)),
+            (Err(why), Some(host)) => {
+                // The Lockdown file's trouble doesn't keep the other one out.
+                direct::go_ahead();
+                self.note_direct(Some(&host), "");
+                let works = direct_remote::works(&host);
+                Ok(if file { format!("{works} The Lockdown file didn't: {why}") } else { works })
+            }
+        }
+    }
+
+    /// `check_direct` with the Lockdown file.
+    async fn check_lockdown(&self) -> Result<String, String> {
         let Some(record) = direct::record() else {
             let mut said = Vec::new();
             for host in direct::hosts() {
@@ -366,9 +489,75 @@ impl App {
         Ok(direct::works(record.imported.as_deref().unwrap_or_default(), &s.direct))
     }
 
+    /// The pairing handed to apps. One that holds a lockdown record alone gets
+    /// a RemotePairing one beside it where it can be made: from iOS 26.4 on
+    /// apps connect with that kind only.
+    pub(super) async fn with_remote_record(&self, session: &Session, record: PairingRecord) -> PairingRecord {
+        if !direct::SUPPORTED || !closed_to_loopback(&record) || !session.on_lockdown || session::remote().is_some() {
+            return record;
+        }
+        match self.add_remote_record(session).await {
+            Ok(Some(both)) => both,
+            Ok(None) => record,
+            Err(why) => {
+                logf!("direct: no Remote pairing record could be made ({why})");
+                self.status("Handing over the pairing");
+                record
+            }
+        }
+    }
+
+    /// This iPhone's pairing file, which holds a lockdown record alone, with a
+    /// RemotePairing record made beside it over `session` (remote_record.rs):
+    /// it's the pairing siboot X uses from then on, through Loopback too. A
+    /// RemotePairing record there already, siboot X's own pairing first of all,
+    /// is never replaced.
+    async fn add_remote_record(&self, session: &Session) -> Result<Option<PairingRecord>, String> {
+        self.status("Asking this iPhone for a Remote pairing record");
+        let made = rt::time::timeout(Duration::from_secs(60), remote_record::make(session)).await
+            .map_err(|_| "this iPhone didn't answer".to_string())??;
+        self.keep_beside(made)
+    }
+
+    fn keep_beside(&self, made: PairingRecord) -> Result<Option<PairingRecord>, String> {
+        let Some(main) = flow::load_record_for("") else { return Ok(None) }; // forgotten meanwhile
+        let (None, Some(mut both), Some(host)) = (&main.host, main.raw.as_deref().and_then(imported::parse), &made.host) else {
+            return Ok(Some(main)); // paired meanwhile
+        };
+        both.extend(host.base_dict());
+        if !made.peer.udid.is_empty() && both.get("UDID").and_then(Value::as_string).is_none_or(str::is_empty) {
+            both.insert("UDID".into(), Value::String(made.peer.udid.clone()));
+        }
+        imported::save(&crate::pairing::record::plist_xml(&both), main.imported.as_deref().unwrap_or_default())?;
+        logf!("direct: the pairing file holds both records now");
+        Ok(flow::load_record_for(""))
+    }
+
+    /// Tools › Pairing › Direct Connection › Make a Remote pairing record:
+    /// `add_remote_record` by hand.
+    pub async fn make_remote(&self) -> Result<String, String> {
+        if !direct::SUPPORTED {
+            return Err(NO_DIRECT.into());
+        }
+        if session::remote().is_some() {
+            return Err(direct::THIS_IPHONE.into());
+        }
+        let main = flow::load_record_for("").ok_or(direct::NEEDS_FILE)?;
+        if main.host.is_some() {
+            return Err(direct_remote::HAS_ONE.into());
+        }
+        let s = self.device_for_tool().await?;
+        match self.add_remote_record(&s).await {
+            Ok(Some(r)) if r.host.is_some() => Ok(direct_remote::MADE.into()),
+            Ok(_) => Err("The pairing file was removed meanwhile.".into()),
+            Err(why) => Err(format!("This iPhone made no Remote pairing record ({why}). The Lockdown file works as before.")),
+        }
+    }
+
     /// Tools › Pairing › Direct Connection › Import Lockdown pairing file: the
     /// file must hold a lockdown record, and the pairing in use stays whatever
-    /// the iOS; without one, the file is this iPhone's pairing too.
+    /// the iOS; without one, the file is this iPhone's pairing too. A remote
+    /// pairing file is taken there only where there's none yet.
     pub fn import_lockdown(&self, data_b64: &str, name: &str) -> Result<(PairingRecord, String), String> {
         if !direct::SUPPORTED {
             return Err(NO_DIRECT.into());
@@ -425,6 +614,9 @@ struct Seen {
     file: String,
     /// The pairing in use holds a lockdown record alone.
     bare: bool,
+    /// It has a RemotePairing record, which a check tries too; and one opened
+    /// with it.
+    pairing: (bool, bool),
 }
 
 /// Direct Connection as the page shows it; Null in a build without it.
@@ -434,23 +626,28 @@ pub(super) fn direct_view() -> Json {
         return Json::Null;
     }
     static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
-    let stamp: Vec<_> = direct::FILES.into_iter().map(state::path)
+    let stamp: Vec<_> = direct::FILES.into_iter().chain([direct_remote::FILES[0]]).map(state::path)
         .chain([imported::path(), imported::name_path(), flow::record_path_for("")])
         .map(|p| std::fs::metadata(p).ok().and_then(|m| Some((m.modified().ok()?, m.len())))).collect();
     let mut seen = lock(&SEEN);
     if seen.as_ref().is_none_or(|s| s.stamp != stamp) {
+        let main = flow::load_record_for("");
         *seen = Some(Seen { stamp, file: direct::record().and_then(|r| r.imported).unwrap_or_default(),
-                            bare: flow::load_record_for("").is_some_and(|r| r.host.is_none()) });
+                            bare: main.as_ref().is_some_and(|r| r.host.is_none()),
+                            pairing: (main.as_ref().is_some_and(|r| r.host.is_some()),
+                                      main.as_ref().is_some_and(direct_remote::opens)) });
     }
-    let (file, bare) = seen.as_ref().map(|s| (s.file.clone(), s.bare)).unwrap_or_default();
+    let (file, bare, (pairing, opens)) = seen.as_ref().map(|s| (s.file.clone(), s.bare, s.pairing)).unwrap_or_default();
     drop(seen);
-    json!({"on": direct::enabled(), "held": !file.is_empty() && direct::held().is_some(), "file": file,
+    json!({"on": direct::enabled(), "held": (!file.is_empty() || opens) && direct::held().is_some(), "file": file,
+           "pairing": pairing, "pairing_opens": opens,
            "alone": bare && crate::ios::version().is_some() && !flow::lockdown_works()})
 }
 
 #[cfg(all(test, feature = "ish"))]
 mod tests {
     use super::*;
+    use crate::device::direct_remote::tests::{at as pairing_at, nobody, stand_in};
     use crate::device::lockdown::tests::{certs, record as lock_record, start, Behaviour, Certs};
     use crate::pairing::record::{plist_xml, HostIdentity};
     use base64::Engine;
@@ -481,6 +678,9 @@ mod tests {
             crate::devices::tests::clean();
             flow::forget();
             std::env::set_var("SIBOOTX_IOS", "27.0");
+            // Nothing of this machine's own is asked for a pairing service.
+            pairing_at(&[nobody()], &[1]);
+            std::env::set_var("SIBOOTX_DIRECT", format!("127.0.0.1:{}", nobody()));
             // lockdown.rs' tests count the heartbeats running.
             Home(home, crate::device::lockdown::tests::HEARTBEATS.lock().unwrap_or_else(|e| e.into_inner()))
         }
@@ -509,6 +709,8 @@ mod tests {
             std::env::remove_var("SIBOOTX_IOS");
             std::env::remove_var("SIBOOTX_DIRECT");
             *direct::FAKE_HOSTS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *direct_remote::FAKE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *session::FAKE_SERVICE.lock().unwrap_or_else(|e| e.into_inner()) = None;
             state::save_settings(&json!({"direct_connection": true}));
         }
     }
@@ -528,7 +730,8 @@ mod tests {
         assert_eq!(main_id(), own, "the pairing in use stays");
         let r = direct::record().unwrap();
         assert!(r.host.is_none() && r.lockdown.is_some() && r.imported.as_deref() == Some("lock.plist") && r.peer.udid == UDID);
-        assert_eq!(app.snapshot()["direct"], json!({"on": true, "file": "lock.plist", "held": false, "alone": false}));
+        assert_eq!(app.snapshot()["direct"], json!({"on": true, "file": "lock.plist", "pairing": true, "pairing_opens": false,
+                                                      "held": false, "alone": false}));
         rt::block_on(app.forget_direct());
         assert!(direct::record().is_none());
         assert_eq!(app.snapshot()["direct"]["file"], "");
@@ -593,7 +796,8 @@ mod tests {
         let (_, said) = app.import_pairing(&b64(&remote_file()), "rp.plist").unwrap();
         assert!(said.contains("keeps its Lockdown file, lock.plist"), "{said}");
         assert_eq!((imported::name().as_deref(), record_alone()), (Some("rp.plist"), false));
-        assert_eq!(app.snapshot()["direct"], json!({"on": true, "file": "lock.plist", "held": false, "alone": false}));
+        assert_eq!(app.snapshot()["direct"], json!({"on": true, "file": "lock.plist", "pairing": true, "pairing_opens": false,
+                                                      "held": false, "alone": false}));
         // A file imported before there was a Direct Connection is kept when it's replaced.
         flow::forget();
         assert!(direct::record().is_none());
@@ -614,7 +818,8 @@ mod tests {
         home.own_pairing();
         let app = App::new();
         rt::block_on(async {
-            assert_eq!(app.check_direct().await.err().as_deref(), Some(direct::NEEDS_FILE));
+            let untried = Outcome::NotReached.note();
+            assert_eq!(app.check_direct().await.err(), Some(format!("{} {untried}", direct::NEEDS_FILE)));
             app.import_pairing(&b64(&lockdown_file(&c)), "lock.plist").unwrap();
             assert_eq!(app.look_direct().await, "127.0.0.1");
             assert_eq!(lock(&app.inner).device.direct.as_deref(), Some("127.0.0.1"));
@@ -622,7 +827,7 @@ mod tests {
             let s = app.session.lock().await.clone().unwrap();
             assert_eq!((s.direct.as_str(), s.on_lockdown), ("127.0.0.1", true));
             drop(s);
-            assert_eq!(app.check_direct().await.unwrap(), direct::works("lock.plist", "127.0.0.1"));
+            assert_eq!(app.check_direct().await.unwrap(), format!("{} {untried}", direct::works("lock.plist", "127.0.0.1")));
             // Turned off: not tried.
             state::save_settings(&json!({"direct_connection": false}));
             assert!(!app.direct_opens().await.unwrap());
@@ -813,6 +1018,230 @@ mod tests {
                 app.answer(q.id, go.then(|| json!(true)));
                 assert_eq!(paused.await.unwrap(), if go { Ok(()) } else { Err("Install cancelled.".to_string()) });
             }
+        });
+    }
+
+    // --- with the RemotePairing record (device/direct_remote.rs) ---
+
+    /// A stand-in of nodelab/test/peers/direct_remote.py, and its port.
+    struct Peer(std::process::Child, std::io::BufReader<std::process::ChildStdout>, u16);
+
+    impl Peer {
+        /// None on a machine whose Python has no PSK in TLS, or no cryptography.
+        fn start(args: &[&str]) -> Option<Peer> {
+            use std::process::{Command, Stdio};
+            let able = "import cryptography,ssl,sys; sys.exit(0 if hasattr(ssl.SSLContext,'set_psk_server_callback') else 1)";
+            if !Command::new("python3").args(["-c", able]).status().is_ok_and(|s| s.success()) {
+                eprintln!("skipped: Python can't stand in for the iPhone here");
+                return None;
+            }
+            let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../nodelab/test/peers/direct_remote.py");
+            let mut child = Command::new("python3").arg(script).args(args).stdin(Stdio::piped()).stdout(Stdio::piped())
+                .spawn().unwrap();
+            let said = std::io::BufReader::new(child.stdout.take().unwrap());
+            let mut peer = Peer(child, said, 0);
+            peer.2 = peer.line().parse().unwrap();
+            Some(peer)
+        }
+
+        fn line(&mut self) -> String {
+            use std::io::BufRead;
+            let mut line = String::new();
+            self.1.read_line(&mut line).unwrap();
+            line.trim().to_string()
+        }
+    }
+
+    impl Drop for Peer {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// The iPhone's pairing service, which knows the pairing in use (or
+    /// `known`).
+    fn service(known: Option<&HostIdentity>) -> Option<Peer> {
+        let key = known.cloned().or_else(|| flow::load_record_for("").and_then(|r| r.host)).unwrap().public_key();
+        let peer = Peer::start(&["pairing", &hex::encode(key)])?;
+        pairing_at(&[peer.2], &[1]);
+        Some(peer)
+    }
+
+    fn pairing_in_use() -> PairingRecord {
+        flow::load_record_for("").unwrap()
+    }
+
+    #[test]
+    fn the_remote_file_is_used_only_once_a_check_opened_it() {
+        let home = Home::new();
+        let own = home.own_pairing();
+        let Some(peer) = service(None) else { return };
+        let before = std::fs::read(flow::record_path_for("")).unwrap();
+        let app = App::new();
+        rt::block_on(async {
+            assert!(!app.direct_opens().await.unwrap(), "as before the check");
+            assert_eq!(app.look_direct().await, "");
+            assert_eq!(app.check_direct().await.unwrap(), direct_remote::works("127.0.0.1"));
+            assert_eq!(app.snapshot()["direct"]["pairing_opens"], true);
+            assert!(app.direct_opens().await.unwrap());
+            let s = app.session.lock().await.clone().unwrap();
+            assert_eq!((s.direct.as_str(), s.on_lockdown), ("127.0.0.1", false));
+            drop(s);
+            assert_eq!(app.look_direct().await, "127.0.0.1");
+            assert_eq!(std::fs::read(flow::record_path_for("")).unwrap(), before, "the pairing file isn't touched");
+            // It stops opening, with Loopback behind: tried once, then left out for a while.
+            drop(peer);
+            let (port, taken) = stand_in(None);
+            pairing_at(&[port], &[1]);
+            for _ in 0..2 {
+                *app.session.lock().await = None;
+                assert!(!app.direct_opens().await.unwrap());
+            }
+            assert_eq!(taken.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(lock(&app.inner).device.direct_why, Outcome::TurnedAway.note());
+            assert_eq!(app.snapshot()["direct"]["held"], true);
+            assert_eq!(main_id(), own, "Loopback goes on with it");
+        });
+        // Another pairing is checked anew, and no pairing leaves nothing behind.
+        home.own_pairing();
+        assert!(!direct_remote::opens(&pairing_in_use()));
+        flow::forget();
+        assert!(direct_remote::FILES.iter().all(|f| !state::path(f).exists()));
+    }
+
+    #[test]
+    fn ios_hangs_up_on_the_remote_file_and_nothing_changes() {
+        let Some(c) = certs() else { return };
+        let home = Home::new();
+        home.own_pairing();
+        let (port, taken) = stand_in(None);
+        pairing_at(&[port], &[1]);
+        let (app, hung) = (App::new(), Outcome::TurnedAway.note());
+        rt::block_on(async {
+            assert!(app.check_direct().await.unwrap_err().ends_with(&hung));
+            assert_eq!(app.snapshot()["direct"]["pairing_opens"], false);
+            home.answers(&c, "HOST-1", true);
+            app.import_lockdown(&b64(&lockdown_file(&c)), "lock.plist").unwrap();
+            assert_eq!(app.check_direct().await.unwrap(), format!("{} {hung}", direct::works("lock.plist", "127.0.0.1")), "both are said");
+            assert!(direct::held().is_none());
+            let knocked = taken.load(std::sync::atomic::Ordering::SeqCst);
+            assert!(app.direct_opens().await.unwrap());
+            assert!(app.session.lock().await.as_ref().unwrap().on_lockdown);
+            assert_eq!(taken.load(std::sync::atomic::Ordering::SeqCst), knocked, "not knocked on outside a check");
+        });
+    }
+
+    #[test]
+    fn the_remote_file_goes_before_the_lockdown_one() {
+        let Some(c) = certs() else { return };
+        let home = Home::new();
+        home.own_pairing();
+        let Some(_peer) = service(None) else { return };
+        home.answers(&c, "HOST-1", true);
+        let app = App::new();
+        rt::block_on(async {
+            app.import_lockdown(&b64(&lockdown_file(&c)), "lock.plist").unwrap();
+            assert_eq!(app.check_direct().await.unwrap(),
+                       format!("{} {}", direct::works("lock.plist", "127.0.0.1"), direct_remote::OPENED));
+            assert!(app.direct_opens().await.unwrap());
+            assert!(!app.session.lock().await.as_ref().unwrap().on_lockdown, "it goes first");
+            // A Lockdown file that fails doesn't keep it out.
+            *app.session.lock().await = None;
+            home.answers(&c, "HOST-1", false);
+            let said = app.check_direct().await.unwrap();
+            assert!(said.starts_with(&format!("{} The Lockdown file didn't: ", direct_remote::works("127.0.0.1"))), "{said}");
+            assert!(direct::held().is_none() && app.direct_opens().await.unwrap());
+            // Once it stops opening, the Lockdown one goes on alone.
+            *app.session.lock().await = None;
+            home.answers(&c, "HOST-1", true);
+            pairing_at(&[stand_in(None).0], &[1]);
+            assert!(app.direct_opens().await.unwrap());
+            assert!(app.session.lock().await.as_ref().unwrap().on_lockdown);
+            assert!(!direct_remote::opens(&pairing_in_use()));
+            direct_remote::remember(&pairing_in_use());
+            app.forget_direct().await;
+            assert!(direct_remote::opens(&pairing_in_use()), "the Lockdown file's removal leaves it");
+        });
+    }
+
+    #[test]
+    fn a_remote_file_this_iphone_does_not_know_stays_the_pairing() {
+        let home = Home::new();
+        let own = home.own_pairing();
+        let Some(_peer) = service(Some(&HostIdentity::generate())) else { return };
+        let app = App::new();
+        rt::block_on(async {
+            assert!(app.check_direct().await.unwrap_err().contains(&Outcome::NotAccepted.note()));
+            assert_eq!(main_id(), own);
+            // Nobody listens: looked for again the next time.
+            direct_remote::remember(&pairing_in_use());
+            pairing_at(&[nobody()], &[1]);
+            assert!(!app.direct_opens().await.unwrap());
+            assert!(direct::held().is_none() && direct_remote::opens(&pairing_in_use()));
+            state::save_settings(&json!({"direct_connection": false}));
+            assert!(app.open_direct(&pairing_in_use()).await.unwrap().is_none());
+        });
+    }
+
+    #[test]
+    fn a_remote_record_is_made_over_the_lockdown_file() {
+        let Some(c) = certs() else { return };
+        let home = Home::new();
+        home.answers(&c, "HOST-1", true);
+        let app = App::new();
+        let file = || { let mut d = lockdown_file(&c); d.remove("UDID"); b64(&d) };
+        let tunnel = |args: &[&str]| {
+            let peer = Peer::start(&[&["tunnel"], args].concat())?;
+            *session::FAKE_SERVICE.lock().unwrap() = Some(peer.2);
+            Some(peer)
+        };
+        rt::block_on(async {
+            // An iPhone without the service for it.
+            app.import_pairing(&file(), "lock.plist").unwrap();
+            assert!(app.make_remote().await.unwrap_err().contains("does not offer"));
+            // Refused, or a code asked for: the file stays as it was, and apps get it so.
+            for (how, why) in [("refuse", "Not now"), ("code", "M3")] {
+                let before = pairing_in_use().raw;
+                let Some(_peer) = tunnel(&[how]) else { return };
+                let said = app.make_remote().await.unwrap_err();
+                assert!(said.contains(why), "{said}");
+                assert_eq!(pairing_in_use().raw, before);
+            }
+            let Some(peer) = tunnel(&["refuse"]) else { return };
+            let s = app.device_by(true).await.unwrap().unwrap();
+            assert!(app.with_remote_record(&s, pairing_in_use()).await.host.is_none());
+            drop(peer);
+            for args in [&[][..], &["noconsent"]] {
+                *app.session.lock().await = None;
+                flow::forget();
+                app.import_pairing(&file(), "lock.plist").unwrap();
+                let Some(mut peer) = tunnel(args) else { return };
+                assert_eq!(app.make_remote().await.as_deref(), Ok(direct_remote::MADE));
+                let told: Json = serde_json::from_str(&peer.line()).unwrap();
+                assert_eq!(told["error"], Json::Null);
+                let (r, sequence) = (pairing_in_use(), told["sequence"].as_array().unwrap());
+                let host = r.host.as_ref().unwrap();
+                assert_eq!((told["host"]["1"].as_str().unwrap(), told["host"]["3"].as_str().unwrap(), told["irk"].as_str().unwrap()),
+                           (&*hex::encode(&host.identifier), &*hex::encode(host.public_key()), &*hex::encode(host.alt_irk)),
+                           "the one this iPhone was given");
+                assert!(sequence.len() > 5 && sequence.iter().enumerate().all(|(n, s)| *s == json!(n)), "{sequence:?}");
+                assert_eq!((r.peer.udid.as_str(), r.imported.as_deref()), ("00008120-TEST", Some("lock.plist")));
+                let k = imported::kind_of(&r.handed_over(""));
+                assert!(k.remote && k.lockdown && direct::record().is_some());
+                assert_eq!(app.snapshot()["direct"]["alone"], false, "Loopback works now");
+            }
+            // Never where there's one already.
+            assert_eq!(app.make_remote().await.unwrap_err(), direct_remote::HAS_ONE);
+            let (s, id) = (app.device_by(true).await.unwrap().unwrap(), main_id());
+            assert_eq!(app.with_remote_record(&s, pairing_in_use()).await.host.unwrap().identifier, id);
+            // Paired with Settings while it was made: that one stays.
+            flow::forget();
+            app.import_pairing(&file(), "lock.plist").unwrap();
+            let own = home.own_pairing();
+            let made = PairingRecord::new(HostIdentity::generate(), Default::default());
+            assert_eq!(app.keep_beside(made).unwrap().unwrap().host.unwrap().identifier, own);
+            assert_eq!(main_id(), own);
         });
     }
 }

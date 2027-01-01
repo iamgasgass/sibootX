@@ -14,7 +14,7 @@ use tokio::sync::mpsc;
 use super::host::{self, PairError, PairableHost};
 use super::imported;
 use super::record::{HostIdentity, PairingRecord};
-use crate::device::direct;
+use crate::device::{direct, direct_remote};
 use crate::net::TcpListener;
 use crate::rootshell::osc;
 use crate::{logf, mdns, rt, state};
@@ -146,6 +146,7 @@ pub fn import_file(data: &[u8], name: &str) -> Result<imported::Kind, String> {
 /// Direct Connection's.
 pub fn forget() {
     direct::clear();
+    direct_remote::clear();
     let _ = std::fs::remove_file(record_path_for(""));
     let _ = std::fs::remove_file(state::path("device-port"));
     imported::clear();

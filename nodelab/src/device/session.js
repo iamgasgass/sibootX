@@ -125,6 +125,27 @@ class LockdownAt {
   constructor(host, port, direct = false) { this.host = host; this.port = port; this.direct = direct; }
 }
 
+/** The RemotePairing service at one of this iPhone's own addresses, without a
+ *  VPN (direct_remote.js): dialled as direct.js does, there and on the
+ *  tunnel's port. */
+class PairingAt {
+  constructor(host, port) { this.host = host; this.port = port; }
+}
+// How long the tunnel's TLS may take there (ms): nothing leaves the iPhone.
+const NEAR_TLS_WAIT = 10000;
+
+/** The tunnel's port at this iPhone's own address: dialled again for a second
+ *  while nothing listens there yet. */
+async function dialNear(host, port) {
+  for (let n = 0; n < 5; n++) {
+    try { return await direct.dial(host, port, 15000); } catch (e) {
+      if (e.code !== 'ECONNREFUSED') throw e;
+      await sleep(200);
+    }
+  }
+  return direct.dial(host, port, 15000);
+}
+
 /** lockdownd through the loopback, 10.7.0.1:62078 (its port is fixed);
  *  SIBOOTX_LOCKDOWN=host:port points at a mock in tests. */
 function lockdownEndpoint() {
@@ -238,12 +259,25 @@ async function route() {
 }
 
 const ANSWERED = 'answered', CLOSED = 'closed', SILENT = 'silent';
+// What `ask` tells apart in a CLOSED: nothing listens there, or it took the
+// connection and hung up before it answered.
+const REFUSED = 'refused', HUNG_UP = 'hung up';
 
 /** Does `port` answer an RPPairing handshake as the device's RemotePairing service does? */
 async function knock(host, port, answerSec) {
+  const said = await ask(host, port, answerSec);
+  return said === REFUSED || said === HUNG_UP ? CLOSED : said;
+}
+
+/** `knock`, with REFUSED and HUNG_UP told apart from the other CLOSED.
+ *  `dial`: what connects, in sock.connect's place. */
+async function ask(host, port, answerSec, dial = null) {
   let conn;
-  try { conn = await sock.connect(host, port, 3000); } catch (e) {
-    return e.code === 'ECONNREFUSED' || e.code === 'ECONNRESET' ? CLOSED : SILENT;
+  try { conn = await (dial || sock.connect)(host, port, 3000); } catch (e) {
+    if (e.code === 'ECONNREFUSED') return REFUSED;
+    if (e.code === 'ECONNRESET') return HUNG_UP;
+    if (dial && e.code !== 'ETIMEDOUT') log(`device: ${host}:${port}: ${e.code || e.message}`);   // what iOS said of a connection to itself
+    return SILENT;
   }
   try {
     if (conn.localPort === port) return CLOSED;
@@ -254,7 +288,7 @@ async function knock(host, port, answerSec) {
     const reply = JSON.parse((await conn.readExact(head.readUInt16BE(9), answerSec * 1000)).toString('utf8'));
     return rppairing.answersHandshake(reply) ? ANSWERED : CLOSED;
   } catch (e) {
-    return CLOSED;
+    return ['EOF', 'ECONNRESET', 'EPIPE'].includes(e.code) ? HUNG_UP : CLOSED;
   } finally {
     conn.close();
   }
@@ -768,12 +802,12 @@ function searching() { return search && !search.done ? search.pct : null; }
  *  `rate` a second; one that accepts is asked the handshake. Those that got
  *  no answer in `wait` seconds are tried again at the end, slower. Throws
  *  NoRoute when no port answered at all. `stop.on` ends it early. */
-async function sweep(ports, progress, window = 64, rate = 250, waitSec = 2.0, host = null, stop = null) {
+async function sweep(ports, progress, window = 64, rate = 250, waitSec = 2.0, host = null, stop = null, asked = null) {
   const total = ports.length, answered = [false];
   const accepted = async (batch, win, r, offset) => {
     const silent = [];
     const found = await connects(batch, win, r, waitSec, silent, answered,
-      n => progress(Math.min(99, Math.floor((offset + n) * 100 / Math.max(total, 1)))), host, stop);
+      n => progress(Math.min(99, Math.floor((offset + n) * 100 / Math.max(total, 1)))), host, stop, asked);
     return [found, silent];
   };
   let [found, silent] = await accepted(ports, window, rate, 0);
@@ -788,9 +822,12 @@ async function sweep(ports, progress, window = 64, rate = 250, waitSec = 2.0, ho
 
 /** Opens connections to `ports`; the first that accepts and answers the
  *  handshake is returned (null when none does). `silent` gets those that did
- *  not answer, answered[0] turns true when any did. */
-function connects(ports, window, rate, waitSec, silent, answered, done, host = null, stop = null) {
+ *  not answer, answered[0] turns true when any did. `asked`: what is asked of
+ *  a port that accepts, in knock's place, dialled as direct.js does: `host` is
+ *  then one of this iPhone's own addresses. */
+function connects(ports, window, rate, waitSec, silent, answered, done, host = null, stop = null, asked = null) {
   host = host || loopbackIp();
+  const where = asked ? { host: direct.mapped(host), family: 6 } : { host };
   return new Promise(resolve => {
     let next = 0, active = 0, finished = 0, settled = false, knocking = 0;
     const accepted = [];
@@ -800,7 +837,7 @@ function connects(ports, window, rate, waitSec, silent, answered, done, host = n
       while (accepted.length && !settled) {
         const port = accepted.shift();
         knocking++;
-        knock(host, port, 3).then(k => {
+        (asked ? asked(port) : knock(host, port, 3)).then(k => {
           knocking--;
           if (k === ANSWERED) finish(port);
           else check();
@@ -814,7 +851,7 @@ function connects(ports, window, rate, waitSec, silent, answered, done, host = n
     };
     const start = port => {
       active++;
-      const s = net.connect({ host, port });
+      const s = net.connect({ ...where, port });
       let over = false;
       const end = kind => {
         if (over) return;
@@ -902,35 +939,46 @@ class Tunnel {
   async openRppairing(record, where) {
     if (!record.host) throw new OpenError('this pairing has no RemotePairing record');
     const t = this;
-    const [host, pairingPort] = where;
+    const near = where instanceof PairingAt;
+    const [host, pairingPort] = near ? [where.host, where.port] : where;
     try {
-      t.control = await rppairing.Control.open(host, pairingPort, record);
+      t.control = await rppairing.Control.open(host, pairingPort, record, ...(near ? [direct.dial] : []));
     } catch (e) {
       if (e instanceof rppairing.NotPaired) throw new NotPaired();
       if (e instanceof rppairing.Refused) {
         log('device: ' + e.message);
+        if (near) throw new OpenError(e.message);
         forgetPort();
         throw new OpenError(MOVED);
       }
       if (e instanceof rppairing.VerifyError || e instanceof TimeoutError) {
+        if (near) throw new OpenError('pair-verify: ' + e.message.replace(` (${rppairing.NO_ANSWER})`, ''));
         if (e.message.includes(rppairing.NO_ANSWER)) { log('device: ' + e.message); throw new NoRoute(NO_ROUTE); }
         throw new OpenError('pair-verify: ' + e.message);
       }
       throw e;
     }
     log('device: pair-verify ok');
-    let port;
-    try { port = await t.control.createTcpListener(); } catch (e) {
-      t.control.close();
-      throw new OpenError('tunnel listener: ' + e.message);
-    }
-    let reader, writer;
-    try {
-      t.conn = await sock.connect(host, port, 15000);
-      [reader, writer] = await tlsPsk.connect(t.conn, t.control.psk);
-    } catch (e) {
-      t.close();
-      throw new OpenError('tunnel port ' + port + ': ' + e.message);
+    let port, reader, writer;
+    for (const last of near ? [false, true] : [true]) {
+      // At this iPhone's own address a second listener is asked for when the first one fails (iLoader X's).
+      try { port = await t.control.createTcpListener(); } catch (e) {
+        t.control.close();
+        throw new OpenError('tunnel listener: ' + e.message);
+      }
+      t.conn = null;
+      try {
+        t.conn = near ? await dialNear(host, port) : await sock.connect(host, port, 15000);
+        [reader, writer] = await tlsPsk.connect(t.conn, t.control.psk, ...(near ? [NEAR_TLS_WAIT] : []));
+        break;
+      } catch (e) {
+        if (last) {
+          t.close();
+          throw new OpenError('tunnel port ' + port + ': ' + e.message);
+        }
+        if (t.conn) t.conn.close();
+        log(`device: tunnel port ${port}: ${e.message}; asking for another`);
+      }
     }
     log('device: TLS-PSK tunnel up on port ' + port);
     return [reader, writer];
@@ -972,7 +1020,7 @@ class Tunnel {
     t.rsdPort = rsdPort;
     t.closed = false;
     // One packet a write, so one a TLS record, as idevice and iOS's own tools send them. Joined, packets were cut
-    // where a record ended, and iOS 28's tunnel stopped for good at the end of a megabyte.
+    // where a record ended, and iOS 27's tunnel stopped for good at the end of a megabyte.
     t.outgoing = [];
     t.writing = false;
     t.writer = writer;
@@ -1040,7 +1088,7 @@ class Session {
     // another (JIT's, over RSD) would end it (startDebugHeartbeat).
     s.onLockdown = s.tunnel.route === 'lockdown';
     // This iPhone's own address when it opened there, without a VPN (direct.js).
-    s.direct = where instanceof LockdownAt && where.direct ? where.host : '';
+    s.direct = where instanceof PairingAt || (where instanceof LockdownAt && where.direct) ? where.host : '';
     try { await s.discover(); } catch (e) { s.close(); throw e; }
     const udid = s.properties.UniqueDeviceID;
     s.udid = typeof udid === 'string' && udid ? udid : record.peer.udid;
@@ -1074,7 +1122,7 @@ class Session {
 
 module.exports = { LOOPBACK, loopbackIp, PAIRING_PORT, WIREGUARD, LOCALDEVVPN, NO_VPN, NO_ROUTE, WIREGUARD_TAKEN, MOBILE_DATA,
   MOBILE_DATA_WIREGUARD, REFUSED_ON_MOBILE_DATA, REFUSED_IN_AIRPLANE_MODE, AIRPLANE_SETTLE, NO_ANSWER, NOT_FOUND, MOVED, SEARCHING, REMOTE_NEEDS_WIFI,
-  REMOTE_NOT_FOUND, LOCKDOWN_CLOSED, LOCKDOWN_REFUSED, LockdownClosed, LockdownAt, lockdownEndpoint, remote, remoteName, browse, ownAddresses, txt, Search, OpenError, NoRoute,
+  REMOTE_NOT_FOUND, LOCKDOWN_CLOSED, LOCKDOWN_REFUSED, LockdownClosed, LockdownAt, PairingAt, lockdownEndpoint, remote, remoteName, browse, ownAddresses, txt, Search, OpenError, NoRoute,
   RefusedOnMobileData, Searching, NotPaired, hostUuid, overrideEndpoint, tcpEcho, vpnUp, loopbackKind, notUpWhy, route,
-  knock, ANSWERED, CLOSED, SILENT, advertisedPorts, endpoint, searching, sweep, Tunnel, Session, savedPort, savePort,
+  knock, ask, ANSWERED, CLOSED, SILENT, REFUSED, HUNG_UP, advertisedPorts, endpoint, searching, sweep, Tunnel, Session, savedPort, savePort,
   forgetPort, onNetwork, onWifi, SERVICES, LAST, whoAnswered, whyNone, looksApple };

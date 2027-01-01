@@ -285,7 +285,7 @@ uses, and LiveContainer2/3 copies from it).
 ## What's new in 2.11.2
 
 What siboot 2.6.0 has that siboot X hadn't, a sign-in Apple takes the first time, installs over Direct Connection that no
-longer stop on iOS 28, and signing fixes. The [iSH version](../ish/README.md#whats-new-in-1102) (1.10.2) and the
+longer stop on iOS 27, and signing fixes. The [iSH version](../ish/README.md#whats-new-in-1102) (1.10.2) and the
 [Node.js Lab version](../nodelab/README.md#whats-new-in-2112-nodelab1) (2.11.2) have the same. What has run on an iPhone
 and what hasn't is [below](#whats-been-tested).
 
@@ -305,10 +305,10 @@ and what hasn't is [below](#whats-been-tested).
 - **Very large sources**: a source with thousands of apps (11,000 in SideInstaller's #280) froze the page. It now shows 60
   apps at first, with **Show more** and a search, and asks for the list only when it changed, no longer every second (ten
   megabytes each time with that source; now a few kilobytes).
-- **Installs over Direct Connection on iOS 28**, which stopped with "the device did not answer in time": the whole tunnel
+- **Installs over Direct Connection on iOS 27**, which stopped with "the device did not answer in time": the whole tunnel
   fell silent after a few megabytes.
   - Each packet goes in a TLS record of its own, as idevice (iLoader X, SideInstaller) sends them. siboot X joined up to
-    256 KB of packets, and TLS cut them every 16 KB, in the middle of a packet. On an iPhone with iOS 28, 28 MB were then
+    256 KB of packets, and TLS cut them every 16 KB, in the middle of a packet. On an iPhone with iOS 27, 28 MB were then
     sent in 0.4 seconds.
   - At most 64 KB are on their way at once, not up to a megabyte, and a lost packet goes again at once, or after 0.2
     seconds.
@@ -523,7 +523,8 @@ set up in the same place: its Tools › Pairing.
 
 ### Direct Connection with the Remote pairing file, to try
 
-On the `xtools` branch, in a-Shell only, as iLoader X's `xtools` has it. Three ways to try, all in Tools › Pairing ›
+On the `xtools` branch, as iLoader X's `xtools` has it ([in iSH](../ish/README.md#with-the-remote-pairing-file-to-try) and
+[in Node.js Lab](../nodelab/README.md#with-the-remote-pairing-file-to-try) too). Three ways to try, all in Tools › Pairing ›
 Direct Connection:
 
 1. **The Remote pairing file siboot X made** (Pair with siboot X, or a remote pairing file imported). **Check Direct
@@ -541,7 +542,9 @@ Direct Connection:
    (`device/remote_record.py`).
 
 `sibootx doctor` has `direct` lines for it. On Linux: `tests/test_direct.py`, with stand-ins for the pairing service and for the service
-that makes the record. **Not run on an iPhone yet.**
+that makes the record. **On an iPhone15,2 with iOS 27.0.1** (owner, December 2026): the Lockdown file opens it; the Remote
+pairing file is turned away, here as in iLoader X: the pairing service takes the connection and closes it at the first
+message. Making a record from the Lockdown file hasn't been run on an iPhone yet.
 
 ### SideInstaller 2.7.0's changes
 
@@ -1189,7 +1192,7 @@ cd ashell && python3 -c "import sys; sys.path.insert(0, '.'); from sibootx impor
 
 ## What's been tested
 
-- **siboot X 2.11.2** (28 December 2026): on an iPhone with iOS 28, builds made on the way to this version start, sign in
+- **siboot X 2.11.2** (28 December 2026): on an iPhone with iOS 27, builds made on the way to this version start, sign in
   and sign, and iLoader X went over Direct Connection, 28 MB in 0.4 seconds; the first of them still stopped there.
   LiveContainer + SideStore was installed with the pairing file, which an earlier build couldn't hand over, and SideStore
   opened in it signed in. On Linux: every test; the new pages in Chromium, Side by Side among them, with stand-ins for the iPhone and for the map's

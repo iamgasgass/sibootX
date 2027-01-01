@@ -95,10 +95,11 @@ class Control {
     try { return tlv8.decode(Buffer.from(data, 'base64')); } catch (e) { throw new VerifyError(e.message); }
   }
 
-  /** Throws NotPaired, Refused (nothing listens there) or VerifyError. */
-  static async open(host, port, record) {
+  /** Throws NotPaired, Refused (nothing listens there) or VerifyError.
+   *  `dial`: what connects, in sock.connect's place. */
+  static async open(host, port, record, dial = null) {
     let conn;
-    try { conn = await sock.connect(host, port, 8000); } catch (e) {
+    try { conn = await (dial || sock.connect)(host, port, 8000); } catch (e) {
       if (e.code === 'ETIMEDOUT') throw new VerifyError(host + ':' + port + ' did not answer (' + NO_ANSWER + ')');
       if (e.code === 'ECONNREFUSED') throw new Refused(host + ':' + port + ' refused');
       throw new VerifyError(host + ':' + port + ': ' + (e.code || e.message) + ' (' + NO_ANSWER + ')');

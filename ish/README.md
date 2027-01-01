@@ -118,7 +118,7 @@ only used to stay awake: nothing is kept or sent. iOS can still stop iSH now and
 - **Very large sources**: a source with thousands of apps (11,000 in SideInstaller's #280) froze the page. It now shows 60
   apps at first, with **Show more** and a search, and asks for the list only when it changed, no longer every second (ten
   megabytes each time with that source; now a few kilobytes).
-- **Installs over Direct Connection on iOS 28** no longer stop: one packet in each TLS record, at most 64 KB on its way,
+- **Installs over Direct Connection on iOS 27** no longer stop: one packet in each TLS record, at most 64 KB on its way,
   and a tunnel that falls silent is given up after 10 seconds, the upload going on over a new one from what the iPhone has.
 - **Customize** (Install tab, a build › Customize): an app's name, icon, version, tweaks and what it declares, changed
   before it's signed and kept for its refreshes. The icon, the name, the identifier, the minimum iOS and the app's files
@@ -335,6 +335,20 @@ What iSH needed of its own:
   and the iPhone's list of services is more) and sends an app's upload past TLS's 64 KB of waiting data, through
   Loopback too (iOS 26.3 and earlier). A tunnel that stops sending says so in the log.
 - Where siboot X doesn't know the iPhone's iOS yet, a Lockdown file is tried through Loopback too, as before.
+
+#### With the Remote pairing file, to try
+
+On the `xtools` branch, as [in a-Shell](../ashell/README.md#direct-connection-with-the-remote-pairing-file-to-try): **Check
+Direct Connection** tries the Remote pairing file siboot X already has too, and uses it first from then on if it opens;
+and **Make a Remote pairing record** adds one to a pairing file that holds a lockdown record alone, over the tunnel that
+file opens. Until a check opens it nothing changes, and the pairing siboot X made in Settings is never replaced. iOS has
+been seen to close that connection before it reads the file (iOS 27.0.1, in a-Shell and iLoader X): the check says so.
+`rootshell/src/device/direct_remote.rs` and `remote_record.rs`; tested on Linux with stand-ins, **not run in iSH on an
+iPhone yet**.
+
+```sh
+wget -qO- https://raw.githubusercontent.com/iamgasgass/sibootX/xtools/ish/install.sh | sh
+```
 
 **Reset siboot X** forgets an imported pairing file too: it used to stay.
 

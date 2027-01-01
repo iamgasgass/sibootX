@@ -9,7 +9,7 @@
 // as its SYN-ACK says (RFC 7323), at most 1 MiB in flight, MSS from the tunnel
 // MTU (at most 8192 - 60) and the SYN-ACK.
 //
-// On iOS 28 a tunnel can stop for good after a megabyte sent at once: it stays
+// On iOS 27 a tunnel can stop for good after a megabyte sent at once: it stays
 // open, and nothing comes back, whatever is sent again (December 2026). So at
 // most 64 KiB are in flight, and a tunnel that says nothing for 10 s while
 // something is awaited is given up: the next one sends less, in the smallest
